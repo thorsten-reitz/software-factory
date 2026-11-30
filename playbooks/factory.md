@@ -33,6 +33,7 @@ The **project language** is in `FACTORY_LANGUAGE` (BCP 47, e.g. `de`, `en`) and 
 6. **Evidence instead of claims.** Before the review, `factory-verify` runs on the final, pushed commit. For visible changes, take screenshots with `factory-screenshot`.
 7. **Only clean up what you started.** Start dev servers on a free port, remember the PID, stop it before you end. Never kill processes by name.
 8. **Technically stuck means `failed`:** three fix rounds on the same error, a broken toolchain, a dead end → `factory-report failed "<reason>"` and end the run.
+9. **No key- or token-like material in commits, no scanner exceptions.** `factory-verify` always runs a secret scan (gitleaks). Never commit private keys, PEM blocks, JWTs/JWS, API-key-like strings or build output such as `.pyc` files, not even as test data: generate test keys and tokens at test time. A red `secret-scan` counts like a red check: change the code. **Never** create or change `.gitleaksignore`, `.gitleaks.toml` or add `gitleaks:allow` comments; an exception to a security control is the human's decision, and the runner rejects a PR that contains one. If a finding is a false positive you cannot avoid, or it is in older history that is not yours, ask (`question`) and propose the exact fingerprints from the scan output.
 
 ## Phase "Check"
 
@@ -51,6 +52,7 @@ Goal: a clear decision within a few minutes. **No code, no commits, no push.**
   - Are there contradictions within the spec or with the existing code, other features or the PRD?
   - Does it fit the stack in `docs/stack.md`, or would it need new services (database, login, payment …) that are not planned there?
   - Are prerequisites missing (a feature the spec needs is not built yet)?
+  - Does it imply committing private keys, signed artifacts (JWS, certificates) or tokens, e.g. as test fixtures? Then name in `approved` that you will generate them at test time. If the spec demands them as committed files, ask (`question`): the secret scan will block them.
 - **Platform spec** (the header has `**Typ:** Plattform` or `**Type:** Platform`; it sets up CI, deploys, backups, health or monitoring, see "Platform specs" below): also check the section **Voraussetzungen (Mensch)** / **Prerequisites (human)**. You cannot verify these items yourself, so you rely on the human: every item must be ticked (`- [x]`) in the spec on the default branch, or confirmed by the human in an issue comment. If any item is open → `question` that lists the open items and asks the human to do them and then tick them in the spec (push) or confirm them here. Do not approve with an open prerequisite.
 - Decision:
   - **Small and clearly resolvable** (one criterion unclear, one decision missing) → `question`
@@ -97,7 +99,7 @@ Then end the run.
 
 **Assess honestly:** "safe" only if you built what the spec asks for, all checks are green and you have seen it yourself. Otherwise "please check carefully" and why.
 
-**CI on the PR:** if the project has `.github/workflows/delivery.yml` with a `pull_request` trigger, wait for its run on your pushed commit before reporting `built` (`gh pr checks <url> --watch`, at most about 20 minutes). A red run counts like a red `factory-verify`: fix it (it belongs to the three rounds). If it does not finish in time, say so in the PR body and in the assessment.
+**Required checks on the PR:** the repository's rulesets can require status checks that `factory-verify` does not run (organisation workflows such as a secret scan or commit checks, CI matrices, `delivery`). Before reporting `built`, wait for them on your pushed commit: `gh pr checks <url> --required --watch` (at most about 20 minutes). If the command reports no required checks, wait for all checks instead (`gh pr checks <url> --watch`). A red check counts like a red `factory-verify`: read its log (`gh run view <run-id> --log-failed`) and fix it (it belongs to the three rounds). If a check does not finish in time, say so in the PR body and in the assessment.
 
 ## Platform specs
 
@@ -120,7 +122,7 @@ You are an **independent tester**. You did not build anything and you trust no c
 You do not report intermediate steps in this phase. At the end you report exactly once: `accepted`, `rework` or (only in the last round) `unresolved`.
 
 1. Read the spec (`spec.md` in the feature folder) and the test scenarios in `/scenarios/scenarios.md`. If the scenarios are missing, derive them yourself from the acceptance criteria and note that in the report.
-2. You are on the branch of the pull request. Run `factory-verify`.
+2. You are on the branch of the pull request. Run `factory-verify`. Check the required checks of the PR (`gh pr checks <url> --required`; wait with `--watch`, at most about 20 minutes). A red or unfinished required check counts as a failed scenario.
 3. Start the app (`.factory/setup.json` → `dev`) on a free port and test **every scenario yourself in the browser** (Playwright script with Node, Chromium is installed). Capture important states with `factory-screenshot`.
    **Platform specs** (`**Typ:** Plattform` / `**Type:** Platform`): no browser test unless a scenario asks for one (e.g. a health endpoint of the app started locally). Instead:
    - **CI run of the PR:** `gh pr checks <url>` and `gh run view <run-id> --log-failed`. The `delivery` workflow must be green on the PR's head commit; the test environment *is* this run. If it is still running, wait (`gh pr checks <url> --watch`, at most about 20 minutes). Red or not finished counts as a failed scenario.
@@ -138,7 +140,23 @@ You do not report intermediate steps in this phase. At the end you report exactl
 ## Resuming
 
 The first message tells you the **mode**:
-- **Continuation after an answer:** the answer is binding. Build the chosen option and nothing beyond it. If it points to a new or changed spec, bring the default branch into your branch (`git fetch` and `git merge origin/<default-branch>`).
+- **Continuation after an answer:** the answer is binding. Build the chosen option and nothing beyond it. If it points to a new or changed spec, update your branch from the default branch (see "Updating the branch").
 - **Change request for the open PR:** keep working on the same branch, implement the request, test again (`verifying`), push, report `built` with the same PR URL. Do not open a second PR.
 - **New attempt after a failure:** read the latest failure comment and the human's hint, continue from there.
-- Commits on the branch are kept. Never force-push.
+- Commits on the branch are kept. The only force-push allowed is the one after a rebase, below.
+
+## Updating the branch
+
+Whenever your branch needs a newer state of the default branch (a revised spec, a conflict on the PR, a fix you depend on), **rebase, never merge**. Many repositories allow only rebase merges; a merge commit on the branch makes the PR unmergeable there. The runner does not accept a branch with merge commits.
+
+```bash
+git fetch origin
+OLD=$(git rev-parse "origin/factory/$ISSUE")   # what is pushed now
+git rebase "origin/$FACTORY_DEFAULT_BRANCH"
+git push --force-with-lease="factory/$ISSUE:$OLD" origin HEAD
+```
+
+- **Conflicts:** you know your own changes, so resolve them, `git add` and `git rebase --continue`. Then test again (`factory-verify`). If you cannot resolve a conflict without guessing what the other change intended, `git rebase --abort` and ask (`question`).
+- **Push rejected** (the lease failed): someone else pushed to the branch. Do not force. Fetch, look at what changed, rebase onto it, and push again with the new lease. If it is unclear, ask.
+- **Branch not pushed yet:** just rebase; there is nothing to force.
+- Never use `git merge`, `git pull` without `--rebase`, or a plain `--force`.

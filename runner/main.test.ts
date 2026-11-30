@@ -183,18 +183,30 @@ test("sitesSignature: leer ohne Dateien, ändert sich mit Inhalt, ignoriert ande
 // ---------- factory-verify ----------
 
 const VERIFY = join(import.meta.dirname, "..", "image", "bin", "factory-verify");
-function verifyRepo(setup: string | null) {
+/** Führt factory-verify in einem frischen Repo aus. gitleaks ist ein Fake, der seine Argumente protokolliert. */
+function verifyRepo(setup: string | null, opts: { gitleaksExit?: number; files?: Record<string, string>; originMain?: boolean } = {}) {
   const work = tmp();
   const repo = join(work, "repo");
   mkdirSync(join(repo, ".factory"), { recursive: true });
   if (setup !== null) writeFileSync(join(repo, ".factory", "setup.json"), setup);
+  for (const [f, content] of Object.entries(opts.files ?? {})) {
+    mkdirSync(join(repo, f, ".."), { recursive: true });
+    writeFileSync(join(repo, f), content);
+  }
+  const bin = join(work, "bin");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "gitleaks"), `#!/usr/bin/env bash\necho "$*" > "${join(work, "gitleaks.args").replace(/\\/g, "/")}"\nexit ${opts.gitleaksExit ?? 0}\n`, { mode: 0o755 });
   const git = (...a: string[]) => execFileSync("git", ["-C", repo, ...a], { stdio: "ignore" });
   git("init", "-q"); git("add", "-A");
   git("-c", "user.name=t", "-c", "user.email=t@t", "commit", "-qm", "init", "--allow-empty");
-  const r = spawnSync("bash", [VERIFY], { env: { ...process.env, FACTORY_WORK: work }, encoding: "utf8" });
+  if (opts.originMain) git("update-ref", "refs/remotes/origin/main", "HEAD");
+  const env = { ...process.env, FACTORY_WORK: work, FACTORY_DEFAULT_BRANCH: "main", PATH: `${bin}${process.platform === "win32" ? ";" : ":"}${process.env.PATH}` };
+  const r = spawnSync("bash", [VERIFY], { env, encoding: "utf8" });
   let verify: any = null;
   try { verify = JSON.parse(readFileSync(join(work, "verify.json"), "utf8")); } catch {}
-  return { code: r.status, verify };
+  let gitleaksArgs: string | null = null;
+  try { gitleaksArgs = readFileSync(join(work, "gitleaks.args"), "utf8").trim(); } catch {}
+  return { code: r.status, verify, gitleaksArgs };
 }
 
 test("factory-verify lehnt leere oder ungültige Prüfvorgaben ab", () => {
@@ -209,10 +221,36 @@ test("factory-verify: grün nur, wenn alle Checks bestehen", () => {
   const ok = verifyRepo('{"checks": {"lint": "true", "test": "echo ok"}}');
   assert.equal(ok.code, 0);
   assert.equal(ok.verify.ok, true);
-  assert.equal(ok.verify.results.length, 2);
+  assert.deepEqual(ok.verify.results.map((r: any) => r.name), ["lint", "test", "secret-scan"]);
   const bad = verifyRepo('{"checks": {"lint": "true", "test": "exit 3"}}');
   assert.equal(bad.code, 1);
   assert.equal(bad.verify.ok, false);
+});
+
+test("factory-verify: Secret-Scan läuft immer und macht das Ergebnis rot", () => {
+  const leak = verifyRepo('{"checks": {"lint": "true"}}', { gitleaksExit: 1 });
+  assert.equal(leak.code, 1);
+  assert.equal(leak.verify.ok, false);
+  assert.deepEqual(leak.verify.results.map((r: any) => [r.name, r.exit]), [["lint", 0], ["secret-scan", 1]]);
+  assert.match(leak.gitleaksArgs ?? "", /^git --gitleaks-ignore-path \. --exit-code 1 --redact --verbose --no-banner/);
+});
+
+test("factory-verify: ganze Historie, wenn ein Workflow gitleaks nutzt, sonst nur die eigenen Commits", () => {
+  const own = verifyRepo('{"checks": {"lint": "true"}}', { originMain: true });
+  assert.match(own.gitleaksArgs ?? "", / --log-opts=origin\/main\.\.HEAD$/);
+  const org = verifyRepo('{"checks": {"lint": "true"}}', {
+    originMain: true, files: { ".github/workflows/scan.yml": "jobs:\n  scan:\n    steps:\n      - run: gitleaks git\n" },
+  });
+  assert.ok(org.gitleaksArgs && !org.gitleaksArgs.includes("--log-opts"));
+  // Verwalteter Aufrufer-Workflow der Organisation: nennt gitleaks nicht, nur den wiederverwendbaren Workflow
+  const managed = verifyRepo('{"checks": {"lint": "true"}}', {
+    originMain: true,
+    files: { ".github/workflows/tf-scan-for-secrets.yml": "jobs:\n  scan-for-secrets:\n    uses: wetransform/gha-workflows/.github/workflows/scan-for-secrets.yml@0436275\n" },
+  });
+  assert.ok(managed.gitleaksArgs && !managed.gitleaksArgs.includes("--log-opts"));
+  // Ohne bekannten Standard-Branch lieber alles prüfen als nichts
+  const unknown = verifyRepo('{"checks": {"lint": "true"}}');
+  assert.ok(unknown.gitleaksArgs && !unknown.gitleaksArgs.includes("--log-opts"));
 });
 
 // ---------- Auswertung eines beendeten Laufs (GitHub und Docker simuliert) ----------
@@ -233,6 +271,11 @@ let nextIssue = 100;
 let failWith: (cmd: string[]) => string | null = () => null;
 /** Ausgaben für git-Aufrufe (Version der Factory) */
 const gitOut: Record<string, string> = { "rev-parse": "1a2b3c4\n", "rev-list": "0\n" };
+/** Pull Request: geänderte Dateien (gh pr diff --name-only) und Patch (gh pr diff) */
+let prFiles = "src/app/page.tsx\n";
+let prPatch = "+++ b/src/app/page.tsx\n+export const x = 1;\n";
+/** Merge-Commits auf dem Factory-Branch (Antwort der Compare-API, kurze SHAs durch Leerzeichen getrennt) */
+let mergeShas = "";
 (globalThis as any).Bun = {
   spawn(cmd: string[], opts: any) {
     const call: Call = { cmd, stdin: "" };
@@ -249,7 +292,9 @@ const gitOut: Record<string, string> = { "rev-parse": "1a2b3c4\n", "rev-list": "
     if (setupRepo && setupFiles[setupRepo]) out = JSON.stringify({ content: Buffer.from(setupFiles[setupRepo]).toString("base64") });
     if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "view") out = JSON.stringify(issue([]));
     if (cmd[0] === "gh" && cmd[1] === "api" && String(cmd[2]).includes("/git/ref/heads/")) out = headSha + "\n";
-    if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "diff") out = "src/app/page.tsx\n";
+    if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "diff") out = cmd.includes("--name-only") ? prFiles : prPatch;
+    if (cmd[0] === "gh" && cmd[1] === "api" && cmd[2] === "repos/a/b") out = "main\n";
+    if (cmd[0] === "gh" && cmd[1] === "api" && String(cmd[2]).startsWith("repos/a/b/compare/")) out = mergeShas + "\n";
     if (cmd[0] === "docker" && cmd[1] === "logs") out = containerLog;
     if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "list") {
       out = cmd.includes("factory:review") ? "[]" : cmd.includes("incident") ? JSON.stringify(incidentIssues[cmd[cmd.indexOf("-R") + 1]] ?? []) : listIssues;
@@ -283,17 +328,65 @@ test("Bau ohne Prüfergebnis gilt nicht als gebaut", async () => {
   assert.ok(r.failedComment.includes("Pflicht-Checks"));
 });
 
+const greenVerify = (sha = headSha, results = [{ name: "lint", exit: 0 }, { name: "secret-scan", exit: 0 }]) =>
+  JSON.stringify({ sha, ok: true, results });
+const finishBuild = (verify = greenVerify()) =>
+  finishRun("build", { "status.json": '{"status":"accepting","pr":"https://x/pull/1"}', "verify.json": verify, "claude.jsonl": result() });
+
 test("Bau mit grünen Checks auf einem älteren Commit gilt nicht als gebaut", async () => {
-  const verify = JSON.stringify({ sha: "0000000", ok: true, results: [{ name: "lint", exit: 0 }] });
-  const r = await finishRun("build", { "status.json": '{"status":"accepting","pr":"https://x/pull/1"}', "verify.json": verify, "claude.jsonl": result() });
+  const r = await finishBuild(greenVerify("0000000"));
   assert.equal(r.metric.status, "failed");
 });
 
 test("Bau mit grünen Checks auf dem gepushten Commit geht in die Abnahme", async () => {
-  const verify = JSON.stringify({ sha: headSha, ok: true, results: [{ name: "lint", exit: 0 }] });
-  const r = await finishRun("build", { "status.json": '{"status":"accepting","pr":"https://x/pull/1"}', "verify.json": verify, "claude.jsonl": result() });
+  const r = await finishBuild();
   assert.equal(r.metric.status, "accepting");
   assert.equal(r.failedComment, "");
+});
+
+test("Bau ohne Secret-Scan im Prüfergebnis gilt nicht als gebaut", async () => {
+  const r = await finishBuild(greenVerify(headSha, [{ name: "lint", exit: 0 }]));
+  assert.equal(r.metric.status, "failed");
+  assert.ok(r.failedComment.includes("Pflicht-Checks"));
+});
+
+test("Bau mit Merge-Commits auf dem Branch gilt nicht als gebaut", async () => {
+  mergeShas = "1234567 89abcde";
+  try {
+    const r = await finishBuild();
+    assert.equal(r.metric.status, "failed");
+    assert.ok(r.failedComment.includes("Merge-Commits") && r.failedComment.includes("`1234567`, `89abcde`"));
+    assert.ok(calls.some((c) => c.cmd[2] === "repos/a/b/compare/main...factory/7"));
+  } finally { mergeShas = ""; }
+});
+
+test("Lässt sich der Branch nicht auf Merge-Commits prüfen, blockiert das den Bau nicht", async () => {
+  failWith = (cmd) => String(cmd[2]).includes("/compare/") ? "HTTP 502" : null;
+  try {
+    assert.equal((await finishBuild()).metric.status, "accepting");
+  } finally { failWith = () => null; }
+});
+
+test("Bau, der Ausnahmen vom Secret-Scan einführt, gilt nicht als gebaut", async () => {
+  for (const file of [".gitleaksignore", ".gitleaks.toml", "sub/dir/.gitleaksignore"]) {
+    prFiles = `src/app/page.tsx\n${file}\n`;
+    try {
+      const r = await finishBuild();
+      assert.equal(r.metric.status, "failed", file);
+      assert.ok(r.failedComment.includes(`\`${file}\``), file);
+    } finally { prFiles = "src/app/page.tsx\n"; }
+  }
+  prPatch = "+++ b/src/Key.java\n+String pem = \"...\"; // gitleaks:allow\n";
+  try {
+    const r = await finishBuild();
+    assert.equal(r.metric.status, "failed");
+    assert.ok(r.failedComment.includes("gitleaks:allow"));
+  } finally { prPatch = "+++ b/src/app/page.tsx\n+export const x = 1;\n"; }
+  // Eine entfernte Inline-Ausnahme ist keine neue
+  prPatch = "--- a/src/Key.java\n-String pem = \"...\"; // gitleaks:allow\n";
+  try {
+    assert.equal((await finishBuild()).metric.status, "accepting");
+  } finally { prPatch = "+++ b/src/app/page.tsx\n+export const x = 1;\n"; }
 });
 
 test("Abnahme mit gemeldetem Erfolg, aber CLI-Fehler zählt als Fehlschlag", async () => {

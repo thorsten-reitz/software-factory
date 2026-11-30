@@ -537,19 +537,46 @@ export async function launch(cfg: Config, repo: string, issue: Issue, phase: Pha
   log("job:started", { repo, issue: issue.number, phase, mode, container: name });
 }
 
-/** Nach einem Bau-Lauf: Sind die Pflicht-Checks auf genau dem gepushten Stand grün und ist die Spec unverändert? */
+/** Name der Zeile, die factory-verify für den Secret-Scan in verify.json schreibt */
+export const SECRET_SCAN_CHECK = "secret-scan";
+/** Konfiguration und Ausnahmen des Secret-Scans: ändert nur der Mensch */
+const SCANNER_EXCEPTION_FILE = /(^|\/)(\.gitleaksignore|\.?gitleaks\.toml)$/;
+/** Inline-Ausnahme von gitleaks in einer hinzugefügten Zeile des Diffs */
+const SCANNER_INLINE_ALLOW = /^\+(?!\+\+).*gitleaks:allow/m;
+
+/** Merge-Commits auf dem Factory-Branch gegenüber dem Standard-Branch (kurze SHAs). null, wenn sich das nicht prüfen lässt. */
+export async function mergeCommitsOnBranch(repo: string, branch: string): Promise<string[] | null> {
+  try {
+    const base = (await gh(["api", `repos/${repo}`, "--jq", ".default_branch"])).trim();
+    if (!base) return null;
+    const out = await gh(["api", `repos/${repo}/compare/${base}...${branch}`, "--jq", "[.commits[] | select(.parents | length > 1) | .sha[0:7]] | join(\" \")"]);
+    return out.trim().split(/\s+/).filter(Boolean);
+  } catch (e) {
+    log("build:merge-check-error", { repo, branch, error: String(e) });
+    return null;
+  }
+}
+
+/** Nach einem Bau-Lauf: Checks grün auf genau dem gepushten Stand, Spec und Secret-Scan-Ausnahmen unverändert, keine Merge-Commits? */
 async function checkBuild(repo: string, issue: number, dir: string, t: ReturnType<typeof texts>, prUrl?: string): Promise<string | null> {
   const verify = readJobJson(join(dir, "verify.json"));
   if (!verify || verify.ok !== true || !Array.isArray(verify.results) || verify.results.length === 0) return t.noVerify;
+  // Ohne Secret-Scan zählt ein Ergebnis nicht (z. B. ein veraltetes Job-Image ohne gitleaks)
+  if (!verify.results.some((r: any) => r?.name === SECRET_SCAN_CHECK && r?.exit === 0)) return t.noVerify;
   let head = "";
   try { head = (await gh(["api", `repos/${repo}/git/ref/heads/factory/${issue}`, "--jq", ".object.sha"])).trim(); } catch {}
   if (!head) return t.notPushed(`factory/${issue}`);
   if (verify.sha !== head) return t.shaMismatch(String(verify.sha).slice(0, 7), head.slice(0, 7));
+  const merges = await mergeCommitsOnBranch(repo, `factory/${issue}`);
+  if (merges?.length) return t.mergeCommits(merges);
   if (prUrl) {
     try {
-      const files = (await gh(["pr", "diff", prUrl, "--name-only"])).split("\n");
-      const spec = files.find((f) => /^features\/[^/]+\/spec\.md$/.test(f.trim()));
-      if (spec) return t.specChanged(spec.trim());
+      const files = (await gh(["pr", "diff", prUrl, "--name-only"])).split("\n").map((f) => f.trim());
+      const spec = files.find((f) => /^features\/[^/]+\/spec\.md$/.test(f));
+      if (spec) return t.specChanged(spec);
+      const exception = files.find((f) => SCANNER_EXCEPTION_FILE.test(f));
+      if (exception) return t.scannerException(exception);
+      if (SCANNER_INLINE_ALLOW.test(await gh(["pr", "diff", prUrl]))) return t.scannerException("gitleaks:allow");
     } catch {}
   }
   return null;

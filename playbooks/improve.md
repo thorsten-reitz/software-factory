@@ -33,4 +33,6 @@ Niemand liest diesen Chat mit. Dein Ergebnis ist ein Pull Request im Factory-Rep
 - Die Factory mergt nie selbst. Gemergt wird vom Menschen.
 - Die Abnahme bleibt unabhängig, die Testszenarien bleiben für den Entwickler-Agent unsichtbar.
 - Unklarheit führt zur Rückfrage, nicht zum Raten.
+- Der Secret-Scan läuft immer. Ausnahmen davon (`.gitleaksignore`, `.gitleaks.toml`, `gitleaks:allow`) setzt nur der Mensch.
+- Factory-Branches werden per Rebase aktualisiert, nie per Merge.
 - Keine Änderungen an `runner/`, `image/`, `scripts/` oder Konfiguration. Keine Zugangsdaten, keine Inhalte aus Kundenprojekten über das Nötigste hinaus in den PR.
