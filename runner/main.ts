@@ -8,7 +8,8 @@ import {
   readdirSync, rmSync, statSync, writeFileSync, writeSync, chownSync,
 } from "node:fs";
 import { createHash } from "node:crypto";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { BOARD, DEFAULT_LANGUAGE, TEXT, languageName, normalizeLanguage, textLang, type IncidentInfo } from "./strings.ts";
 
 export type Config = {
@@ -67,6 +68,10 @@ type Phase = "check" | "build" | "accept";
 type Mode = "new" | "answer" | "change-request" | "retry" | "rework" | "resume";
 
 const CONFIG_PATH = process.env.FACTORY_CONFIG ?? "/etc/software-factory/config.json";
+/** Ordner des Factory-Repos auf dem Server (z. B. /opt/software-factory) */
+const FACTORY_DIR = join(dirname(fileURLToPath(import.meta.url)), "..");
+/** Exit-Code bei Konfigurationsfehlern (EX_CONFIG). Die systemd-Unit startet den Runner danach nicht neu. */
+export const EXIT_CONFIG = 78;
 const MARK = "<!-- software-factory:";
 // Status eines Issues (Label factory:<status>) und die Spalte dazu auf dem Board. Namen in der Factory-Sprache (strings.ts).
 const STATUS_COLORS: Record<string, string> = {
@@ -1231,20 +1236,84 @@ async function tick(cfg: Config) {
   await incidentIntake(cfg).catch((e) => log("incident:error", { error: String(e) }));
 }
 
+// ---------- Start ----------
+
+/** Fehler beim Start, den ein Mensch beheben muss. Ergibt eine Log-Zeile config:error und Exit-Code 78, keinen Neustart. */
+export class ConfigError extends Error {
+  fix?: string;
+  constructor(message: string, fix?: string) { super(message); this.fix = fix; }
+}
+
+/** Beendet den Runner nach einem Fehler beim Start mit genau einer Log-Zeile statt eines Stacktraces. */
+export function startupFailed(e: unknown, exit: (code: number) => void = (code) => process.exit(code)) {
+  if (e instanceof ConfigError) {
+    log("config:error", { error: e.message, ...(e.fix ? { fix: e.fix } : {}) });
+    exit(EXIT_CONFIG);
+  } else {
+    // Vorübergehende Fehler (Docker oder GitHub nicht erreichbar): systemd startet neu
+    log("runner:error", { error: String(e) });
+    exit(1);
+  }
+}
+
+/** Prüft das Job-Image und liest daraus den Container-Nutzer und das Erstellungsdatum. Fehlt das Image: ConfigError. */
+export async function inspectJobImage(cfg: Config): Promise<{ uid: number; created: string }> {
+  let created: string;
+  try {
+    created = (await docker(["image", "inspect", cfg.image, "--format", "{{.Created}}"])).trim();
+  } catch (e) {
+    if (!/no such image/i.test(String(e))) throw e;
+    throw new ConfigError(`Job-Image ${cfg.image} fehlt (z. B. nach docker image prune -a)`,
+      `cd ${FACTORY_DIR} && sudo docker build -t ${cfg.image} -f image/Dockerfile .`);
+  }
+  const uid = Number((await docker(["run", "--rm", "--entrypoint", "id", cfg.image, "-u"])).trim());
+  if (!Number.isInteger(uid)) throw new ConfigError(`Job-Image ${cfg.image}: Nutzer im Image nicht lesbar`);
+  return { uid, created };
+}
+
+/** Commit der laufenden Factory (kurz). null, wenn der Ordner kein Git-Repo ist. */
+export async function factoryVersion(dir = FACTORY_DIR): Promise<string | null> {
+  try { return (await run(["git", "-C", dir, "rev-parse", "--short", "HEAD"])).trim() || null; } catch { return null; }
+}
+
+/** Wie viele Commits die laufende Factory hinter ihrem Upstream (origin/main) liegt. null, wenn sich das nicht prüfen lässt. */
+export async function factoryBehind(dir = FACTORY_DIR): Promise<number | null> {
+  try {
+    await run(["git", "-C", dir, "fetch", "--quiet", "origin"], { timeoutMs: 60_000 });
+    const n = Number((await run(["git", "-C", dir, "rev-list", "--count", "HEAD..@{upstream}"])).trim());
+    return Number.isInteger(n) ? n : null;
+  } catch (e) {
+    log("runner:version-error", { error: String(e) });
+    return null;
+  }
+}
+
+/** Meldet im Log, wenn die laufende Factory veraltet ist (nach dem Merge fehlt `factory-rollout`). */
+export async function checkOutdated(dir = FACTORY_DIR) {
+  const behind = await factoryBehind(dir);
+  if (behind) log("runner:outdated", { behind, version: await factoryVersion(dir), fix: "factory-rollout" });
+}
+
+const VERSION_CHECK_MS = 24 * 60 * 60_000;
+
 async function main() {
   const once = process.argv.includes("--once");
-  let cfg = loadConfig();
+  let cfg: Config;
+  try { cfg = loadConfig(); } catch (e) {
+    throw new ConfigError(`Konfiguration ${CONFIG_PATH} nicht lesbar: ${e instanceof Error ? e.message : String(e)}`);
+  }
   if (!process.env.CLAUDE_CODE_OAUTH_TOKEN && !process.env.ANTHROPIC_API_KEY) {
-    log("config:error", { error: "Weder CLAUDE_CODE_OAUTH_TOKEN noch ANTHROPIC_API_KEY gesetzt" });
-    process.exit(1);
+    throw new ConfigError("Weder CLAUDE_CODE_OAUTH_TOKEN noch ANTHROPIC_API_KEY gesetzt", "/etc/software-factory/secrets.env ergänzen");
   }
   if (process.env.CLAUDE_CODE_OAUTH_TOKEN && process.env.ANTHROPIC_API_KEY) {
     log("config:warning", { warning: "Beide Login-Arten gesetzt. Es wird nur CLAUDE_CODE_OAUTH_TOKEN an die Jobs gegeben." });
   }
-  CONTAINER_UID = Number((await docker(["run", "--rm", "--entrypoint", "id", cfg.image, "-u"])).trim());
+  const image = await inspectJobImage(cfg);
+  CONTAINER_UID = image.uid;
   FACTORY_LOGIN = (await gh(["api", "user", "--jq", ".login"])).trim();
   await initBoard(cfg);
   log("runner:started", {
+    version: await factoryVersion(), image: { name: cfg.image, created: image.created },
     login: FACTORY_LOGIN, allowedUsers: cfg.allowedUsers ?? [],
     preview: cfg.preview ? previewLink(cfg, 1).replace(/:4001$/, ":4001…") : "aus",
     containerUid: CONTAINER_UID, repos: cfg.repos, maxParallel: cfg.maxParallel, model: cfg.model, workflow: cfg.workflow,
@@ -1253,6 +1322,7 @@ async function main() {
       ? { healthchecks: !!process.env.HEALTHCHECKS_API_KEY, grafana: !!process.env.GRAFANA_TOKEN, projects: Object.keys(cfg.incidents.projects ?? {}) }
       : "aus",
   });
+  let versionCheckedAt = 0;
   while (true) {
     try {
       cfg = loadConfig();
@@ -1261,10 +1331,14 @@ async function main() {
       log("tick:error", { error: String(e) });
     }
     if (once) break;
+    if (Date.now() - versionCheckedAt >= VERSION_CHECK_MS) {
+      versionCheckedAt = Date.now();
+      await checkOutdated();
+    }
     await Bun.sleep(cfg.pollSeconds * 1000);
   }
 }
 
 export { finish, tick }; // für Tests
 
-if ((import.meta as any).main) main();
+if ((import.meta as any).main) main().catch((e) => startupFailed(e));

@@ -14,6 +14,8 @@ Environment=PATH=/root/.bun/bin:/root/.local/bin:/usr/local/sbin:/usr/local/bin:
 ExecStart=/root/.bun/bin/bun run /opt/software-factory/runner/main.ts
 Restart=always
 RestartSec=10
+# Exit-Code 78 = Konfigurationsfehler (z. B. Job-Image fehlt): kein Neustart im 10-Sekunden-Takt, siehe config:error im Log
+RestartPreventExitStatus=78
 
 [Install]
 WantedBy=multi-user.target
