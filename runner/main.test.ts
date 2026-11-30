@@ -229,11 +229,22 @@ const setupFiles: Record<string, string> = {};
 /** Offene Issues mit Label incident je Repo (gh issue list --label incident) */
 const incidentIssues: Record<string, any[]> = {};
 let nextIssue = 100;
+/** Simulierte Fehler: Liefert die Funktion für einen Aufruf einen Text, endet er mit Exit-Code 1 und diesem Text auf stderr */
+let failWith: (cmd: string[]) => string | null = () => null;
+/** Ausgaben für git-Aufrufe (Version der Factory) */
+const gitOut: Record<string, string> = { "rev-parse": "1a2b3c4\n", "rev-list": "0\n" };
 (globalThis as any).Bun = {
   spawn(cmd: string[], opts: any) {
     const call: Call = { cmd, stdin: "" };
     calls.push(call);
+    const err = failWith(cmd);
+    if (err !== null) {
+      return { stdout: new Blob([""]).stream(), stderr: new Blob([err]).stream(), kill() {}, exited: Promise.resolve(1) };
+    }
     let out = "";
+    if (cmd[0] === "git") out = gitOut[cmd[3]] ?? "";
+    if (cmd[0] === "docker" && cmd[1] === "image" && cmd[2] === "inspect") out = "2026-11-20T08:00:00Z\n";
+    if (cmd[0] === "docker" && cmd[1] === "run" && cmd.includes("id")) out = "1001\n";
     const setupRepo = cmd[0] === "gh" && cmd[1] === "api" && String(cmd[2]).match(/^repos\/(.+)\/contents\/\.factory\/setup\.json$/)?.[1];
     if (setupRepo && setupFiles[setupRepo]) out = JSON.stringify({ content: Buffer.from(setupFiles[setupRepo]).toString("base64") });
     if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "view") out = JSON.stringify(issue([]));
@@ -721,4 +732,74 @@ test("tick: Heartbeat vor dem Intake, Intake nur wenn eingeschaltet", async () =
   await heartbeat(cfg({ heartbeatUrl: "https://nicht-erreichbar.example/" }));
   await incidentIntake(cfg());
   assert.equal(fetchCalls.length, 1);
+});
+
+// ---------- Start des Runners: Job-Image und Version ----------
+
+import { EXIT_CONFIG, ConfigError, checkOutdated, factoryBehind, factoryVersion, inspectJobImage, startupFailed } from "./main.ts";
+
+/** Fängt die Log-Zeilen (JSON auf stdout) während fn ab */
+async function captureLog(fn: () => unknown): Promise<any[]> {
+  const lines: string[] = [];
+  const orig = console.log;
+  console.log = (s: string) => { lines.push(String(s)); };
+  try { await fn(); } finally { console.log = orig; }
+  return lines.map((l) => JSON.parse(l));
+}
+
+test("Job-Image vorhanden: Nutzer und Erstellungsdatum aus dem Image", async () => {
+  failWith = () => null;
+  assert.deepEqual(await inspectJobImage(cfg({ image: "software-factory-job:latest" })), { uid: 1001, created: "2026-11-20T08:00:00Z" });
+});
+
+test("Job-Image fehlt: eine Zeile config:error mit Build-Befehl, Exit-Code 78, kein docker run", async () => {
+  failWith = (cmd) => cmd[0] === "docker" && cmd[1] === "image" ? "Error response from daemon: No such image: software-factory-job:latest" : null;
+  calls.length = 0;
+  let error: unknown;
+  await inspectJobImage(cfg({ image: "software-factory-job:latest" })).catch((e) => { error = e; });
+  failWith = () => null;
+  assert.ok(error instanceof ConfigError);
+  assert.ok(!calls.some((c) => c.cmd[1] === "run"), "ohne Image kein docker run (der würde ein Pull versuchen)");
+
+  const exits: number[] = [];
+  const lines = await captureLog(() => startupFailed(error, (code) => { exits.push(code); }));
+  assert.deepEqual(exits, [EXIT_CONFIG]);
+  assert.equal(lines.length, 1);
+  assert.equal(lines[0].event, "config:error");
+  assert.match(lines[0].error, /software-factory-job:latest fehlt/);
+  assert.match(lines[0].fix, /docker build -t software-factory-job:latest -f image\/Dockerfile \./);
+  assert.ok(!JSON.stringify(lines[0]).includes("    at "), "kein Stacktrace");
+});
+
+test("Andere Docker-Fehler beim Start: runner:error und Exit-Code 1, damit systemd neu startet", async () => {
+  failWith = (cmd) => cmd[0] === "docker" ? "Cannot connect to the Docker daemon at unix:///var/run/docker.sock" : null;
+  let error: unknown;
+  await inspectJobImage(cfg()).catch((e) => { error = e; });
+  failWith = () => null;
+  assert.ok(!(error instanceof ConfigError));
+  const exits: number[] = [];
+  const lines = await captureLog(() => startupFailed(error, (code) => { exits.push(code); }));
+  assert.deepEqual(exits, [1]);
+  assert.deepEqual(lines.map((l) => l.event), ["runner:error"]);
+});
+
+test("Version der Factory: Commit, Rückstand gegenüber dem Upstream, runner:outdated nur bei Rückstand", async () => {
+  failWith = () => null;
+  assert.equal(await factoryVersion("/opt/sf"), "1a2b3c4");
+  gitOut["rev-list"] = "3\n";
+  calls.length = 0;
+  assert.equal(await factoryBehind("/opt/sf"), 3);
+  assert.deepEqual(calls.map((c) => c.cmd.slice(3, 5).join(" ")), ["fetch --quiet", "rev-list --count"]);
+  const outdated = await captureLog(() => checkOutdated("/opt/sf"));
+  assert.deepEqual(outdated.map((l) => [l.event, l.behind, l.version]), [["runner:outdated", 3, "1a2b3c4"]]);
+
+  gitOut["rev-list"] = "0\n";
+  assert.deepEqual(await captureLog(() => checkOutdated("/opt/sf")), []);
+
+  // Kein Netz oder kein Git: kein Absturz, nur eine Zeile im Log
+  failWith = (cmd) => cmd[0] === "git" ? "fatal: unable to access" : null;
+  assert.equal(await factoryVersion("/opt/sf"), null);
+  const failed = await captureLog(() => checkOutdated("/opt/sf"));
+  failWith = () => null;
+  assert.deepEqual(failed.map((l) => l.event), ["runner:version-error"]);
 });
