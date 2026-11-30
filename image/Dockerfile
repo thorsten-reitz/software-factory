@@ -26,12 +26,21 @@ ARG HELM_VERSION=3.17.3
 ARG KUBECONFORM_VERSION=0.7.0
 ARG DOCKER_CLI_VERSION=28.1.1
 ARG COMPOSE_VERSION=2.35.1
+# Secret-Scan in factory-verify. Gleiche Version wie der Pflicht-Check der Organisation
+# (wetransform/gha-workflows, scan-for-secrets.yml, v4.9.0). Hebt die Organisation sie an, hier nachziehen.
+ARG GITLEAKS_VERSION=8.30.0
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 RUN case "$(dpkg --print-architecture)" in \
-      amd64) GOARCH=amd64; UNAME_M=x86_64; HADOLINT_ARCH=x86_64 ;; \
-      arm64) GOARCH=arm64; UNAME_M=aarch64; HADOLINT_ARCH=arm64 ;; \
+      amd64) GOARCH=amd64; UNAME_M=x86_64; HADOLINT_ARCH=x86_64; GITLEAKS_ARCH=x64 ;; \
+      arm64) GOARCH=arm64; UNAME_M=aarch64; HADOLINT_ARCH=arm64; GITLEAKS_ARCH=arm64 ;; \
       *) echo "Architektur nicht unterstützt" >&2; exit 1 ;; \
     esac \
+ && GITLEAKS_TGZ="gitleaks_${GITLEAKS_VERSION}_linux_${GITLEAKS_ARCH}.tar.gz" \
+ && curl -fsSLO "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/${GITLEAKS_TGZ}" \
+ && curl -fsSL "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_checksums.txt" \
+    | grep " ${GITLEAKS_TGZ}\$" | sha256sum -c - \
+ && tar -xzf "${GITLEAKS_TGZ}" -C /usr/local/bin gitleaks && rm "${GITLEAKS_TGZ}" \
+ && gitleaks version \
  && curl -fsSL "https://github.com/rhysd/actionlint/releases/download/v${ACTIONLINT_VERSION}/actionlint_${ACTIONLINT_VERSION}_linux_${GOARCH}.tar.gz" \
     | tar -xz -C /usr/local/bin actionlint \
  && curl -fsSL -o /usr/local/bin/hadolint "https://github.com/hadolint/hadolint/releases/download/v${HADOLINT_VERSION}/hadolint-Linux-${HADOLINT_ARCH}" \

@@ -23,6 +23,20 @@ if ! CHECKS=$(jq -er '.checks | select(type == "object") | to_entries | map(sele
   exit 2
 fi
 
+# Secret scan: always runs, cannot be switched off in setup.json. Same scanner and flags as the
+# organisation's required check (wetransform/gha-workflows scan-for-secrets.yml), version pinned in
+# image/Dockerfile. If a workflow of the repository runs gitleaks (directly or via the managed
+# scan-for-secrets workflow, whose caller does not name gitleaks), scan the whole history like that
+# check does: a finding anywhere fails it on every branch. Otherwise scan only the branch's own commits.
+# Absolute path: the checks run in a login shell, which may reset PATH. Missing gitleaks → the check fails.
+SCAN="$(command -v gitleaks || echo gitleaks) git --gitleaks-ignore-path . --exit-code 1 --redact --verbose --no-banner"
+BASE="${FACTORY_DEFAULT_BRANCH:-$(git symbolic-ref --quiet --short refs/remotes/origin/HEAD 2>/dev/null | sed 's#^origin/##')}"
+if ! grep -qslE 'gitleaks|scan-for-secrets' .github/workflows/*.yml .github/workflows/*.yaml \
+   && [ -n "$BASE" ] && git rev-parse --quiet --verify "origin/$BASE" >/dev/null; then
+  SCAN="$SCAN --log-opts=origin/$BASE..HEAD"
+fi
+CHECKS+=$'\n'"secret-scan"$'\t'"$SCAN"
+
 # Table for the PR in the project language: German for de-*, English otherwise
 case "$(printf '%s' "${FACTORY_LANGUAGE:-de}" | cut -d- -f1 | tr '[:upper:]' '[:lower:]')" in
   de) T_TITLE="Checks auf Commit"; T_HEAD="| Check | Befehl | Ergebnis |" ;;

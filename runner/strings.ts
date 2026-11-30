@@ -107,6 +107,8 @@ type ProjectText = {
   notPushed: (branch: string) => string;
   shaMismatch: (ran: string, pushed: string) => string;
   specChanged: (spec: string) => string;
+  mergeCommits: (shas: string[]) => string;
+  scannerException: (file: string) => string;
   noResult: string;
   cliError: (code: number) => string;
   limitExhausted: (max: number) => string;
@@ -143,6 +145,11 @@ export const TEXT: Record<Lang, ProjectText> = {
     notPushed: (branch) => `Der Branch \`${branch}\` wurde nicht gepusht.`,
     shaMismatch: (ran, pushed) => `Die Checks liefen auf \`${ran}\`, gepusht ist aber \`${pushed}\`. Nach dem letzten Commit muss \`factory-verify\` erneut laufen.`,
     specChanged: (spec) => `Der Pull Request ändert die Spec \`${spec}\`. Die Spec ist der Vertrag und darf nur vom Menschen geändert werden.`,
+    mergeCommits: (shas) =>
+      `Der Branch enthält Merge-Commits (${shas.map((s) => `\`${s}\``).join(", ")}). Die Factory aktualisiert ihren Branch nur per Rebase, ` +
+      `sonst lässt sich der PR in Repos, die nur Rebase-Merges erlauben, nicht mergen.`,
+    scannerException: (file) =>
+      `Der Pull Request ändert \`${file}\`. Ausnahmen vom Secret-Scan entscheidet der Mensch; die Factory schlägt sie nur im Issue vor.`,
     noResult: "Der Lauf hat kein Ergebnis gemeldet.",
     cliError: (code) => `Claude Code wurde mit einem Fehler beendet (Exit-Code ${code}).`,
     limitExhausted: (max) => `Nutzungslimit erreicht, der Lauf wurde bereits ${max}-mal fortgesetzt.`,
@@ -177,6 +184,11 @@ export const TEXT: Record<Lang, ProjectText> = {
     notPushed: (branch) => `The branch \`${branch}\` was not pushed.`,
     shaMismatch: (ran, pushed) => `The checks ran on \`${ran}\`, but \`${pushed}\` is pushed. \`factory-verify\` must run again after the last commit.`,
     specChanged: (spec) => `The pull request changes the spec \`${spec}\`. The spec is the contract and may only be changed by a human.`,
+    mergeCommits: (shas) =>
+      `The branch contains merge commits (${shas.map((s) => `\`${s}\``).join(", ")}). The factory updates its branch only by rebasing; ` +
+      `otherwise the PR cannot be merged in repositories that allow only rebase merges.`,
+    scannerException: (file) =>
+      `The pull request changes \`${file}\`. Exceptions to the secret scan are a human decision; the factory only proposes them in the issue.`,
     noResult: "The run did not report a result.",
     cliError: (code) => `Claude Code exited with an error (exit code ${code}).`,
     limitExhausted: (max) => `Usage limit reached, the run has already been resumed ${max} times.`,
