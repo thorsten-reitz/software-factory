@@ -59,6 +59,13 @@ docker pull -q caddy:2-alpine >/dev/null
 say "Job-Image bauen (dauert beim ersten Mal ein paar Minuten)"
 docker build -q -t software-factory-job:latest -f image/Dockerfile . >/dev/null
 echo "  ✓ software-factory-job:latest"
+# Aufräum-Jobs, die ungenutzte Images löschen, nehmen das Job-Image nur mit dem Label-Filter aus
+for f in $(grep -rlE 'docker (image|system) prune[^#]*-a' /etc/cron* /var/spool/cron 2>/dev/null || true); do
+  grep -q 'label!=software-factory.keep' "$f" || {
+    echo "  ! $f löscht ungenutzte Images, auch das Job-Image (der Runner bleibt dann mit config:error stehen)."
+    echo "    Filter ergänzen: --filter \"label!=software-factory.keep\" (Anleitung: Abschnitt 14, Job-Image fehlt)"
+  }
+done
 
 say "Befehl factory-stats einrichten"
 printf '#!/bin/sh\nexec /root/.bun/bin/bun %s/scripts/factory-stats.ts "$@"\n' "$FACTORY_DIR" > /usr/local/bin/factory-stats
