@@ -3,6 +3,12 @@
 # und die Werkzeuge für die Plattform-Checks.
 FROM mcr.microsoft.com/playwright:v1.65.0-noble
 
+# Das Image wird nur während der Läufe benutzt. Aufräum-Jobs wie "docker image prune -a" löschen es sonst,
+# und der Runner bleibt mit config:error stehen. Mit diesem Label lässt es sich ausnehmen:
+#   docker image prune -af --filter "until=24h" --filter "label!=software-factory.keep"
+# Projekt-Images (.factory/Dockerfile, FROM software-factory-job:latest) erben das Label.
+LABEL software-factory.keep="true"
+
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update -qq \
  && apt-get install -y -qq --no-install-recommends git jq curl ca-certificates gnupg \
