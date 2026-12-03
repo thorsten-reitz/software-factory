@@ -1,0 +1,23 @@
+[Unit]
+Description=Software Factory Admin-Seite
+After=network-online.target docker.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/software-factory
+# Bewusst ohne secrets.env: Die Admin-Seite braucht weder den Claude-Token noch andere Schlüssel.
+# GitHub-Abfragen laufen über den gh-Login von root, wie beim Runner.
+Environment=FACTORY_CONFIG=/etc/software-factory/config.json
+Environment=HOME=/root
+Environment=PATH=/root/.bun/bin:/root/.local/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin
+ExecStart=/root/.bun/bin/bun run /opt/software-factory/admin/main.ts
+Restart=always
+RestartSec=5
+# Exit-Code 78 = admin.domain oder admin.users fehlt: nicht im Takt neu starten (config:error im Log)
+RestartPreventExitStatus=78
+NoNewPrivileges=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

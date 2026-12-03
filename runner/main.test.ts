@@ -276,6 +276,8 @@ let prFiles = "src/app/page.tsx\n";
 let prPatch = "+++ b/src/app/page.tsx\n+export const x = 1;\n";
 /** Merge-Commits auf dem Factory-Branch (Antwort der Compare-API, kurze SHAs durch Leerzeichen getrennt) */
 let mergeShas = "";
+/** Laufende Factory-Container (docker ps/inspect): Name → [repo, issue, phase] */
+let runningContainers: Record<string, [string, number, string]> = {};
 (globalThis as any).Bun = {
   spawn(cmd: string[], opts: any) {
     const call: Call = { cmd, stdin: "" };
@@ -286,6 +288,12 @@ let mergeShas = "";
     }
     let out = "";
     if (cmd[0] === "git") out = gitOut[cmd[3]] ?? "";
+    if (cmd[0] === "docker" && cmd[1] === "ps" && cmd.includes("label=software-factory=1")) out = Object.keys(runningContainers).join("\n");
+    if (cmd[0] === "docker" && cmd[1] === "inspect" && runningContainers[cmd[2]]) {
+      const [repo, n, phase] = runningContainers[cmd[2]];
+      out = JSON.stringify([{ Config: { Labels: { "sf.repo": repo, "sf.issue": String(n), "sf.phase": phase, "sf.mode": "new" } },
+        State: { Running: true, StartedAt: new Date().toISOString(), FinishedAt: "", ExitCode: 0 } }]);
+    }
     if (cmd[0] === "docker" && cmd[1] === "image" && cmd[2] === "inspect") out = "2026-11-20T08:00:00Z\n";
     if (cmd[0] === "docker" && cmd[1] === "run" && cmd.includes("id")) out = "1001\n";
     const setupRepo = cmd[0] === "gh" && cmd[1] === "api" && String(cmd[2]).match(/^repos\/(.+)\/contents\/\.factory\/setup\.json$/)?.[1];
@@ -895,4 +903,46 @@ test("Version der Factory: Commit, Rückstand gegenüber dem Upstream, runner:ou
   const failed = await captureLog(() => checkOutdated("/opt/sf"));
   failWith = () => null;
   assert.deepEqual(failed.map((l) => l.event), ["runner:version-error"]);
+});
+
+// ---------- Steuerung durch die Admin-Seite ----------
+
+import { heldUntil, readRunnerState, stopDir, stopRequests } from "./main.ts";
+import { readdirSync } from "node:fs";
+
+test("Admin-Seite: Stopp-Anfrage beendet genau diesen Lauf mit Kommentar und wird danach entfernt", async () => {
+  const config = cfg({ repos: [] });
+  runningContainers = { "sf-a-b-7": ["a/b", 7, "build"], "sf-a-b-9": ["a/b", 9, "check"] };
+  mkdirSync(stopDir(config), { recursive: true });
+  writeFileSync(join(stopDir(config), "sf-a-b-7.json"), JSON.stringify({ login: "thorsten-reitz" }));
+  writeFileSync(join(stopDir(config), "sf-weg-1.json"), "{}");          // Lauf existiert nicht mehr
+  writeFileSync(join(stopDir(config), "..%2Fetc.json"), "{}");          // ungültiger Name wird ignoriert
+  assert.deepEqual([...stopRequests(config).keys()].sort(), ["sf-a-b-7", "sf-weg-1"]);
+  calls.length = 0;
+  try {
+    await tick(config);
+    const killed = calls.filter((x) => x.cmd[0] === "docker" && x.cmd[1] === "kill").map((x) => x.cmd[2]);
+    assert.deepEqual(killed, ["sf-a-b-7"]);
+    const comment = calls.find((x) => x.cmd[1] === "issue" && x.cmd[2] === "comment")?.stdin ?? "";
+    assert.ok(comment.includes("Auf der Admin-Seite von `thorsten-reitz` gestoppt."), comment);
+    assert.deepEqual(readdirSync(stopDir(config)), ["..%2Fetc.json"]);
+    assert.ok(readRunnerState(config).tickAt, "Durchlauf im Runner-Zustand vermerkt");
+  } finally { runningContainers = {}; }
+});
+
+test("Admin-Seite: Haltesignal verhindert neue Läufe und läuft von selbst ab", async () => {
+  listIssues = JSON.stringify([{ ...issue([]), labels: [{ name: "factory" }] }]);
+  try {
+    const held = tmp();
+    writeFileSync(join(held, "hold.json"), JSON.stringify({ until: "2099-01-01T00:00:00Z", login: "thorsten-reitz" }));
+    calls.length = 0;
+    await tick(cfg({ dataDir: held, repos: ["a/b"], maxParallel: 2 }));
+    assert.ok(!calls.some((x) => x.cmd[0] === "docker" && x.cmd[1] === "run"), "bei Haltesignal kein Lauf");
+
+    const expired = tmp();
+    writeFileSync(join(expired, "hold.json"), JSON.stringify({ until: "2020-01-01T00:00:00Z" }));
+    assert.equal(heldUntil(cfg({ dataDir: expired })), 0);
+    await tick(cfg({ dataDir: expired, repos: ["a/b"], maxParallel: 2 }));
+    assert.ok(existsSync(join(expired, "jobs", "a__b__7")), "abgelaufenes Haltesignal blockiert nicht");
+  } finally { listIssues = "[]"; }
 });

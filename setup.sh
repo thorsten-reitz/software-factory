@@ -80,6 +80,8 @@ docker build -q -t software-factory-job:latest -f image/Dockerfile . >/dev/null
 sed "s#/opt/software-factory#$FACTORY_DIR#g" deploy/software-factory.service > /etc/systemd/system/software-factory.service
 systemctl daemon-reload
 systemctl restart software-factory
+# Admin-Seite (nur wenn eingerichtet): Dienst, oauth2-proxy und Caddy-Site aktualisieren
+"$FACTORY_DIR/ops/admin/admin.sh" refresh || echo "Admin-Seite nicht aktualisiert, Details oben (factory-admin install)"
 echo "Factory aktualisiert: \$(git log -1 --format='%h %s')"
 EOT
 chmod +x /usr/local/bin/factory-rollout
@@ -87,6 +89,16 @@ chmod +x /usr/local/bin/factory-rollout
 say "Befehl factory-obs einrichten"
 printf '#!/bin/sh\nexec %s/ops/observability/obs.sh "$@"\n' "$FACTORY_DIR" > /usr/local/bin/factory-obs
 chmod +x /usr/local/bin/factory-obs
+
+say "Befehl factory-admin einrichten"
+printf '#!/bin/sh\nexec %s/ops/admin/admin.sh "$@"\n' "$FACTORY_DIR" > /usr/local/bin/factory-admin
+chmod +x /usr/local/bin/factory-admin
+
+# Admin-Seite (optional): nur wenn admin.domain in der Config steht
+if jq -e '(.admin.domain // "") | length > 0' "$CONF_DIR/config.json" >/dev/null 2>&1; then
+  say "Admin-Seite"
+  ops/admin/admin.sh install || echo "  ! Admin-Seite nicht vollständig eingerichtet, Details oben. Erneut: factory-admin install"
+fi
 
 # Observability-Stack (optional): nur wenn observability.domain in der Config steht
 if jq -e '(.observability.domain // "") | length > 0' "$CONF_DIR/config.json" >/dev/null 2>&1; then
