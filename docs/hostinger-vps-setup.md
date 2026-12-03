@@ -230,7 +230,8 @@ Voraussetzung: Die Vorschau läuft mit HTTPS (Schritt 6b, `preview.domain`), den
 2. **GitHub OAuth App** anlegen: github.com → Settings → Developer settings → **OAuth Apps** → *New OAuth App*. Das ist etwas anderes als die GitHub-App auf dem Handy.
    - Application name: `Software Factory Admin`
    - Homepage URL: `https://sf-admin.deine-domain.de`
-   - Authorization callback URL: `https://sf-admin.deine-domain.de/oauth2/callback`
+   - **Redirect URI** (früher „Authorization callback URL“): `https://sf-admin.deine-domain.de/oauth2/callback`. Ohne diesen Eintrag lehnt GitHub den Login mit einem Fehler zur `redirect_uri` ab.
+   - *Allow wildcard matching* und *Enable Device Flow* aus lassen. *Expire user access tokens* darf an bleiben: oauth2-proxy braucht den GitHub-Token nur beim Login, danach gilt das eigene Cookie der Seite (12 Stunden).
    - Nach *Register application*: **Client ID** notieren, **Generate a new client secret** und das Secret kopieren (es wird nur einmal angezeigt).
 
 3. **Eintragen** auf dem Server (Logins in `users` dürfen auf die Seite, unabhängig von `allowedUsers`):
