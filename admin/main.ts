@@ -1,0 +1,452 @@
+// Software Factory – Admin-Seite
+// Eigener Dienst (software-factory-admin), unabhängig vom Runner: Die Seite funktioniert auch, wenn der Runner steht.
+// Lauscht nur auf 127.0.0.1. Davor stehen oauth2-proxy (GitHub-Login, nur admin.users) und Caddy (HTTPS),
+// eingerichtet mit ops/admin/admin.sh. Die Seite ändert selbst keine Labels, Kommentare oder Container:
+// Sie schreibt Anfragen in den Datenordner (Haltesignal, Stopp, Verbesserungs-Lauf), den Rest erledigt der Runner.
+
+import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { dirname, join } from "node:path";
+import { fileURLToPath } from "node:url";
+import {
+  CONTAINER_NAME, gh, heldUntil, holdFile, limitUntil, listContainers, listPreviews, loadConfig, previewLink,
+  readRunnerState, redact, run, stopDir, stopRequests, type Config,
+} from "../runner/main.ts";
+import { textLang } from "../runner/strings.ts";
+import { ADMIN_TEXT } from "./strings.ts";
+import { PAGE_CSS, PAGE_JS, pageHtml } from "./page.ts";
+
+export const RUNNER_UNIT = "software-factory";
+export const DEFAULT_PORT = 4190;
+const FACTORY_DIR = join(dirname(fileURLToPath(import.meta.url)), "..");
+/** Spätestens dann läuft das Haltesignal ab, auch wenn das Ende der Aktion nicht erkannt wird (Rollout baut das Image) */
+const HOLD_MS = 45 * 60_000;
+/** Status der Issues auf GitHub, die einen Menschen brauchen */
+export const ATTENTION = ["question", "rejected", "failed", "review", "paused"];
+
+function log(event: string, data: Record<string, unknown> = {}) {
+  console.log(JSON.stringify({ t: new Date().toISOString(), event, ...data }));
+}
+
+// ---------- Zugang ----------
+
+/** GitHub-Login aus oauth2-proxy (X-Forwarded-User), nur wenn er in admin.users steht. Sonst null. */
+export function loginOf(cfg: Config, req: Request): string | null {
+  const login = (req.headers.get("x-forwarded-user") ?? "").trim();
+  if (!login) return null;
+  return (cfg.admin?.users ?? []).some((u) => u.toLowerCase() === login.toLowerCase()) ? login : null;
+}
+
+/** Geheimnis für CSRF-Tokens. Liegt im Datenordner, damit die Seite einen Neustart des Dienstes (Rollout) übersteht. */
+export function adminSecret(cfg: Config): string {
+  const file = join(cfg.dataDir, "admin", "secret");
+  try {
+    const s = readFileSync(file, "utf8").trim();
+    if (s.length >= 32) return s;
+  } catch {}
+  mkdirSync(dirname(file), { recursive: true, mode: 0o700 });
+  const s = randomBytes(32).toString("hex");
+  writeFileSync(file, s, { mode: 0o600 });
+  return s;
+}
+
+export const csrfToken = (secret: string, login: string) => createHmac("sha256", secret).update(login.toLowerCase()).digest("hex");
+
+/** Aktionen nur per POST von der eigenen Seite: passender Origin und CSRF-Token zum Login */
+export function postAllowed(cfg: Config, req: Request, secret: string, login: string): boolean {
+  if (req.method !== "POST") return false;
+  if (req.headers.get("origin") !== `https://${cfg.admin?.domain}`) return false;
+  const given = Buffer.from(req.headers.get("x-csrf-token") ?? "");
+  const expected = Buffer.from(csrfToken(secret, login));
+  return given.length === expected.length && timingSafeEqual(given, expected);
+}
+
+// ---------- Zustand des Runners (systemd) ----------
+
+export type RunnerHealth = "running" | "restarting" | "config-error" | "failed" | "stopped";
+
+/** Ausgabe von `systemctl show -p …` (Zeilen KEY=VALUE) */
+export function parseShow(text: string): Record<string, string> {
+  const props: Record<string, string> = {};
+  for (const line of text.split("\n")) {
+    const i = line.indexOf("=");
+    if (i > 0) props[line.slice(0, i)] = line.slice(i + 1).trim();
+  }
+  return props;
+}
+
+/** Läuft der Runner? Exit-Code 78 = Konfigurationsfehler (systemd startet dann nicht neu, siehe deploy/software-factory.service). */
+export function runnerHealth(p: Record<string, string>): RunnerHealth {
+  if (p.ActiveState === "active") return "running";
+  if (p.ActiveState === "activating" || p.SubState === "auto-restart") return "restarting";
+  if (p.ExecMainStatus === "78") return "config-error";
+  if (p.ActiveState === "failed") return "failed";
+  return "stopped";
+}
+
+/** Letzte Zeile config:error aus dem Journal des Runners */
+export function lastConfigError(journal: string): { error: string; fix?: string } | null {
+  const lines = journal.trim().split("\n").reverse();
+  for (const line of lines) {
+    try {
+      const e = JSON.parse(line);
+      if (e.event === "config:error") return { error: redact(String(e.error ?? "")), ...(e.fix ? { fix: redact(String(e.fix)) } : {}) };
+    } catch {}
+  }
+  return null;
+}
+
+async function runnerUnit() {
+  const props = parseShow(await run(["systemctl", "show", RUNNER_UNIT, "-p",
+    "ActiveState,SubState,NRestarts,ExecMainStatus,ActiveEnterTimestamp,InactiveEnterTimestamp"]).catch(() => ""));
+  const health = runnerHealth(props);
+  const configError = health === "config-error"
+    ? lastConfigError(await run(["journalctl", "-u", RUNNER_UNIT, "-o", "cat", "-n", "200", "--no-pager"]).catch(() => ""))
+    : null;
+  return {
+    health, restarts: Number(props.NRestarts ?? 0) || 0, configError,
+    since: (health === "running" ? props.ActiveEnterTimestamp : props.InactiveEnterTimestamp) || null,
+  };
+}
+
+// ---------- Version ----------
+
+const VERSION_FETCH_MS = 10 * 60_000;
+let fetchedAt = 0;
+async function versionInfo(cfg: Config) {
+  const git = (...args: string[]) => run(["git", "-C", FACTORY_DIR, ...args], { timeoutMs: 60_000 }).then((s) => s.trim());
+  if (Date.now() - fetchedAt > VERSION_FETCH_MS) {
+    fetchedAt = Date.now();
+    await git("fetch", "--quiet", "origin").catch((e) => log("admin:version-error", { error: String(e) }));
+  }
+  const onDisk = await git("rev-parse", "--short", "HEAD").catch(() => null);
+  const behind = Number(await git("rev-list", "--count", "HEAD..@{upstream}").catch(() => "NaN"));
+  const imageCreated = await run(["docker", "image", "inspect", cfg.image, "--format", "{{.Created}}"]).then((s) => s.trim()).catch(() => null);
+  return { running: readRunnerState(cfg).version ?? null, onDisk, behind: Number.isInteger(behind) ? behind : null, imageCreated };
+}
+
+// ---------- Issues und Läufe ----------
+
+export type Run = { name: string; repo: string; issue: number; phase: string; mode: string; startedAt: string; url: string };
+
+/** Laufende Agent-Läufe: Issue-Läufe aus den Containern der Factory, dazu der Verbesserungs-Lauf */
+export async function activeRuns(): Promise<{ runs: Run[]; improve: { startedAt: string } | null }> {
+  const runs = (await listContainers()).filter((c) => c.running).map((c) => ({
+    name: c.name, repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode, startedAt: c.startedAt,
+    url: `https://github.com/${c.repo}/issues/${c.issue}`,
+  }));
+  const improveName = (await run(["docker", "ps", "--filter", "label=sf.improve=1", "--filter", "status=running", "--format", "{{.Names}}"])
+    .catch(() => "")).trim().split("\n").filter(Boolean)[0];
+  let improve: { startedAt: string } | null = null;
+  if (improveName) {
+    try { improve = { startedAt: JSON.parse(await run(["docker", "inspect", improveName]))[0].State.StartedAt }; }
+    catch { improve = { startedAt: "" }; }
+  }
+  return { runs, improve };
+}
+
+type Attention = { repo: string; number: number; title: string; url: string; status: string };
+const ATTENTION_TTL_MS = 60_000;
+let attentionCache: { at: number; issues: Attention[]; errors: { repo: string; error: string }[] } | null = null;
+/** Offene Factory-Issues, die einen Menschen brauchen. Höchstens einmal pro Minute von GitHub (Rate-Limit). */
+export async function attentionIssues(cfg: Config, now = Date.now()) {
+  if (attentionCache && now - attentionCache.at < ATTENTION_TTL_MS) return attentionCache;
+  const issues: Attention[] = [];
+  const errors: { repo: string; error: string }[] = [];
+  for (const repo of cfg.repos) {
+    try {
+      const list = JSON.parse(await gh(["issue", "list", "-R", repo, "--label", cfg.label, "--state", "open",
+        "--json", "number,title,url,labels", "--limit", "100"]));
+      for (const i of list) {
+        const status = (i.labels ?? []).map((l: { name: string }) => l.name).find((n: string) => n.startsWith("factory:"))?.slice(8);
+        if (status && ATTENTION.includes(status)) issues.push({ repo, number: i.number, title: i.title, url: i.url, status });
+      }
+    } catch (e) {
+      errors.push({ repo, error: redact(String(e)).slice(0, 300) });
+    }
+  }
+  attentionCache = { at: now, issues, errors };
+  return attentionCache;
+}
+export const resetAttentionCache = () => { attentionCache = null; };
+
+// ---------- Aktionen ----------
+
+export type ActionKind = "rollout" | "restart";
+export type Action = {
+  id: string; kind: ActionKind; unit: string; login: string; startedAt: string;
+  endedAt?: string; result?: "success" | "failed" | "unknown"; exitCode?: number;
+};
+const adminDir = (cfg: Config) => join(cfg.dataDir, "admin");
+const actionFile = (cfg: Config) => join(adminDir(cfg), "action.json");
+const exitFile = (cfg: Config, id: string) => join(adminDir(cfg), `exit-${id}`);
+
+export function readAction(cfg: Config): Action | null {
+  try { return JSON.parse(readFileSync(actionFile(cfg), "utf8")); } catch { return null; }
+}
+function writeAction(cfg: Config, a: Action) {
+  mkdirSync(adminDir(cfg), { recursive: true, mode: 0o700 });
+  writeFileSync(actionFile(cfg), JSON.stringify(a));
+}
+
+/** Befehle der Aktionen. Feste Texte, nie Eingaben aus der Anfrage. */
+export const ACTION_COMMAND: Record<ActionKind, string> = {
+  rollout: "/usr/local/bin/factory-rollout",
+  restart: `/bin/systemctl restart ${RUNNER_UNIT}`,
+};
+
+/**
+ * Ist die letzte Aktion beendet? Dann Ergebnis festhalten, Haltesignal entfernen, admin:action loggen.
+ * Die Aktion läuft als eigene systemd-Unit und schreibt ihren Exit-Code in eine Datei, weil der Rollout
+ * auch diesen Dienst neu startet.
+ */
+export async function reconcileAction(cfg: Config, now = Date.now()): Promise<Action | null> {
+  const a = readAction(cfg);
+  if (!a || a.result) return a;
+  let code: number | null = null;
+  try { code = Number(readFileSync(exitFile(cfg, a.id), "utf8").trim()); } catch {}
+  if (code === null || !Number.isInteger(code)) {
+    // Ohne Exit-Datei: Läuft die Unit noch? Wenn nicht (z. B. Server-Neustart), ist das Ergebnis unbekannt.
+    const state = (await run(["systemctl", "show", a.unit, "-p", "ActiveState", "--value"]).catch(() => "")).trim();
+    if (state === "active" || state === "activating" || now - Date.parse(a.startedAt) < 15_000) return a;
+    a.result = "unknown";
+  } else {
+    a.exitCode = code;
+    a.result = code === 0 ? "success" : "failed";
+  }
+  a.endedAt = new Date(now).toISOString();
+  writeAction(cfg, a);
+  rmSync(exitFile(cfg, a.id), { force: true });
+  rmSync(holdFile(cfg), { force: true });
+  log("admin:action", { login: a.login, action: a.kind, unit: a.unit, result: a.result, exitCode: a.exitCode });
+  return a;
+}
+
+type Outcome = { status: number; body: Record<string, unknown> };
+
+/** Rollout oder Neustart: nur ohne laufende Agent-Läufe. Erst Haltesignal setzen, dann prüfen, dann starten. */
+export async function startAction(cfg: Config, kind: ActionKind, login: string, now = Date.now()): Promise<Outcome> {
+  const current = await reconcileAction(cfg, now);
+  if (current && !current.result) return { status: 409, body: { error: "busy", action: current } };
+  mkdirSync(cfg.dataDir, { recursive: true });
+  writeFileSync(holdFile(cfg), JSON.stringify({ until: new Date(now + HOLD_MS).toISOString(), login, action: kind }));
+  let active: Awaited<ReturnType<typeof activeRuns>>;
+  try { active = await activeRuns(); } catch (e) {
+    rmSync(holdFile(cfg), { force: true });
+    return { status: 503, body: { error: "docker", detail: redact(String(e)).slice(0, 300) } };
+  }
+  const { runs, improve } = active;
+  if (runs.length || improve) {
+    rmSync(holdFile(cfg), { force: true });
+    log("admin:action", { login, action: kind, result: "refused", runs: runs.map((r) => r.name) });
+    return { status: 409, body: { error: "runs-active", runs, improve } };
+  }
+  const id = `${now}`;
+  const unit = `sf-admin-${kind}-${id}`;
+  const script = `${ACTION_COMMAND[kind]}; echo $? > '${exitFile(cfg, id)}'`;
+  try {
+    mkdirSync(adminDir(cfg), { recursive: true, mode: 0o700 });
+    await run(["systemd-run", `--unit=${unit}`, "--collect", "--quiet", `--description=Software Factory ${kind} (admin page, ${login})`,
+      "--setenv=HOME=/root", `--setenv=PATH=${process.env.PATH ?? "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}`,
+      "/bin/sh", "-c", script]);
+  } catch (e) {
+    rmSync(holdFile(cfg), { force: true });
+    log("admin:action", { login, action: kind, result: "error", error: String(e) });
+    return { status: 500, body: { error: "start-failed", detail: redact(String(e)).slice(0, 300) } };
+  }
+  const action: Action = { id, kind, unit, login, startedAt: new Date(now).toISOString() };
+  writeAction(cfg, action);
+  log("admin:action", { login, action: kind, unit, result: "started" });
+  return { status: 202, body: { action } };
+}
+
+export function requestImprove(cfg: Config, login: string): Outcome {
+  if (!cfg.factoryRepo) return { status: 409, body: { error: "no-factory-repo" } };
+  mkdirSync(cfg.dataDir, { recursive: true });
+  writeFileSync(join(cfg.dataDir, "improve-requested"), "");
+  log("admin:action", { login, action: "improve", result: "requested" });
+  return { status: 202, body: {} };
+}
+
+/** Einen Lauf stoppen lassen: Anfrage für den Runner, der den Lauf beim nächsten Durchlauf beendet und kommentiert. */
+export async function requestStop(cfg: Config, login: string, name: unknown, health: RunnerHealth): Promise<Outcome> {
+  if (typeof name !== "string" || !CONTAINER_NAME.test(name)) return { status: 400, body: { error: "bad-name" } };
+  if (health !== "running") return { status: 409, body: { error: "runner-down" } };
+  const { runs } = await activeRuns();
+  const target = runs.find((r) => r.name === name);
+  if (!target) return { status: 409, body: { error: "not-running" } };
+  mkdirSync(stopDir(cfg), { recursive: true });
+  writeFileSync(join(stopDir(cfg), `${name}.json`), JSON.stringify({ login, at: new Date().toISOString() }));
+  log("admin:action", { login, action: "stop", target: `${target.repo}#${target.issue}`, container: name, result: "requested" });
+  return { status: 202, body: {} };
+}
+
+// ---------- Status für die Seite ----------
+
+export async function status(cfg: Config, login: string) {
+  let dockerError: string | null = null;
+  const [runner, version, maybeActive, attention, previews, action] = await Promise.all([
+    runnerUnit(), versionInfo(cfg),
+    activeRuns().catch((e) => { dockerError = redact(String(e)).slice(0, 300); return null; }),
+    attentionIssues(cfg), listPreviews().catch(() => []), reconcileAction(cfg),
+  ]);
+  const active = maybeActive ?? { runs: [], improve: null };
+  const state = readRunnerState(cfg);
+  // Ohne Docker lässt sich nicht prüfen, ob Läufe aktiv sind: dann keine Aktion
+  const idle = !!maybeActive && active.runs.length === 0 && !active.improve;
+  const busy = !!action && !action.result;
+  const stopping = new Set(stopRequests(cfg).keys());
+  return {
+    login, language: textLang(cfg.language),
+    runner: { ...runner, pid: state.pid ?? null, startedAt: state.startedAt ?? null, tickAt: state.tickAt ?? null, pollSeconds: cfg.pollSeconds },
+    version, repos: cfg.repos, dockerError,
+    runs: active.runs.map((r) => ({ ...r, stopping: stopping.has(r.name) })), improve: active.improve,
+    attention: attention.issues, attentionErrors: attention.errors,
+    limitUntil: limitUntil(cfg) > Date.now() ? new Date(limitUntil(cfg)).toISOString() : null,
+    holdUntil: heldUntil(cfg) ? new Date(heldUntil(cfg)).toISOString() : null,
+    previews: previews.filter((p) => p.running).map((p) => ({ repo: p.repo, issue: p.issue, link: previewLink(cfg, p.slot) })),
+    heartbeat: { configured: !!cfg.heartbeatUrl, ...(state.heartbeat ?? {}) },
+    incidents: !!cfg.incidents?.enabled,
+    action,
+    can: {
+      rollout: idle && !busy, restart: idle && !busy, improve: !!cfg.factoryRepo,
+      stop: runner.health === "running",
+    },
+  };
+}
+
+// ---------- Log als Server-Sent Events ----------
+
+/** Filter für das Runner-Log: nur Fehler, nur ein Repo. Zeilen werden immer von Zugangsdaten bereinigt. */
+export function logFilter(opts: { errors?: boolean; repo?: string }) {
+  return (line: string): string | null => {
+    const clean = redact(line);
+    if (!opts.errors && !opts.repo) return clean;
+    let e: any;
+    try { e = JSON.parse(line); } catch { return opts.repo ? null : clean; } // Stacktraces u. Ä. nur ohne Repo-Filter
+    if (opts.errors && !String(e.event ?? "").endsWith(":error")) return null;
+    if (opts.repo && e.repo !== opts.repo) return null;
+    return clean;
+  };
+}
+
+/** Streamt die Ausgabe eines Befehls (journalctl -f) zeilenweise als SSE. Bricht der Browser ab, endet der Prozess. */
+export function sse(cmd: string[], filter: (line: string) => string | null): Response {
+  const enc = new TextEncoder();
+  let proc: { kill(): void } | null = null;
+  let ping: ReturnType<typeof setInterval> | undefined;
+  const stream = new ReadableStream<Uint8Array>({
+    async start(controller) {
+      const p = Bun.spawn(cmd, { stdout: "pipe", stderr: "ignore", stdin: "ignore" });
+      proc = p;
+      ping = setInterval(() => { try { controller.enqueue(enc.encode(": ping\n\n")); } catch {} }, 25_000);
+      const reader = (p.stdout as ReadableStream<Uint8Array>).getReader();
+      const dec = new TextDecoder();
+      let rest = "";
+      try {
+        while (true) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          rest += dec.decode(value, { stream: true });
+          const lines = rest.split("\n");
+          rest = lines.pop() ?? "";
+          for (const line of lines) {
+            const out = filter(line.replace(/\r$/, ""));
+            if (out !== null) controller.enqueue(enc.encode(`data: ${out.replace(/[\r\n]+/g, " ")}\n\n`));
+          }
+        }
+        if (rest) { const out = filter(rest); if (out !== null) controller.enqueue(enc.encode(`data: ${out}\n\n`)); }
+        controller.enqueue(enc.encode("event: end\ndata: \n\n"));
+        controller.close();
+      } catch {} finally { clearInterval(ping); }
+    },
+    cancel() { clearInterval(ping); proc?.kill(); },
+  });
+  return new Response(stream, { headers: { ...SECURITY_HEADERS, "content-type": "text/event-stream; charset=utf-8", "x-accel-buffering": "no" } });
+}
+
+// ---------- HTTP ----------
+
+const SECURITY_HEADERS: Record<string, string> = {
+  "cache-control": "no-store",
+  "content-security-policy": "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+  "x-frame-options": "DENY",
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "no-referrer",
+};
+const json = (status: number, body: unknown) =>
+  new Response(JSON.stringify(body), { status, headers: { ...SECURITY_HEADERS, "content-type": "application/json; charset=utf-8" } });
+const text = (status: number, body: string, type = "text/plain") =>
+  new Response(body, { status, headers: { ...SECURITY_HEADERS, "content-type": `${type}; charset=utf-8` } });
+
+/** Der ganze HTTP-Teil. Jede Anfrage braucht einen Login aus admin.users, jede Aktion zusätzlich Origin und CSRF-Token. */
+export function createHandler(getConfig: () => Config) {
+  return async (req: Request): Promise<Response> => {
+    const cfg = getConfig();
+    const login = loginOf(cfg, req);
+    if (!login) {
+      log("admin:denied", { user: (req.headers.get("x-forwarded-user") ?? "").slice(0, 60), path: new URL(req.url).pathname });
+      return text(403, "Forbidden");
+    }
+    const secret = adminSecret(cfg);
+    const url = new URL(req.url);
+    const t = ADMIN_TEXT[textLang(cfg.language)];
+    if (req.method === "GET") {
+      switch (url.pathname) {
+        case "/": return text(200, pageHtml(t, login, csrfToken(secret, login), textLang(cfg.language)), "text/html");
+        case "/app.js": return text(200, PAGE_JS, "text/javascript");
+        case "/app.css": return text(200, PAGE_CSS, "text/css");
+        case "/api/status": return json(200, await status(cfg, login));
+        case "/api/log": {
+          const repo = url.searchParams.get("repo") || undefined;
+          if (repo && !cfg.repos.includes(repo)) return json(400, { error: "bad-repo" });
+          return sse(["journalctl", "-u", RUNNER_UNIT, "-o", "cat", "-n", "200", "-f", "--no-pager"],
+            logFilter({ errors: url.searchParams.get("errors") === "1", repo }));
+        }
+        case "/api/action/log": {
+          const a = readAction(cfg);
+          if (!a) return json(404, { error: "no-action" });
+          // Beendete Aktion: ganzes Journal der Unit ohne -f, damit der Stream endet
+          return sse(["journalctl", "-u", a.unit, "-o", "cat", "-n", "all", ...(a.result ? [] : ["-f"]), "--no-pager"], redact);
+        }
+      }
+      return text(404, "Not found");
+    }
+    if (!postAllowed(cfg, req, secret, login)) {
+      log("admin:denied", { user: login, path: url.pathname, reason: "origin-or-csrf" });
+      return json(403, { error: "csrf" });
+    }
+    let out: Outcome;
+    switch (url.pathname) {
+      case "/api/action/rollout": out = await startAction(cfg, "rollout", login); break;
+      case "/api/action/restart": out = await startAction(cfg, "restart", login); break;
+      case "/api/action/improve": out = requestImprove(cfg, login); break;
+      case "/api/stop": {
+        let body: any = {};
+        try { body = await req.json(); } catch {}
+        out = await requestStop(cfg, login, body?.name, (await runnerUnit()).health);
+        break;
+      }
+      default: return text(404, "Not found");
+    }
+    resetAttentionCache();
+    return json(out.status, out.body);
+  };
+}
+
+function main() {
+  let cfg = loadConfig();
+  if (!cfg.admin?.domain || !cfg.admin.users?.length) {
+    log("config:error", { error: "admin.domain oder admin.users fehlt in der Konfiguration", fix: "factory-admin install" });
+    process.exit(78);
+  }
+  const port = cfg.admin.port ?? DEFAULT_PORT;
+  const handler = createHandler(() => {
+    try { cfg = loadConfig(); } catch (e) { log("config:warning", { warning: `Konfiguration nicht lesbar, nutze die letzte: ${e}` }); }
+    return cfg;
+  });
+  Bun.serve({ hostname: "127.0.0.1", port, fetch: handler, idleTimeout: 0 });
+  log("admin:started", { port, domain: cfg.admin.domain, users: cfg.admin.users });
+}
+
+if ((import.meta as any).main) main();

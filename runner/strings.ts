@@ -108,6 +108,7 @@ type ProjectText = {
   shaMismatch: (ran: string, pushed: string) => string;
   specChanged: (spec: string) => string;
   mergeCommits: (shas: string[]) => string;
+  stoppedBy: (login: string) => string;
   scannerException: (file: string) => string;
   noResult: string;
   cliError: (code: number) => string;
@@ -148,6 +149,7 @@ export const TEXT: Record<Lang, ProjectText> = {
     mergeCommits: (shas) =>
       `Der Branch enthält Merge-Commits (${shas.map((s) => `\`${s}\``).join(", ")}). Die Factory aktualisiert ihren Branch nur per Rebase, ` +
       `sonst lässt sich der PR in Repos, die nur Rebase-Merges erlauben, nicht mergen.`,
+    stoppedBy: (login) => `Auf der Admin-Seite von \`${login}\` gestoppt.`,
     scannerException: (file) =>
       `Der Pull Request ändert \`${file}\`. Ausnahmen vom Secret-Scan entscheidet der Mensch; die Factory schlägt sie nur im Issue vor.`,
     noResult: "Der Lauf hat kein Ergebnis gemeldet.",
@@ -187,6 +189,7 @@ export const TEXT: Record<Lang, ProjectText> = {
     mergeCommits: (shas) =>
       `The branch contains merge commits (${shas.map((s) => `\`${s}\``).join(", ")}). The factory updates its branch only by rebasing; ` +
       `otherwise the PR cannot be merged in repositories that allow only rebase merges.`,
+    stoppedBy: (login) => `Stopped by \`${login}\` on the admin page.`,
     scannerException: (file) =>
       `The pull request changes \`${file}\`. Exceptions to the secret scan are a human decision; the factory only proposes them in the issue.`,
     noResult: "The run did not report a result.",

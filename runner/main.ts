@@ -59,6 +59,11 @@ export type Config = {
   };
   /** Observability-Stack auf diesem Server (ops/observability/obs.sh). Der Runner selbst liest nur incidents. */
   observability?: { domain?: string };
+  /**
+   * Admin-Seite (admin/main.ts, eigener Dienst software-factory-admin, eingerichtet mit `factory-admin install`).
+   * Zugang nur mit GitHub-Login über oauth2-proxy, und nur für `users`. Unabhängig von allowedUsers.
+   */
+  admin?: { domain: string; users: string[]; oauthClientId: string; port?: number };
 };
 
 type Comment = { author: { login: string } | null; body: string; createdAt: string };
@@ -160,10 +165,11 @@ const readJobJson = (path: string, maxBytes = 200_000): any => {
 
 /** Entfernt Zugangsdaten aus Texten, bevor sie öffentlich in GitHub landen. */
 export function redact(text: string): string {
+  // Erst NAME=Wert, dann einzelne Tokens: sonst bliebe vom ersetzten Token ein Rest hinter NAME=
   return text
+    .replace(/(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|GH_TOKEN|GITHUB_TOKEN|ADMIN_OAUTH_CLIENT_SECRET|OAUTH2_PROXY_[A-Z_]*SECRET)=\S+/g, "$1=[entfernt]")
     .replace(/sk-ant-[A-Za-z0-9_-]+/g, "[Zugangsdaten entfernt]")
-    .replace(/\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, "[Zugangsdaten entfernt]")
-    .replace(/(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|GH_TOKEN|GITHUB_TOKEN)=\S+/g, "$1=[entfernt]");
+    .replace(/\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, "[Zugangsdaten entfernt]");
 }
 
 // ---------- Nutzungslimit von Claude Code ----------
@@ -239,6 +245,52 @@ function setLimitUntil(cfg: Config, at: Date) {
   if (at.getTime() <= limitUntil(cfg)) return; // nie verkürzen
   writeFileSync(limitFile(cfg), JSON.stringify({ until: at.toISOString() }));
   log("limit:paused", { until: at.toISOString() });
+}
+
+// ---------- Steuerung durch die Admin-Seite (admin/main.ts) ----------
+// Die Admin-Seite schreibt nur Anfragen in den Datenordner. Labels, Kommentare und Container ändert allein der Runner.
+
+/** Haltesignal vor Rollout und Neustart: Bis `until` startet der Runner keine neuen Läufe. Läuft von selbst ab. */
+export const holdFile = (cfg: Config) => join(cfg.dataDir, "hold.json");
+export function heldUntil(cfg: Config, now = Date.now()): number {
+  try {
+    const until = Date.parse(JSON.parse(readFileSync(holdFile(cfg), "utf8")).until) || 0;
+    return until > now ? until : 0;
+  } catch { return 0; }
+}
+
+/** Container-Namen der Factory-Läufe (sf-<repo>-<issue>). Nur solche Namen werden als Stopp-Anfrage angenommen. */
+export const CONTAINER_NAME = /^sf-[a-z0-9][a-z0-9-]{0,100}$/;
+/** Stopp-Anfragen für einzelne Läufe: <dataDir>/stop/<container>.json mit dem Login, der stoppen ließ */
+export const stopDir = (cfg: Config) => join(cfg.dataDir, "stop");
+export function stopRequests(cfg: Config): Map<string, { login: string }> {
+  const result = new Map<string, { login: string }>();
+  let names: string[] = [];
+  try { names = readdirSync(stopDir(cfg)); } catch { return result; }
+  for (const f of names) {
+    const name = f.replace(/\.json$/, "");
+    if (!f.endsWith(".json") || !CONTAINER_NAME.test(name)) continue;
+    try { result.set(name, { login: String(JSON.parse(readFileSync(join(stopDir(cfg), f), "utf8")).login ?? "") }); } catch {}
+  }
+  return result;
+}
+
+/** Zustand des laufenden Runners für die Admin-Seite: Version, Start, letzter Durchlauf, letztes Lebenszeichen */
+export type RunnerState = {
+  pid?: number; version?: string | null; startedAt?: string; tickAt?: string;
+  heartbeat?: { at: string; ok: boolean };
+};
+export const runnerStateFile = (cfg: Config) => join(cfg.dataDir, "runner.json");
+export function readRunnerState(cfg: Config): RunnerState {
+  try { return JSON.parse(readFileSync(runnerStateFile(cfg), "utf8")); } catch { return {}; }
+}
+function updateRunnerState(cfg: Config, patch: RunnerState) {
+  try {
+    mkdirSync(cfg.dataDir, { recursive: true });
+    writeFileSync(runnerStateFile(cfg), JSON.stringify({ ...readRunnerState(cfg), ...patch }));
+  } catch (e) {
+    log("runner:state-error", { error: String(e) });
+  }
 }
 
 // ---------- Dauerhafter Zustand pro Issue (nur für den Runner) ----------
@@ -1105,12 +1157,15 @@ export async function incidentIntake(cfg: Config) {
 /** Lebenszeichen an healthchecks.io: Bleibt es aus, meldet healthchecks.io den Ausfall per E-Mail. */
 export async function heartbeat(cfg: Config) {
   if (!cfg.heartbeatUrl) return;
+  let ok = false;
   try {
     const res = await fetch(cfg.heartbeatUrl, { signal: AbortSignal.timeout(10_000) });
     if (!res.ok) throw new Error(`HTTP ${res.status}`);
+    ok = true;
   } catch (e) {
     log("heartbeat:error", { error: String(e) });
   }
+  updateRunnerState(cfg, { heartbeat: { at: new Date().toISOString(), ok } });
 }
 
 // ---------- Hauptschleife ----------
@@ -1228,11 +1283,20 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
 
 async function tick(cfg: Config) {
   let containers = await listContainers();
+  const stops = stopRequests(cfg);
 
-  // 1. Beendete Container auswerten, zu lange laufende stoppen und als Fehlschlag erfassen
+  // 1. Beendete Container auswerten, auf der Admin-Seite gestoppte und zu lange laufende beenden und als Fehlschlag erfassen
   for (const c of containers) {
     try {
       if (!c.running) { await finish(cfg, c); continue; }
+      const stop = stops.get(c.name);
+      if (stop) {
+        log("job:stopped", { repo: c.repo, issue: c.issue, reason: "Admin-Seite", login: stop.login });
+        await docker(["kill", c.name]).catch(() => {});
+        await finish(cfg, { ...c, running: false, exitCode: 137, finishedAt: new Date().toISOString() },
+          texts(await projectLanguage(c.repo)).stoppedBy(stop.login || "?"));
+        continue;
+      }
       const minutes = (Date.now() - Date.parse(c.startedAt)) / 60000;
       if (minutes > cfg.jobTimeoutMinutes) {
         log("job:timeout", { repo: c.repo, issue: c.issue, minutes: Math.round(minutes) });
@@ -1244,11 +1308,15 @@ async function tick(cfg: Config) {
       log("finish:error", { repo: c.repo, issue: c.issue, error: String(e) });
     }
   }
+  // Erledigte und veraltete Stopp-Anfragen entfernen (der Lauf ist beendet oder existiert nicht mehr)
+  for (const name of stops.keys()) rmSync(join(stopDir(cfg), `${name}.json`), { force: true });
   containers = (await listContainers()).filter((c) => c.running);
   const improving = await improveRunning(cfg);
-  // Nutzungslimit aktiv: keine neuen Läufe und keine Fortsetzungen. Laufende Jobs, Labels und Board werden weiter gepflegt.
+  // Nutzungslimit oder Haltesignal der Admin-Seite: keine neuen Läufe und keine Fortsetzungen.
+  // Laufende Jobs, Labels und Board werden weiter gepflegt.
   const limited = Date.now() < limitUntil(cfg);
-  const slots = { free: limited ? 0 : cfg.maxParallel - containers.length - (improving ? 1 : 0) };
+  const held = heldUntil(cfg) > 0;
+  const slots = { free: limited || held ? 0 : cfg.maxParallel - containers.length - (improving ? 1 : 0) };
 
   // Ein fehlerhaftes Repo darf die anderen nicht blockieren
   for (const repo of cfg.repos) {
@@ -1261,6 +1329,7 @@ async function tick(cfg: Config) {
   // Erst das Lebenszeichen, dann die Alarme: Nach einem Neustart steht der eigene Check sonst noch auf "down"
   await heartbeat(cfg);
   await incidentIntake(cfg).catch((e) => log("incident:error", { error: String(e) }));
+  updateRunnerState(cfg, { tickAt: new Date().toISOString() });
 }
 
 // ---------- Start ----------
@@ -1339,8 +1408,10 @@ async function main() {
   CONTAINER_UID = image.uid;
   FACTORY_LOGIN = (await gh(["api", "user", "--jq", ".login"])).trim();
   await initBoard(cfg);
+  const version = await factoryVersion();
+  updateRunnerState(cfg, { pid: process.pid, version, startedAt: new Date().toISOString(), tickAt: undefined });
   log("runner:started", {
-    version: await factoryVersion(), image: { name: cfg.image, created: image.created },
+    version, image: { name: cfg.image, created: image.created },
     login: FACTORY_LOGIN, allowedUsers: cfg.allowedUsers ?? [],
     preview: cfg.preview ? previewLink(cfg, 1).replace(/:4001$/, ":4001…") : "aus",
     containerUid: CONTAINER_UID, repos: cfg.repos, maxParallel: cfg.maxParallel, model: cfg.model, workflow: cfg.workflow,
@@ -1367,5 +1438,7 @@ async function main() {
 }
 
 export { finish, tick }; // für Tests
+// Für die Admin-Seite (admin/main.ts): dieselben Abfragen wie der Runner, ohne eigene Logik dafür
+export { gh, improveRunning, listContainers, listPreviews, run, type Container, type Preview };
 
 if ((import.meta as any).main) main().catch((e) => startupFailed(e));

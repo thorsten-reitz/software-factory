@@ -212,6 +212,48 @@ Was der Runner tut:
 
 Der Runner pingt nach jedem Durchlauf, auch wenn einzelne Repos Fehler melden. Bleibt der Ping aus, läuft der Runner nicht mehr oder Docker hängt.
 
+## 6d. Admin-Seite (optional)
+
+Eine Status-Seite im Browser (auch am Handy): Läuft der Runner, welche Version, welche Repos und Läufe, welche Issues warten auf dich, das Log live. Dazu die Knöpfe **Rollout**, **Runner neu starten** (beide nur, solange kein Lauf aktiv ist), **Verbesserungs-Lauf starten** und **einzelnen Lauf stoppen**. Zugang nur mit deinem GitHub-Login. Die Seite läuft als eigener Dienst und funktioniert auch, wenn der Runner steht.
+
+Voraussetzung: Die Vorschau läuft mit HTTPS (Schritt 6b, `preview.domain`), denn deren Caddy liefert auch die Admin-Seite aus.
+
+1. **DNS-Eintrag** für die Subdomain der Seite, beim Anbieter deiner Domain:
+
+   | Typ | Name | Wert | TTL |
+   |---|---|---|---|
+   | `A` | `sf-admin` (ergibt `sf-admin.deine-domain.de`) | öffentliche IPv4-Adresse des Servers | 300 |
+   | `AAAA` (nur wenn der Server IPv6 hat) | `sf-admin` | öffentliche IPv6-Adresse | 300 |
+
+   Die Adresse ist dieselbe wie für `preview.domain` (`curl -4 ifconfig.me` auf dem Server). Bei Cloudflare den Eintrag auf **DNS only** (graue Wolke) stellen, sonst bekommt Caddy kein Zertifikat. Prüfen: `nslookup sf-admin.deine-domain.de` liefert die Server-Adresse.
+
+2. **GitHub OAuth App** anlegen: github.com → Settings → Developer settings → **OAuth Apps** → *New OAuth App*. Das ist etwas anderes als die GitHub-App auf dem Handy.
+   - Application name: `Software Factory Admin`
+   - Homepage URL: `https://sf-admin.deine-domain.de`
+   - **Redirect URI** (früher „Authorization callback URL“): `https://sf-admin.deine-domain.de/oauth2/callback`. Ohne diesen Eintrag lehnt GitHub den Login mit einem Fehler zur `redirect_uri` ab.
+   - *Allow wildcard matching* und *Enable Device Flow* aus lassen. *Expire user access tokens* darf an bleiben: oauth2-proxy braucht den GitHub-Token nur beim Login, danach gilt das eigene Cookie der Seite (12 Stunden).
+   - Nach *Register application*: **Client ID** notieren, **Generate a new client secret** und das Secret kopieren (es wird nur einmal angezeigt).
+
+3. **Eintragen** auf dem Server (Logins in `users` dürfen auf die Seite, unabhängig von `allowedUsers`):
+
+   ```bash
+   jq '.admin = {"domain": "sf-admin.deine-domain.de", "users": ["DEIN-GITHUB-NAME"], "oauthClientId": "CLIENT-ID"}' \
+     /etc/software-factory/config.json > /tmp/c && mv /tmp/c /etc/software-factory/config.json && chmod 600 /etc/software-factory/config.json
+   read -rs SECRET && echo "ADMIN_OAUTH_CLIENT_SECRET=$SECRET" >> /etc/software-factory/secrets.env && unset SECRET
+   ```
+
+   Beim `read` das Client-Secret einfügen und Enter drücken (es erscheint nicht auf dem Bildschirm und landet nicht im Verlauf).
+
+4. **Einrichten:**
+
+   ```bash
+   factory-admin install
+   ```
+
+   Das startet den Dienst `software-factory-admin` (nur lokal, Port 4190), den GitHub-Login (oauth2-proxy, nur lokal, Port 4180) und legt die Caddy-Site an. Nach spätestens einer Minute ist die Seite unter `https://sf-admin.deine-domain.de` erreichbar; beim ersten Aufruf holt Caddy das Zertifikat. `factory-admin status` zeigt den Zustand, `factory-rollout` hält die Seite danach mit aktuell.
+
+Was die Seite tut, steht im Log der Seite: `journalctl -u software-factory-admin` (`admin:action` mit deinem Login bei jeder Aktion, `admin:denied` bei abgewiesenen Zugriffen).
+
 ## 7. Deinen Rechner vorbereiten
 
 Ab hier arbeitest du **auf deinem Rechner**. Die Specs schreibst du lokal mit Claude Code; die Factory bekommt nur das fertige Ergebnis.
@@ -412,6 +454,7 @@ Der Standard `maxParallel: 2` passt zum KVM 2: zwei Läufe mit je bis zu 3 GB pl
 |---|---|
 | Nichts passiert nach `/to-factory` | `journalctl -u software-factory -f` ansehen. Hat das Issue das Label `factory`? Ist das Repo mit `add-repo.sh` angebunden? |
 | `config:error … Weder CLAUDE_CODE_OAUTH_TOKEN noch ANTHROPIC_API_KEY` | Schritt 4 wiederholen, dann `systemctl restart software-factory` |
+| Admin-Seite nicht erreichbar | DNS-Eintrag prüfen (Schritt 6d), `factory-admin status`. Zeigt GitHub einen Fehler zur `redirect_uri`, stimmt die Callback-URL der OAuth App nicht. „403 Forbidden“ nach dem Login: Dein Login fehlt in `admin.users`, dann `factory-admin install` |
 | `config:error … Job-Image … fehlt`, Runner steht | Das Job-Image wurde gelöscht, meist durch `docker image prune -a` oder `docker system prune -a` (es wird nur während der Läufe benutzt). Den Befehl unter `fix` ausführen, dann `systemctl restart software-factory`. Bei Konfigurationsfehlern startet systemd den Runner nicht von selbst neu |
 | Beim Token-Einfügen landet ein Teil als Befehl in der Shell | Der Token wurde umgebrochen. `history -c` ausführen (löscht den Rest aus dem Verlauf), dann Schritt 4 mit Strg+D wiederholen |
 | `board:error` in den Logs | `gh auth refresh -s project`, dann `systemctl restart software-factory` |

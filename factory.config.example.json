@@ -25,6 +25,11 @@
   "observability": {
     "domain": ""
   },
+  "admin": {
+    "domain": "",
+    "users": [],
+    "oauthClientId": ""
+  },
   "incidents": {
     "enabled": false,
     "projects": {
