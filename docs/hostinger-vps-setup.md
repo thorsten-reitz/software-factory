@@ -30,7 +30,9 @@ ssh root@DEINE-SERVER-IP
 
 Kein Terminal zur Hand? Im hPanel gibt es auch ein **Browser-Terminal**, damit geht alles Folgende direkt im Browser.
 
-Alle Befehle in den Schritten 3 bis 6 führst du **auf dem Server** aus.
+Alle Befehle in den Schritten 3 bis 6 führst du **auf dem Server** aus, **als root**. Meldest du dich mit einem eigenen Benutzer an, wechselst du zuerst mit `sudo -i` in eine Root-Shell (zurück mit `exit`). Ein vorangestelltes `sudo` reicht bei den Befehlen mit `>` und `&&` nicht: Es gilt nur für den ersten Befehl, Umleitung und `mv` laufen dann ohne Root-Rechte.
+
+> Kopiere Befehle direkt in das Terminal. Manche Programme (Textverarbeitung, Notiz- und Chat-Apps) machen aus `'` und `"` typografische Anführungszeichen (`‘ ’ “ ”`); die Shell versteht sie nicht. Zeigt das Terminal solche Zeichen, den Befehl noch einmal direkt aus der Anleitung kopieren.
 
 ## 3. Die Factory installieren
 
@@ -105,7 +107,7 @@ Für jeden fertigen Pull Request startet die Factory eine Vorschau der App, mit 
 2. Trag die Subdomain auf dem Server ein und starte die Factory neu:
 
    ```bash
-   jq '.preview.domain = "vorschau.deine-domain.de"' /etc/software-factory/config.json > /tmp/c && mv /tmp/c /etc/software-factory/config.json && chmod 600 /etc/software-factory/config.json
+   jq '.preview.domain = "vorschau.deine-domain.de"' /etc/software-factory/config.json > /etc/software-factory/config.json.new && mv /etc/software-factory/config.json.new /etc/software-factory/config.json && chmod 600 /etc/software-factory/config.json
    systemctl restart software-factory
    ```
 
@@ -132,7 +134,7 @@ Caddy der Factory (`sf-caddy`) belegt die Ports 80 und 443. Die Datei `/etc/soft
 - Soll der Dienst **die Vorschau-Domain selbst** auf Port 443 bedienen (z. B. `vorschau.deine-domain.de` als Staging), schalte den Hinweis-Block der Factory ab, sonst wäre die Domain doppelt vergeben: `preview.domainBlock` auf `false` setzen und die Factory neu starten. Die Vorschauen auf den Ports 4001 ff. laufen unverändert weiter.
 
 ```bash
-jq '.preview.domainBlock = false' /etc/software-factory/config.json > /tmp/c && mv /tmp/c /etc/software-factory/config.json && chmod 600 /etc/software-factory/config.json
+jq '.preview.domainBlock = false' /etc/software-factory/config.json > /etc/software-factory/config.json.new && mv /etc/software-factory/config.json.new /etc/software-factory/config.json && chmod 600 /etc/software-factory/config.json
 systemctl restart software-factory
 ```
 
@@ -154,7 +156,7 @@ Voraussetzung ist die Vorschau mit HTTPS (Schritt 6b): Der Stack läuft hinter d
 2. Domain eintragen und den Stack einrichten:
 
    ```bash
-   jq '.observability.domain = "grafana.deine-domain.de"' /etc/software-factory/config.json > /tmp/c && mv /tmp/c /etc/software-factory/config.json && chmod 600 /etc/software-factory/config.json
+   jq '.observability.domain = "grafana.deine-domain.de"' /etc/software-factory/config.json > /etc/software-factory/config.json.new && mv /etc/software-factory/config.json.new /etc/software-factory/config.json && chmod 600 /etc/software-factory/config.json
    cd /opt/software-factory && ./setup.sh
    ```
 
@@ -187,7 +189,7 @@ Das Dashboard findest du in Grafana unter **Dashboards → Factory → Projekt**
 3. Projekte den Repos zuordnen und den Intake einschalten. Der Projektname ist derselbe wie `project` in der `.factory/delivery.json` des Projekts:
 
    ```bash
-   jq '.incidents.enabled = true | .incidents.projects = {"meine-app": "dein-name/meine-app"} | .incidents.fallbackRepo = "dein-name/software-factory"' /etc/software-factory/config.json > /tmp/c && mv /tmp/c /etc/software-factory/config.json && chmod 600 /etc/software-factory/config.json
+   jq '.incidents.enabled = true | .incidents.projects = {"meine-app": "dein-name/meine-app"} | .incidents.fallbackRepo = "dein-name/software-factory"' /etc/software-factory/config.json > /etc/software-factory/config.json.new && mv /etc/software-factory/config.json.new /etc/software-factory/config.json && chmod 600 /etc/software-factory/config.json
    systemctl restart software-factory
    ```
 
@@ -206,7 +208,7 @@ Was der Runner tut:
 2. Seine Ping-URL eintragen:
 
    ```bash
-   jq '.heartbeatUrl = "https://hc-ping.com/DEINE-UUID"' /etc/software-factory/config.json > /tmp/c && mv /tmp/c /etc/software-factory/config.json && chmod 600 /etc/software-factory/config.json
+   jq '.heartbeatUrl = "https://hc-ping.com/DEINE-UUID"' /etc/software-factory/config.json > /etc/software-factory/config.json.new && mv /etc/software-factory/config.json.new /etc/software-factory/config.json && chmod 600 /etc/software-factory/config.json
    systemctl restart software-factory
    ```
 
@@ -234,21 +236,19 @@ Voraussetzung: Die Vorschau läuft mit HTTPS (Schritt 6b, `preview.domain`), den
    - *Allow wildcard matching* und *Enable Device Flow* aus lassen. *Expire user access tokens* darf an bleiben: oauth2-proxy braucht den GitHub-Token nur beim Login, danach gilt das eigene Cookie der Seite (12 Stunden).
    - Nach *Register application*: **Client ID** notieren, **Generate a new client secret** und das Secret kopieren (es wird nur einmal angezeigt).
 
-3. **Eintragen** auf dem Server (Logins in `users` dürfen auf die Seite, unabhängig von `allowedUsers`):
+3. **Eintragen und einrichten** auf dem Server:
 
    ```bash
-   jq '.admin = {"domain": "sf-admin.deine-domain.de", "users": ["DEIN-GITHUB-NAME"], "oauthClientId": "CLIENT-ID"}' \
-     /etc/software-factory/config.json > /tmp/c && mv /tmp/c /etc/software-factory/config.json && chmod 600 /etc/software-factory/config.json
-   read -rs SECRET && echo "ADMIN_OAUTH_CLIENT_SECRET=$SECRET" >> /etc/software-factory/secrets.env && unset SECRET
+   sudo factory-admin configure
    ```
 
-   Beim `read` das Client-Secret einfügen und Enter drücken (es erscheint nicht auf dem Bildschirm und landet nicht im Verlauf).
+   Der Befehl fragt nacheinander:
+   - **Domain** der Seite, z. B. `sf-admin.deine-domain.de`
+   - **GitHub-Logins** mit Zugang, durch Komma getrennt, z. B. `dein-github-name`. Nur sie dürfen auf die Seite, unabhängig von `allowedUsers`.
+   - **Client ID** der OAuth App
+   - **Client-Secret** der OAuth App: einfügen und Enter drücken. Es erscheint nicht auf dem Bildschirm und landet nicht im Verlauf.
 
-4. **Einrichten:**
-
-   ```bash
-   factory-admin install
-   ```
+   Er prüft jede Eingabe, zeigt die Werte zur Bestätigung und speichert sie in `/etc/software-factory/config.json` bzw. `secrets.env`. Bei einem späteren Aufruf sind die gespeicherten Werte die Vorgabe (Enter übernimmt sie), das Secret bleibt mit Enter unverändert. Danach richtet er alles ein (wie `factory-admin install`).
 
    Das startet den Dienst `software-factory-admin` (nur lokal, Port 4190), den GitHub-Login (oauth2-proxy, nur lokal, Port 4180) und legt die Caddy-Site an. Nach spätestens einer Minute ist die Seite unter `https://sf-admin.deine-domain.de` erreichbar; beim ersten Aufruf holt Caddy das Zertifikat. `factory-admin status` zeigt den Zustand, `factory-rollout` hält die Seite danach mit aktuell.
 
@@ -454,7 +454,7 @@ Der Standard `maxParallel: 2` passt zum KVM 2: zwei Läufe mit je bis zu 3 GB pl
 |---|---|
 | Nichts passiert nach `/to-factory` | `journalctl -u software-factory -f` ansehen. Hat das Issue das Label `factory`? Ist das Repo mit `add-repo.sh` angebunden? |
 | `config:error … Weder CLAUDE_CODE_OAUTH_TOKEN noch ANTHROPIC_API_KEY` | Schritt 4 wiederholen, dann `systemctl restart software-factory` |
-| Admin-Seite nicht erreichbar | DNS-Eintrag prüfen (Schritt 6d), `factory-admin status`. Zeigt GitHub einen Fehler zur `redirect_uri`, stimmt die Callback-URL der OAuth App nicht. „403 Forbidden“ nach dem Login: Dein Login fehlt in `admin.users`, dann `factory-admin install` |
+| Admin-Seite nicht erreichbar | DNS-Eintrag prüfen (Schritt 6d), `factory-admin status`. Zeigt GitHub einen Fehler zur `redirect_uri`, stimmt die Callback-URL der OAuth App nicht. „403 Forbidden“ nach dem Login: Dein Login fehlt in `admin.users`: `sudo factory-admin configure` |
 | `config:error … Job-Image … fehlt`, Runner steht | Das Job-Image wurde gelöscht, meist durch `docker image prune -a` oder `docker system prune -a` (es wird nur während der Läufe benutzt). Den Befehl unter `fix` ausführen, dann `systemctl restart software-factory`. Bei Konfigurationsfehlern startet systemd den Runner nicht von selbst neu |
 | Beim Token-Einfügen landet ein Teil als Befehl in der Shell | Der Token wurde umgebrochen. `history -c` ausführen (löscht den Rest aus dem Verlauf), dann Schritt 4 mit Strg+D wiederholen |
 | `board:error` in den Logs | `gh auth refresh -s project`, dann `systemctl restart software-factory` |

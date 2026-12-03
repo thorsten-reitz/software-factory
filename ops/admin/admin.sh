@@ -1,6 +1,9 @@
 #!/usr/bin/env bash
 # Admin-Seite der Factory auf dem Factory-Server einrichten. Als root im Factory-Ordner, mehrfach ausführen ist ok.
 #
+#   ops/admin/admin.sh configure Fragt Domain, GitHub-Logins, Client ID und Client-Secret ab, speichert sie in
+#                                config.json bzw. secrets.env und richtet dann alles ein (wie install).
+#                                Auch als: sudo factory-admin configure. Nichts muss von Hand abgetippt werden.
 #   ops/admin/admin.sh install   Alles einrichten bzw. aktualisieren: Dienst software-factory-admin,
 #                                oauth2-proxy (GitHub-Login), Caddy-Site. Auch als: factory-admin install
 #   ops/admin/admin.sh refresh   Nur wenn schon eingerichtet: Dienst, Proxy und Site auf den aktuellen Stand
@@ -43,12 +46,12 @@ admin_port() { local p; p=$(conf '.admin.port'); echo "${p:-4190}"; }
 check_config() {
   local d users id
   d=$(conf '.admin.domain'); users=$(conf '.admin.users | join(",")'); id=$(conf '.admin.oauthClientId')
-  [ -n "$d" ] || die "admin.domain fehlt in $CONFIG (z. B. \"sf-admin.example.org\")"
+  [ -n "$d" ] || die "admin.domain fehlt in $CONFIG (einrichten mit: sudo factory-admin configure)"
   [[ "$d" =~ ^[A-Za-z0-9.-]+$ ]] || die "Ungültige Domain: $d"
-  [ -n "$users" ] || die "admin.users fehlt in $CONFIG (Liste von GitHub-Logins)"
+  [ -n "$users" ] || die "admin.users fehlt in $CONFIG (Liste von GitHub-Logins; einrichten mit: sudo factory-admin configure)"
   [[ "$users" =~ ^[A-Za-z0-9,-]+$ ]] || die "admin.users enthält ungültige GitHub-Logins: $users"
-  [ -n "$id" ] || die "admin.oauthClientId fehlt in $CONFIG (Client ID der GitHub OAuth App)"
-  [ -n "$(secret ADMIN_OAUTH_CLIENT_SECRET)" ] || die "ADMIN_OAUTH_CLIENT_SECRET fehlt in $SECRETS (Client-Secret der GitHub OAuth App)"
+  [ -n "$id" ] || die "admin.oauthClientId fehlt in $CONFIG (Client ID der GitHub OAuth App; einrichten mit: sudo factory-admin configure)"
+  [ -n "$(secret ADMIN_OAUTH_CLIENT_SECRET)" ] || die "ADMIN_OAUTH_CLIENT_SECRET fehlt in $SECRETS (Client-Secret der GitHub OAuth App; einrichten mit: sudo factory-admin configure)"
   [ -n "$(conf '.preview.domain')" ] || echo "  ! preview.domain ist leer: Ohne Vorschau mit HTTPS betreibt die Factory keinen Caddy, die Seite ist dann nicht erreichbar."
 }
 
@@ -124,17 +127,77 @@ status() {
   echo "Zugang:    $(conf '.admin.users | join(", ")')"
 }
 
-[ "$(id -u)" -eq 0 ] || die "Bitte als root ausführen"
+# Eine Frage mit Vorgabe: Enter übernimmt die Vorgabe. Leerzeichen, Tabs und Windows-Zeilenenden fallen weg.
+ask() { # FRAGE VORGABE
+  local answer
+  read -r -p "$1${2:+ [$2]}: " answer
+  answer=$(printf '%s' "${answer:-$2}" | tr -d ' \t\r')
+  printf '%s' "$answer"
+}
+
+# Werte abfragen, prüfen und speichern. Gibt es schon Werte, sind sie die Vorgabe.
+configure() {
+  echo "Admin-Seite einrichten. Enter übernimmt den Wert in eckigen Klammern."
+  echo
+  local d users id secret
+  d=$(ask "Domain der Seite (z. B. sf-admin.example.org)" "$(conf '.admin.domain')")
+  [[ "$d" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]] \
+    || die "Ungültige Domain: $d (nur Buchstaben, Ziffern, Punkte und Bindestriche)"
+  users=$(ask "GitHub-Logins mit Zugang, durch Komma getrennt" "$(conf '.admin.users | join(",")')")
+  [[ "$users" =~ ^[A-Za-z0-9-]+(,[A-Za-z0-9-]+)*$ ]] || die "Ungültige GitHub-Logins: $users (z. B. thorsten-reitz oder a,b)"
+  id=$(ask "Client ID der GitHub OAuth App" "$(conf '.admin.oauthClientId')")
+  [[ "$id" =~ ^[A-Za-z0-9._-]+$ ]] || die "Ungültige Client ID: $id"
+  local have=""; [ -n "$(secret ADMIN_OAUTH_CLIENT_SECRET)" ] && have=" (Enter behält das gespeicherte)"
+  read -r -s -p "Client-Secret der GitHub OAuth App, wird nicht angezeigt$have: " secret; echo
+  secret=$(printf '%s' "$secret" | tr -d ' \t\r')
+  if [ -z "$secret" ]; then
+    [ -n "$have" ] || die "Client-Secret fehlt"
+  else
+    [[ "$secret" =~ ^[A-Za-z0-9_]{20,100}$ ]] || die "Das Client-Secret sieht nicht richtig aus (erwartet: 40 Zeichen aus Ziffern und a–f). Nicht gespeichert."
+  fi
+
+  echo
+  echo "  Domain:    $d"
+  echo "  Zugang:    ${users//,/, }"
+  echo "  Client ID: $id"
+  echo "  Secret:    $([ -n "$secret" ] && echo neu || echo unverändert)"
+  local ok; read -r -p "Speichern und einrichten? [J/n] " ok
+  [[ "${ok:-j}" =~ ^[JjYy]$ ]] || die "Abgebrochen, nichts gespeichert"
+
+  # Config atomar ersetzen: Temporärdatei im selben Ordner (nicht in /tmp), nur root lesbar, andere admin-Werte bleiben
+  local tmp; tmp=$(mktemp "$CONF_DIR/config.json.XXXXXX")
+  if jq --arg d "$d" --arg u "$users" --arg c "$id" \
+      '.admin = ((.admin // {}) + {domain: $d, users: ($u | split(",")), oauthClientId: $c})' "$CONFIG" > "$tmp"; then
+    chmod 600 "$tmp" && mv "$tmp" "$CONFIG"
+  else
+    rm -f "$tmp"; die "$CONFIG konnte nicht gelesen werden (gültiges JSON?)"
+  fi
+  if [ -n "$secret" ]; then
+    # Auch kaputte Zeilen früherer Versuche entfernen (z. B. mit typografischen Anführungszeichen davor)
+    sed -i '/ADMIN_OAUTH_CLIENT_SECRET/d' "$SECRETS" 2>/dev/null || true
+    set_secret ADMIN_OAUTH_CLIENT_SECRET "$secret"
+  fi
+  echo "  ✓ gespeichert in $CONFIG und $SECRETS"
+  echo
+}
+
+install_all() {
+  check_config
+  write_proxy
+  write_site
+  write_unit
+  echo
+  echo "Fertig. Seite: https://$(conf '.admin.domain')"
+  echo "Der DNS-Eintrag für $(conf '.admin.domain') muss auf diesen Server zeigen; das Zertifikat holt Caddy beim ersten Aufruf."
+}
+
+[ "$(id -u)" -eq 0 ] || die "Bitte als root ausführen (sudo factory-admin …)"
 case "${1:-}" in
-  install)
-    check_config
-    write_proxy
-    write_site
-    write_unit
-    echo
-    echo "Fertig. Seite: https://$(conf '.admin.domain')"
-    echo "Der DNS-Eintrag für $(conf '.admin.domain') muss auf diesen Server zeigen; das Zertifikat holt Caddy beim ersten Aufruf."
+  configure)
+    configure
+    install_all
     ;;
+  install) install_all ;;
   refresh)
     if [ ! -f "$UNIT" ]; then echo "  Admin-Seite nicht eingerichtet (factory-admin install), übersprungen"; exit 0; fi
     check_config
@@ -143,5 +206,5 @@ case "${1:-}" in
     write_unit
     ;;
   status) status ;;
-  *) sed -n '2,19p' "$0"; exit 1 ;;
+  *) sed -n '2,21p' "$0"; exit 1 ;;
 esac
