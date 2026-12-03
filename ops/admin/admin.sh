@@ -84,7 +84,9 @@ OAUTH2_PROXY_REDIRECT_URL=https://$d/oauth2/callback
 OAUTH2_PROXY_UPSTREAMS=http://127.0.0.1:$(admin_port)/
 OAUTH2_PROXY_EMAIL_DOMAINS=*
 OAUTH2_PROXY_GITHUB_USERS=$(conf '.admin.users | join(",")')
-OAUTH2_PROXY_SCOPE=user:email
+# read:org braucht oauth2-proxy beim Login (liest Organisationen und Teams des Logins), nur lesend.
+# Ohne read:org scheitert der Callback mit 500 ("You need at least read:org scope").
+OAUTH2_PROXY_SCOPE=user:email read:org
 OAUTH2_PROXY_SKIP_PROVIDER_BUTTON=true
 OAUTH2_PROXY_PASS_USER_HEADERS=true
 OAUTH2_PROXY_SHOW_DEBUG_ON_ERROR=false
