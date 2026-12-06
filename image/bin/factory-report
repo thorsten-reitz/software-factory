@@ -6,6 +6,7 @@
 #                     factory-report approved  "<result of the check>"
 #                     factory-report question  "<what you found>" --question "<question with options>"
 #                     factory-report rejected  "<reason>" --question "<what the human has to do>"
+#                     factory-report waiting   "<result of the check>" --needs "<issue numbers, e.g. 12 15>"   (buildable once they are merged)
 # Phase "build":      factory-report architecture | implementing | verifying  "<what you are doing>"
 #                     factory-report built     "<summary>" --pr <url> [--body-file <file>]   (PR open, acceptance follows)
 #                     factory-report question  "..." --question "..."
@@ -17,25 +18,26 @@ set -euo pipefail
 
 STAGE="${1:-}"; SUMMARY="${2:-}"
 shift 2 || true
-QUESTION=""; PR_URL=""; BODY_FILE=""
+QUESTION=""; PR_URL=""; BODY_FILE=""; NEEDS=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --question) QUESTION="$2"; shift 2 ;;
     --pr) PR_URL="$2"; shift 2 ;;
     --body-file) BODY_FILE="$2"; shift 2 ;;
+    --needs) NEEDS="$2"; shift 2 ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
   esac
 done
 
 STEP=""; UNRESOLVED=false
 case "$STAGE" in
-  checking|approved|question|rejected|failed) STATUS="$STAGE" ;;
+  checking|approved|question|rejected|waiting|failed) STATUS="$STAGE" ;;
   built) STATUS="accepting" ;;
   accepted|review) STATUS="review" ;;
   unresolved) STATUS="review"; UNRESOLVED=true ;;
   rework) STATUS="working" ;;
   architecture|implementing|verifying) STATUS="working"; STEP="$STAGE" ;;
-  *) echo "Unknown state '$STAGE'. Allowed: checking approved question rejected architecture implementing verifying built accepted rework unresolved failed" >&2; exit 2 ;;
+  *) echo "Unknown state '$STAGE'. Allowed: checking approved question rejected waiting architecture implementing verifying built accepted rework unresolved failed" >&2; exit 2 ;;
 esac
 # During acceptance, intermediate steps do not change the status: it stays "accepting"
 if [ "${PHASE:-build}" = "accept" ] && { [ "$STATUS" = "checking" ] || { [ "$STATUS" = "working" ] && [ "$STAGE" != "rework" ]; }; }; then
@@ -44,6 +46,12 @@ fi
 [ -n "$SUMMARY" ] || { echo "Summary missing" >&2; exit 2; }
 case "$STAGE" in question|rejected) [ -n "$QUESTION" ] || { echo "$STAGE needs --question" >&2; exit 2; } ;; esac
 case "$STAGE" in built|accepted|review|unresolved) [ -n "$PR_URL" ] || { echo "$STAGE needs --pr <url>" >&2; exit 2; } ;; esac
+if [ "$STAGE" = "waiting" ]; then
+  [ "${PHASE:-build}" = "check" ] || { echo "waiting is only allowed in the check phase" >&2; exit 2; }
+  # Only issue numbers, separated by spaces or commas; "#12" is accepted too
+  NEEDS=$(printf '%s' "$NEEDS" | tr ',#' '  ' | xargs)
+  printf '%s' "$NEEDS" | grep -Eq '^[0-9]+( [0-9]+)*$' || { echo 'waiting needs --needs with issue numbers, e.g. --needs "12 15"' >&2; exit 2; }
+fi
 { [ "$STAGE" = "rework" ] || [ "$STAGE" = "unresolved" ]; } && { [ -n "$BODY_FILE" ] && [ -f "$BODY_FILE" ] || { echo "$STAGE needs --body-file with the findings" >&2; exit 2; }; }
 
 : "${REPO:?}" "${ISSUE:?}"
@@ -65,6 +73,7 @@ case "$(printf '%s' "${FACTORY_LANGUAGE:-de}" | cut -d- -f1 | tr '[:upper:]' '[:
     T_APPROVED="### ✅ Geprüft und freigegeben"; T_APPROVED_NOTE="_Die Factory entwickelt das Feature, sobald ein Platz frei ist._"
     T_QUESTION="### ❓ Rückfrage"; T_QUESTION_NOTE="_Antworte einfach hier im Issue. Die Factory macht danach automatisch weiter._"
     T_REJECTED="### ⛔ So kann die Factory das nicht umsetzen"; T_REJECTED_NOTE="_Wenn du die Spec angepasst hast, schreib hier einen kurzen Kommentar. Dann prüft die Factory erneut._"
+    T_WAITING="### ⏳ Geprüft, wartet auf Abhängigkeiten"; T_WAITING_FOR="Wartet auf:"; T_WAITING_NOTE="_Du musst nichts tun. Sobald diese Issues gemergt sind, gleicht die Factory die Spec kurz mit dem neuen Stand ab und baut dann von selbst._"
     T_BUILT="### 🔎 Pull Request erstellt, unabhängige Abnahme folgt:"
     T_ACCEPTED="### 👀 Abnahme bestanden, bereit zum Review:"; T_ACCEPTED_NOTE="_Review und Merge machst du. Änderungswünsche einfach hier ins Issue schreiben._"
     T_ACCEPTANCE_PR="### ✅ Unabhängige Abnahme"
@@ -76,6 +85,7 @@ case "$(printf '%s' "${FACTORY_LANGUAGE:-de}" | cut -d- -f1 | tr '[:upper:]' '[:
     T_APPROVED="### ✅ Checked and approved"; T_APPROVED_NOTE="_The factory builds the feature as soon as a slot is free._"
     T_QUESTION="### ❓ Question"; T_QUESTION_NOTE="_Just reply here in the issue. The factory continues automatically afterwards._"
     T_REJECTED="### ⛔ The factory cannot build it like this"; T_REJECTED_NOTE="_Once you have updated the spec, write a short comment here. The factory then checks again._"
+    T_WAITING="### ⏳ Checked, waiting for dependencies"; T_WAITING_FOR="Waiting for:"; T_WAITING_NOTE="_Nothing to do for you. Once these issues are merged, the factory briefly compares the spec with the new state and then builds by itself._"
     T_BUILT="### 🔎 Pull request created, independent acceptance follows:"
     T_ACCEPTED="### 👀 Acceptance passed, ready for review:"; T_ACCEPTED_NOTE="_Review and merge are yours. Just write change requests here in the issue._"
     T_ACCEPTANCE_PR="### ✅ Independent acceptance"
@@ -92,6 +102,11 @@ case "$STAGE" in
     { echo "$MARK"; echo "$T_QUESTION"; echo; echo "$SUMMARY"; echo; echo "$QUESTION"; echo; echo "$T_QUESTION_NOTE"; } | comment ;;
   rejected)
     { echo "$MARK"; echo "$T_REJECTED"; echo; echo "$SUMMARY"; echo; echo "$QUESTION"; echo; echo "$T_REJECTED_NOTE"; } | comment ;;
+  waiting)
+    # Second marker: the issues the runner waits for. The runner reads it only from comments of the factory's own login.
+    LIST=$(printf '#%s, ' $NEEDS); LIST="${LIST%, }"
+    { echo "$MARK"; echo "<!-- software-factory-needs: $NEEDS -->"; echo "$T_WAITING"; echo; echo "$SUMMARY"; echo;
+      echo "$T_WAITING_FOR $LIST"; echo; echo "$T_WAITING_NOTE"; } | comment ;;
   built)
     { echo "$MARK"; echo "$T_BUILT $PR_URL"; echo; echo "$SUMMARY"; } | comment ;;
   accepted|review)
@@ -114,6 +129,6 @@ case "$STAGE" in
     { echo "$MARK"; echo "$T_FAILED"; echo; echo "$SUMMARY"; echo; echo "$T_FAILED_NOTE"; } | comment ;;
 esac
 
-jq -n --arg status "$STATUS" --arg step "$STEP" --arg phase "$PHASE" --arg summary "$SUMMARY" --arg question "$QUESTION" --arg pr "$PR_URL" --argjson unresolved "$UNRESOLVED" \
-  '{status:$status, step:$step, phase:$phase, summary:$summary, question:$question, pr:$pr, unresolved:$unresolved, at:(now|todate)}' > "${FACTORY_WORK:-/work}/status.json"
+jq -n --arg status "$STATUS" --arg step "$STEP" --arg phase "$PHASE" --arg summary "$SUMMARY" --arg question "$QUESTION" --arg pr "$PR_URL" --argjson unresolved "$UNRESOLVED" --arg needs "$NEEDS" \
+  '{status:$status, step:$step, phase:$phase, summary:$summary, question:$question, pr:$pr, unresolved:$unresolved, needs:($needs | split(" ") | map(select(. != "") | tonumber)), at:(now|todate)}' > "${FACTORY_WORK:-/work}/status.json"
 echo "Reported: $STAGE"

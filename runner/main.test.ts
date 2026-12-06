@@ -304,11 +304,20 @@ let prPatch = "+++ b/src/app/page.tsx\n+export const x = 1;\n";
 let mergeShas = "";
 /** Laufende Factory-Container (docker ps/inspect): Name → [repo, issue, phase] */
 let runningContainers: Record<string, [string, number, string]> = {};
+/** Einzelne Issues für gh issue view (Abhängigkeiten wartender Issues): Nummer → Antwort. Fehlt: wie Issue 7 ohne Kommentare */
+const issueViews: Record<number, any> = {};
+/** Nummern, für die gh issue view "not found" meldet */
+const missingIssues = new Set<number>();
+/** Vorhandene Labels je Repo (gh label list). Fehlt: alle Status-Labels sind da */
+const repoLabels: Record<string, string[]> = {};
+const ALL_STATUS_LABELS = ["new", "checking", "question", "rejected", "waiting", "approved", "working", "accepting", "review", "done", "failed", "paused"]
+  .map((s) => `factory:${s}`);
 (globalThis as any).Bun = {
   spawn(cmd: string[], opts: any) {
     const call: Call = { cmd, stdin: "" };
     calls.push(call);
-    const err = failWith(cmd);
+    const viewed = cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "view" ? Number(cmd[3]) : 0;
+    const err = missingIssues.has(viewed) ? "GraphQL: Could not resolve to an issue or pull request with the number of " + viewed : failWith(cmd);
     if (err !== null) {
       return { stdout: new Blob([""]).stream(), stderr: new Blob([err]).stream(), kill() {}, exited: Promise.resolve(1) };
     }
@@ -324,7 +333,11 @@ let runningContainers: Record<string, [string, number, string]> = {};
     if (cmd[0] === "docker" && cmd[1] === "run" && cmd.includes("id")) out = "1001\n";
     const setupRepo = cmd[0] === "gh" && cmd[1] === "api" && String(cmd[2]).match(/^repos\/(.+)\/contents\/\.factory\/setup\.json$/)?.[1];
     if (setupRepo && setupFiles[setupRepo]) out = JSON.stringify({ content: Buffer.from(setupFiles[setupRepo]).toString("base64") });
-    if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "view") out = JSON.stringify(issue([]));
+    if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "view") out = JSON.stringify(issueViews[viewed] ?? issue([]));
+    if (cmd[0] === "gh" && cmd[1] === "label" && cmd[2] === "list") {
+      const repo = cmd[cmd.indexOf("-R") + 1];
+      out = JSON.stringify((repoLabels[repo] ?? ALL_STATUS_LABELS).map((name) => ({ name })));
+    }
     if (cmd[0] === "gh" && cmd[1] === "api" && String(cmd[2]).includes("/git/ref/heads/")) out = headSha + "\n";
     if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "diff") out = cmd.includes("--name-only") ? prFiles : prPatch;
     if (cmd[0] === "gh" && cmd[1] === "api" && cmd[2] === "repos/a/b") out = "main\n";
@@ -591,13 +604,13 @@ test("Projekt ohne Sprachangabe bleibt deutsch", async () => {
 // ---------- factory-report: feste Texte in der Projektsprache ----------
 
 const REPORT = join(import.meta.dirname, "..", "image", "bin", "factory-report");
-function reportComment(language: string | undefined, args: string[]) {
+function reportComment(language: string | undefined, args: string[], phase = "check") {
   // gh wird durch ein Skript ersetzt, das den Kommentar in eine Datei schreibt
   const d = tmp();
   const out = join(d, "comment.md");
   writeFileSync(join(d, "gh"), `#!/usr/bin/env bash\ncase "$1 $2" in\n  "issue comment") cat > "${out.split("\\").join("/")}" ;;\nesac\nexit 0\n`, { mode: 0o755 });
   writeFileSync(join(d, "jq"), "#!/usr/bin/env bash\nexit 0\n", { mode: 0o755 }); // status.json ist hier nicht Thema
-  const env: Record<string, string> = { ...process.env as any, PATH: `${d}${process.platform === "win32" ? ";" : ":"}${process.env.PATH}`, REPO: "a/b", ISSUE: "7", PHASE: "check", FACTORY_WORK: d };
+  const env: Record<string, string> = { ...process.env as any, PATH: `${d}${process.platform === "win32" ? ";" : ":"}${process.env.PATH}`, REPO: "a/b", ISSUE: "7", PHASE: phase, FACTORY_WORK: d };
   if (language) env.FACTORY_LANGUAGE = language; else delete env.FACTORY_LANGUAGE;
   const r = spawnSync("bash", [REPORT, ...args], { env, encoding: "utf8" });
   return { code: r.status, comment: existsSync(out) ? readFileSync(out, "utf8") : "", stderr: r.stderr };
@@ -971,4 +984,122 @@ test("Admin-Seite: Haltesignal verhindert neue Läufe und läuft von selbst ab",
     await tick(cfg({ dataDir: expired, repos: ["a/b"], maxParallel: 2 }));
     assert.ok(existsSync(join(expired, "jobs", "a__b__7")), "abgelaufenes Haltesignal blockiert nicht");
   } finally { listIssues = "[]"; }
+});
+
+// ---------- Warten auf Abhängigkeiten (Status "waiting") ----------
+
+import { boardStatusRestore, dependencyState, waitingFor } from "./main.ts";
+import { BOARD } from "./strings.ts";
+
+const waitingComment = (needs: string, login = "alex") =>
+  c(login, `<!-- software-factory:waiting:check -->\n<!-- software-factory-needs: ${needs} -->\n### ⏳ Geprüft, wartet auf Abhängigkeiten`);
+const depDone = { state: "CLOSED", labels: [{ name: "factory" }, { name: "factory:done" }] };
+const depWorking = { state: "OPEN", labels: [{ name: "factory" }, { name: "factory:working" }] };
+
+/** Ein Durchlauf mit Issue 7 im Status waiting; `deps`: Antworten für gh issue view der Abhängigkeiten */
+async function tickWaiting(comments: any[], deps: Record<number, any>, missing: number[] = []) {
+  listIssues = JSON.stringify([{ ...issue(comments), labels: [{ name: "factory" }, { name: "factory:waiting" }] }]);
+  for (const [n, v] of Object.entries(deps)) issueViews[Number(n)] = { number: Number(n), ...v };
+  for (const n of missing) missingIssues.add(n);
+  const dataDir = tmp();
+  calls.length = 0;
+  try { await tick(cfg({ dataDir, repos: ["a/b"], maxParallel: 2 })); }
+  finally { listIssues = "[]"; for (const n of Object.keys(deps)) delete issueViews[Number(n)]; missingIssues.clear(); }
+  const run = calls.find((x) => x.cmd[0] === "docker" && x.cmd[1] === "run");
+  const posted = calls.filter((x) => x.cmd[1] === "issue" && x.cmd[2] === "comment").map((x) => x.stdin);
+  const labels = calls.filter((x) => x.cmd[1] === "issue" && x.cmd[2] === "edit").flatMap((x) => x.cmd.filter((_, i) => x.cmd[i - 1] === "--add-label"));
+  return { run, posted, labels, dataDir };
+}
+
+test("waitingFor: Abhängigkeiten nur aus dem letzten Warte-Kommentar der Factory", () => {
+  assert.deepEqual(waitingFor(issue([waitingComment("3 5 3 7")]) as any), [3, 5]); // doppelt und das Issue selbst (7) fallen weg
+  assert.deepEqual(waitingFor(issue([waitingComment("3", "fremd")]) as any), []); // fremder Account
+  assert.deepEqual(waitingFor(issue([waitingComment("3"), c("alex", "<!-- software-factory:released:check -->\nweiter")]) as any), []);
+  assert.deepEqual(waitingFor(issue([c("alex", "<!-- software-factory:waiting:check -->\nalt")]) as any), []); // altes factory:waiting ohne Angabe
+  // Ein Mensch kann keine Abhängigkeit unterschieben: sein Kommentar ist kein Kommentar der Factory
+  assert.deepEqual(waitingFor(issue([waitingComment("3"), c("fremd", "<!-- software-factory-needs: 99 -->")]) as any), [3]);
+});
+
+test("dependencyState: gemergt, offen, ohne Merge geschlossen, fehlt", () => {
+  assert.equal(dependencyState(depDone), "done");
+  assert.equal(dependencyState(depWorking), "pending");
+  assert.equal(dependencyState({ state: "CLOSED", labels: [{ name: "factory:review" }] }), "pending"); // PR gerade gemergt, done folgt
+  assert.equal(dependencyState({ state: "CLOSED", labels: [{ name: "factory:rejected" }] }), "closed");
+  assert.equal(dependencyState(null), "missing");
+});
+
+test("Board: nach dem Neuanlegen der Spalten kommt jede Karte zurück in ihre Spalte, auch über Sprachen hinweg", () => {
+  const items = [{ id: "a", status: "Fertig" }, { id: "b", status: "Rückfrage" }, { id: "c", status: "Todo" }, { id: "d" }];
+  assert.deepEqual(boardStatusRestore(items, BOARD.en), [{ id: "a", name: "Done" }, { id: "b", name: "Question" }]);
+  assert.deepEqual(boardStatusRestore([{ id: "a", status: "Fertig" }], BOARD.de), [{ id: "a", name: "Fertig" }]);
+  for (const b of Object.values(BOARD)) assert.ok(b.status.waiting, "Spalte Wartet / Waiting");
+});
+
+test("factory-report waiting: Marker mit den Issues, Text in der Projektsprache, nur in der Prüfung", () => {
+  const de = reportComment(undefined, ["waiting", "Baubar, sobald PROJ-8 da ist", "--needs", "#12, 15"]);
+  assert.equal(de.code, 0, de.stderr);
+  assert.ok(de.comment.startsWith("<!-- software-factory:waiting:check -->\n<!-- software-factory-needs: 12 15 -->\n### ⏳ Geprüft"), de.comment);
+  assert.ok(de.comment.includes("Wartet auf: #12, #15"), de.comment);
+  const en = reportComment("en", ["waiting", "Buildable once PROJ-8 is there", "--needs", "12"]);
+  assert.ok(en.comment.includes("### ⏳ Checked, waiting for dependencies") && en.comment.includes("Waiting for: #12\n"), en.comment);
+  assert.equal(reportComment(undefined, ["waiting", "x"]).code, 2); // ohne --needs
+  assert.equal(reportComment(undefined, ["waiting", "x", "--needs", "PROJ-8"]).code, 2); // keine Issue-Nummer
+  assert.equal(reportComment(undefined, ["waiting", "x", "--needs", "12"], "build").code, 2); // nur in der Prüfung
+});
+
+test("Prüfung mit Ergebnis waiting ist ein gültiges Ende, kein Fehlschlag", async () => {
+  const r = await finishRun("check", { "status.json": '{"status":"waiting","needs":[3]}', "claude.jsonl": result() });
+  assert.equal(r.metric.status, "waiting");
+  assert.equal(r.failedComment, "");
+});
+
+test("Wartendes Issue: startet nicht, solange eine Abhängigkeit offen ist", async () => {
+  const r = await tickWaiting([waitingComment("3 5")], { 3: depDone, 5: depWorking });
+  assert.equal(r.run, undefined);
+  assert.deepEqual(r.posted, []);
+  assert.deepEqual(r.labels, []);
+});
+
+test("Wartendes Issue: sind alle Abhängigkeiten gemergt, startet ohne Kommentar des Menschen ein Prüflauf mit dem neuen Stand", async () => {
+  const r = await tickWaiting([waitingComment("3 5")], { 3: depDone, 5: depDone });
+  assert.ok(r.run, "Lauf gestartet");
+  assert.ok(r.run!.cmd.includes("PHASE=check") && r.run!.cmd.includes("sf.mode=dependencies-merged"), r.run!.cmd.join(" "));
+  assert.ok(r.posted.some((t) => t.startsWith("<!-- software-factory:released:check -->") && t.includes("#3, #5 sind gemergt")), r.posted.join("\n---\n"));
+  const prompt = readFileSync(join(r.dataDir, "jobs", "a__b__7", "prompt.md"), "utf8");
+  assert.ok(prompt.includes("Merged dependencies: #3, #5") && prompt.includes("Dependencies merged"), prompt);
+});
+
+test("Wartendes Issue: eine ohne Merge geschlossene oder fehlende Abhängigkeit führt zur Rückfrage statt zu ewigem Warten", async () => {
+  const cases: [Record<number, any>, number[]][] = [
+    [{ 3: depDone, 5: { state: "CLOSED", labels: [{ name: "factory:rejected" }] } }, []],
+    [{ 3: depDone }, [5]],
+  ];
+  for (const [deps, missing] of cases) {
+    const r = await tickWaiting([waitingComment("3 5")], deps, missing);
+    assert.equal(r.run, undefined);
+    assert.deepEqual(r.labels, ["factory:question"]);
+    assert.equal(r.posted.length, 1);
+    assert.ok(r.posted[0].startsWith("<!-- software-factory:question:check -->") && r.posted[0].includes("wartet auf #5,"), r.posted[0]);
+  }
+});
+
+test("Wartendes Issue: ein Kommentar des Menschen startet eine neue Prüfung; ohne Angabe wartet es wie eine Rückfrage", async () => {
+  const answered = await tickWaiting([waitingComment("3"), c("alex", "#3 ist schon von Hand gebaut")], { 3: depWorking });
+  assert.ok(answered.run?.cmd.includes("sf.mode=answer") && answered.run.cmd.includes("PHASE=check"), answered.run?.cmd.join(" "));
+  const legacy = await tickWaiting([c("alex", "<!-- software-factory:waiting:check -->\nalt")], {});
+  assert.equal(legacy.run, undefined);
+  assert.deepEqual(legacy.labels, []); // factory:waiting wird nicht mehr in factory:question umbenannt
+});
+
+test("Fehlende Status-Labels legt der Runner einmal pro Repo an", async () => {
+  repoLabels["neu/repo"] = ["factory", "factory:new", "factory:question"];
+  const dataDir = tmp();
+  calls.length = 0;
+  await tick(cfg({ dataDir, repos: ["neu/repo"], maxParallel: 1 }));
+  const created = calls.filter((x) => x.cmd[1] === "label" && x.cmd[2] === "create").map((x) => x.cmd[3]);
+  assert.ok(created.includes("factory:waiting") && created.includes("factory:paused"), created.join(" "));
+  assert.ok(!created.includes("factory:new") && !created.includes("factory:question"), created.join(" "));
+  calls.length = 0;
+  await tick(cfg({ dataDir, repos: ["neu/repo"], maxParallel: 1 }));
+  assert.ok(!calls.some((x) => x.cmd[1] === "label"), "beim zweiten Durchlauf nicht noch einmal");
 });

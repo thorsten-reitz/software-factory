@@ -16,17 +16,19 @@ label "factory:new"            "D4C5F9" "Factory: Neu, noch nicht geprüft"
 label "factory:checking"       "BFD4F2" "Factory: prüft Spec bzw. Bug-Beschreibung"
 label "factory:question"       "FBCA04" "Factory: Rückfrage, braucht eine Antwort von dir"
 label "factory:rejected"       "B60205" "Factory: so nicht baubar, Spec überarbeiten"
+label "factory:waiting"        "C5DEF5" "Factory: geprüft, wartet auf noch nicht gemergte Abhängigkeiten"
 label "factory:approved"       "8250DF" "Factory: freigegeben, wartet auf freien Platz"
 label "factory:working"        "F9A03F" "Factory: in Arbeit (Architektur, Umsetzung, Tests)"
 label "factory:accepting"      "1D76DB" "Factory: unabhängige Abnahme läuft"
 label "factory:review"         "E99695" "Factory: PR bereit, du bist dran"
 label "factory:done"           "0E8A16" "Factory: gemergt"
 label "factory:failed"         "D93F0B" "Factory: technisch hängen geblieben"
+label "factory:paused"         "EDEDED" "Factory: Nutzungslimit erreicht, setzt nach dem Reset fort"
 # Betrieb: Alarme (Runner) und Deploy-Fehler (Pipeline). Sie bekommen nie automatisch das Label factory, übergeben wird von Hand.
 label "incident"               "E11D21" "Alarm aus Monitoring oder Watchdog, nie automatisch Aufgabe der Factory"
 label "deploy-failed"          "B60205" "Deploy fehlgeschlagen, von der Pipeline gemeldet"
-# Labels aus der ersten Version entfernen
-for old in queued triage investigating implementing verifying pr waiting; do gh label delete "factory:$old" -R "$REPO" --yes >/dev/null 2>&1 || true; done
+# Labels aus der ersten Version entfernen (factory:waiting ist seit dem Status "Wartet" wieder in Gebrauch)
+for old in queued triage investigating implementing verifying pr; do gh label delete "factory:$old" -R "$REPO" --yes >/dev/null 2>&1 || true; done
 
 # GitHub-Umgebungen für die Pipeline (Betriebskonventionen, Abschnitt 13): Secrets für staging und production gibt es
 # nur in Läufen auf main, production braucht zusätzlich die Freigabe des Repo-Besitzers.

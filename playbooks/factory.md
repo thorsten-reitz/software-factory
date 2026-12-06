@@ -47,22 +47,17 @@ Goal: a clear decision within a few minutes. **No code, no commits, no push.**
 - Look for the line `Spec: <path>` in the issue or the comments, e.g. `Spec: features/PROJ-3-genre-sorting/spec.md`. The keyword `Spec:` is the same in every language.
 - **No spec given or the file is missing on the default branch** → reject:
   `factory-report rejected "<there is no spec for this feature>" --question "<create the spec locally with /write-spec, push it to the default branch and add a line 'Spec: features/<folder>/spec.md' here>"` (both texts in the project language).
-- **Spec present:** read it completely, plus `docs/stack.md`, `docs/PRD.md`, `features/INDEX.md` and a look at the existing code. Check:
-  - Is every acceptance criterion clearly testable?
-  - Are there contradictions within the spec or with the existing code, other features or the PRD?
-  - Does it fit the stack in `docs/stack.md`, or would it need new services (database, login, payment …) that are not planned there?
-  - Are prerequisites missing (a feature the spec needs is not built yet)?
-  - Does it imply committing private keys, signed artifacts (JWS, certificates) or tokens, e.g. as test fixtures? Then name in `approved` that you will generate them at test time. If the spec demands them as committed files, ask (`question`): the secret scan will block them.
-- **Platform spec** (the header has `**Typ:** Plattform` or `**Type:** Platform`; it sets up CI, deploys, backups, health or monitoring, see "Platform specs" below): also check the section **Voraussetzungen (Mensch)** / **Prerequisites (human)**. You cannot verify these items yourself, so you rely on the human: every item must be ticked (`- [x]`) in the spec on the default branch, or confirmed by the human in an issue comment. If any item is open → `question` that lists the open items and asks the human to do them and then tick them in the spec (push) or confirm them here. Do not approve with an open prerequisite.
-- Decision:
-  - **Small and clearly resolvable** (one criterion unclear, one decision missing) → `question`
-  - **Fundamentally not buildable**, the spec must be revised (contradictory, not testable, outside the stack, prerequisite missing) → `rejected` with the reason and what the human has to change
-  - **Buildable** → first write the **test scenarios** (see below), then `factory-report approved "<2–3 sentences: what will be built and which assumptions you will make>"`
+- **Spec present:** apply the **Check rules** at the end of this playbook. The human runs the same rules locally with `/to-factory` before handing over, so most specs arrive clean; check anyway, the default branch may have changed since. The issue may name dependencies (e.g. `Depends on: #12 (PROJ-8)`); treat that as a hint and verify it.
+- Report the outcome the rules give:
+  - **question** → `factory-report question "<what you found>" --question "<the decision you need, with 2–3 options and your recommendation>"`. For open prerequisites of a platform spec: list the open items and ask the human to do them and then tick them in the spec (push) or confirm them here.
+  - **rejected** → `factory-report rejected "<reason>" --question "<what the human has to change in the spec>"`
+  - **waiting** → first write the **test scenarios** (see below), then `factory-report waiting "<2–3 sentences: what will be built once the dependencies are merged, and which assumptions you make about them>" --needs "<issue numbers, e.g. 12 15>"`. The runner starts the build by itself once all of them are merged; you get a short check run first to compare the spec with the merged code.
+  - **approved** → first write the **test scenarios** (see below), then `factory-report approved "<2–3 sentences: what will be built and which assumptions you will make>"`. If the spec implies keys or signed artifacts, say that you will generate them at test time.
 
 **Bug**
 - Is it clear what is wrong and what should happen instead? Can it be reproduced? Then write test scenarios and `approved`. Otherwise `question` (e.g. the expected behaviour is missing).
 
-**Test scenarios for the acceptance** (only with `approved`)
+**Test scenarios for the acceptance** (only with `approved` or `waiting`)
 - Write them to `/scenarios/scenarios.md`. This folder is **outside the repo**. The developer agent never sees it, only the later acceptance. Do not put any of it into the repo, commits or comments.
 - At least one scenario per acceptance criterion (or per bug), plus the most important edge cases. Every scenario has an ID (`S-1` …), a reference (the criterion ID from the spec, e.g. `AK-2` or `AC-2`), a starting point, concrete steps in the browser or the call to make, and the expected result.
 - Write from the user's point of view, without knowledge of the later implementation (no file names, no function names). Write them in the project language.
@@ -141,6 +136,7 @@ You do not report intermediate steps in this phase. At the end you report exactl
 
 The first message tells you the **mode**:
 - **Continuation after an answer:** the answer is binding. Build the chosen option and nothing beyond it. If it points to a new or changed spec, update your branch from the default branch (see "Updating the branch").
+- **Dependencies merged** (phase Check): the issues this one waited for are merged now. Check again against the current default branch: read the merged code of the dependencies and compare it with what the spec relies on (check rule 4). Update `/scenarios/scenarios.md` where the merged reality changes a starting point or a step; keep the IDs. Then `approved`, or `question` if the merged design breaks an assumption of the spec, or `waiting` again if a dependency is still missing.
 - **Change request for the open PR:** keep working on the same branch, implement the request, test again (`verifying`), push, report `built` with the same PR URL. Do not open a second PR.
 - **New attempt after a failure:** read the latest failure comment and the human's hint, continue from there.
 - Commits on the branch are kept. The only force-push allowed is the one after a rebase, below.

@@ -39,6 +39,7 @@ export const BOARD: Record<Lang, BoardText> = {
       checking: { name: "In Prüfung", description: "Die Factory prüft Spec bzw. Bug-Beschreibung" },
       question: { name: "Rückfrage", description: "Die Factory braucht eine Antwort von dir" },
       rejected: { name: "Abgelehnt", description: "So nicht baubar, die Spec muss überarbeitet werden" },
+      waiting: { name: "Wartet", description: "Geprüft, wartet auf noch nicht gemergte Abhängigkeiten und startet dann von selbst" },
       approved: { name: "Freigegeben", description: "Prüfung bestanden, wartet auf einen freien Platz" },
       working: { name: "In Arbeit", description: "Architektur, Umsetzung, Tests" },
       accepting: { name: "Abnahme", description: "Ein unabhängiger Agent testet den Pull Request" },
@@ -57,6 +58,7 @@ export const BOARD: Record<Lang, BoardText> = {
       checking: { name: "Checking", description: "The factory is checking the spec or bug report" },
       question: { name: "Question", description: "The factory needs an answer from you" },
       rejected: { name: "Rejected", description: "Not buildable like this, the spec needs revising" },
+      waiting: { name: "Waiting", description: "Checked, waiting for unmerged dependencies, then starts by itself" },
       approved: { name: "Approved", description: "Check passed, waiting for a free slot" },
       working: { name: "In progress", description: "Architecture, implementation, tests" },
       accepting: { name: "Acceptance", description: "An independent agent is testing the pull request" },
@@ -83,6 +85,8 @@ export type IncidentInfo = {
   since?: string;
   link?: string;
 };
+/** Issue-Verweise für Kommentare: #12, #15 */
+const refs = (numbers: number[]) => numbers.map((n) => `#${n}`).join(", ");
 const SOURCE_NAME: Record<IncidentInfo["source"], string> = { healthchecks: "healthchecks.io", grafana: "Grafana" };
 const incidentBody = (a: IncidentInfo, l: { heading: string; project: string; unknown: string; since: string; open: string; footer: string }) =>
   `### 🚨 ${l.heading} ${SOURCE_NAME[a.source]}\n\n**${a.title}**\n\n` +
@@ -102,6 +106,10 @@ type ProjectText = {
   paused: (when: string, n: number, max: number) => string;
   failed: (problem: string, detail: string) => string;
   lost: string;
+  /** Alle Abhängigkeiten eines wartenden Issues sind gemergt */
+  released: (needs: number[]) => string;
+  /** Eine Abhängigkeit wurde ohne Merge geschlossen oder existiert nicht */
+  dependencyBroken: (broken: number[]) => string;
   preview: (link: string) => string;
   noVerify: string;
   notPushed: (branch: string) => string;
@@ -139,6 +147,15 @@ export const TEXT: Record<Lang, ProjectText> = {
       (detail ? "Letzte Ausgabe:\n```\n" + detail + "\n```\n\n" : "") +
       `_Schreib einen Kommentar mit einem Hinweis, dann versucht die Factory es erneut._`,
     lost: `### ⚠️ Der Lauf ist wiederholt verloren gegangen\n\nDie Factory startet ihn nicht noch einmal automatisch, damit keine Endlosschleife entsteht.\n\n_Schreib einen Kommentar, dann versucht sie es erneut._`,
+    released: (needs) =>
+      `### 🔓 Abhängigkeiten gemergt\n\n${refs(needs)} ${needs.length === 1 ? "ist" : "sind"} gemergt. ` +
+      `Die Factory gleicht die Spec jetzt mit dem neuen Stand ab und baut dann.`,
+    dependencyBroken: (broken) => {
+      const one = broken.length === 1;
+      return `### ❓ Abhängigkeit fehlt\n\nDieses Issue wartet auf ${refs(broken)}, ${one ? "das" : "die"} ohne Merge geschlossen ` +
+        `${one ? "wurde oder nicht existiert" : "wurden oder nicht existieren"}. So ${one ? "wird es" : "werden sie"} nie gemergt, und die Factory würde ewig warten.\n\n` +
+        `_Antworte hier: Ist die Abhängigkeit anders erledigt (wo?), gibt es ein neues Issue dafür (Nummer?), oder soll die Spec ohne sie auskommen? Die Factory prüft danach erneut._`;
+    },
     preview: (link) =>
       `### 🔍 Vorschau zum Durchklicken\n\n${link}\n\nLogin: \`factory\` · Passwort: steht in \`/etc/software-factory/config.json\` auf dem Server.\n\n` +
       `_Die Vorschau läuft jetzt. Nach jedem neuen Stand startet sie neu (1–2 Minuten). Nach Merge oder Schließen des PRs wird sie entfernt._`,
@@ -179,6 +196,15 @@ export const TEXT: Record<Lang, ProjectText> = {
       (detail ? "Last output:\n```\n" + detail + "\n```\n\n" : "") +
       `_Write a comment with a hint and the factory will try again._`,
     lost: `### ⚠️ The run was lost repeatedly\n\nThe factory will not restart it automatically again, to avoid an endless loop.\n\n_Write a comment and it will try again._`,
+    released: (needs) =>
+      `### 🔓 Dependencies merged\n\n${refs(needs)} ${needs.length === 1 ? "is" : "are"} merged. ` +
+      `The factory now compares the spec with the new state and then builds.`,
+    dependencyBroken: (broken) => {
+      const one = broken.length === 1;
+      return `### ❓ Dependency missing\n\nThis issue waits for ${refs(broken)}, which ${one ? "was" : "were"} closed without a merge or ` +
+        `${one ? "does" : "do"} not exist. ${one ? "It" : "They"} will never be merged, so the factory would wait forever.\n\n` +
+        `_Reply here: was the dependency done another way (where?), is there a new issue for it (number?), or should the spec do without it? The factory then checks again._`;
+    },
     preview: (link) =>
       `### 🔍 Preview to click through\n\n${link}\n\nLogin: \`factory\` · Password: in \`/etc/software-factory/config.json\` on the server.\n\n` +
       `_The preview is running now. After every new commit it restarts (1–2 minutes). It is removed when the PR is merged or closed._`,
