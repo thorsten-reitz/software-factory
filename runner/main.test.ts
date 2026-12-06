@@ -8,10 +8,13 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFil
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
-  buildPrompt, caddyConfig, humanCommentsSinceFactory, languageFromSetup, lastFactoryMarker, readJobFile, redact,
-  reworksSinceApproval, setFactoryLogin, sitesSignature, writeJobFile, type Config,
+  buildPrompt, caddyConfig, httpAnswers, humanCommentsSinceFactory, languageFromSetup, lastFactoryMarker, readJobFile, redact,
+  previewEnabled, reworksSinceApproval, setFactoryLogin, sitesSignature, writeJobFile, type Config,
 } from "./main.ts";
 import { normalizeLanguage, textLang } from "./strings.ts";
+
+// Weiter unten ersetzen die Incident-Tests fetch global durch eine Attrappe; der Vorschau-Test braucht das echte.
+const realFetch = globalThis.fetch;
 
 const tmp = () => mkdtempSync(join(tmpdir(), "sf-test-"));
 const cfg = (extra: Partial<Config> = {}): Config => ({
@@ -128,6 +131,29 @@ test("Prompt nennt die Ausgabesprache ganz oben, Anweisungen sind englisch", () 
 });
 
 // ---------- Vorschau ----------
+
+test("Vorschau: nur aus mit \"preview\": false, sonst Standard", () => {
+  assert.equal(previewEnabled(JSON.stringify({ preview: false })), false);
+  assert.equal(previewEnabled(JSON.stringify({ preview: "./gradlew bootRun" })), true);
+  assert.equal(previewEnabled(JSON.stringify({ install: "npm ci" })), true);
+  assert.equal(previewEnabled(null), true);
+  assert.equal(previewEnabled("kein json"), true);
+});
+
+test("Vorschau: veröffentlicht erst, wenn ein HTTP-Server antwortet", async () => {
+  const { createServer } = await import("node:http");
+  const server = createServer((_req, res) => { res.statusCode = 500; res.end("kaputt, aber da"); });
+  await new Promise<void>((r) => server.listen(0, "127.0.0.1", () => r()));
+  const port = (server.address() as { port: number }).port;
+  const mocked = globalThis.fetch;
+  globalThis.fetch = realFetch;
+  try {
+    assert.equal(await httpAnswers(`http://127.0.0.1:${port}/`), true);
+    server.closeAllConnections();
+    await new Promise<void>((r) => server.close(() => r()));
+    assert.equal(await httpAnswers(`http://127.0.0.1:${port}/`, 1000), false);
+  } finally { globalThis.fetch = mocked; }
+});
 
 test("Caddy: mit Domain HTTPS, ohne Domain nur HTTP", () => {
   const withDomain = caddyConfig(cfg({ preview: { host: "1.2.3.4", domain: "vorschau.example.com", password: "x" } }), [1], "HASH");

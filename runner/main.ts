@@ -724,6 +724,29 @@ const SITES_DIR = "/etc/software-factory/sites.d"; // Site-Blöcke anderer Diens
 const SITES_MOUNT = "/etc/caddy/sites.d";
 let caddySites: string | null = null; // Fingerabdruck der Site-Dateien beim letzten Schreiben
 const previewNoticePosted = new Set<string>();
+/** Startversuche pro PR-Stand (`repo#issue`): keine Vorschau ohne Web-Oberfläche, kein Neustart in Endlosschleife. */
+const previewAttempts = new Map<string, { sha: string; starts: number; off: boolean; startedAt?: number }>();
+const PREVIEW_MAX_STARTS = 2;
+const PREVIEW_HTTP_TIMEOUT_MS = 10 * 60_000; // antwortet die Vorschau so lange nicht auf HTTP, wird sie beendet
+
+/**
+ * Hat das Projekt eine Vorschau? `"preview": false` in `.factory/setup.json` schaltet sie ab (Bibliothek, CLI,
+ * Worker ohne HTTP). Fehlt der Schlüssel, gilt der Standardbefehl von preview.sh.
+ */
+export function previewEnabled(setup: string | null | undefined): boolean {
+  try { return JSON.parse(setup || "{}")?.preview !== false; } catch { return true; }
+}
+
+/** Antwortet unter der Adresse ein HTTP-Server? Jeder Statuscode zählt, nur keine Antwort nicht. */
+export async function httpAnswers(url: string, timeoutMs = 3000): Promise<boolean> {
+  try {
+    const res = await fetch(url, { signal: AbortSignal.timeout(timeoutMs), redirect: "manual" });
+    await res.body?.cancel().catch(() => {});
+    return true;
+  } catch {
+    return false;
+  }
+}
 
 type Preview = { name: string; repo: string; issue: number; sha: string; slot: number; running: boolean };
 
@@ -833,9 +856,16 @@ async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
   // Neu schreiben auch, wenn ein anderer Dienst seine Site-Datei geändert hat
   let changed = !caddyFresh || sitesSignature() !== caddySites;
   // Weg mit Vorschauen ohne offenen PR, mit altem Stand oder abgestürzt
+  for (const key of previewAttempts.keys()) {
+    if (key.startsWith(`${repo}#`) && !wanted.has(Number(key.slice(repo.length + 1)))) previewAttempts.delete(key);
+  }
   for (const p of previews) {
     const w = wanted.get(p.issue);
     if (!w || w.sha !== p.sha || !p.running) {
+      if (w && w.sha === p.sha && !p.running) {
+        const tail = redact((await docker(["logs", "--tail", "20", p.name]).catch(() => "")).slice(-1500));
+        log("preview:crashed", { repo, issue: p.issue, log: tail });
+      }
       await docker(["rm", "-f", p.name]).catch(() => {});
       rmSync(previewDir(cfg, p.name), { recursive: true, force: true });
       log("preview:stopped", { repo, issue: p.issue, reason: !w ? "kein offener PR" : w.sha !== p.sha ? "neuer Stand" : "abgestürzt" });
@@ -848,6 +878,9 @@ async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
 
   for (const [issueNr, pr] of wanted) {
     if (previews.some((p) => p.issue === issueNr)) continue;
+    const key = `${repo}#${issueNr}`;
+    const attempt = previewAttempts.get(key);
+    if (attempt?.sha === pr.sha && (attempt.off || attempt.starts >= PREVIEW_MAX_STARTS)) continue;
     const slot = Array.from({ length: max }, (_, i) => i + 1).find((s) => !usedSlots.has(s));
     if (!slot) { log("preview:no-slot", { repo, issue: issueNr }); continue; }
     usedSlots.add(slot);
@@ -864,6 +897,19 @@ async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
       "-v", `${src}:/src`, "--entrypoint", "bash", image, "-c",
       `gh auth setup-git >/dev/null && gh repo clone "$REPO" /src/app -- --quiet --depth 1 --branch "$BRANCH"`], { GH_TOKEN: ghToken });
 
+    // Ohne Web-Oberfläche (`"preview": false`) keine Vorschau und kein Kommentar
+    let setup: string | null = null;
+    try { setup = readFileSync(join(src, "app", ".factory", "setup.json"), "utf8"); } catch {}
+    if (!previewEnabled(setup)) {
+      rmSync(src, { recursive: true, force: true });
+      usedSlots.delete(slot);
+      previewAttempts.set(key, { sha: pr.sha, starts: 0, off: true });
+      log("preview:disabled", { repo, issue: issueNr });
+      continue;
+    }
+    const starts = (attempt?.sha === pr.sha ? attempt.starts : 0) + 1;
+    previewAttempts.set(key, { sha: pr.sha, starts, off: false, startedAt: Date.now() });
+
     // 2. … und die App ohne jegliche Zugangsdaten starten
     await docker(["run", "-d", "--name", name,
       "--label", "sf.preview=1", "--label", `sf.repo=${repo}`, "--label", `sf.issue=${issueNr}`,
@@ -872,20 +918,40 @@ async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
       "--memory", cfg.preview.memory ?? "1500m", "--pids-limit", "2048",
       "-v", `${src}/app:/app`, "--entrypoint", "/factory/preview.sh", image]);
     changed = true;
-    const link = previewLink(cfg, slot);
-    log("preview:started", { repo, issue: issueNr, pr: pr.number, url: link });
-
-    const key = `${repo}#${pr.number}`;
-    if (!previewNoticePosted.has(key)) {
-      const comments = JSON.parse(await gh(["pr", "view", String(pr.number), "-R", repo, "--json", "comments"])).comments as Comment[];
-      if (!comments.some((c) => isFactoryComment(c) && c.body.includes(`${MARK}preview -->`))) {
-        await gh(["pr", "comment", String(pr.number), "-R", repo, "--body-file", "-"],
-          `${MARK}preview -->\n${texts(await projectLanguage(repo)).preview(link)}`);
-      }
-      previewNoticePosted.add(key);
-    }
+    log("preview:started", { repo, issue: issueNr, pr: pr.number, attempt: starts, url: previewLink(cfg, slot) });
   }
   if (changed) await writeCaddy(cfg, await listPreviews());
+
+  // Den Link erst posten, wenn die Vorschau wirklich antwortet (meist ein, zwei Durchläufe nach dem Start).
+  // Startet sie nie (kein HTTP, Absturz), gibt es keinen Kommentar.
+  for (const p of (await listPreviews()).filter((x) => x.repo === repo && x.running)) {
+    const w = wanted.get(p.issue);
+    if (!w || w.sha !== p.sha) continue;
+    const key = `${repo}#${w.number}`;
+    if (previewNoticePosted.has(key)) continue;
+    if (!(await httpAnswers(`http://127.0.0.1:${INTERNAL_PORT(p.slot)}/`))) {
+      // Läuft, aber ohne HTTP (z. B. ein Worker): nach einer Frist beenden, Platz und Speicher freigeben
+      const attemptKey = `${repo}#${p.issue}`;
+      const attempt = previewAttempts.get(attemptKey);
+      if (!attempt || attempt.sha !== p.sha) previewAttempts.set(attemptKey, { sha: p.sha, starts: 1, off: false, startedAt: Date.now() });
+      else if (attempt.startedAt && Date.now() - attempt.startedAt > PREVIEW_HTTP_TIMEOUT_MS) {
+        await docker(["rm", "-f", p.name]).catch(() => {});
+        rmSync(previewDir(cfg, p.name), { recursive: true, force: true });
+        previewAttempts.set(attemptKey, { ...attempt, off: true });
+        log("preview:no-http", { repo, issue: p.issue, minutes: Math.round(PREVIEW_HTTP_TIMEOUT_MS / 60_000) });
+        await writeCaddy(cfg, await listPreviews());
+      }
+      continue;
+    }
+    const link = previewLink(cfg, p.slot);
+    log("preview:published", { repo, issue: p.issue, pr: w.number, url: link });
+    const comments = JSON.parse(await gh(["pr", "view", String(w.number), "-R", repo, "--json", "comments"])).comments as Comment[];
+    if (!comments.some((c) => isFactoryComment(c) && c.body.includes(`${MARK}preview -->`))) {
+      await gh(["pr", "comment", String(w.number), "-R", repo, "--body-file", "-"],
+        `${MARK}preview -->\n${texts(await projectLanguage(repo)).preview(link)}`);
+    }
+    previewNoticePosted.add(key);
+  }
 }
 
 // ---------- Verbesserungs-Lauf ----------
