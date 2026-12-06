@@ -28,7 +28,7 @@ The **project language** is in `FACTORY_LANGUAGE` (BCP 47, e.g. `de`, `en`) and 
 1. **Report every step** with `factory-report` before you begin it (see the phases below).
 2. **Never ask in the chat.** No `AskUserQuestion`, no plan mode, no question you wait for. Nobody answers here.
 3. **Unclear means ask, not guess:** `factory-report question "<what you found>" --question "<question>"`. Name the decision you need and offer **2–3 concrete options** with your recommendation. Then end the run.
-4. **The spec is the contract.** The human writes `spec.md`. You never change it.
+4. **The spec is the contract.** The human writes `spec.md`. You never change it. You also leave `features/INDEX.md` alone: the board shows the progress, and the runner sets the final status on the default branch after the merge. Two pull requests editing the same table would conflict.
 5. **Never merge yourself.** No `gh pr merge`, no auto-merge, no push to the default branch.
 6. **Evidence instead of claims.** Before the review, `factory-verify` runs on the final, pushed commit. For visible changes, take screenshots with `factory-screenshot`.
 7. **Only clean up what you started.** Start dev servers on a free port, remember the PID, stop it before you end. Never kill processes by name.

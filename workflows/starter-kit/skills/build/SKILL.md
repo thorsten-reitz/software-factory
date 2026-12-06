@@ -15,7 +15,7 @@ If `docs/stack.md` does not exist, derive the stack from the repo (manifests, co
 
 1. Read `features/<folder>/spec.md` and `features/<folder>/design.md`
 2. Read `docs/stack.md` — the stack and conventions are **binding**. For every name under "Stack-Packs" (or "Stack packs") read `/factory/workflows/starter-kit/stacks/<name>.md` (stack-specific rules).
-3. Read `features/INDEX.md` → set the feature to `In Progress`
+3. Read `features/INDEX.md` for related features. Do not change it: the board shows the progress, and the runner sets the final status after the merge.
 4. Look at what exists before creating anything new: `git ls-files | head -200`, existing components, routes, API/handlers, data access, tests
 5. Read `docs/design-system.md` and `.factory/setup.json` (install, dev, checks)
 
@@ -62,7 +62,7 @@ Applies when the project has `docs/operations.md` and `.factory/delivery.json` (
 - [ ] Backend (if any): migrations, RLS, validation, auth checks, integration tests
 - [ ] Operations (if the project follows the conventions): health check per new dependency, `state` per new state, secret names in `docs/operations.md`, flag for bigger features
 - [ ] Lint, typecheck, tests and build pass locally
-- [ ] `features/INDEX.md` status is `In Progress`
+- [ ] `features/INDEX.md` unchanged
 - [ ] Short implementation notes added at the end of `design.md` (section "Implementation", in German "Umsetzung": what was built, deviations from the plan and why), in the project language
 
 ## Language

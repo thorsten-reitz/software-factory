@@ -461,6 +461,129 @@ async function ensureStatusLabels(cfg: Config, repo: string) {
   statusLabelsReady.add(repo);
 }
 
+// ---------- Feature-Status in features/INDEX.md, nach dem Merge ----------
+// Factory-PRs ändern INDEX.md nicht (zwei parallele PRs kollidierten in der Tabelle). Der Runner setzt den Status
+// gemergter Features auf dem Standard-Branch auf "Done": direkt, wenn die Regeln des Repos das erlauben, sonst über
+// einen einzigen Docs-PR (Branch factory/index-status), den er bei jedem Abgleich auf den neuen Stand bringt.
+// Abgleich nach jedem Merge und sonst alle 30 Minuten; er rechnet alles neu aus Standard-Branch und Issues factory:done.
+
+const INDEX_PATH = "features/INDEX.md";
+export const INDEX_BRANCH = "factory/index-status";
+const INDEX_DONE = "Done";
+/** Status, die der Runner nicht überschreibt: endgültig ("Deployed" setzt der Mensch, wenn das Projekt ihn führt) */
+const INDEX_FINAL = new Set(["done", "deployed"]);
+const INDEX_SYNC_MS = 30 * 60_000;
+const indexSync = new Map<string, { at: number; direct: boolean }>();
+
+/** Feature-ID eines Issues aus der Zeile "Spec: features/<ID>-…/spec.md", z. B. PROJ-3. Ohne Spec (Bug): null. */
+export function featureIdOf(issue: { body?: string }): string | null {
+  const folder = (issue.body ?? "").match(/Spec:\s*`?features\/([^/\s`]+)\/spec\.md/)?.[1];
+  return folder?.match(/^([A-Za-z][A-Za-z0-9]*-\d+)(?:-|$)/)?.[1] ?? null;
+}
+
+/** Trennzeile einer Markdown-Tabelle: |---|:---:| */
+const TABLE_RULE = /^\s*\|?\s*:?-{3,}/;
+
+/**
+ * Setzt in den Tabellen von INDEX.md den Status der Features `ids` auf "Done": Spalte mit der Überschrift "Status",
+ * Zeile über die ID in der ersten Spalte. Endgültige Status bleiben, ebenso alles andere am Text (auch CRLF).
+ */
+export function markIndexDone(text: string, ids: Set<string>): { text: string; changed: string[] } {
+  const eol = text.includes("\r\n") ? "\r\n" : "\n";
+  const lines = text.split(/\r?\n/);
+  const changed: string[] = [];
+  let statusCol = -1;
+  for (let i = 0; i < lines.length; i++) {
+    if (!lines[i].trim().startsWith("|")) { statusCol = -1; continue; }
+    const parts = lines[i].split(/(?<!\\)\|/);
+    if (statusCol < 0) {
+      // Kopfzeile einer Tabelle: die nächste Zeile ist die Trennzeile
+      if (TABLE_RULE.test(lines[i + 1] ?? "")) statusCol = parts.findIndex((p) => p.trim().toLowerCase() === "status");
+      continue;
+    }
+    if (TABLE_RULE.test(lines[i])) continue;
+    const id = parts[1]?.trim().replace(/^\[([^\]]+)\]\([^)]*\)$/, "$1");
+    if (!id || !ids.has(id) || statusCol >= parts.length - 1) continue;
+    if (INDEX_FINAL.has(parts[statusCol].trim().toLowerCase())) continue;
+    parts[statusCol] = ` ${INDEX_DONE} `;
+    lines[i] = parts.join("|");
+    changed.push(id);
+  }
+  return { text: lines.join(eol), changed };
+}
+
+async function readRepoFile(repo: string, path: string, ref: string): Promise<{ text: string; sha: string } | null> {
+  try {
+    const f = JSON.parse(await gh(["api", `repos/${repo}/contents/${path}?ref=${encodeURIComponent(ref)}`]));
+    return { text: Buffer.from(f.content ?? "", "base64").toString("utf8"), sha: f.sha };
+  } catch (e) {
+    if (/not found|404/i.test(String(e))) return null;
+    throw e;
+  }
+}
+
+/** Ein einziger Docs-PR mit genau diesem Inhalt, auf dem aktuellen Stand des Standard-Branches */
+async function indexPullRequest(repo: string, base: string, text: string, message: string, pr: { title: string; body: string }) {
+  const baseSha = (await gh(["api", `repos/${repo}/git/ref/heads/${base}`, "--jq", ".object.sha"])).trim();
+  let exists = true;
+  let fresh = false;
+  try {
+    const parent = (await gh(["api", `repos/${repo}/commits/${INDEX_BRANCH}`, "--jq", ".parents[0].sha"])).trim();
+    // Schon auf dem aktuellen Stand und mit genau diesem Inhalt: nichts pushen (kein erneuter CI-Lauf)
+    if (parent === baseSha) fresh = (await readRepoFile(repo, INDEX_PATH, INDEX_BRANCH))?.text === text;
+  } catch (e) {
+    if (!/not found|404|no commit found/i.test(String(e))) throw e;
+    exists = false;
+  }
+  if (!fresh) {
+    // Neuer Commit direkt auf dem Stand des Standard-Branches, dann der Branch in einem Schritt darauf. Ein Zwischenstand
+    // mit dem Branch auf dem Standard-Branch würde GitHub den offenen PR als gemergt werten lassen.
+    const baseTree = (await gh(["api", `repos/${repo}/git/commits/${baseSha}`, "--jq", ".tree.sha"])).trim();
+    const tree = (await gh(["api", "-X", "POST", `repos/${repo}/git/trees`, "--jq", ".sha", "--input", "-"],
+      JSON.stringify({ base_tree: baseTree, tree: [{ path: INDEX_PATH, mode: "100644", type: "blob", content: text }] }))).trim();
+    const commit = (await gh(["api", "-X", "POST", `repos/${repo}/git/commits`, "--jq", ".sha", "--input", "-"],
+      JSON.stringify({ message, tree, parents: [baseSha] }))).trim();
+    if (exists) await gh(["api", "-X", "PATCH", `repos/${repo}/git/refs/heads/${INDEX_BRANCH}`, "--input", "-"], JSON.stringify({ sha: commit, force: true }));
+    else await gh(["api", "-X", "POST", `repos/${repo}/git/refs`, "--input", "-"], JSON.stringify({ ref: `refs/heads/${INDEX_BRANCH}`, sha: commit }));
+  }
+  const open = JSON.parse(await gh(["pr", "list", "-R", repo, "--head", INDEX_BRANCH, "--state", "open", "--json", "number"]) || "[]");
+  if (!open.length) await gh(["pr", "create", "-R", repo, "--base", base, "--head", INDEX_BRANCH, "--title", pr.title, "--body-file", "-"], pr.body);
+}
+
+/** Abgleich des Status in INDEX.md mit den gemergten Issues. `force`: gleich, sonst höchstens alle 30 Minuten. */
+async function syncIndex(cfg: Config, repo: string, force: boolean) {
+  const state = indexSync.get(repo) ?? { at: 0, direct: true };
+  if (!force && Date.now() - state.at < INDEX_SYNC_MS) return;
+  indexSync.set(repo, { ...state, at: Date.now() });
+  const done: { number: number; body: string }[] = JSON.parse(await gh(["issue", "list", "-R", repo, "--label", "factory:done", "--state", "all",
+    "--json", "number,body", "--limit", "500"]) || "[]");
+  const issueOf = new Map<string, number>();
+  for (const i of done) { const id = featureIdOf(i); if (id && !issueOf.has(id)) issueOf.set(id, i.number); }
+  if (!issueOf.size) return;
+  const base = (await gh(["api", `repos/${repo}`, "--jq", ".default_branch"])).trim();
+  const file = await readRepoFile(repo, INDEX_PATH, base);
+  if (!file) return;                                                                            // Projekt ohne INDEX.md
+  const { text, changed } = markIndexDone(file.text, new Set(issueOf.keys()));
+  if (!changed.length) return;
+  const features = changed.map((id) => ({ id, issue: issueOf.get(id)! }));
+  const t = texts(await projectLanguage(repo));
+  if (state.direct) {
+    try {
+      await gh(["api", "-X", "PUT", `repos/${repo}/contents/${INDEX_PATH}`, "--input", "-"],
+        JSON.stringify({ message: t.indexCommit(features), content: Buffer.from(text, "utf8").toString("base64"), sha: file.sha, branch: base }));
+      log("index:updated", { repo, features: changed, via: "commit" });
+      return;
+    } catch (e) {
+      // Regeln des Repos (PR und Checks Pflicht): ab jetzt bis zum Neustart nur noch über den Docs-PR
+      if (!/rule violation|protected branch|pull request|status check|not permitted|forbidden|\b403\b/i.test(String(e))) throw e;
+      indexSync.set(repo, { at: Date.now(), direct: false });
+      log("index:direct-refused", { repo, error: String(e).slice(0, 300) });
+    }
+  }
+  await indexPullRequest(repo, base, text, t.indexCommit(features), t.indexPr(features));
+  log("index:updated", { repo, features: changed, via: "pr" });
+}
+
 // ---------- Board (GitHub Projects, optional) ----------
 // Spalten = Standardfeld "Status" des Boards. Zusatzfeld "Schritt" zeigt bei "In Arbeit" den genauen Schritt.
 
@@ -1395,8 +1518,10 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
   // Review abgeschlossen: PR gemergt → Fertig
   const closed: Issue[] = JSON.parse(await gh(["issue", "list", "-R", repo, "--label", "factory:review", "--state", "closed",
     "--json", "number,title,body,url,labels,comments", "--limit", "20"]));
+  let merged = false;
   for (const issue of [...closed, ...issues.filter((i) => stageOf(i) === "review")]) {
     if (await findPr(repo, issue.number, "merged")) {
+      merged = true;
       await setStage(repo, issue, "done");
       await syncBoard(cfg, issue.url, "done");
       rmSync(jobDir(cfg, repo, issue.number), { recursive: true, force: true });
@@ -1405,6 +1530,8 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       log("job:done", { repo, issue: issue.number });
     }
   }
+  // Status in features/INDEX.md: nach einem Merge gleich, sonst als Nachholen alle 30 Minuten
+  try { await syncIndex(cfg, repo, merged); } catch (e) { log("index:error", { repo, error: String(e).slice(0, 500) }); }
 
   for (const issue of issues) {
     const status = stageOf(issue);

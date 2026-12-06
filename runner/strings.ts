@@ -87,6 +87,12 @@ export type IncidentInfo = {
 };
 /** Issue-Verweise für Kommentare: #12, #15 */
 const refs = (numbers: number[]) => numbers.map((n) => `#${n}`).join(", ");
+/** Ein gemergtes Feature: ID aus INDEX.md und das Issue der Factory */
+export type IndexFeature = { id: string; issue: number };
+const featureList = (features: IndexFeature[]) => features.map((f) => `- ${f.id} (#${f.issue})`).join("\n");
+/** Für den Commit-Titel: bis drei IDs ausgeschrieben, sonst die Anzahl */
+const featureIds = (features: IndexFeature[], many: (n: number) => string) =>
+  features.length <= 3 ? features.map((f) => f.id).join(", ") : many(features.length);
 const SOURCE_NAME: Record<IncidentInfo["source"], string> = { healthchecks: "healthchecks.io", grafana: "Grafana" };
 const incidentBody = (a: IncidentInfo, l: { heading: string; project: string; unknown: string; since: string; open: string; footer: string }) =>
   `### 🚨 ${l.heading} ${SOURCE_NAME[a.source]}\n\n**${a.title}**\n\n` +
@@ -110,6 +116,10 @@ type ProjectText = {
   released: (needs: number[]) => string;
   /** Eine Abhängigkeit wurde ohne Merge geschlossen oder existiert nicht */
   dependencyBroken: (broken: number[]) => string;
+  /** Commit, der den Status gemergter Features in features/INDEX.md auf Done setzt */
+  indexCommit: (features: IndexFeature[]) => string;
+  /** Docs-PR dafür, wenn der Standard-Branch keine direkten Commits erlaubt */
+  indexPr: (features: IndexFeature[]) => { title: string; body: string };
   preview: (link: string) => string;
   noVerify: string;
   notPushed: (branch: string) => string;
@@ -156,6 +166,15 @@ export const TEXT: Record<Lang, ProjectText> = {
         `${one ? "wurde oder nicht existiert" : "wurden oder nicht existieren"}. So ${one ? "wird es" : "werden sie"} nie gemergt, und die Factory würde ewig warten.\n\n` +
         `_Antworte hier: Ist die Abhängigkeit anders erledigt (wo?), gibt es ein neues Issue dafür (Nummer?), oder soll die Spec ohne sie auskommen? Die Factory prüft danach erneut._`;
     },
+    indexCommit: (features) =>
+      `docs(features): Status Done für ${featureIds(features, (n) => `${n} Features`)} nach dem Merge\n\n${featureList(features)}`,
+    indexPr: (features) => ({
+      title: "docs(features): Status Done in features/INDEX.md",
+      body: `Die Factory setzt nach dem Merge den Status der fertigen Features in \`features/INDEX.md\` auf \`Done\`. ` +
+        `Direkt auf den Standard-Branch darf sie hier nicht schreiben (Regeln des Repos), deshalb dieser Pull Request. ` +
+        `Er ändert nur Status-Zellen. Die Factory hält ihn auf dem neuesten Stand und nimmt weitere fertige Features auf; merge ihn, wann es passt.\n\n` +
+        `${featureList(features)}`,
+    }),
     preview: (link) =>
       `### 🔍 Vorschau zum Durchklicken\n\n${link}\n\nLogin: \`factory\` · Passwort: steht in \`/etc/software-factory/config.json\` auf dem Server.\n\n` +
       `_Die Vorschau läuft jetzt. Nach jedem neuen Stand startet sie neu (1–2 Minuten). Nach Merge oder Schließen des PRs wird sie entfernt._`,
@@ -205,6 +224,15 @@ export const TEXT: Record<Lang, ProjectText> = {
         `${one ? "does" : "do"} not exist. ${one ? "It" : "They"} will never be merged, so the factory would wait forever.\n\n` +
         `_Reply here: was the dependency done another way (where?), is there a new issue for it (number?), or should the spec do without it? The factory then checks again._`;
     },
+    indexCommit: (features) =>
+      `docs(features): status Done for ${featureIds(features, (n) => `${n} features`)} after merge\n\n${featureList(features)}`,
+    indexPr: (features) => ({
+      title: "docs(features): status Done in features/INDEX.md",
+      body: `After the merge, the factory sets the status of finished features in \`features/INDEX.md\` to \`Done\`. ` +
+        `This repository does not allow it to write to the default branch directly, hence this pull request. ` +
+        `It changes status cells only. The factory keeps it up to date and adds further finished features; merge it whenever it suits you.\n\n` +
+        `${featureList(features)}`,
+    }),
     preview: (link) =>
       `### 🔍 Preview to click through\n\n${link}\n\nLogin: \`factory\` · Password: in \`/etc/software-factory/config.json\` on the server.\n\n` +
       `_The preview is running now. After every new commit it restarts (1–2 minutes). It is removed when the PR is merged or closed._`,

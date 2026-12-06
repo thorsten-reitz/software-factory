@@ -99,7 +99,7 @@ Write them in the project language. The project template may contain German head
    P1: PROJ-6 (braucht PROJ-4) · PROJ-7 (braucht PROJ-4)
    Produkt-Features ab PROJ-8, starten sobald PROJ-2 fertig ist
    ```
-   Update the next free ID. Status values (`Roadmap`, `Planned` …) stay in English in every language.
+   Update the next free ID. Status values stay in English in every language: `Roadmap` (no spec yet), `Planned` (spec written), `Done` (merged; the factory sets it on the default branch after the merge). The progress in between is shown on the board, not in `INDEX.md`. Keep the column header `Status` (the factory finds the column by it) and the feature ID in the first column.
    - Project setup (installing the framework, creating a database project, environment variables) is **not a feature**. You do it in the next step. **Exception:** the platform specs are features of type Platform, because the factory builds them like any other spec.
    - Login/accounts **are** a feature with real user stories, usually the first product feature if needed.
 
