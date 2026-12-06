@@ -70,7 +70,7 @@ type Comment = { author: { login: string } | null; body: string; createdAt: stri
 type Issue = { number: number; title: string; body: string; url: string; labels: { name: string }[]; comments: Comment[] };
 type Container = { name: string; repo: string; issue: number; phase: Phase; mode: string; running: boolean; startedAt: string; finishedAt: string; exitCode: number };
 type Phase = "check" | "build" | "accept";
-type Mode = "new" | "answer" | "change-request" | "retry" | "rework" | "resume" | "dependencies-merged" | "update";
+type Mode = "new" | "answer" | "change-request" | "retry" | "rework" | "resume" | "dependencies-merged" | "update" | "reverify";
 
 const CONFIG_PATH = process.env.FACTORY_CONFIG ?? "/etc/software-factory/config.json";
 /** Ordner des Factory-Repos auf dem Server (z. B. /opt/software-factory) */
@@ -302,7 +302,8 @@ function updateRunnerState(cfg: Config, patch: RunnerState) {
 // ---------- Dauerhafter Zustand pro Issue (nur für den Runner) ----------
 
 /** resume: Lauf wurde vom Nutzungslimit unterbrochen und wird ab `at` mit demselben Arbeitsstand fortgesetzt. */
-type IssueState = { lostRetries?: number; resume?: { at: string; phase: Phase; count: number } };
+/** updatedFor: Stand des Standard-Branches (SHA), für den der PR im Review zuletzt aktualisiert wurde (keine Schleifen) */
+type IssueState = { lostRetries?: number; resume?: { at: string; phase: Phase; count: number }; updatedFor?: string };
 const stateFile = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "state", `${repo.replace("/", "__")}__${n}.json`);
 function getState(cfg: Config, repo: string, n: number): IssueState {
   try { return JSON.parse(readFileSync(stateFile(cfg, repo, n), "utf8")); } catch { return {}; }
@@ -737,9 +738,12 @@ export function buildPrompt(cfg: Config, repo: string, issue: Issue, phase: Phas
     "change-request": `Change request for the open PR ${prUrl ?? ""} (see the latest comments). Keep working on the same branch, do not open a new PR.`,
     retry: "New attempt after a failure (see the latest comments for hints)",
     rework: `Returned from acceptance: fix the findings from the latest factory comment of the acceptance (rework) on the open PR ${prUrl ?? ""}.`,
-    update: `Update before review: the acceptance of the PR ${prUrl ?? ""} has passed, but the default branch has moved since the build. ` +
+    update: `Update: the acceptance of the PR ${prUrl ?? ""} has passed, but the default branch has moved on (new commits, possibly conflicts; see the latest factory comment). ` +
       `Rebase the branch onto the current default branch (see "Updating the branch" in the playbook), run factory-verify on the pushed result ` +
       `and wait for the required checks. Change nothing else. Then report \`updated\`, or \`built\` if resolving a conflict changed the feature's own code (then the acceptance runs again).`,
+    reverify: `Re-verify: after your last verification, others pushed commits to the branch of the PR ${prUrl ?? ""} (listed in the latest factory comment, e.g. a merge of the default branch). ` +
+      `Rebase the branch onto the current default branch (merge commits drop out, the others' changes stay; see "Updating the branch"), run the tests, ` +
+      `factory-verify on the pushed result and wait for the required checks. Do not undo the others' changes; if they contradict the spec, ask. Then report \`built\` (the acceptance follows).`,
     "dependencies-merged": `Dependencies merged: the issues this one waited for are merged now (listed below). Check again against the current default branch, see "Dependencies merged" in the playbook.`,
     resume: `Continuation after the usage limit: the previous run of this phase was interrupted. Its working state is unchanged in /work/repo (local branch, including unpushed commits and uncommitted changes). Check with git status and git log what is already done and continue from there instead of starting over.${prUrl ? ` Open PR: ${prUrl}` : ""}`,
   };
@@ -754,6 +758,8 @@ export function buildPrompt(cfg: Config, repo: string, issue: Issue, phase: Phas
     ? `Phase **Check**: only check, do not build anything. Start with \`factory-report checking "..."\` and end with approved or waiting (both after writing the test scenarios to /scenarios/scenarios.md), question or rejected.`
     : phase === "build" && mode === "update"
       ? `Phase **Build**, update only: rebase, verify, wait for the required checks, then end with updated (or built if the feature's code had to change).`
+    : phase === "build" && mode === "reverify"
+      ? `Phase **Build**, re-verify only: rebase, test, verify, wait for the required checks, then end with built.`
     : phase === "build"
       ? `Phase **Build**: the check has passed (see history). Start with \`factory-report architecture "..."\` (for a change request or a return from acceptance, start directly with implementing). End with built.`
       : `Phase **Acceptance**: you are the independent tester for the PR ${prUrl ?? ""}. End with accepted, rework or (only in the last round) unresolved.`;
@@ -852,21 +858,58 @@ const PROTECTED = parseProtectedRules(readFileSync(PROTECTED_RULES_FILE, "utf8")
 /** Hinzugefügte Zeilen eines Patches, ohne die Kopfzeilen "+++ b/…" (wie im Hook) */
 const addedLines = (patch: string) => patch.split("\n").filter((l) => l.startsWith("+") && !l.startsWith("+++ ")).map((l) => l.slice(1));
 
-/** Merge-Commits auf dem Factory-Branch gegenüber dem Standard-Branch (kurze SHAs). null, wenn sich das nicht prüfen lässt. */
-export async function mergeCommitsOnBranch(repo: string, branch: string): Promise<string[] | null> {
+/**
+ * Braucht ein PR im Review ein Update? Konflikt mit dem Standard-Branch (mergeable CONFLICTING, Zustand DIRTY) oder
+ * veraltet (BEHIND: meldet GitHub nur, wenn die Regeln einen aktuellen Branch verlangen). Sonst (auch UNKNOWN, das GitHub
+ * kurz nach einer Änderung liefert): nichts tun, der nächste Durchlauf fragt erneut.
+ */
+export function reviewUpdateReason(pr: { mergeable?: string; mergeStateStatus?: string }): "conflict" | "behind" | null {
+  if (pr.mergeable === "CONFLICTING" || pr.mergeStateStatus === "DIRTY") return "conflict";
+  if (pr.mergeStateStatus === "BEHIND") return "behind";
+  return null;
+}
+
+/** Ein Commit, wie ihn die Compare-API liefert: kurzer SHA, Autor, erste Zeile der Nachricht */
+export type BranchCommit = { sha: string; author: string; subject: string };
+/** Commits der Factory tragen den Autor "<login> (Software Factory)" (entrypoint.sh). Alles andere kommt von anderen. */
+export const isFactoryCommit = (c: BranchCommit) => /\(Software Factory\)\s*$/.test(c.author);
+const COMMIT_JQ = `[.sha[0:7], .commit.author.name, (.commit.message | split("\\n")[0])] | @tsv`;
+const parseCommits = (lines: string[]): BranchCommit[] =>
+  lines.filter(Boolean).map((l) => { const [sha = "", author = "", subject = ""] = l.split("\t"); return { sha, author, subject }; });
+
+/** Merge-Commits auf dem Factory-Branch gegenüber dem Standard-Branch. null, wenn sich das nicht prüfen lässt. */
+export async function mergeCommitsOnBranch(repo: string, branch: string): Promise<BranchCommit[] | null> {
   try {
     const base = (await gh(["api", `repos/${repo}`, "--jq", ".default_branch"])).trim();
     if (!base) return null;
-    const out = await gh(["api", `repos/${repo}/compare/${base}...${branch}`, "--jq", "[.commits[] | select(.parents | length > 1) | .sha[0:7]] | join(\" \")"]);
-    return out.trim().split(/\s+/).filter(Boolean);
+    const out = await gh(["api", `repos/${repo}/compare/${base}...${branch}`, "--jq", `.commits[] | select(.parents | length > 1) | ${COMMIT_JQ}`]);
+    return parseCommits(out.split("\n"));
   } catch (e) {
     log("build:merge-check-error", { repo, branch, error: String(e) });
     return null;
   }
 }
 
-/** Nach einem Bau-Lauf: Checks grün auf genau dem gepushten Stand, Spec und Secret-Scan-Ausnahmen unverändert, keine Merge-Commits? */
-async function checkBuild(repo: string, issue: number, dir: string, t: ReturnType<typeof texts>, prUrl?: string): Promise<string | null> {
+/** Commits von `from` bis `to`, wenn `to` auf `from` aufbaut (Compare-Status "ahead"). Sonst oder bei Fehlern null. */
+async function commitsSince(repo: string, from: string, to: string): Promise<BranchCommit[] | null> {
+  try {
+    const out = (await gh(["api", `repos/${repo}/compare/${from}...${to}`, "--jq", `.status, (.commits[] | ${COMMIT_JQ})`])).split("\n");
+    return out[0]?.trim() === "ahead" ? parseCommits(out.slice(1)) : null;
+  } catch (e) {
+    log("build:compare-error", { repo, from, to, error: String(e) });
+    return null;
+  }
+}
+
+/** Ergebnis der Prüfung nach einem Bau: null (in Ordnung), ein Grund für den Fehlschlag, oder erneut prüfen (Commits anderer) */
+type BuildCheck = string | null | { reverify: BranchCommit[] };
+
+/**
+ * Nach einem Bau-Lauf: Checks grün auf genau dem gepushten Stand, Spec und Secret-Scan-Ausnahmen unverändert, keine
+ * Merge-Commits? Haben andere nach der Prüfung auf den Branch gepusht (z. B. main hineingemergt), ist das kein
+ * Fehlschlag: Ein kurzer Lauf rebased, prüft erneut und gibt den PR dann in die Abnahme.
+ */
+async function checkBuild(repo: string, issue: number, dir: string, t: ReturnType<typeof texts>, prUrl?: string): Promise<BuildCheck> {
   const verify = readJobJson(join(dir, "verify.json"));
   if (!verify || verify.ok !== true || !Array.isArray(verify.results) || verify.results.length === 0) return t.noVerify;
   // Ohne Secret-Scan zählt ein Ergebnis nicht (z. B. ein veraltetes Job-Image ohne gitleaks)
@@ -874,9 +917,14 @@ async function checkBuild(repo: string, issue: number, dir: string, t: ReturnTyp
   let head = "";
   try { head = (await gh(["api", `repos/${repo}/git/ref/heads/factory/${issue}`, "--jq", ".object.sha"])).trim(); } catch {}
   if (!head) return t.notPushed(`factory/${issue}`);
-  if (verify.sha !== head) return t.shaMismatch(String(verify.sha).slice(0, 7), head.slice(0, 7));
+  if (verify.sha !== head) {
+    // Nur Commits anderer seit der Prüfung: erneut prüfen. Eigene ungeprüfte Commits oder umgeschriebene Historie: Fehlschlag.
+    const since = await commitsSince(repo, String(verify.sha), head);
+    if (since?.length && since.every((c) => !isFactoryCommit(c))) return { reverify: since };
+    return t.shaMismatch(String(verify.sha).slice(0, 7), head.slice(0, 7));
+  }
   const merges = await mergeCommitsOnBranch(repo, `factory/${issue}`);
-  if (merges?.length) return t.mergeCommits(merges);
+  if (merges?.length) return merges.every((m) => !isFactoryCommit(m)) ? { reverify: merges } : t.mergeCommits(merges.map((m) => m.sha));
   if (prUrl) {
     try {
       const files = (await gh(["pr", "diff", prUrl, "--name-only"])).split("\n").map((f) => f.trim());
@@ -909,8 +957,14 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   let problem = reason ?? null;
   if (!problem && !(status.status && endStates[c.phase].includes(status.status))) problem = t.noResult;
   if (!problem && (c.exitCode !== 0 || result.is_error)) problem = t.cliError(c.exitCode);
-  // Auch nach dem Update gilt: Checks grün auf genau dem gepushten Stand, keine Merge-Commits, Spec unverändert
-  if (!problem && c.phase === "build" && (status.status === "accepting" || status.status === "review")) problem = await checkBuild(c.repo, c.issue, dir, t, status.pr);
+  // Auch nach dem Update gilt: Checks grün auf genau dem gepushten Stand, keine Merge-Commits, Spec unverändert.
+  // Haben andere seit der Prüfung auf den Branch gepusht: kein Fehlschlag, sondern ein kurzer Lauf, der erneut prüft.
+  let reverify: BranchCommit[] | null = null;
+  if (!problem && c.phase === "build" && (status.status === "accepting" || status.status === "review")) {
+    const check = await checkBuild(c.repo, c.issue, dir, t, status.pr);
+    if (check && typeof check === "object") reverify = check.reverify;
+    else problem = check;
+  }
   const ended = !problem;
   const errTail = redact(readJobFile(join(dir, "claude.err"), 1500) ?? "");
   // Vom Nutzungslimit unterbrochen (nicht vom Runner beendet): später mit demselben Arbeitsstand fortsetzen
@@ -921,7 +975,7 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   if (resumeAt && !pause) problem = t.limitExhausted(MAX_RESUMES);
   // Abnahme bestanden, aber erst noch ein Update des Branches (Status working): zählt als bestanden, nicht als Rückgabe
   const metricStatus = ended
-    ? (status.status === "review" && status.unresolved ? "unresolved" : c.phase === "accept" && status.update ? "review" : status.status)
+    ? (reverify ? "reverify" : status.status === "review" && status.unresolved ? "unresolved" : c.phase === "accept" && status.update ? "review" : status.status)
     : pause ? "paused" : "failed";
 
   log("job:finished", {
@@ -951,7 +1005,16 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   }) + "\n");
 
   if (ended) {
-    setState(cfg, c.repo, c.issue, {});
+    // Für welchen Stand des Standard-Branches der PR schon aktualisiert wurde, bleibt: sonst entstünde eine Schleife
+    setState(cfg, c.repo, c.issue, state.updatedFor ? { updatedFor: state.updatedFor } : {});
+    if (reverify) {
+      // Statt Abnahme: erst ein Lauf, der rebased und erneut prüft (Modus reverify, über den Marker beim nächsten Durchlauf)
+      const issue = JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo, "--json", "number,title,body,url,labels,comments"]));
+      await setStage(c.repo, issue, "working");
+      await syncBoard(cfg, issue.url, "working");
+      await comment(c.repo, c.issue, "reverify:build", t.reverifying(reverify.map((x) => `\`${x.sha}\` ${x.subject} (${x.author})`)));
+      log("build:reverify", { repo: c.repo, issue: c.issue, commits: reverify.map((x) => x.sha) });
+    }
   } else if (pause && resumeAt) {
     setLimitUntil(cfg, resumeAt);
     setState(cfg, c.repo, c.issue, { ...state, resume: { at: resumeAt.toISOString(), phase: c.phase, count: resumeCount } });
@@ -1569,6 +1632,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     let prUrl: string | undefined;
     let lost = false;
     let released: number[] | null = null;                                                       // Abhängigkeiten gemergt
+    let reviewUpdate: { why: "conflict" | "behind"; base: string; sha: string } | null = null;  // PR im Review veraltet
     const marker = lastFactoryMarker(issue);
     const answered = humanCommentsSinceFactory(cfg, issue).length > 0;
     if (current === "new") phase = "check";
@@ -1577,7 +1641,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     else if (current === "working") {
       phase = "build";
       // Rückgabe aus der Abnahme, Update vor dem Review (Abnahme bestanden, Standard-Branch weiter) oder Job verloren
-      mode = marker?.status === "rework" ? "rework" : marker?.status === "update" ? "update" : "retry";
+      mode = marker?.status === "rework" ? "rework" : marker?.status === "update" ? "update" : marker?.status === "reverify" ? "reverify" : "retry";
       lost = mode === "retry";
       if (mode !== "retry") prUrl = (await findPr(repo, issue.number, "open"))?.url;
     }
@@ -1616,6 +1680,17 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       prUrl = (await findPr(repo, issue.number, "open"))?.url;
       if (prUrl) { phase = "build"; mode = "change-request"; }
     }
+    else if (current === "review") {
+      // Im Review veraltet (die Pflicht-Checks verlangen einen aktuellen Branch) oder im Konflikt: die Factory aktualisiert
+      // selbst, höchstens einmal je Stand des Standard-Branches. Nur PRs der Factory (Branch factory/<nr>).
+      const pr = JSON.parse(await gh(["pr", "list", "-R", repo, "--head", `factory/${issue.number}`, "--state", "open",
+        "--json", "url,mergeable,mergeStateStatus,baseRefName"]) || "[]")[0];
+      const why = pr ? reviewUpdateReason(pr) : null;
+      if (!why) continue;
+      const sha = (await gh(["api", `repos/${repo}/git/ref/heads/${pr.baseRefName}`, "--jq", ".object.sha"])).trim();
+      if (!sha || getState(cfg, repo, issue.number).updatedFor === sha) continue;
+      phase = "build"; mode = "update"; prUrl = pr.url; reviewUpdate = { why, base: pr.baseRefName, sha };
+    }
     if (!phase) continue;
     // Ein gemeinsamer Platz-Pool für alle Phasen. Ohne freien Platz bleibt das Issue in seinem Status und kommt beim nächsten Durchlauf dran.
     if (slots.free <= 0) continue;
@@ -1627,6 +1702,13 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       const last = reworks >= cfg.maxReworks;
       await launch(cfg, repo, issue, "accept", mode, prUrl,
         `Acceptance round: ${reworks + 1}${last ? " (last round: no more returns. Passed → accepted, otherwise unresolved)" : ""}`);
+    } else if (reviewUpdate) {
+      setState(cfg, repo, issue.number, { ...getState(cfg, repo, issue.number), updatedFor: reviewUpdate.sha });
+      await comment(repo, issue.number, "update:review", texts(await projectLanguage(repo)).updating(reviewUpdate.why, reviewUpdate.base));
+      log("review:update", { repo, issue: issue.number, why: reviewUpdate.why, base: reviewUpdate.sha.slice(0, 7) });
+      await launch(cfg, repo, issue, phase, mode, prUrl, reviewUpdate.why === "conflict"
+        ? "Reason: the PR conflicts with the default branch."
+        : "Reason: the default branch has new commits, and the required checks need an up-to-date branch.");
     } else if (released) {
       await comment(repo, issue.number, "released:check", texts(await projectLanguage(repo)).released(released));
       log("waiting:released", { repo, issue: issue.number, needs: released });

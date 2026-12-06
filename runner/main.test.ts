@@ -300,8 +300,12 @@ const gitOut: Record<string, string> = { "rev-parse": "1a2b3c4\n", "rev-list": "
 /** Pull Request: geänderte Dateien (gh pr diff --name-only) und Patch (gh pr diff) */
 let prFiles = "src/app/page.tsx\n";
 let prPatch = "+++ b/src/app/page.tsx\n+export const x = 1;\n";
-/** Merge-Commits auf dem Factory-Branch (Antwort der Compare-API, kurze SHAs durch Leerzeichen getrennt) */
+/** Merge-Commits auf dem Factory-Branch (Antwort der Compare-API main...factory/7): je Zeile "sha<TAB>Autor<TAB>Betreff" */
 let mergeShas = "";
+/** Compare zwischen geprüftem und gepushtem Stand: erste Zeile Status ("ahead" …), dann je Commit "sha<TAB>Autor<TAB>Betreff" */
+let sinceCompare = "";
+/** Offene Factory-PRs: "<repo>:<branch>" → Antwort von gh pr list (url, mergeable, mergeStateStatus, baseRefName) */
+const openPrs: Record<string, any> = {};
 /** Laufende Factory-Container (docker ps/inspect): Name → [repo, issue, phase] */
 let runningContainers: Record<string, [string, number, string]> = {};
 /** Einzelne Issues für gh issue view (Abhängigkeiten wartender Issues): Nummer → Antwort. Fehlt: wie Issue 7 ohne Kommentare */
@@ -353,7 +357,9 @@ const ALL_STATUS_LABELS =["new", "checking", "question", "rejected", "waiting", 
       const content = indexFiles[`${indexRead[1]}@${decodeURIComponent(indexRead[2])}`];
       if (content !== undefined) out = JSON.stringify({ content: Buffer.from(content).toString("base64"), sha: `blob-${indexRead[2]}` });
     }
-    if (cmd[0] === "gh" && cmd[1] === "api" && String(cmd[2]).startsWith("repos/a/b/compare/")) out = mergeShas + "\n";
+    if (cmd[0] === "gh" && cmd[1] === "api" && String(cmd[2]).startsWith("repos/a/b/compare/")) {
+      out = (String(cmd[2]) === "repos/a/b/compare/main...factory/7" ? mergeShas : sinceCompare) + "\n";
+    }
     if (cmd[0] === "docker" && cmd[1] === "logs") out = containerLog;
     if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "list") {
       out = cmd.includes("factory:review") ? "[]" : cmd.includes("factory:done") ? JSON.stringify(doneIssues[cmd[cmd.indexOf("-R") + 1]] ?? [])
@@ -362,7 +368,8 @@ const ALL_STATUS_LABELS =["new", "checking", "question", "rejected", "waiting", 
     if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "create") out = `https://github.com/${cmd[cmd.indexOf("-R") + 1]}/issues/${nextIssue++}\n`;
     if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "list") {
       const head = `${cmd[cmd.indexOf("-R") + 1]}:${cmd[cmd.indexOf("--head") + 1]}`;
-      out = cmd.includes("merged") && mergedHeads.has(head) ? JSON.stringify([{ number: 99, url: "https://x/pull/99", state: "MERGED" }]) : "[]";
+      out = cmd.includes("merged") && mergedHeads.has(head) ? JSON.stringify([{ number: 99, url: "https://x/pull/99", state: "MERGED" }])
+        : cmd.includes("open") && openPrs[head] ? JSON.stringify([openPrs[head]]) : "[]";
     }
     return {
       stdout: new Blob([out]).stream(), stderr: new Blob([""]).stream(), kill() {},
@@ -414,7 +421,8 @@ test("Bau ohne Secret-Scan im Prüfergebnis gilt nicht als gebaut", async () => 
 });
 
 test("Bau mit Merge-Commits auf dem Branch gilt nicht als gebaut", async () => {
-  mergeShas = "1234567 89abcde";
+  // Merge-Commits der Factory selbst: Fehlschlag (Merge-Commits anderer: erneut prüfen, siehe unten)
+  mergeShas = "1234567\talex (Software Factory)\tMerge main\n89abcde\talex (Software Factory)\tMerge main";
   try {
     const r = await finishBuild();
     assert.equal(r.metric.status, "failed");
@@ -1450,7 +1458,7 @@ test("Nach bestandener Abnahme mit Update-Marker startet ein Update-Lauf, kein n
   const run = calls.find((x) => x.cmd[0] === "docker" && x.cmd[1] === "run");
   assert.ok(run?.cmd.includes("sf.mode=update") && run.cmd.includes("PHASE=build"), run?.cmd.join(" "));
   const prompt = readFileSync(join(dataDir, "jobs", "a__b__7", "prompt.md"), "utf8");
-  assert.ok(prompt.includes("Update before review") && prompt.includes("update only"), prompt);
+  assert.ok(prompt.includes("Update: the acceptance") && prompt.includes("update only"), prompt);
 });
 
 async function finishWithMode(phase: "build" | "accept", mode: string, files: Record<string, string>) {
@@ -1478,4 +1486,103 @@ test("Update-Lauf: Review nur mit grünen Checks auf dem gepushten Stand; Abnahm
   assert.equal(notUpdate.metric.status, "failed"); // ein normaler Bau endet nicht mit review
   const accepted = await finishWithMode("accept", "new", { "status.json": '{"status":"working","update":true}', "claude.jsonl": result() });
   assert.equal(accepted.metric.status, "review");
+});
+
+// ---------- PR im Review aktuell halten, Commits anderer erneut prüfen (Issue #28) ----------
+
+import { isFactoryCommit, reviewUpdateReason } from "./main.ts";
+
+test("reviewUpdateReason: Konflikt oder veraltet, sonst nichts (auch nicht bei UNKNOWN)", () => {
+  assert.equal(reviewUpdateReason({ mergeable: "CONFLICTING", mergeStateStatus: "DIRTY" }), "conflict");
+  assert.equal(reviewUpdateReason({ mergeable: "MERGEABLE", mergeStateStatus: "BEHIND" }), "behind");
+  for (const s of ["CLEAN", "BLOCKED", "UNSTABLE", "UNKNOWN", "HAS_HOOKS"]) assert.equal(reviewUpdateReason({ mergeable: "MERGEABLE", mergeStateStatus: s }), null, s);
+  assert.equal(reviewUpdateReason({ mergeable: "UNKNOWN", mergeStateStatus: "UNKNOWN" }), null);
+});
+
+test("isFactoryCommit: am Autor der Factory erkennbar, alles andere kommt von anderen", () => {
+  assert.ok(isFactoryCommit({ sha: "a", author: "thorsten-reitz (Software Factory)", subject: "feat: x" }));
+  assert.ok(!isFactoryCommit({ sha: "b", author: "Thorsten Reitz", subject: "Merge branch 'main' into factory/55" }));
+  assert.ok(!isFactoryCommit({ sha: "c", author: "GitHub", subject: "Merge branch 'main'" }));
+});
+
+test("Commits anderer nach der Prüfung: kein Fehlschlag, sondern ein Lauf, der rebased und erneut prüft", async () => {
+  // Gepusht ist abc1234, geprüft war 0ld5ha1, dazwischen nur ein Merge von main durch den Menschen (off-engine#11)
+  sinceCompare = "ahead\nabc1234\tThorsten Reitz\tMerge branch 'main' into factory/7";
+  try {
+    const r = await finishBuild(greenVerify("0ld5ha1"));
+    assert.equal(r.metric.status, "reverify");
+    assert.ok(calls.some((x) => x.cmd[1] === "issue" && x.cmd[2] === "edit" && x.cmd.includes("factory:working")));
+    assert.ok(r.failedComment.startsWith("<!-- software-factory:reverify:build -->") &&
+      r.failedComment.includes("`abc1234` Merge branch 'main' into factory/7 (Thorsten Reitz)"), r.failedComment);
+    // Ein eigener ungeprüfter Commit darunter: Fehlschlag wie bisher
+    sinceCompare = "ahead\nabc1234\tThorsten Reitz\tMerge\n9f00001\talex (Software Factory)\tfeat: noch etwas";
+    const own = await finishBuild(greenVerify("0ld5ha1"));
+    assert.equal(own.metric.status, "failed");
+    assert.ok(own.failedComment.includes("`0ld5ha1`"), own.failedComment);
+    // Umgeschriebene Historie (gepusht baut nicht auf dem Geprüften auf): Fehlschlag
+    sinceCompare = "diverged\nabc1234\tThorsten Reitz\tMerge";
+    assert.equal((await finishBuild(greenVerify("0ld5ha1"))).metric.status, "failed");
+  } finally { sinceCompare = ""; }
+});
+
+test("Merge-Commits anderer, auf denen geprüft wurde: ebenfalls erneut prüfen statt Fehlschlag", async () => {
+  mergeShas = "1234567\tGitHub\tMerge branch 'main' into factory/7";
+  try {
+    const r = await finishBuild();
+    assert.equal(r.metric.status, "reverify");
+    assert.ok(r.failedComment.includes("`1234567` Merge branch 'main' into factory/7 (GitHub)"), r.failedComment);
+  } finally { mergeShas = ""; }
+});
+
+/** Ein Durchlauf mit Issue 7 im Review; `pr`: Antwort für den offenen PR (mergeable, mergeStateStatus) */
+async function tickReview(pr: Record<string, string> | null, dataDir = tmp(), comments: any[] = []) {
+  listIssues = JSON.stringify([{ ...issue(comments), labels: [{ name: "factory" }, { name: "factory:review" }] }]);
+  if (pr) openPrs["a/b:factory/7"] = { url: "https://x/pull/8", number: 8, state: "OPEN", baseRefName: "main", ...pr };
+  calls.length = 0;
+  try { await tick(cfg({ dataDir, repos: ["a/b"], maxParallel: 2 })); }
+  finally { listIssues = "[]"; delete openPrs["a/b:factory/7"]; }
+  return {
+    run: calls.find((x) => x.cmd[0] === "docker" && x.cmd[1] === "run"),
+    posted: calls.filter((x) => x.cmd[1] === "issue" && x.cmd[2] === "comment").map((x) => x.stdin),
+    dataDir,
+  };
+}
+
+test("PR im Review veraltet: die Factory aktualisiert ihn selbst, einmal je Stand des Standard-Branches", async () => {
+  const first = await tickReview({ mergeable: "MERGEABLE", mergeStateStatus: "BEHIND" });
+  assert.ok(first.run?.cmd.includes("sf.mode=update") && first.run.cmd.includes("PHASE=build"), first.run?.cmd.join(" "));
+  assert.ok(first.posted.some((t) => t.startsWith("<!-- software-factory:update:review -->") && t.includes("neue Commits") && t.includes("nicht `main` in den Branch mergen")), first.posted.join("\n---\n"));
+  const prompt = readFileSync(join(first.dataDir, "jobs", "a__b__7", "prompt.md"), "utf8");
+  assert.ok(prompt.includes("https://x/pull/8") && prompt.includes("Reason: the default branch has new commits"), prompt);
+  // Gleicher Stand von main (abc1234): kein zweites Update, auch nicht, wenn GitHub den PR noch als veraltet meldet
+  const again = await tickReview({ mergeable: "MERGEABLE", mergeStateStatus: "BEHIND" }, first.dataDir);
+  assert.equal(again.run, undefined);
+  assert.deepEqual(again.posted, []);
+});
+
+test("PR im Review mit Konflikt: Update; aktuell, blockiert oder unbekannt: nichts; Kommentar des Menschen: Änderungswunsch", async () => {
+  const conflict = await tickReview({ mergeable: "CONFLICTING", mergeStateStatus: "DIRTY" });
+  assert.ok(conflict.run?.cmd.includes("sf.mode=update"));
+  assert.ok(conflict.posted.some((t) => t.includes("Konflikt mit `main`")), conflict.posted.join("\n"));
+  for (const s of ["CLEAN", "BLOCKED", "UNKNOWN"]) {
+    const r = await tickReview({ mergeable: "MERGEABLE", mergeStateStatus: s });
+    assert.equal(r.run, undefined, s);
+  }
+  assert.equal((await tickReview(null)).run, undefined); // kein offener PR
+  const asked = await tickReview({ mergeable: "MERGEABLE", mergeStateStatus: "BEHIND" }, tmp(),
+    [c("alex", "<!-- software-factory:review:accept -->\nbereit"), c("alex", "Bitte den Button blau machen")]);
+  assert.ok(asked.run?.cmd.includes("sf.mode=change-request"), asked.run?.cmd.join(" "));
+});
+
+test("Nach dem Erneut-prüfen-Marker startet ein Lauf im Modus reverify, der mit built in die Abnahme geht", async () => {
+  listIssues = JSON.stringify([{ ...issue([c("alex", "<!-- software-factory:reverify:build -->\n### 🔄 Neue Commits …")]),
+    labels: [{ name: "factory" }, { name: "factory:working" }] }]);
+  const dataDir = tmp();
+  calls.length = 0;
+  try { await tick(cfg({ dataDir, repos: ["a/b"], maxParallel: 2 })); }
+  finally { listIssues = "[]"; }
+  const run = calls.find((x) => x.cmd[0] === "docker" && x.cmd[1] === "run");
+  assert.ok(run?.cmd.includes("sf.mode=reverify"), run?.cmd.join(" "));
+  const prompt = readFileSync(join(dataDir, "jobs", "a__b__7", "prompt.md"), "utf8");
+  assert.ok(prompt.includes("Re-verify") && prompt.includes("re-verify only") && prompt.includes("report `built`"), prompt);
 });

@@ -116,6 +116,10 @@ type ProjectText = {
   released: (needs: number[]) => string;
   /** Eine Abhängigkeit wurde ohne Merge geschlossen oder existiert nicht */
   dependencyBroken: (broken: number[]) => string;
+  /** PR im Review ist veraltet oder hat einen Konflikt: die Factory aktualisiert den Branch */
+  updating: (why: "conflict" | "behind", base: string) => string;
+  /** Andere haben nach der Prüfung auf den Branch gepusht: erneut prüfen statt Abnahme. `commits`: eine Zeile je Commit */
+  reverifying: (commits: string[]) => string;
   /** Commit, der den Status gemergter Features in features/INDEX.md auf Done setzt */
   indexCommit: (features: IndexFeature[]) => string;
   /** Docs-PR dafür, wenn der Standard-Branch keine direkten Commits erlaubt */
@@ -166,6 +170,20 @@ export const TEXT: Record<Lang, ProjectText> = {
         `${one ? "wurde oder nicht existiert" : "wurden oder nicht existieren"}. So ${one ? "wird es" : "werden sie"} nie gemergt, und die Factory würde ewig warten.\n\n` +
         `_Antworte hier: Ist die Abhängigkeit anders erledigt (wo?), gibt es ein neues Issue dafür (Nummer?), oder soll die Spec ohne sie auskommen? Die Factory prüft danach erneut._`;
     },
+    updating: (why, base) =>
+      `### 🔄 Die Factory bringt den Branch auf den neuen Stand\n\n` +
+      (why === "conflict"
+        ? `Der Pull Request hat einen Konflikt mit \`${base}\`.`
+        : `\`${base}\` hat neue Commits, und die Pflicht-Checks verlangen einen aktuellen Branch.`) +
+      ` Die Factory rebased den Branch, lässt die Checks laufen und meldet dann wieder Review. ` +
+      `Musste sie dabei den Code des Features anpassen, läuft vorher noch einmal die Abnahme.\n\n` +
+      `_Du musst nichts tun. Bitte nicht \`${base}\` in den Branch mergen: Die Factory hält ihn selbst aktuell, per Rebase._`,
+    reverifying: (commits) =>
+      `### 🔄 Neue Commits von anderen auf dem Branch, die Factory prüft erneut\n\n` +
+      `Nach der letzten Prüfung durch die Factory kamen diese Commits auf den Branch:\n\n${commits.map((c) => `- ${c}`).join("\n")}\n\n` +
+      `Die Factory rebased den Branch auf den neuen Stand (Merge-Commits fallen dabei weg, die übrigen Änderungen bleiben), ` +
+      `prüft erneut und gibt ihn dann in die Abnahme.\n\n` +
+      `_Den Standard-Branch musst du nicht in Factory-Branches mergen: Das macht die Factory selbst, per Rebase._`,
     indexCommit: (features) =>
       `docs(features): Status Done für ${featureIds(features, (n) => `${n} Features`)} nach dem Merge\n\n${featureList(features)}`,
     indexPr: (features) => ({
@@ -224,6 +242,20 @@ export const TEXT: Record<Lang, ProjectText> = {
         `${one ? "does" : "do"} not exist. ${one ? "It" : "They"} will never be merged, so the factory would wait forever.\n\n` +
         `_Reply here: was the dependency done another way (where?), is there a new issue for it (number?), or should the spec do without it? The factory then checks again._`;
     },
+    updating: (why, base) =>
+      `### 🔄 The factory is bringing the branch up to date\n\n` +
+      (why === "conflict"
+        ? `The pull request conflicts with \`${base}\`.`
+        : `\`${base}\` has new commits, and the required checks need an up-to-date branch.`) +
+      ` The factory rebases the branch, runs the checks and then reports review again. ` +
+      `If it had to change the feature's code to do so, the acceptance runs once more first.\n\n` +
+      `_Nothing to do for you. Please do not merge \`${base}\` into the branch: the factory keeps it up to date itself, by rebasing._`,
+    reverifying: (commits) =>
+      `### 🔄 New commits by others on the branch, the factory checks again\n\n` +
+      `After the factory's last verification, these commits arrived on the branch:\n\n${commits.map((c) => `- ${c}`).join("\n")}\n\n` +
+      `The factory rebases the branch onto the current state (merge commits drop out, the other changes stay), ` +
+      `verifies again and then hands it to the acceptance.\n\n` +
+      `_You do not need to merge the default branch into factory branches: the factory does that itself, by rebasing._`,
     indexCommit: (features) =>
       `docs(features): status Done for ${featureIds(features, (n) => `${n} features`)} after merge\n\n${featureList(features)}`,
     indexPr: (features) => ({
