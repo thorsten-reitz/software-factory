@@ -338,7 +338,7 @@ Vorher legst du in Infisical die Maschinen-Identität des Servers an (Universal 
 1. In Claude Code: `/write-spec`. Claude arbeitet die Spec im Interview mit dir aus und legt sie unter `features/PROJ-1-name/spec.md` ab.
 2. Lies die Spec durch. **Die Spec ist der Vertrag:** Die Factory entwickelt genau das, was drinsteht, und ändert sie nie.
 3. Commit und push.
-4. `/to-factory`. Das legt ein GitHub Issue mit dem Label `factory` an, das auf die Spec zeigt.
+4. `/to-factory`. Prüft die Spec zuerst lokal mit denselben Regeln wie die Factory (Widersprüche, fehlende Verträge zu anderen Features, offene Voraussetzungen, nicht gemergte Abhängigkeiten), damit du Probleme in der Spec behebst, bevor sie zur Rückfrage im Issue werden. Danach legt es ein GitHub Issue mit dem Label `factory` an, das auf die Spec zeigt.
 
 Innerhalb einer Minute übernimmt die Factory. Den Fortschritt siehst du auf dem Board:
 
@@ -348,6 +348,7 @@ Innerhalb einer Minute übernimmt die Factory. Den Fortschritt siehst du auf dem
 | **In Prüfung** | Ein Agent prüft, ob die Spec testbar und widerspruchsfrei ist, und schreibt Testszenarien | – |
 | **Rückfrage** | Etwas ist unklar | Im Issue antworten |
 | **Abgelehnt** | So nicht umsetzbar | Spec überarbeiten, pushen, im Issue kommentieren |
+| **Wartet** | Geprüft, braucht aber Features, die an die Factory übergeben und noch nicht gemergt sind. Sobald sie gemergt sind, gleicht ein kurzer Prüflauf die Spec mit dem neuen Stand ab, dann wird gebaut. Wird eine Abhängigkeit ohne Merge geschlossen, kommt eine Rückfrage | – (du kannst also mehrere aufeinander aufbauende Features auf einmal übergeben) |
 | **Freigegeben** | Wartet auf einen freien Platz | – |
 | **In Arbeit** | Ein zweiter Agent entwickelt: Architektur, Umsetzung, Tests | – |
 | **Abnahme** | Ein dritter, unabhängiger Agent testet die Szenarien im Browser. Der Entwickler-Agent hat sie nie gesehen. Findet er Fehler, geht es zurück in die Arbeit (höchstens zweimal). Ist es danach immer noch nicht bestanden, landet der PR mit dem deutlichen Hinweis „Abnahme nicht bestanden“ bei dir | – |

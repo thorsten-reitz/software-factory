@@ -20,7 +20,7 @@ Niemand liest diesen Chat mit. Dein Ergebnis ist ein Pull Request im Factory-Rep
    - Fehlschläge mit ähnlichem Fehlertext → fehlende Anweisung, Werkzeug oder Reihenfolge
    - Auffällig lange Läufe oder viele Schritte in einer Phase → unnötige Arbeit, die sich sparen lässt
 2. **Belegen.** Jede Verbesserung braucht Belege aus den Daten: Zahlen und Links zu den betroffenen Issues. Ohne mindestens zwei Belege keine Änderung. Einzelfälle sind kein Muster.
-3. **Ändern.** Setze höchstens drei Verbesserungen um. Erlaubt sind nur Dateien unter `playbooks/` und `workflows/` (Skills, Templates, Stack-Packs). Kleine, gezielte Änderungen sind besser als Umbauten.
+3. **Ändern.** Setze höchstens drei Verbesserungen um. Erlaubt sind nur Dateien unter `playbooks/` und `workflows/` (Skills, Templates, Stack-Packs) sowie die Prüfregeln `local-skills/to-factory/check-rules.md` (gelten für die Prüfung auf dem Server und die Vorprüfung in `/to-factory`). Kleine, gezielte Änderungen sind besser als Umbauten.
 4. **Pull Request** gegen den Standard-Branch des Factory-Repos, Titel `Verbesserung: <kurz>`. Inhalt:
    - **Datengrundlage:** Zeitraum, Anzahl Läufe, wichtigste Kennzahlen
    - Pro Verbesserung: **Beobachtung** (mit Belegen) → **Änderung** (welche Datei, was genau) → **erwartete Wirkung** → **so messen wir es** (welche Kennzahl sich mit `factory-stats --seit <merge-datum>` verbessern sollte)

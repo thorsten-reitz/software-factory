@@ -70,6 +70,9 @@ COPY image/entrypoint.sh /factory/entrypoint.sh
 COPY image/preview.sh /factory/preview.sh
 COPY image/improve.sh /factory/improve.sh
 COPY playbooks/factory.md /factory/playbook.md
+# Prüfregeln: dieselbe Datei nutzt /to-factory für die Vorprüfung vor der Übergabe. Sie gehören ans Ende des Playbooks.
+COPY local-skills/to-factory/check-rules.md /factory/check-rules.md
+RUN printf '\n\n' >> /factory/playbook.md && cat /factory/check-rules.md >> /factory/playbook.md
 COPY playbooks/improve.md /factory/improve.md
 COPY workflows/ /factory/workflows/
 COPY conventions/ /factory/conventions/

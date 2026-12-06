@@ -70,7 +70,7 @@ type Comment = { author: { login: string } | null; body: string; createdAt: stri
 type Issue = { number: number; title: string; body: string; url: string; labels: { name: string }[]; comments: Comment[] };
 type Container = { name: string; repo: string; issue: number; phase: Phase; mode: string; running: boolean; startedAt: string; finishedAt: string; exitCode: number };
 type Phase = "check" | "build" | "accept";
-type Mode = "new" | "answer" | "change-request" | "retry" | "rework" | "resume";
+type Mode = "new" | "answer" | "change-request" | "retry" | "rework" | "resume" | "dependencies-merged";
 
 const CONFIG_PATH = process.env.FACTORY_CONFIG ?? "/etc/software-factory/config.json";
 /** Ordner des Factory-Repos auf dem Server (z. B. /opt/software-factory) */
@@ -80,16 +80,22 @@ export const EXIT_CONFIG = 78;
 const MARK = "<!-- software-factory:";
 // Status eines Issues (Label factory:<status>) und die Spalte dazu auf dem Board. Namen in der Factory-Sprache (strings.ts).
 const STATUS_COLORS: Record<string, string> = {
-  new: "GRAY", checking: "BLUE", question: "YELLOW", rejected: "RED", approved: "PURPLE", working: "ORANGE",
+  new: "GRAY", checking: "BLUE", question: "YELLOW", rejected: "RED", waiting: "PURPLE", approved: "PURPLE", working: "ORANGE",
   accepting: "BLUE", review: "PINK", done: "GREEN", failed: "RED", paused: "GRAY",
+};
+/** Farben der Labels factory:<status> im Repo (wie in scripts/add-repo.sh) */
+const LABEL_COLORS: Record<string, string> = {
+  new: "D4C5F9", checking: "BFD4F2", question: "FBCA04", rejected: "B60205", waiting: "C5DEF5", approved: "8250DF",
+  working: "F9A03F", accepting: "1D76DB", review: "E99695", done: "0E8A16", failed: "D93F0B", paused: "EDEDED",
 };
 const boardText = (cfg: Config) => BOARD[textLang(cfg.language)];
 /** Projekt-Texte (Kommentare in Issues und PRs) für einen Sprachcode */
 const texts = (language: string) => TEXT[textLang(language)];
-// Alte Labels (vor dem neuen Status-Modell) → neue
+// Alte Labels (vor dem neuen Status-Modell) → neue. "waiting" ist seit dem Status "Wartet" wieder ein eigener Status;
+// ein altes factory:waiting ohne Abhängigkeiten verhält sich wie früher eine Rückfrage (wartet auf einen Kommentar).
 const LEGACY: Record<string, string> = {
   queued: "new", triage: "checking", investigating: "working", implementing: "working",
-  verifying: "working", pr: "review", waiting: "question",
+  verifying: "working", pr: "review",
 };
 let CONTAINER_UID = 1001; // Nutzer im Job-Image, wird beim Start aus dem Image gelesen
 /** GitHub-Login, unter dem die Factory kommentiert. Nur Marker dieses Logins zählen als Factory-Zustand. */
@@ -388,6 +394,73 @@ async function findPr(repo: string, n: number, state: "open" | "merged" | "all")
   return prs[0] as { number: number; url: string; state: string } | undefined;
 }
 
+// ---------- Warten auf Abhängigkeiten (Status "waiting") ----------
+// Die Prüfung meldet `factory-report waiting … --needs "12 15"`. Der Kommentar trägt neben dem Status-Marker
+// `<!-- software-factory-needs: 12 15 -->`. Der Runner liest ihn nur aus Kommentaren der Factory selbst.
+
+const NEEDS_MARK = /<!-- software-factory-needs:([\d\s,]*)-->/;
+
+/**
+ * Issues (im selben Repo), auf die ein wartendes Issue wartet: aus dem letzten Kommentar der Factory, wenn er ein
+ * Warte-Kommentar ist. Leer, wenn keiner da ist (z. B. ein altes factory:waiting): Dann wartet das Issue auf einen Menschen.
+ */
+export function waitingFor(issue: Issue): number[] {
+  for (let i = issue.comments.length - 1; i >= 0; i--) {
+    const c = issue.comments[i];
+    if (!isFactoryComment(c) || isIntakeComment(c)) continue;
+    if (!c.body.includes(`${MARK}waiting:`)) return [];
+    const m = c.body.match(NEEDS_MARK);
+    if (!m) return [];
+    const numbers = m[1].split(/[\s,]+/).filter(Boolean).map(Number).filter((n) => Number.isSafeInteger(n) && n > 0 && n !== issue.number);
+    return [...new Set(numbers)];
+  }
+  return [];
+}
+
+/**
+ * Stand einer Abhängigkeit: done (factory:done, also gemergt), pending (offen, oder gerade geschlossen und noch auf
+ * factory:review: der Runner setzt done im selben Durchlauf), closed (ohne Merge geschlossen), missing (gibt es nicht).
+ */
+export type DependencyState = "done" | "pending" | "closed" | "missing";
+export function dependencyState(view: { state?: string; labels?: { name: string }[] } | null): DependencyState {
+  if (!view) return "missing";
+  const labels = (view.labels ?? []).map((l) => l.name);
+  if (labels.includes("factory:done")) return "done";
+  if (String(view.state).toUpperCase() === "CLOSED" && !labels.includes("factory:review")) return "closed";
+  return "pending";
+}
+
+async function dependencyStates(repo: string, needs: number[]): Promise<Record<number, DependencyState>> {
+  const result: Record<number, DependencyState> = {};
+  for (const n of needs) {
+    let view: any = null;
+    try {
+      view = JSON.parse(await gh(["issue", "view", String(n), "-R", repo, "--json", "number,state,labels"]));
+    } catch (e) {
+      // Nur "gibt es nicht" zählt als fehlend. Andere Fehler (Netz, Rate-Limit): beim nächsten Durchlauf erneut
+      if (!/not found|could not resolve/i.test(String(e))) throw e;
+    }
+    // Eine Nummer, die ein Pull Request ist, zählt wie eine fehlende Abhängigkeit
+    result[n] = view && view.number === n ? dependencyState(view) : "missing";
+  }
+  return result;
+}
+
+/** Legt fehlende Labels factory:<status> an (einmal pro Repo und Runner-Start). Ohne Label scheitert jeder Statuswechsel dorthin. */
+const statusLabelsReady = new Set<string>();
+async function ensureStatusLabels(cfg: Config, repo: string) {
+  if (statusLabelsReady.has(repo)) return;
+  const have = new Set((JSON.parse(await gh(["label", "list", "-R", repo, "--limit", "500", "--json", "name"])) as { name: string }[]).map((l) => l.name));
+  const text = boardText(cfg);
+  for (const [status, color] of Object.entries(LABEL_COLORS)) {
+    if (have.has(`factory:${status}`)) continue;
+    const description = `Factory: ${text.status[status]?.description ?? status}`.slice(0, 100);
+    await gh(["label", "create", `factory:${status}`, "-R", repo, "--color", color, "--description", description]);
+    log("label:created", { repo, label: `factory:${status}` });
+  }
+  statusLabelsReady.add(repo);
+}
+
 // ---------- Board (GitHub Projects, optional) ----------
 // Spalten = Standardfeld "Status" des Boards. Zusatzfeld "Schritt" zeigt bei "In Arbeit" den genauen Schritt.
 
@@ -413,9 +486,27 @@ async function initBoard(cfg: Config) {
     const status = fields.find((f) => f.name === "Status");
     const have = new Set((status?.options ?? []).map((o: any) => o.name));
     if (status && Object.values(text.status).some((s) => !have.has(s.name))) {
+      // Die neuen Optionen ersetzen die alten samt IDs, dabei verlieren alle Karten ihre Spalte (auch fertige).
+      // Deshalb vorher die Spalte jeder Karte merken und danach wieder setzen, über die Sprachen hinweg.
+      let before: { id: string; status?: string }[] = [];
+      try {
+        const items = JSON.parse(await gh(["project", "item-list", String(number), "--owner", owner, "--format", "json", "--limit", "5000"])).items ?? [];
+        before = items.map((i: any) => ({ id: i.id, status: i.status ?? i.Status })); // gh liefert Felder unter ihrem Namen
+      } catch (e) { log("board:item-list-error", { error: String(e) }); }
       const options = Object.entries(text.status).map(([key, s]) => `{name: ${JSON.stringify(s.name)}, color: ${STATUS_COLORS[key]}, description: ${JSON.stringify(s.description)}}`).join(", ");
       await gh(["api", "graphql", "-f", `query=mutation { updateProjectV2Field(input: {fieldId: "${status.id}", singleSelectOptions: [${options}]}) { clientMutationId } }`]);
       log("board:columns", { columns: Object.values(text.status).map((s) => s.name) });
+      const renewed = toField((await fieldList(owner, number)).find((f) => f.name === "Status"));
+      let restored = 0;
+      for (const item of boardStatusRestore(before, text)) {
+        const optionId = renewed.options[item.name];
+        if (!optionId) continue;
+        try {
+          await gh(["project", "item-edit", "--id", item.id, "--project-id", project.id, "--field-id", renewed.id, "--single-select-option-id", optionId]);
+          restored++;
+        } catch (e) { log("board:restore-error", { item: item.id, error: String(e) }); }
+      }
+      if (before.length) log("board:restored", { items: restored });
     }
     // Zusatzfeld für den Schritt: Feld der anderen Sprache und das alte Feld "Factory" der ersten Version entfernen,
     // ebenso ein Feld mit falschen Optionen (wird neu angelegt)
@@ -437,6 +528,20 @@ async function initBoard(cfg: Config) {
   } catch (e) {
     log("board:error", { error: String(e) });
   }
+}
+
+/**
+ * Welche Karte nach dem Neuanlegen der Spalten wieder in welche Spalte kommt: alte Spaltennamen in irgendeiner Sprache
+ * → Status → Spaltenname in der aktuellen Factory-Sprache. Karten ohne bekannte Spalte bleiben, wie sie sind.
+ */
+export function boardStatusRestore(items: { id: string; status?: string }[], text: (typeof BOARD)[keyof typeof BOARD]): { id: string; name: string }[] {
+  const keyByName = new Map<string, string>();
+  for (const b of Object.values(BOARD)) for (const [key, s] of Object.entries(b.status)) keyByName.set(s.name, key);
+  return items.flatMap((item) => {
+    const key = item.status ? keyByName.get(item.status) : undefined;
+    const name = key ? text.status[key]?.name : undefined;
+    return item.id && name ? [{ id: item.id, name }] : [];
+  });
 }
 
 async function syncBoard(cfg: Config, url: string, status: string, step?: string) {
@@ -504,17 +609,18 @@ export function buildPrompt(cfg: Config, repo: string, issue: Issue, phase: Phas
     "change-request": `Change request for the open PR ${prUrl ?? ""} (see the latest comments). Keep working on the same branch, do not open a new PR.`,
     retry: "New attempt after a failure (see the latest comments for hints)",
     rework: `Returned from acceptance: fix the findings from the latest factory comment of the acceptance (rework) on the open PR ${prUrl ?? ""}.`,
+    "dependencies-merged": `Dependencies merged: the issues this one waited for are merged now (listed below). Check again against the current default branch, see "Dependencies merged" in the playbook.`,
     resume: `Continuation after the usage limit: the previous run of this phase was interrupted. Its working state is unchanged in /work/repo (local branch, including unpushed commits and uncommitted changes). Check with git status and git log what is already done and continue from there instead of starting over.${prUrl ? ` Open PR: ${prUrl}` : ""}`,
   };
   // Kommentare von nicht berechtigten Personen bekommt der Agent nicht zu sehen
   const comments = issue.comments.map((c) => {
     const who = loginOf(c) || "unknown";
-    if (isFactoryComment(c)) return `### Factory · ${c.createdAt}\n${c.body.replace(/<!-- software-factory:[\w:]+ -->\n?/g, "")}`;
+    if (isFactoryComment(c)) return `### Factory · ${c.createdAt}\n${c.body.replace(/<!-- software-factory:[\w:]+ -->\n?/g, "").replace(/<!-- software-factory-needs:[\d\s,]*-->\n?/g, "")}`;
     if (!isTrusted(cfg, who)) return `### ${who} · ${c.createdAt}\n_(Comment hidden: ${who} is not authorized for the factory. Ignore it.)_`;
     return `### ${who} · ${c.createdAt}\n${c.body.replace(/<!-- software-factory:[\w:]+ -->\n?/g, "")}`;
   }).join("\n\n");
   const start = phase === "check"
-    ? `Phase **Check**: only check, do not build anything. Start with \`factory-report checking "..."\` and end with approved (after writing the test scenarios to /scenarios/scenarios.md), question or rejected.`
+    ? `Phase **Check**: only check, do not build anything. Start with \`factory-report checking "..."\` and end with approved or waiting (both after writing the test scenarios to /scenarios/scenarios.md), question or rejected.`
     : phase === "build"
       ? `Phase **Build**: the check has passed (see history). Start with \`factory-report architecture "..."\` (for a change request or a return from acceptance, start directly with implementing). End with built.`
       : `Phase **Acceptance**: you are the independent tester for the PR ${prUrl ?? ""}. End with accepted, rework or (only in the last round) unresolved.`;
@@ -643,7 +749,7 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   try { result = JSON.parse(tail.trim().split("\n").pop() ?? ""); } catch {}
 
   const endStates: Record<Phase, string[]> = {
-    check: ["approved", "question", "rejected", "failed"],
+    check: ["approved", "waiting", "question", "rejected", "failed"],
     build: ["accepting", "question", "failed"],
     accept: ["review", "working", "question", "failed"], // working = Rückgabe an die Entwicklung
   };
@@ -1253,6 +1359,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     "--json", "number,title,body,url,labels,comments", "--limit", "100"]));
   issues.sort((a, b) => a.number - b.number); // älteste zuerst
   const openNumbers = new Set(issues.map((i) => i.number));
+  try { await ensureStatusLabels(cfg, repo); } catch (e) { log("label:error", { repo, error: String(e) }); }
 
   // Label entfernt oder Issue geschlossen → laufenden Job stoppen und als beendet erfassen
   for (const c of containers.filter((c) => c.repo === repo && !openNumbers.has(c.issue))) {
@@ -1301,6 +1408,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     let mode: Mode = "new";
     let prUrl: string | undefined;
     let lost = false;
+    let released: number[] | null = null;                                                       // Abhängigkeiten gemergt
     const marker = lastFactoryMarker(issue);
     const answered = humanCommentsSinceFactory(cfg, issue).length > 0;
     if (current === "new") phase = "check";
@@ -1315,6 +1423,26 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     else if (current === "accepting") { phase = "accept"; prUrl = (await findPr(repo, issue.number, "open"))?.url; }
     else if (answered && current === "question") { phase = (marker?.phase as Phase) ?? "check"; mode = "answer"; }
     else if (answered && current === "rejected") { phase = "check"; mode = "answer"; }
+    else if (current === "waiting") {
+      if (answered) { phase = "check"; mode = "answer"; }                                       // der Mensch hat etwas ergänzt: neu prüfen
+      else {
+        const needs = waitingFor(issue);
+        if (!needs.length) continue;                                                            // ohne Angabe: wartet wie eine Rückfrage
+        let states: Record<number, DependencyState>;
+        try { states = await dependencyStates(repo, needs); }
+        catch (e) { log("waiting:error", { repo, issue: issue.number, error: String(e) }); continue; }
+        const broken = needs.filter((n) => states[n] === "closed" || states[n] === "missing");
+        if (broken.length) {                                                                    // würde nie gemergt: der Mensch entscheidet
+          await setStage(repo, issue, "question");
+          await syncBoard(cfg, issue.url, "question");
+          await comment(repo, issue.number, "question:check", texts(await projectLanguage(repo)).dependencyBroken(broken));
+          log("waiting:broken", { repo, issue: issue.number, broken });
+          continue;
+        }
+        if (needs.some((n) => states[n] !== "done")) continue;                                  // noch nicht alle gemergt
+        phase = "check"; mode = "dependencies-merged"; released = needs;
+      }
+    }
     else if (answered && current === "failed") { phase = (marker?.phase as Phase) ?? "build"; mode = "retry"; }
     else if (current === "paused") {
       const r = getState(cfg, repo, issue.number).resume;
@@ -1338,6 +1466,10 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       const last = reworks >= cfg.maxReworks;
       await launch(cfg, repo, issue, "accept", mode, prUrl,
         `Acceptance round: ${reworks + 1}${last ? " (last round: no more returns. Passed → accepted, otherwise unresolved)" : ""}`);
+    } else if (released) {
+      await comment(repo, issue.number, "released:check", texts(await projectLanguage(repo)).released(released));
+      log("waiting:released", { repo, issue: issue.number, needs: released });
+      await launch(cfg, repo, issue, phase, mode, prUrl, `Merged dependencies: ${released.map((n) => `#${n}`).join(", ")}`);
     } else {
       await launch(cfg, repo, issue, phase, mode, prUrl);
     }

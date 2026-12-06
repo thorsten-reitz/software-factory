@@ -36,10 +36,10 @@ Details: [conventions/README.md](../../conventions/README.md).
 ## Zuordnung zu den Factory-Phasen
 
 - **Prüfung** (eigener, kurzer Lauf, baut nichts)
-  - Feature: Spec vorhanden? Jedes Akzeptanzkriterium testbar? Widerspruchsfrei, passend zum Stack, Voraussetzungen erfüllt?
+  - Feature: nach den Prüfregeln (`local-skills/to-factory/check-rules.md`, dieselben wie bei der Vorprüfung in `/to-factory`): Spec vorhanden? Jedes Akzeptanzkriterium testbar? Widerspruchsfrei, Verträge zu anderen Features definiert, passend zum Stack, Voraussetzungen erfüllt, Abhängigkeiten gemergt?
   - Bug: Ist klar, was falsch ist und was stattdessen passieren soll?
   - Bei Freigabe: Testszenarien für die Abnahme schreiben (`/scenarios/scenarios.md`, außerhalb des Repos, der Entwickler-Agent sieht sie nie)
-  - Ergebnis: **Freigegeben**, **Rückfrage** oder **Abgelehnt** (Feature ohne Spec wird immer abgelehnt)
+  - Ergebnis: **Freigegeben**, **Wartet** (baubar, sobald übergebene Abhängigkeiten gemergt sind; dann kurzer Abgleich mit dem neuen Stand und Bau ohne dein Zutun), **Rückfrage** oder **Abgelehnt** (Feature ohne Spec wird immer abgelehnt)
 - **Bau** (startet automatisch, sobald ein Platz frei ist)
   - Schritt **Architektur** → Skill `architecture` → `design.md` (Bug: reproduzieren, roter Test)
   - Schritt **Umsetzung** → Skill `build` (Bug: Fix)
@@ -51,7 +51,7 @@ Details: [conventions/README.md](../../conventions/README.md).
 
 ## Status auf dem Board
 
-Neu → In Prüfung → (Rückfrage | Abgelehnt) → Freigegeben → In Arbeit (Schritt: Architektur · Umsetzung · Tests) → Abnahme → Review → Fertig. Technische Fehler: Fehlgeschlagen (ein Kommentar startet einen neuen Versuch).
+Neu → In Prüfung → (Rückfrage | Abgelehnt | Wartet) → Freigegeben → In Arbeit (Schritt: Architektur · Umsetzung · Tests) → Abnahme → Review → Fertig. Technische Fehler: Fehlgeschlagen (ein Kommentar startet einen neuen Versuch).
 
 ## Status in `features/INDEX.md`
 
