@@ -47,7 +47,7 @@ Details: [conventions/README.md](../../conventions/README.md).
   - Ergebnis: Pull Request → **Abnahme**
 - **Abnahme** (eigener Lauf, neuer Agent, entwickelt nichts)
   - Kennt nur Spec, Testszenarien und den PR-Branch. Startet die App und testet jedes Szenario im Browser.
-  - Bestanden → **Review**. Ist der Standard-Branch seit dem Bau weiter, bringt ein kurzer Lauf den Branch vorher per Rebase auf den neuen Stand und wartet die Pflicht-Checks ab; so ist der PR beim Review mergebar, ohne dass du aktualisieren und CI erneut abwarten musst. Nicht bestanden → Befunde zurück in die Entwicklung (max. 2 Runden, danach Review mit „Bitte genau prüfen")
+  - Bestanden → **Review**. Ist der Standard-Branch seit dem Bau weiter, bringt ein kurzer Lauf den Branch vorher per Rebase auf den neuen Stand und wartet die Pflicht-Checks ab; so ist der PR beim Review mergebar, ohne dass du aktualisieren und CI erneut abwarten musst. Veraltet der PR im Review (weil etwas anderes gemergt wurde) oder bekommt er einen Konflikt, aktualisiert die Factory ihn ebenso selbst, höchstens einmal je Stand des Standard-Branches. Nicht bestanden → Befunde zurück in die Entwicklung (max. 2 Runden, danach Review mit „Bitte genau prüfen")
 
 ## Status auf dem Board
 
