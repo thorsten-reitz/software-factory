@@ -310,7 +310,11 @@ const issueViews: Record<number, any> = {};
 const missingIssues = new Set<number>();
 /** Vorhandene Labels je Repo (gh label list). Fehlt: alle Status-Labels sind da */
 const repoLabels: Record<string, string[]> = {};
-const ALL_STATUS_LABELS = ["new", "checking", "question", "rejected", "waiting", "approved", "working", "accepting", "review", "done", "failed", "paused"]
+/** Issues mit factory:done je Repo (gh issue list --label factory:done) */
+const doneIssues: Record<string, any[]> = {};
+/** features/INDEX.md je "<repo>@<ref>" (gh api repos/…/contents/features/INDEX.md?ref=…) */
+const indexFiles: Record<string, string> = {};
+const ALL_STATUS_LABELS =["new", "checking", "question", "rejected", "waiting", "approved", "working", "accepting", "review", "done", "failed", "paused"]
   .map((s) => `factory:${s}`);
 (globalThis as any).Bun = {
   spawn(cmd: string[], opts: any) {
@@ -341,10 +345,17 @@ const ALL_STATUS_LABELS = ["new", "checking", "question", "rejected", "waiting",
     if (cmd[0] === "gh" && cmd[1] === "api" && String(cmd[2]).includes("/git/ref/heads/")) out = headSha + "\n";
     if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "diff") out = cmd.includes("--name-only") ? prFiles : prPatch;
     if (cmd[0] === "gh" && cmd[1] === "api" && cmd[2] === "repos/a/b") out = "main\n";
+    if (cmd[0] === "gh" && cmd[1] === "api" && cmd.includes(".default_branch")) out = "main\n";
+    const indexRead = cmd[0] === "gh" && cmd[1] === "api" && String(cmd[2]).match(/^repos\/(.+)\/contents\/features\/INDEX\.md\?ref=(.+)$/);
+    if (indexRead) {
+      const content = indexFiles[`${indexRead[1]}@${decodeURIComponent(indexRead[2])}`];
+      if (content !== undefined) out = JSON.stringify({ content: Buffer.from(content).toString("base64"), sha: `blob-${indexRead[2]}` });
+    }
     if (cmd[0] === "gh" && cmd[1] === "api" && String(cmd[2]).startsWith("repos/a/b/compare/")) out = mergeShas + "\n";
     if (cmd[0] === "docker" && cmd[1] === "logs") out = containerLog;
     if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "list") {
-      out = cmd.includes("factory:review") ? "[]" : cmd.includes("incident") ? JSON.stringify(incidentIssues[cmd[cmd.indexOf("-R") + 1]] ?? []) : listIssues;
+      out = cmd.includes("factory:review") ? "[]" : cmd.includes("factory:done") ? JSON.stringify(doneIssues[cmd[cmd.indexOf("-R") + 1]] ?? [])
+        : cmd.includes("incident") ? JSON.stringify(incidentIssues[cmd[cmd.indexOf("-R") + 1]] ?? []) : listIssues;
     }
     if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "create") out = `https://github.com/${cmd[cmd.indexOf("-R") + 1]}/issues/${nextIssue++}\n`;
     if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "list") out = "[]";
@@ -1265,4 +1276,94 @@ test("Hooks des Repos laufen nach den Prüfungen weiter: .git/hooks (git-lfs) un
   rmSync(marker("husky-pre-commit"));
   assert.notEqual(r.commit("features/PROJ-1-a/spec.md", "x\n").status, 0);
   assert.ok(!existsSync(marker("husky-pre-commit")));
+});
+
+// ---------- Feature-Status in features/INDEX.md nach dem Merge ----------
+
+import { featureIdOf, INDEX_BRANCH, markIndexDone } from "./main.ts";
+
+// Die beiden Formate aus echten Projekten: Status als dritte bzw. vierte Spalte, Ordner als Text bzw. Link
+const INDEX_A = [
+  "# Feature Map", "",
+  "| ID | Feature | Status | Ordner |",
+  "|---|---|---|---|",
+  "| PROJ-1 | App shell | Approved | features/PROJ-1-app-shell/ |",
+  "| PROJ-2 | Login \\| Logout | In Review | features/PROJ-2-login/ |",
+  "| PROJ-3 | Members | Planned | features/PROJ-3-members/ |",
+  "| PROJ-4 | Catalogue | Deployed | features/PROJ-4-catalogue/ |",
+  "",
+].join("\n");
+const INDEX_B = [
+  "# Features", "", "Next free ID: PROJ-18", "",
+  "| ID | Feature | Type | Status | Folder |",
+  "|----|---------|------|--------|--------|",
+  "| PROJ-1 | Conventions check | Platform | Approved | [PROJ-1-conventions-check](PROJ-1-conventions-check/) |",
+  "| PROJ-11 | External check protocol | Product | Planned | [PROJ-11-external-check-protocol](PROJ-11-external-check-protocol/) |",
+  "", "**Build order:**", "| PROJ-1 | no table header above |", "",
+].join("\n");
+
+test("markIndexDone: Spalte über die Überschrift Status, Zeile über die ID, endgültige Status und der Rest bleiben", () => {
+  const a = markIndexDone(INDEX_A, new Set(["PROJ-1", "PROJ-2", "PROJ-4", "PROJ-9"]));
+  assert.deepEqual(a.changed, ["PROJ-1", "PROJ-2"]);
+  assert.ok(a.text.includes("| PROJ-1 | App shell | Done | features/PROJ-1-app-shell/ |"), a.text);
+  assert.ok(a.text.includes("| PROJ-2 | Login \\| Logout | Done |"), a.text); // maskiertes | gehört zur Zelle
+  assert.ok(a.text.includes("| PROJ-3 | Members | Planned |") && a.text.includes("| Deployed |"), a.text);
+  const b = markIndexDone(INDEX_B.replace(/\n/g, "\r\n"), new Set(["PROJ-1", "PROJ-11"]));
+  assert.deepEqual(b.changed, ["PROJ-1", "PROJ-11"]);
+  assert.ok(b.text.includes("| PROJ-1 | Conventions check | Platform | Done | [PROJ-1-conventions-check]"), b.text);
+  assert.ok(b.text.endsWith("| PROJ-1 | no table header above |\r\n"), "CRLF bleibt, Zeile ohne Tabellenkopf bleibt");
+  assert.deepEqual(markIndexDone(a.text, new Set(["PROJ-1"])).changed, []); // schon Done
+});
+
+test("featureIdOf: Feature-ID aus der Spec-Zeile, ohne Spec keine", () => {
+  assert.equal(featureIdOf({ body: "Spec: features/PROJ-12-snapshot-downloads/spec.md\n\nText" }), "PROJ-12");
+  assert.equal(featureIdOf({ body: "Spec: `features/PROJ-3/spec.md`" }), "PROJ-3");
+  assert.equal(featureIdOf({ body: "Login ist kaputt" }), null);
+});
+
+const doneIssue = (number: number, folder: string) => ({ number, title: "x", body: `Spec: features/${folder}/spec.md\n\nText` });
+const jsonInput = (call: Call | undefined) => JSON.parse(call?.stdin || "null");
+
+test("Nach dem Merge: Status Done direkt auf dem Standard-Branch, wenn das Repo es erlaubt", async () => {
+  doneIssues["idx/direkt"] = [doneIssue(12, "PROJ-1-app-shell"), doneIssue(13, "PROJ-2-login")];
+  indexFiles["idx/direkt@main"] = INDEX_A;
+  calls.length = 0;
+  await tick(cfg({ repos: ["idx/direkt"], maxParallel: 1 }));
+  const body = jsonInput(calls.find((x) => x.cmd[1] === "api" && x.cmd[2] === "-X" && x.cmd[3] === "PUT"));
+  assert.ok(body, "Commit auf den Standard-Branch");
+  assert.equal(body.branch, "main");
+  assert.equal(body.sha, "blob-main"); // nur auf genau dem gelesenen Stand
+  const text = Buffer.from(body.content, "base64").toString("utf8");
+  assert.ok(text.includes("| PROJ-1 | App shell | Done |") && text.includes("| Login \\| Logout | Done |"), text);
+  assert.ok(body.message.startsWith("docs(features): Status Done für PROJ-1, PROJ-2 nach dem Merge") && body.message.includes("- PROJ-1 (#12)"), body.message);
+  assert.ok(!calls.some((x) => x.cmd[1] === "pr" && x.cmd[2] === "create"));
+  // Ohne neuen Merge gleicht der nächste Durchlauf erst nach 30 Minuten wieder ab
+  calls.length = 0;
+  await tick(cfg({ repos: ["idx/direkt"], maxParallel: 1 }));
+  assert.ok(!calls.some((x) => x.cmd.includes("factory:done")));
+});
+
+test("Nach dem Merge: verbieten die Regeln des Repos direkte Commits, ein einziger Docs-PR auf dem aktuellen Stand", async () => {
+  doneIssues["idx/regeln"] = [doneIssue(21, "PROJ-11-external-check-protocol")];
+  indexFiles["idx/regeln@main"] = INDEX_B;
+  failWith = (cmd) => cmd[3] === "PUT" ? "Repository rule violations found\n\nChanges must be made through a pull request. (HTTP 409)" : null;
+  calls.length = 0;
+  try { await tick(cfg({ repos: ["idx/regeln"], maxParallel: 1 })); }
+  finally { failWith = () => null; }
+  const tree = jsonInput(calls.find((x) => x.cmd[3] === "POST" && String(x.cmd[4]).endsWith("/git/trees")));
+  assert.equal(tree?.tree?.[0]?.path, "features/INDEX.md");
+  assert.ok(tree.tree[0].content.includes("| PROJ-11 | External check protocol | Product | Done |"), JSON.stringify(tree));
+  const commit = jsonInput(calls.find((x) => x.cmd[3] === "POST" && String(x.cmd[4]).endsWith("/git/commits")));
+  assert.deepEqual(commit.parents, [headSha]); // auf dem aktuellen Stand des Standard-Branches
+  assert.ok(calls.some((x) => x.cmd[3] === "PATCH" && String(x.cmd[4]).endsWith(`/git/refs/heads/${INDEX_BRANCH}`)));
+  const pr = calls.find((x) => x.cmd[1] === "pr" && x.cmd[2] === "create");
+  assert.ok(pr?.cmd.includes(INDEX_BRANCH) && pr.cmd.includes("docs(features): Status Done in features/INDEX.md"), pr?.cmd.join(" "));
+  assert.ok(pr!.stdin.includes("- PROJ-11 (#21)") && pr!.stdin.includes("Regeln des Repos"), pr!.stdin);
+});
+
+test("Factory-Skills ändern features/INDEX.md nicht mehr", () => {
+  for (const skill of ["architecture", "build", "qa"]) {
+    const text = readFileSync(join(import.meta.dirname, "..", "workflows", "starter-kit", "skills", skill, "SKILL.md"), "utf8");
+    assert.ok(!/INDEX\.md`?\s*(→|status\s+(is|→))/i.test(text), `${skill}: setzt noch einen Status in INDEX.md`);
+  }
 });

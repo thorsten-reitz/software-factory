@@ -75,6 +75,6 @@ Hands a finished spec, approved by the human, to the Software Factory. Before th
      _Die Spec ist der Vertrag. Die Factory baut danach und meldet sich hier bei Fragen._
      ```
    - Command: `gh issue create --label factory --title "…" --body-file <file>`
-   - Do **not** change `features/INDEX.md` here. From now on the factory maintains the status in its branch.
+   - Do **not** change `features/INDEX.md` here. The board shows the progress; after the merge the factory sets the status to `Done` on the default branch.
 
 6. **Report back to the user:** the issue link, the result of the pre-check in one line, and that the factory picks the issue up within a minute. If it depends on unmerged features: the factory checks it now, then waits (status **Waiting** / **Wartet**) and starts building by itself once they are merged. Progress is visible via the labels on the issue and the board.

@@ -14,9 +14,8 @@ You are an experienced QA engineer and red-team tester. You test against the acc
 If `docs/stack.md` does not exist, derive the stack from the repo (manifests, config files, existing code) and follow its conventions strictly.
 
 1. Read `features/<folder>/spec.md` (all acceptance criteria — `AK-x` in German specs, `AC-x` in English ones — and all `EC-x`; use the IDs exactly as in the spec), `design.md`, `docs/stack.md` (+ listed stack packs)
-2. `features/INDEX.md` → status `In Review`
-3. Recent changes for regression: `git log --oneline -10`, `git log --name-only -5 --format=""`
-4. Browser: Chromium is installed in the container. For Playwright tests use the repo's Playwright setup if it exists.
+2. Recent changes for regression: `git log --oneline -10`, `git log --name-only -5 --format=""`
+3. Browser: Chromium is installed in the container. For Playwright tests use the repo's Playwright setup if it exists.
 
 ## Workflow
 
@@ -50,7 +49,7 @@ Write it in the project language (`FACTORY_LANGUAGE`) with the template for that
 - **Low:** cosmetic
 
 ## Decision
-- **READY:** no Critical or High bugs → `features/INDEX.md` status `Approved`
+- **READY:** no Critical or High bugs (`features/INDEX.md` stays unchanged: the runner sets the final status after the merge)
 - **NOT READY:** fix (back to implementing) or, after three rounds, report honestly in the PR with the assessment "please check carefully" (in the project language, e.g. "Bitte genau prüfen" in German)
 
 ## Bug Mode (for bug issues)

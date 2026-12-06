@@ -55,7 +55,9 @@ Neu → In Prüfung → (Rückfrage | Abgelehnt | Wartet) → Freigegeben → In
 
 ## Status in `features/INDEX.md`
 
-`Planned` (Spec fertig, von dir) → `Architected` → `In Progress` → `In Review` → `Approved` (QA bestanden)
+`Roadmap` (noch ohne Spec) → `Planned` (Spec fertig, von dir) → `Done` (gemergt)
+
+Dazwischen zeigt das Board den Fortschritt; die Factory ändert `INDEX.md` in ihren Pull Requests nicht, sonst kollidierten parallele PRs in der Tabelle. Nach dem Merge setzt der Runner den Status auf dem Standard-Branch auf `Done`: direkt, wenn das Repo das erlaubt, sonst über einen einzigen Docs-PR (Branch `factory/index-status`), den er aktuell hält und den du mergst, wann es passt. `Deployed` setzt du selbst, wenn das Projekt ihn führt; der Runner überschreibt ihn nicht.
 
 ## Einen anderen Workflow verwenden
 

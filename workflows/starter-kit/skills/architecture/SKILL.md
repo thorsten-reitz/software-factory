@@ -45,5 +45,5 @@ If the project has `docs/operations.md` and `.factory/delivery.json`, it follows
 - **Platform specs** (`**Typ:** Plattform` / `**Type:** Platform`): plan with the templates from `factory-pipelines` (see the playbook), not with pipelines of your own.
 
 ## After Saving
-- `features/INDEX.md` status → `Architected`
+- Do not change `features/INDEX.md`: the board shows the progress, and the runner sets the final status after the merge.
 - Commit: prefix in English, text in the project language, e.g. `docs(PROJ-3): Architecture for genre sorting (#12)` or `docs(PROJ-3): Architektur für Genre-Sortierung (#12)`
