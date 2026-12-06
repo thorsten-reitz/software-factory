@@ -697,10 +697,27 @@ export async function launch(cfg: Config, repo: string, issue: Issue, phase: Pha
 
 /** Name der Zeile, die factory-verify für den Secret-Scan in verify.json schreibt */
 export const SECRET_SCAN_CHECK = "secret-scan";
-/** Konfiguration und Ausnahmen des Secret-Scans: ändert nur der Mensch */
-const SCANNER_EXCEPTION_FILE = /(^|\/)(\.gitleaksignore|\.?gitleaks\.toml)$/;
-/** Inline-Ausnahme von gitleaks in einer hinzugefügten Zeile des Diffs */
-const SCANNER_INLINE_ALLOW = /^\+(?!\+\+).*gitleaks:allow/m;
+/**
+ * Was die Factory nie ändern darf: Spec, Konfiguration und Ausnahmen des Secret-Scans, Inline-Ausnahmen.
+ * Eine Liste für beide Prüfungen (image/hooks/protected-paths): Die Git-Hooks im Job lehnen den Commit oder Push ab,
+ * der Runner nach dem Bau den Pull Request.
+ */
+export type ProtectedRules = { spec: RegExp[]; scanner: RegExp[]; allow: RegExp[] };
+export function parseProtectedRules(text: string): ProtectedRules {
+  const rules: ProtectedRules = { spec: [], scanner: [], allow: [] };
+  for (const raw of text.split(/\r?\n/)) {
+    const line = raw.trim();
+    if (!line || line.startsWith("#")) continue;
+    const m = line.match(/^(spec|scanner|allow)\s+(\S.*)$/);
+    if (!m) throw new Error(`image/hooks/protected-paths: unbekannte Zeile "${line}"`);
+    rules[m[1] as keyof ProtectedRules].push(new RegExp(m[2]));
+  }
+  return rules;
+}
+export const PROTECTED_RULES_FILE = join(FACTORY_DIR, "image", "hooks", "protected-paths");
+const PROTECTED = parseProtectedRules(readFileSync(PROTECTED_RULES_FILE, "utf8"));
+/** Hinzugefügte Zeilen eines Patches, ohne die Kopfzeilen "+++ b/…" (wie im Hook) */
+const addedLines = (patch: string) => patch.split("\n").filter((l) => l.startsWith("+") && !l.startsWith("+++ ")).map((l) => l.slice(1));
 
 /** Merge-Commits auf dem Factory-Branch gegenüber dem Standard-Branch (kurze SHAs). null, wenn sich das nicht prüfen lässt. */
 export async function mergeCommitsOnBranch(repo: string, branch: string): Promise<string[] | null> {
@@ -730,11 +747,11 @@ async function checkBuild(repo: string, issue: number, dir: string, t: ReturnTyp
   if (prUrl) {
     try {
       const files = (await gh(["pr", "diff", prUrl, "--name-only"])).split("\n").map((f) => f.trim());
-      const spec = files.find((f) => /^features\/[^/]+\/spec\.md$/.test(f));
+      const spec = files.find((f) => PROTECTED.spec.some((r) => r.test(f)));
       if (spec) return t.specChanged(spec);
-      const exception = files.find((f) => SCANNER_EXCEPTION_FILE.test(f));
+      const exception = files.find((f) => PROTECTED.scanner.some((r) => r.test(f)));
       if (exception) return t.scannerException(exception);
-      if (SCANNER_INLINE_ALLOW.test(await gh(["pr", "diff", prUrl]))) return t.scannerException("gitleaks:allow");
+      if (addedLines(await gh(["pr", "diff", prUrl])).some((l) => PROTECTED.allow.some((r) => r.test(l)))) return t.scannerException("gitleaks:allow");
     } catch {}
   }
   return null;

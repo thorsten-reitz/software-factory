@@ -1,0 +1,12 @@
+# What the factory must never change. One list for both checks:
+# - the git hooks in the job image (image/hooks/factory-hook) refuse a commit or push that breaks a rule,
+# - the runner (runner/main.ts, checkBuild) rejects a build whose pull request breaks one.
+#
+# One rule per line: <kind> <regular expression>. Use only syntax that means the same in POSIX ERE (grep -E)
+# and in JavaScript: no \d, \w, \s, no lookarounds.
+#   spec     path of a file only the human changes: the spec is the contract
+#   scanner  path of a secret-scan configuration or exception file: exceptions are the human's decision
+#   allow    text in an added line that switches the secret scan off for that line
+spec     ^features/[^/]+/spec\.md$
+scanner  (^|/)(\.gitleaksignore|\.?gitleaks\.toml)$
+allow    gitleaks:allow

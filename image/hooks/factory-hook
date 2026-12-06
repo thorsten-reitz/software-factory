@@ -1,0 +1,149 @@
+#!/usr/bin/env bash
+# Git hooks of the job image: guard rails at commit and push time.
+# The image links every client-side hook name to this script (/factory/hooks/<name>). entrypoint.sh makes git use that
+# folder for every git call of the agent, through GIT_CONFIG_* in the environment, which wins over the repo's own
+# config (e.g. husky setting core.hooksPath during npm install).
+#
+#   pre-commit  refuses staged changes that break a rule in protected-paths (the spec, secret-scan exceptions)
+#               and staged key- or token-like material (gitleaks on the staged changes)
+#   pre-push    the same for every commit that is not on the remote yet, so none of it reaches GitHub
+#   every hook  then runs the repository's own hook of the same name (core.hooksPath of the repo, e.g. husky,
+#               otherwise .git/hooks, e.g. git-lfs), so the repository's hooks keep working
+#
+# A guard rail, not the gate: after the build the runner checks the pull request against the same rules
+# (runner/main.ts, checkBuild), and factory-verify runs the full secret scan.
+set -uo pipefail
+
+NAME=$(basename "$0")
+HOOKS_DIR=$(cd "$(dirname "$0")" && pwd -P)
+RULES="$HOOKS_DIR/protected-paths"
+TOP=$(git rev-parse --show-toplevel 2>/dev/null) || TOP=$PWD
+cd "$TOP" || exit 1
+
+say() { printf '%s\n' "$@" >&2; }
+indent() { sed 's/^/    /' >&2; }
+
+# Regular expressions of one kind from protected-paths, one per line (CR of a Windows checkout removed)
+rules() { # KIND
+  [ -f "$RULES" ] || return 0
+  local line kind re
+  while IFS= read -r line || [ -n "$line" ]; do
+    line=${line%$'\r'}
+    case "$line" in ''|'#'*) continue ;; esac
+    read -r kind re <<<"$line"
+    [ "$kind" = "$1" ] && [ -n "$re" ] && printf '%s\n' "$re"
+  done < "$RULES"
+}
+
+# Paths (one per line) that match a rule of KIND
+matching_paths() { # KIND PATHS
+  local re
+  while IFS= read -r re; do
+    printf '%s\n' "$2" | grep -E -- "$re"
+  done < <(rules "$1") | grep -v '^$' | sort -u
+}
+
+# Added lines of a patch that match an "allow" rule, as "<file>: <line>" (header lines "+++ b/…" do not count).
+# The expression goes through the environment: awk -v would interpret backslashes in it.
+allowing_lines() { # PATCH
+  local re
+  while IFS= read -r re; do
+    printf '%s\n' "$1" | RE="$re" awk '/^\+\+\+ /{ file = substr($0, 7); next }
+                                       /^\+/{ line = substr($0, 2); if (line ~ ENVIRON["RE"]) print file ": " line }'
+  done < <(rules allow) | sort -u
+}
+
+FAILED=0
+NO_BYPASS="Never bypass this hook (--no-verify, -c core.hooksPath=…, changing GIT_CONFIG_*): the runner checks the pull request against the same rules and rejects the build."
+
+# Refuses changes that break a rule in protected-paths. WHAT: "This commit" / "Commits not pushed yet"; FIX: how to undo
+check_protected() { # PATHS PATCH WHAT FIX
+  local spec scanner allow
+  spec=$(matching_paths spec "$1"); scanner=$(matching_paths scanner "$1"); allow=$(allowing_lines "$2")
+  if [ -n "$spec" ]; then
+    say "✗ factory $NAME: $3 change the spec. Only the human changes it: the spec is the contract."
+    printf '%s\n' "$spec" | indent
+    say "  $4" "  If the spec is wrong, unclear or contradicts what you found, ask instead: factory-report question."
+    FAILED=1
+  fi
+  if [ -n "$scanner" ]; then
+    say "✗ factory $NAME: $3 change a configuration or exception file of the secret scan. Exceptions are the human's decision."
+    printf '%s\n' "$scanner" | indent
+    say "  $4" "  If a finding is a false positive you cannot avoid, ask (factory-report question) and propose the fingerprint from the scan output."
+    FAILED=1
+  fi
+  if [ -n "$allow" ]; then
+    say "✗ factory $NAME: $3 add an inline exception to the secret scan. Exceptions are the human's decision."
+    printf '%s\n' "$allow" | indent
+    say "  Remove it. $4"
+    FAILED=1
+  fi
+}
+
+# gitleaks with the flags of factory-verify; extra arguments select what to scan
+scan() {
+  if ! command -v gitleaks >/dev/null 2>&1; then
+    say "factory $NAME: gitleaks not found, secret scan skipped here (factory-verify runs it)."
+    return 0
+  fi
+  gitleaks git --gitleaks-ignore-path . --exit-code 1 --redact --verbose --no-banner "$@" >&2
+}
+
+refuse_secrets() { # WHAT FIX
+  say "✗ factory $NAME: $1 contain key- or token-like material (gitleaks findings above)." \
+      "  Never commit private keys, PEM blocks, certificates, JWS/JWT or tokens, not even as test data: generate them at test" \
+      "  time (playbook: \"Test keys and signed artifacts\"). Never add an exception." \
+      "  $2"
+  FAILED=1
+}
+
+INPUT=""
+cleanup() { [ -n "$INPUT" ] && rm -f "$INPUT"; }
+trap cleanup EXIT
+
+case "$NAME" in
+  pre-commit)
+    FIX="Undo it before committing: git restore --staged <file> && git restore <file>"
+    check_protected "$(git diff --cached --name-only --no-renames)" \
+                    "$(git diff --cached -U0 --no-color --no-ext-diff --no-renames)" "These staged changes" "$FIX"
+    scan --pre-commit --staged || refuse_secrets "These staged changes" "Fix the files, stage them again and commit."
+    ;;
+  pre-push)
+    # stdin: <local ref> <local sha> <remote ref> <remote sha> per pushed ref. Kept for the repository's own hook.
+    INPUT=$(mktemp)
+    cat > "$INPUT"
+    FIX="These commits are not on GitHub yet, so rewrite them: git reset --soft <last pushed commit>, undo the change, commit again, push. If they are not your commits (e.g. new commits of the default branch), run git fetch origin and push again."
+    while read -r _lref lsha _rref _rsha; do
+      case "${lsha:-}" in ''|*[!0-9a-f]*) continue ;; esac
+      case "$lsha" in *[!0]*) ;; *) continue ;; esac   # deleting a remote branch: nothing to check
+      # Every commit reachable from the pushed one that no remote-tracking branch has yet
+      check_protected "$(git log --format= --name-only --no-renames "$lsha" --not --remotes)" \
+                      "$(git log -p --format= -U0 --no-color --no-ext-diff --no-renames "$lsha" --not --remotes)" "Commits not pushed yet" "$FIX"
+      scan "--log-opts=$lsha --not --remotes" || refuse_secrets "Commits not pushed yet" "$FIX"
+    done < "$INPUT"
+    ;;
+esac
+
+if [ "$FAILED" -ne 0 ]; then
+  say "  $NO_BYPASS"
+  exit 1
+fi
+
+# The repository's own hook of the same name: core.hooksPath of the repo (relative to the work tree), else .git/hooks
+REPO_HOOKS=$(git config --local --get core.hooksPath 2>/dev/null || true)
+if [ -n "$REPO_HOOKS" ]; then
+  case "$REPO_HOOKS" in /*|[A-Za-z]:*) ;; "~/"*) REPO_HOOKS="$HOME/${REPO_HOOKS#\~/}" ;; *) REPO_HOOKS="$TOP/$REPO_HOOKS" ;; esac
+else
+  COMMON=$(git rev-parse --git-common-dir 2>/dev/null) || exit 0
+  case "$COMMON" in /*|[A-Za-z]:*) ;; *) COMMON="$TOP/$COMMON" ;; esac
+  REPO_HOOKS="$COMMON/hooks"
+fi
+[ -d "$REPO_HOOKS" ] || exit 0
+[ "$(cd "$REPO_HOOKS" && pwd -P)" = "$HOOKS_DIR" ] && exit 0   # never call this script again
+HOOK="$REPO_HOOKS/$NAME"
+{ [ -f "$HOOK" ] && [ -x "$HOOK" ]; } || exit 0
+if [ -n "$INPUT" ]; then
+  "$HOOK" "$@" < "$INPUT"
+else
+  "$HOOK" "$@"
+fi

@@ -1103,3 +1103,166 @@ test("Fehlende Status-Labels legt der Runner einmal pro Repo an", async () => {
   await tick(cfg({ dataDir, repos: ["neu/repo"], maxParallel: 1 }));
   assert.ok(!calls.some((x) => x.cmd[1] === "label"), "beim zweiten Durchlauf nicht noch einmal");
 });
+
+// ---------- Leitplanken beim Commit und Push (image/hooks) ----------
+
+import { delimiter, dirname } from "node:path";
+import { rmSync } from "node:fs";
+import { PROTECTED_RULES_FILE, parseProtectedRules } from "./main.ts";
+
+test("Regeln der Factory: eine Datei für Hooks und Runner", () => {
+  const rules = parseProtectedRules(readFileSync(PROTECTED_RULES_FILE, "utf8"));
+  assert.ok(rules.spec.some((r) => r.test("features/PROJ-3-x/spec.md")));
+  assert.ok(!rules.spec.some((r) => r.test("features/PROJ-3-x/design.md")));
+  for (const f of [".gitleaksignore", ".gitleaks.toml", "gitleaks.toml", "sub/dir/.gitleaksignore"]) assert.ok(rules.scanner.some((r) => r.test(f)), f);
+  assert.ok(!rules.scanner.some((r) => r.test("docs/gitleaks.md")));
+  assert.ok(rules.allow.some((r) => r.test("x // gitleaks:allow")));
+  assert.throws(() => parseProtectedRules("unbekannt ^x$"));
+});
+
+test("Bau, der die Spec ändert, gilt nicht als gebaut", async () => {
+  prFiles = "src/app/page.tsx\nfeatures/PROJ-3-sortierung/spec.md\n";
+  try {
+    const r = await finishBuild();
+    assert.equal(r.metric.status, "failed");
+    assert.ok(r.failedComment.includes("features/PROJ-3-sortierung/spec.md") && r.failedComment.includes("Vertrag"), r.failedComment);
+  } finally { prFiles = "src/app/page.tsx\n"; }
+});
+
+const HOOK_SCRIPT = join(import.meta.dirname, "..", "image", "hooks", "factory-hook");
+/** Attrappe für gitleaks: ein "Fund" ist der Text PRIVATE KEY in dem, was gitleaks prüfen würde */
+const GITLEAKS_STUB = [
+  "#!/usr/bin/env bash",
+  'echo "$*" >> "$GITLEAKS_LOG"',
+  'for a in "$@"; do case "$a" in --log-opts=*) LOG_OPTS="${a#--log-opts=}" ;; esac; done',
+  'if [ -n "${LOG_OPTS:-}" ]; then git log -p $LOG_OPTS | grep -q "PRIVATE KEY" && exit 1; exit 0; fi',
+  'case " $* " in *" --staged "*) git diff --cached | grep -q "PRIVATE KEY" && exit 1 ;; esac',
+  "exit 0",
+  "",
+].join("\n");
+
+/**
+ * Repo mit Remote und den Hooks wie im Job: Hook-Ordner über GIT_CONFIG_* wie in entrypoint.sh, Kopien statt Links
+ * (Windows), eigene leere Git-Konfiguration (keine Signatur o. Ä. vom Rechner, auf dem die Tests laufen).
+ */
+function hookRepo() {
+  const d = tmp();
+  const slash = (p: string) => p.split("\\").join("/");
+  const hooks = join(d, "hooks");
+  mkdirSync(hooks);
+  const script = readFileSync(HOOK_SCRIPT, "utf8").replace(/\r\n/g, "\n");
+  for (const name of ["pre-commit", "pre-push", "post-commit"]) writeFileSync(join(hooks, name), script, { mode: 0o755 });
+  writeFileSync(join(hooks, "protected-paths"), readFileSync(PROTECTED_RULES_FILE));
+  const bin = join(d, "bin");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "gitleaks"), GITLEAKS_STUB, { mode: 0o755 });
+  writeFileSync(join(d, "gitconfig"), "");
+  const log = join(d, "gitleaks.log");
+  writeFileSync(log, "");
+  const env: Record<string, string> = {
+    ...(process.env as Record<string, string>), PATH: `${bin}${delimiter}${process.env.PATH}`, GITLEAKS_LOG: slash(log),
+    GIT_CONFIG_GLOBAL: join(d, "gitconfig"), GIT_CONFIG_NOSYSTEM: "1",
+    GIT_AUTHOR_NAME: "Test", GIT_AUTHOR_EMAIL: "test@example.invalid", GIT_COMMITTER_NAME: "Test", GIT_COMMITTER_EMAIL: "test@example.invalid",
+  };
+  const withHooks = { ...env, GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "core.hooksPath", GIT_CONFIG_VALUE_0: slash(hooks) };
+  const work = join(d, "work");
+  const git = (args: string[], opts: { cwd?: string; hooks?: boolean } = {}) =>
+    spawnSync("git", args, { cwd: opts.cwd ?? work, env: opts.hooks === false ? env : withHooks, encoding: "utf8" });
+  const file = (path: string, content: string, mode?: number) => {
+    mkdirSync(join(work, dirname(path)), { recursive: true });
+    writeFileSync(join(work, path), content, mode ? { mode } : undefined);
+  };
+  const commit = (path: string, content: string, ...extra: string[]) => {
+    file(path, content);
+    git(["add", path]);
+    return git(["commit", "-q", "-m", `add ${path}`, ...extra]);
+  };
+  git(["init", "-q", "--bare", "-b", "main", join(d, "remote.git")], { cwd: d, hooks: false });
+  git(["clone", "-q", join(d, "remote.git"), work], { cwd: d, hooks: false });
+  assert.equal(commit("README.md", "start\n").status, 0);
+  assert.equal(git(["push", "-q", "-u", "origin", "main"]).status, 0);
+  return { d, work, git, file, commit, log: () => readFileSync(log, "utf8"), slash };
+}
+
+test("Hook pre-commit: lehnt Änderungen an der Spec und Ausnahmen vom Secret-Scan ab, andere Dateien nicht", () => {
+  const r = hookRepo();
+  assert.equal(r.commit("features/PROJ-1-login/design.md", "Entwurf\n").status, 0);
+  const cases: [string, string, string][] = [
+    ["features/PROJ-1-login/spec.md", "geändert\n", "change the spec"],
+    [".gitleaksignore", "abc:rule:1\n", "exception file of the secret scan"],
+    ["sub/.gitleaks.toml", "[allowlist]\n", "exception file of the secret scan"],
+    ["src/key.js", 'const k = "x"; // gitleaks:allow\n', "inline exception"],
+  ];
+  for (const [path, content, message] of cases) {
+    const res = r.commit(path, content);
+    assert.notEqual(res.status, 0, path);
+    assert.ok(res.stderr.includes(message) && res.stderr.includes(path.split("/").pop()!) && res.stderr.includes("--no-verify"), `${path}: ${res.stderr}`);
+    r.git(["reset", "-q", "--hard"]);
+  }
+  // Eine entfernte Inline-Ausnahme ist keine neue
+  assert.equal(r.commit("src/old.js", "x // gitleaks:allow\n", "--no-verify").status, 0);
+  assert.equal(r.commit("src/old.js", "x\n").status, 0);
+});
+
+test("Hook pre-commit: Schlüsselmaterial im Stage lehnt den Commit ab", () => {
+  const r = hookRepo();
+  const res = r.commit("test/key.pem", "-----BEGIN PRIVATE KEY-----\nMIIE\n-----END PRIVATE KEY-----\n");
+  assert.notEqual(res.status, 0);
+  assert.ok(res.stderr.includes("key- or token-like material") && res.stderr.includes("Test keys and signed artifacts"), res.stderr);
+  assert.ok(r.log().includes("--pre-commit --staged"), r.log());
+});
+
+test("Hook pre-push: prüft genau die Commits, die noch nicht auf dem Remote sind", () => {
+  const r = hookRepo();
+  const remoteHead = () => r.git(["ls-remote", "origin", "refs/heads/main"]).stdout.split("\t")[0];
+  const pushed = remoteHead();
+  // Am pre-commit vorbei (--no-verify): der Push hält es auf, nichts erreicht das Remote
+  assert.equal(r.commit("features/PROJ-2-x/spec.md", "neu\n", "--no-verify").status, 0);
+  let res = r.git(["push", "-q", "origin", "main"]);
+  assert.notEqual(res.status, 0);
+  assert.ok(res.stderr.includes("Commits not pushed yet change the spec"), res.stderr);
+  assert.equal(remoteHead(), pushed);
+  r.git(["reset", "-q", "--hard", "origin/main"]);
+  assert.equal(r.commit("test/key.pem", "-----BEGIN PRIVATE KEY-----\n", "--no-verify").status, 0);
+  res = r.git(["push", "-q", "origin", "main"]);
+  assert.notEqual(res.status, 0);
+  assert.ok(res.stderr.includes("key- or token-like material") && r.log().includes("--not --remotes"), res.stderr + r.log());
+  assert.equal(remoteHead(), pushed);
+  r.git(["reset", "-q", "--hard", "origin/main"]);
+  // Eine Spec-Änderung des Menschen, die schon auf dem Remote ist, zählt nicht mit
+  const human = join(r.d, "human");
+  r.git(["clone", "-q", join(r.d, "remote.git"), human], { cwd: r.d, hooks: false });
+  mkdirSync(join(human, "features", "PROJ-2-x"), { recursive: true });
+  writeFileSync(join(human, "features", "PROJ-2-x", "spec.md"), "vom Menschen\n");
+  r.git(["add", "."], { cwd: human, hooks: false });
+  r.git(["commit", "-q", "-m", "Spec"], { cwd: human, hooks: false });
+  assert.equal(r.git(["push", "-q", "origin", "main"], { cwd: human, hooks: false }).status, 0);
+  r.git(["fetch", "-q", "origin"]);
+  r.git(["rebase", "-q", "origin/main"]);
+  assert.equal(r.commit("src/feature.js", "export const a = 1;\n").status, 0);
+  res = r.git(["push", "-q", "origin", "main"]);
+  assert.equal(res.status, 0, res.stderr);
+});
+
+test("Hooks des Repos laufen nach den Prüfungen weiter: .git/hooks (git-lfs) und core.hooksPath des Repos (husky)", () => {
+  const r = hookRepo();
+  const marker = (name: string) => join(r.d, `${name}.ran`);
+  const repoHook = (name: string, code = 0) => `#!/usr/bin/env bash\necho ran > "${r.slash(marker(name))}"\nexit ${code}\n`;
+  writeFileSync(join(r.work, ".git", "hooks", "post-commit"), repoHook("git-post-commit"), { mode: 0o755 });
+  assert.equal(r.commit("a.txt", "a\n").status, 0);
+  assert.ok(existsSync(marker("git-post-commit")), ".git/hooks/post-commit lief");
+
+  r.file(".husky/_/pre-commit", repoHook("husky-pre-commit"), 0o755);
+  r.git(["config", "core.hooksPath", ".husky/_"]);
+  assert.equal(r.commit("b.txt", "b\n").status, 0);
+  assert.ok(existsSync(marker("husky-pre-commit")), "pre-commit des Repos lief");
+  r.file(".husky/_/pre-commit", repoHook("husky-pre-commit", 1), 0o755);
+  assert.notEqual(r.commit("c.txt", "c\n").status, 0, "ein Fehlschlag des Repo-Hooks zählt");
+  r.git(["reset", "-q", "--hard"]);
+
+  // Die Prüfung der Factory kommt zuerst: bei einer Spec-Änderung läuft der Hook des Repos gar nicht
+  r.file(".husky/_/pre-commit", repoHook("husky-pre-commit"), 0o755);
+  rmSync(marker("husky-pre-commit"));
+  assert.notEqual(r.commit("features/PROJ-1-a/spec.md", "x\n").status, 0);
+  assert.ok(!existsSync(marker("husky-pre-commit")));
+});
