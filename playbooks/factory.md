@@ -88,6 +88,7 @@ Then end the run.
 3. **Tests:** `factory-report verifying "..."`
    - Skill `qa` → `qa-report.md` in the feature folder (for a bug: the result goes into the PR).
    - For visible changes: start the dev server (`.factory/setup.json` → `dev`), take screenshots with `factory-screenshot`.
+   - **Bring the branch up to date before the final verification:** `git fetch origin`, and if `origin/$FACTORY_DEFAULT_BRANCH` has commits your branch lacks (`git rev-list --count HEAD..origin/$FACTORY_DEFAULT_BRANCH`), rebase onto it (see "Updating the branch") and run the tests again. The repository's required checks usually demand an up-to-date branch; a stale one means the human has to update it and wait for the whole CI again.
    - Commit, push, then `factory-verify`. If something fails: back to implementation (at most three rounds). If it stays red: `factory-report failed "<what does not turn green and why>"`.
 4. **Pull request** against the default branch: `gh pr create --base "$FACTORY_DEFAULT_BRANCH" --head <branch> --title "<type>(<PROJ-ID or #number>): <title>" --body-file <file>`
    The PR body contains, in this order, with headings in the project language:
@@ -118,7 +119,7 @@ Platform specs (`**Typ:** Plattform` / `**Type:** Platform`) set up the project'
 - Every PR that changes `.github/`, `.factory/delivery.json` or `deploy/` lists those changes in the PR body (item 8 above), platform spec or not.
 - The job container has no Docker daemon: `docker compose config`, `helm lint`, `kubeconform`, `actionlint`, `hadolint` and `check-jsonschema` work, running containers does not. The test environment with real services is the CI run of the PR.
 
-**Return from acceptance:** if the history contains an acceptance comment with findings (rework), fix exactly those findings on the same branch, verify again (`verifying`), push, update the PR body and report `built` again.
+**Return from acceptance:** if the history contains an acceptance comment with findings (rework), fix exactly those findings on the same branch, bring the branch up to date (as in step 3), verify again (`verifying`), push, update the PR body and report `built` again.
 
 If a real ambiguity comes up during the build that the check did not see: ask (`question`) instead of guessing. After the answer, the build continues.
 
@@ -139,7 +140,7 @@ You do not report intermediate steps in this phase. At the end you report exactl
 4. Also check briefly for the obvious: console errors, broken layout at 375px, inputs that crash the app (skip this for platform specs that do not change the UI).
 5. Write the **acceptance report** to a file, in the project language: per scenario ✅ / ❌ with a one-sentence reason, problems found with steps to reproduce, checks, screenshots.
 6. Decision:
-   - **All scenarios passed, no serious problems** → `factory-report accepted "<1–2 sentences>" --pr <url> --body-file <report>`
+   - **All scenarios passed, no serious problems** → `factory-report accepted "<1–2 sentences>" --pr <url> --body-file <report>`. If the default branch has moved since the build, `factory-report` notices it itself and announces a short update run instead of the review; you do nothing else.
    - **A scenario failed or a serious problem** → `factory-report rework "<1–2 sentences>" --body-file <findings>`. The findings must be understandable and reproducible without asking.
    - **Last round** (stated in the first message): no more returns. Passed → `accepted`. Failed → `factory-report unresolved "<1–2 sentences>" --pr <url> --body-file <report>`. Then the human decides. **Never report `accepted` if a scenario failed.**
 7. End the run.
@@ -149,6 +150,7 @@ You do not report intermediate steps in this phase. At the end you report exactl
 The first message tells you the **mode**:
 - **Continuation after an answer:** the answer is binding. Build the chosen option and nothing beyond it. If it points to a new or changed spec, update your branch from the default branch (see "Updating the branch").
 - **Dependencies merged** (phase Check): the issues this one waited for are merged now. Check again against the current default branch: read the merged code of the dependencies and compare it with what the spec relies on (check rule 4). Update `/scenarios/scenarios.md` where the merged reality changes a starting point or a step; keep the IDs. Then `approved`, or `question` if the merged design breaks an assumption of the spec, or `waiting` again if a dependency is still missing.
+- **Update before review** (phase Build): the acceptance has passed, only the default branch has moved since. Do exactly this: `factory-report verifying "<rebase onto the current default branch>"`, rebase (see "Updating the branch"), push with the lease, `factory-verify` on the pushed commit, wait for the required checks (`gh pr checks <url> --required --watch`). Then `factory-report updated "<1 sentence: rebased onto …, checks green>" --pr <url>`. If resolving a conflict changed the feature's own code (not just its surroundings), report `built` instead: the acceptance then runs again. If a conflict cannot be resolved without guessing, ask (`question`). No other changes, no new features, no clean-ups.
 - **Change request for the open PR:** keep working on the same branch, implement the request, test again (`verifying`), push, report `built` with the same PR URL. Do not open a second PR.
 - **New attempt after a failure:** read the latest failure comment and the human's hint, continue from there.
 - Commits on the branch are kept. The only force-push allowed is the one after a rebase, below.

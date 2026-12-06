@@ -310,6 +310,8 @@ const issueViews: Record<number, any> = {};
 const missingIssues = new Set<number>();
 /** Vorhandene Labels je Repo (gh label list). Fehlt: alle Status-Labels sind da */
 const repoLabels: Record<string, string[]> = {};
+/** Gemergte Factory-PRs: "<repo>:<branch>" (gh pr list --head <branch> --state merged) */
+const mergedHeads = new Set<string>();
 /** Issues mit factory:done je Repo (gh issue list --label factory:done) */
 const doneIssues: Record<string, any[]> = {};
 /** features/INDEX.md je "<repo>@<ref>" (gh api repos/…/contents/features/INDEX.md?ref=…) */
@@ -358,7 +360,10 @@ const ALL_STATUS_LABELS =["new", "checking", "question", "rejected", "waiting", 
         : cmd.includes("incident") ? JSON.stringify(incidentIssues[cmd[cmd.indexOf("-R") + 1]] ?? []) : listIssues;
     }
     if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "create") out = `https://github.com/${cmd[cmd.indexOf("-R") + 1]}/issues/${nextIssue++}\n`;
-    if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "list") out = "[]";
+    if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "list") {
+      const head = `${cmd[cmd.indexOf("-R") + 1]}:${cmd[cmd.indexOf("--head") + 1]}`;
+      out = cmd.includes("merged") && mergedHeads.has(head) ? JSON.stringify([{ number: 99, url: "https://x/pull/99", state: "MERGED" }]) : "[]";
+    }
     return {
       stdout: new Blob([out]).stream(), stderr: new Blob([""]).stream(), kill() {},
       exited: (async () => { if (opts.stdin instanceof Blob) call.stdin = await opts.stdin.text(); return 0; })(),
@@ -1366,4 +1371,111 @@ test("Factory-Skills ändern features/INDEX.md nicht mehr", () => {
     const text = readFileSync(join(import.meta.dirname, "..", "workflows", "starter-kit", "skills", skill, "SKILL.md"), "utf8");
     assert.ok(!/INDEX\.md`?\s*(→|status\s+(is|→))/i.test(text), `${skill}: setzt noch einen Status in INDEX.md`);
   }
+});
+
+test("Nach dem Merge: Status-Commit im selben Durchlauf, auch wenn die Liste nach Label das Issue noch nicht führt", async () => {
+  mergedHeads.add("idx/sofort:factory/7");
+  doneIssues["idx/sofort"] = []; // GitHub führt das gerade gesetzte factory:done noch nicht in der Liste
+  indexFiles["idx/sofort@main"] = INDEX_A;
+  listIssues = JSON.stringify([{ ...issue([]), body: "Spec: features/PROJ-3-members/spec.md", labels: [{ name: "factory" }, { name: "factory:review" }] }]);
+  calls.length = 0;
+  try { await tick(cfg({ repos: ["idx/sofort"], maxParallel: 1 })); }
+  finally { listIssues = "[]"; mergedHeads.clear(); }
+  assert.ok(calls.some((x) => x.cmd[1] === "issue" && x.cmd[2] === "edit" && x.cmd.includes("factory:done")));
+  const body = jsonInput(calls.find((x) => x.cmd[2] === "-X" && x.cmd[3] === "PUT"));
+  assert.ok(body, "Status-Commit gleich nach dem Merge");
+  assert.ok(Buffer.from(body.content, "base64").toString("utf8").includes("| PROJ-3 | Members | Done |"));
+  assert.ok(body.message.includes("- PROJ-3 (#7)"), body.message);
+});
+
+// ---------- Branch auf dem neuen Stand, bevor der PR ins Review geht ----------
+
+/** factory-report in einem echten Repo: Remote mit main und factory/7; `ahead`: so viele Commits ist main weiter */
+function reportWithRepo(args: string[], ahead: number, phase = "accept") {
+  const d = tmp();
+  const slash = (p: string) => p.split("\\").join("/");
+  const out = join(d, "comment.md");
+  const ghLog = join(d, "gh.log");
+  writeFileSync(join(d, "gh"), `#!/usr/bin/env bash\necho "$*" >> "${slash(ghLog)}"\ncase "$1 $2" in\n  "issue comment") cat > "${slash(out)}" ;;\nesac\nexit 0\n`, { mode: 0o755 });
+  writeFileSync(join(d, "jq"), "#!/usr/bin/env bash\nexit 0\n", { mode: 0o755 });
+  writeFileSync(join(d, "gitconfig"), "");
+  const env: Record<string, string> = {
+    ...(process.env as Record<string, string>), PATH: `${d}${delimiter}${process.env.PATH}`, GIT_CONFIG_GLOBAL: join(d, "gitconfig"), GIT_CONFIG_NOSYSTEM: "1",
+    GIT_AUTHOR_NAME: "T", GIT_AUTHOR_EMAIL: "t@example.invalid", GIT_COMMITTER_NAME: "T", GIT_COMMITTER_EMAIL: "t@example.invalid",
+  };
+  const git = (cwd: string, ...a: string[]) => spawnSync("git", a, { cwd, env, encoding: "utf8" });
+  git(d, "init", "-q", "--bare", "-b", "main", "remote.git");
+  git(d, "clone", "-q", "remote.git", "repo");
+  const repo = join(d, "repo");
+  writeFileSync(join(repo, "a.txt"), "a\n"); git(repo, "add", "."); git(repo, "commit", "-q", "-m", "start"); git(repo, "push", "-q", "origin", "main");
+  git(repo, "checkout", "-q", "-b", "factory/7"); writeFileSync(join(repo, "f.txt"), "f\n"); git(repo, "add", "."); git(repo, "commit", "-q", "-m", "feature");
+  git(repo, "push", "-q", "origin", "factory/7");
+  for (let i = 0; i < ahead; i++) {
+    const other = join(d, `other${i}`);
+    git(d, "clone", "-q", "remote.git", `other${i}`);
+    writeFileSync(join(other, `m${i}.txt`), "m\n"); git(other, "add", "."); git(other, "commit", "-q", "-m", `main ${i}`); git(other, "push", "-q", "origin", "main");
+  }
+  writeFileSync(join(d, "report.md"), "S-1 ✅");
+  const r = spawnSync("bash", [REPORT, ...args], { cwd: d, encoding: "utf8", env: {
+    ...env, REPO: "a/b", ISSUE: "7", PHASE: phase, FACTORY_WORK: d, BRANCH: "factory/7", FACTORY_DEFAULT_BRANCH: "main", FACTORY_LANGUAGE: "de" } });
+  return { code: r.status, stderr: r.stderr, comment: existsSync(out) ? readFileSync(out, "utf8") : "", gh: existsSync(ghLog) ? readFileSync(ghLog, "utf8") : "" };
+}
+
+test("factory-report accepted: ist der Standard-Branch weiter, erst ein Update statt Review", () => {
+  const behind = reportWithRepo(["accepted", "Alles bestanden", "--pr", "https://x/pull/1", "--body-file", "report.md"], 2);
+  assert.equal(behind.code, 0, behind.stderr);
+  assert.ok(behind.comment.startsWith("<!-- software-factory:update:accept -->\n### ✅ Abnahme bestanden, die Factory bringt den Branch noch auf den neuen Stand"), behind.comment);
+  assert.ok(behind.comment.includes("2 neue(n) Commit(s)") && behind.comment.includes("S-1 ✅"), behind.comment);
+  assert.ok(/issue edit 7 .*--add-label factory:working/.test(behind.gh), behind.gh);
+  const fresh = reportWithRepo(["accepted", "Alles bestanden", "--pr", "https://x/pull/1", "--body-file", "report.md"], 0);
+  assert.ok(fresh.comment.startsWith("<!-- software-factory:review:accept -->\n### 👀 Abnahme bestanden, bereit zum Review"), fresh.comment);
+  assert.ok(/--add-label factory:review/.test(fresh.gh), fresh.gh);
+});
+
+test("factory-report updated: nur im Bau, mit PR, meldet Review", () => {
+  const ok = reportWithRepo(["updated", "Auf main rebased, Checks grün", "--pr", "https://x/pull/1"], 0, "build");
+  assert.equal(ok.code, 0, ok.stderr);
+  assert.ok(ok.comment.startsWith("<!-- software-factory:review:build -->\n### 👀 Branch auf dem neuen Stand, bereit zum Review: https://x/pull/1"), ok.comment);
+  assert.equal(reportWithRepo(["updated", "x", "--pr", "https://x/pull/1"], 0, "accept").code, 2);
+  assert.equal(reportWithRepo(["updated", "x"], 0, "build").code, 2);
+});
+
+test("Nach bestandener Abnahme mit Update-Marker startet ein Update-Lauf, kein neuer Bau", async () => {
+  listIssues = JSON.stringify([{ ...issue([c("alex", "<!-- software-factory:update:accept -->\n### ✅ Abnahme bestanden …")]),
+    labels: [{ name: "factory" }, { name: "factory:working" }] }]);
+  const dataDir = tmp();
+  calls.length = 0;
+  try { await tick(cfg({ dataDir, repos: ["a/b"], maxParallel: 2 })); }
+  finally { listIssues = "[]"; }
+  const run = calls.find((x) => x.cmd[0] === "docker" && x.cmd[1] === "run");
+  assert.ok(run?.cmd.includes("sf.mode=update") && run.cmd.includes("PHASE=build"), run?.cmd.join(" "));
+  const prompt = readFileSync(join(dataDir, "jobs", "a__b__7", "prompt.md"), "utf8");
+  assert.ok(prompt.includes("Update before review") && prompt.includes("update only"), prompt);
+});
+
+async function finishWithMode(phase: "build" | "accept", mode: string, files: Record<string, string>) {
+  const config = cfg();
+  const dir = join(config.dataDir, "jobs", "a__b__7");
+  mkdirSync(dir, { recursive: true });
+  for (const [f, content] of Object.entries(files)) writeFileSync(join(dir, f), content);
+  calls.length = 0;
+  await finish(config, { name: "sf-a-b-7", repo: "a/b", issue: 7, phase, mode, running: false,
+    startedAt: "2026-11-11T10:00:00Z", finishedAt: "2026-11-11T10:05:00Z", exitCode: 0 });
+  return {
+    metric: JSON.parse(readFileSync(join(config.dataDir, "metrics.jsonl"), "utf8").trim()),
+    failed: calls.find((x) => x.cmd[1] === "issue" && x.cmd[2] === "comment")?.stdin ?? "",
+  };
+}
+
+test("Update-Lauf: Review nur mit grünen Checks auf dem gepushten Stand; Abnahme mit Update zählt als bestanden", async () => {
+  const review = '{"status":"review","pr":"https://x/pull/1"}';
+  const ok = await finishWithMode("build", "update", { "status.json": review, "verify.json": greenVerify(), "claude.jsonl": result() });
+  assert.equal(ok.metric.status, "review");
+  assert.equal(ok.failed, "");
+  const stale = await finishWithMode("build", "update", { "status.json": review, "verify.json": greenVerify("0ld5ha1"), "claude.jsonl": result() });
+  assert.equal(stale.metric.status, "failed"); // Checks nicht auf dem gepushten Commit
+  const notUpdate = await finishWithMode("build", "new", { "status.json": review, "verify.json": greenVerify(), "claude.jsonl": result() });
+  assert.equal(notUpdate.metric.status, "failed"); // ein normaler Bau endet nicht mit review
+  const accepted = await finishWithMode("accept", "new", { "status.json": '{"status":"working","update":true}', "claude.jsonl": result() });
+  assert.equal(accepted.metric.status, "review");
 });

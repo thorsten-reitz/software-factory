@@ -9,8 +9,11 @@
 #                     factory-report waiting   "<result of the check>" --needs "<issue numbers, e.g. 12 15>"   (buildable once they are merged)
 # Phase "build":      factory-report architecture | implementing | verifying  "<what you are doing>"
 #                     factory-report built     "<summary>" --pr <url> [--body-file <file>]   (PR open, acceptance follows)
+#                     factory-report updated   "<summary>" --pr <url>   (update run only: branch rebased, checks green, ready for review)
 #                     factory-report question  "..." --question "..."
 # Phase "acceptance": factory-report accepted  "<summary>" --pr <url> --body-file <acceptance report>
+#                     (if the default branch has moved since the build, this reports "accepted, updating the branch"
+#                     instead of review, and the runner starts a short update run before the review)
 #                     factory-report rework    "<summary of findings>" --body-file <findings>
 #                     factory-report unresolved "<summary>" --pr <url> --body-file <report>   (last round only: failed, the human decides)
 # Always:             factory-report failed    "<reason>"
@@ -33,19 +36,20 @@ STEP=""; UNRESOLVED=false
 case "$STAGE" in
   checking|approved|question|rejected|waiting|failed) STATUS="$STAGE" ;;
   built) STATUS="accepting" ;;
-  accepted|review) STATUS="review" ;;
+  accepted|review|updated) STATUS="review" ;;
   unresolved) STATUS="review"; UNRESOLVED=true ;;
   rework) STATUS="working" ;;
   architecture|implementing|verifying) STATUS="working"; STEP="$STAGE" ;;
-  *) echo "Unknown state '$STAGE'. Allowed: checking approved question rejected waiting architecture implementing verifying built accepted rework unresolved failed" >&2; exit 2 ;;
+  *) echo "Unknown state '$STAGE'. Allowed: checking approved question rejected waiting architecture implementing verifying built updated accepted rework unresolved failed" >&2; exit 2 ;;
 esac
+[ "$STAGE" != "updated" ] || [ "${PHASE:-build}" = "build" ] || { echo "updated is only allowed in the build phase (update run)" >&2; exit 2; }
 # During acceptance, intermediate steps do not change the status: it stays "accepting"
 if [ "${PHASE:-build}" = "accept" ] && { [ "$STATUS" = "checking" ] || { [ "$STATUS" = "working" ] && [ "$STAGE" != "rework" ]; }; }; then
   STATUS="accepting"; STEP=""
 fi
 [ -n "$SUMMARY" ] || { echo "Summary missing" >&2; exit 2; }
 case "$STAGE" in question|rejected) [ -n "$QUESTION" ] || { echo "$STAGE needs --question" >&2; exit 2; } ;; esac
-case "$STAGE" in built|accepted|review|unresolved) [ -n "$PR_URL" ] || { echo "$STAGE needs --pr <url>" >&2; exit 2; } ;; esac
+case "$STAGE" in built|updated|accepted|review|unresolved) [ -n "$PR_URL" ] || { echo "$STAGE needs --pr <url>" >&2; exit 2; } ;; esac
 if [ "$STAGE" = "waiting" ]; then
   [ "${PHASE:-build}" = "check" ] || { echo "waiting is only allowed in the check phase" >&2; exit 2; }
   # Only issue numbers, separated by spaces or commas; "#12" is accepted too
@@ -57,6 +61,19 @@ fi
 : "${REPO:?}" "${ISSUE:?}"
 PHASE="${PHASE:-build}"
 
+# Acceptance passed, but the default branch has moved since the build: the repository's required checks then demand an
+# up-to-date branch, and the human would have to update it and wait for CI again. So not "review" yet: the runner
+# starts a short update run (rebase, factory-verify, required checks), which reports "updated". Unresolved stays as it is.
+BEHIND=0
+if [ "$PHASE" = "accept" ] && { [ "$STAGE" = "accepted" ] || [ "$STAGE" = "review" ]; } && [ -n "${FACTORY_DEFAULT_BRANCH:-}" ] && [ -n "${BRANCH:-}" ]; then
+  GITDIR="${FACTORY_WORK:-/work}/repo"
+  if git -C "$GITDIR" fetch --quiet origin "$FACTORY_DEFAULT_BRANCH" "$BRANCH" 2>/dev/null; then
+    BEHIND=$(git -C "$GITDIR" rev-list --count "origin/$BRANCH..origin/$FACTORY_DEFAULT_BRANCH" 2>/dev/null || echo 0)
+  fi
+  case "$BEHIND" in ''|*[!0-9]*) BEHIND=0 ;; esac
+  if [ "$BEHIND" -gt 0 ]; then STATUS="working"; fi
+fi
+
 # Swap the status label
 CURRENT=$(gh issue view "$ISSUE" -R "$REPO" --json labels --jq '.labels[].name' | grep '^factory:' || true)
 ARGS=(--add-label "factory:$STATUS")
@@ -65,6 +82,8 @@ gh issue edit "$ISSUE" -R "$REPO" "${ARGS[@]}" >/dev/null
 
 MARK="<!-- software-factory:$STATUS:$PHASE -->"
 [ "$STAGE" = "rework" ] && MARK="<!-- software-factory:rework:$PHASE -->"
+# The runner starts the update run on this marker (status working, mode "update")
+[ "$BEHIND" -gt 0 ] && MARK="<!-- software-factory:update:$PHASE -->"
 comment() { gh issue comment "$ISSUE" -R "$REPO" --body-file - >/dev/null; }
 
 # Fixed texts in the project language
@@ -76,6 +95,9 @@ case "$(printf '%s' "${FACTORY_LANGUAGE:-de}" | cut -d- -f1 | tr '[:upper:]' '[:
     T_WAITING="### ⏳ Geprüft, wartet auf Abhängigkeiten"; T_WAITING_FOR="Wartet auf:"; T_WAITING_NOTE="_Du musst nichts tun. Sobald diese Issues gemergt sind, gleicht die Factory die Spec kurz mit dem neuen Stand ab und baut dann von selbst._"
     T_BUILT="### 🔎 Pull Request erstellt, unabhängige Abnahme folgt:"
     T_ACCEPTED="### 👀 Abnahme bestanden, bereit zum Review:"; T_ACCEPTED_NOTE="_Review und Merge machst du. Änderungswünsche einfach hier ins Issue schreiben._"
+    T_UPDATING="### ✅ Abnahme bestanden, die Factory bringt den Branch noch auf den neuen Stand:"
+    T_UPDATING_NOTE="_\`${FACTORY_DEFAULT_BRANCH:-main}\` hat seit dem Bau $BEHIND neue(n) Commit(s). Die Factory rebased den Branch, lässt die Checks laufen und meldet dann Review. Du musst nichts tun._"
+    T_UPDATED="### 👀 Branch auf dem neuen Stand, bereit zum Review:"
     T_ACCEPTANCE_PR="### ✅ Unabhängige Abnahme"
     T_UNRESOLVED="### ⚠️ Abnahme nicht bestanden, du entscheidest:"; T_UNRESOLVED_NOTE="_Die Factory hat die Befunde nach mehreren Runden nicht beheben können. Prüf den PR selbst: Änderungswünsche hier ins Issue schreiben, oder PR schließen._"
     T_UNRESOLVED_PR="### ⚠️ Unabhängige Abnahme: nicht bestanden"
@@ -88,6 +110,9 @@ case "$(printf '%s' "${FACTORY_LANGUAGE:-de}" | cut -d- -f1 | tr '[:upper:]' '[:
     T_WAITING="### ⏳ Checked, waiting for dependencies"; T_WAITING_FOR="Waiting for:"; T_WAITING_NOTE="_Nothing to do for you. Once these issues are merged, the factory briefly compares the spec with the new state and then builds by itself._"
     T_BUILT="### 🔎 Pull request created, independent acceptance follows:"
     T_ACCEPTED="### 👀 Acceptance passed, ready for review:"; T_ACCEPTED_NOTE="_Review and merge are yours. Just write change requests here in the issue._"
+    T_UPDATING="### ✅ Acceptance passed, the factory is bringing the branch up to date first:"
+    T_UPDATING_NOTE="_\`${FACTORY_DEFAULT_BRANCH:-main}\` has $BEHIND new commit(s) since the build. The factory rebases the branch, runs the checks and then reports review. Nothing to do for you._"
+    T_UPDATED="### 👀 Branch up to date, ready for review:"
     T_ACCEPTANCE_PR="### ✅ Independent acceptance"
     T_UNRESOLVED="### ⚠️ Acceptance failed, your decision:"; T_UNRESOLVED_NOTE="_The factory could not fix the findings after several rounds. Check the PR yourself: write change requests here in the issue, or close the PR._"
     T_UNRESOLVED_PR="### ⚠️ Independent acceptance: failed"
@@ -109,11 +134,15 @@ case "$STAGE" in
       echo "$T_WAITING_FOR $LIST"; echo; echo "$T_WAITING_NOTE"; } | comment ;;
   built)
     { echo "$MARK"; echo "$T_BUILT $PR_URL"; echo; echo "$SUMMARY"; } | comment ;;
+  updated)
+    { echo "$MARK"; echo "$T_UPDATED $PR_URL"; echo; echo "$SUMMARY"; echo; echo "$T_ACCEPTED_NOTE"; } | comment ;;
   accepted|review)
     REPORT=""; [ -n "$BODY_FILE" ] && [ -f "$BODY_FILE" ] && REPORT=$(cat "$BODY_FILE")
-    { echo "$MARK"; echo "$T_ACCEPTED $PR_URL"; echo; echo "$SUMMARY";
+    HEAD_LINE="$T_ACCEPTED"; NOTE="$T_ACCEPTED_NOTE"
+    if [ "$BEHIND" -gt 0 ]; then HEAD_LINE="$T_UPDATING"; NOTE="$T_UPDATING_NOTE"; fi
+    { echo "$MARK"; echo "$HEAD_LINE $PR_URL"; echo; echo "$SUMMARY";
       [ -n "$REPORT" ] && { echo; echo "$REPORT"; }
-      echo; echo "$T_ACCEPTED_NOTE"; } | comment
+      echo; echo "$NOTE"; } | comment
     if [ -n "$REPORT" ]; then
       PR_NR="${PR_URL##*/}"
       { echo "<!-- software-factory:acceptance -->"; echo "$T_ACCEPTANCE_PR"; echo; echo "$REPORT"; } | gh pr comment "$PR_NR" -R "$REPO" --body-file - >/dev/null || true
@@ -129,6 +158,6 @@ case "$STAGE" in
     { echo "$MARK"; echo "$T_FAILED"; echo; echo "$SUMMARY"; echo; echo "$T_FAILED_NOTE"; } | comment ;;
 esac
 
-jq -n --arg status "$STATUS" --arg step "$STEP" --arg phase "$PHASE" --arg summary "$SUMMARY" --arg question "$QUESTION" --arg pr "$PR_URL" --argjson unresolved "$UNRESOLVED" --arg needs "$NEEDS" \
-  '{status:$status, step:$step, phase:$phase, summary:$summary, question:$question, pr:$pr, unresolved:$unresolved, needs:($needs | split(" ") | map(select(. != "") | tonumber)), at:(now|todate)}' > "${FACTORY_WORK:-/work}/status.json"
+jq -n --arg status "$STATUS" --arg step "$STEP" --arg phase "$PHASE" --arg summary "$SUMMARY" --arg question "$QUESTION" --arg pr "$PR_URL" --argjson unresolved "$UNRESOLVED" --arg needs "$NEEDS" --argjson behind "$BEHIND" \
+  '{status:$status, step:$step, phase:$phase, summary:$summary, question:$question, pr:$pr, unresolved:$unresolved, needs:($needs | split(" ") | map(select(. != "") | tonumber)), update:($behind > 0), at:(now|todate)}' > "${FACTORY_WORK:-/work}/status.json"
 echo "Reported: $STAGE"

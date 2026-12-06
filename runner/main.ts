@@ -70,7 +70,7 @@ type Comment = { author: { login: string } | null; body: string; createdAt: stri
 type Issue = { number: number; title: string; body: string; url: string; labels: { name: string }[]; comments: Comment[] };
 type Container = { name: string; repo: string; issue: number; phase: Phase; mode: string; running: boolean; startedAt: string; finishedAt: string; exitCode: number };
 type Phase = "check" | "build" | "accept";
-type Mode = "new" | "answer" | "change-request" | "retry" | "rework" | "resume" | "dependencies-merged";
+type Mode = "new" | "answer" | "change-request" | "retry" | "rework" | "resume" | "dependencies-merged" | "update";
 
 const CONFIG_PATH = process.env.FACTORY_CONFIG ?? "/etc/software-factory/config.json";
 /** Ordner des Factory-Repos auf dem Server (z. B. /opt/software-factory) */
@@ -550,15 +550,20 @@ async function indexPullRequest(repo: string, base: string, text: string, messag
   if (!open.length) await gh(["pr", "create", "-R", repo, "--base", base, "--head", INDEX_BRANCH, "--title", pr.title, "--body-file", "-"], pr.body);
 }
 
-/** Abgleich des Status in INDEX.md mit den gemergten Issues. `force`: gleich, sonst höchstens alle 30 Minuten. */
-async function syncIndex(cfg: Config, repo: string, force: boolean) {
+/**
+ * Abgleich des Status in INDEX.md mit den gemergten Issues. `merged`: in diesem Durchlauf gemergt, dann gleich
+ * (sonst höchstens alle 30 Minuten). Sie zählen auch, wenn die Liste nach Label sie noch nicht führt: GitHub zeigt
+ * ein gerade gesetztes Label dort mit Verzögerung, und der Commit kam sonst erst 30 Minuten später, mitten in den
+ * nächsten Bau (off-engine#56).
+ */
+async function syncIndex(cfg: Config, repo: string, merged: { number: number; body?: string }[] = []) {
   const state = indexSync.get(repo) ?? { at: 0, direct: true };
-  if (!force && Date.now() - state.at < INDEX_SYNC_MS) return;
+  if (!merged.length && Date.now() - state.at < INDEX_SYNC_MS) return;
   indexSync.set(repo, { ...state, at: Date.now() });
   const done: { number: number; body: string }[] = JSON.parse(await gh(["issue", "list", "-R", repo, "--label", "factory:done", "--state", "all",
     "--json", "number,body", "--limit", "500"]) || "[]");
   const issueOf = new Map<string, number>();
-  for (const i of done) { const id = featureIdOf(i); if (id && !issueOf.has(id)) issueOf.set(id, i.number); }
+  for (const i of [...merged, ...done]) { const id = featureIdOf(i); if (id && !issueOf.has(id)) issueOf.set(id, i.number); }
   if (!issueOf.size) return;
   const base = (await gh(["api", `repos/${repo}`, "--jq", ".default_branch"])).trim();
   const file = await readRepoFile(repo, INDEX_PATH, base);
@@ -732,6 +737,9 @@ export function buildPrompt(cfg: Config, repo: string, issue: Issue, phase: Phas
     "change-request": `Change request for the open PR ${prUrl ?? ""} (see the latest comments). Keep working on the same branch, do not open a new PR.`,
     retry: "New attempt after a failure (see the latest comments for hints)",
     rework: `Returned from acceptance: fix the findings from the latest factory comment of the acceptance (rework) on the open PR ${prUrl ?? ""}.`,
+    update: `Update before review: the acceptance of the PR ${prUrl ?? ""} has passed, but the default branch has moved since the build. ` +
+      `Rebase the branch onto the current default branch (see "Updating the branch" in the playbook), run factory-verify on the pushed result ` +
+      `and wait for the required checks. Change nothing else. Then report \`updated\`, or \`built\` if resolving a conflict changed the feature's own code (then the acceptance runs again).`,
     "dependencies-merged": `Dependencies merged: the issues this one waited for are merged now (listed below). Check again against the current default branch, see "Dependencies merged" in the playbook.`,
     resume: `Continuation after the usage limit: the previous run of this phase was interrupted. Its working state is unchanged in /work/repo (local branch, including unpushed commits and uncommitted changes). Check with git status and git log what is already done and continue from there instead of starting over.${prUrl ? ` Open PR: ${prUrl}` : ""}`,
   };
@@ -744,6 +752,8 @@ export function buildPrompt(cfg: Config, repo: string, issue: Issue, phase: Phas
   }).join("\n\n");
   const start = phase === "check"
     ? `Phase **Check**: only check, do not build anything. Start with \`factory-report checking "..."\` and end with approved or waiting (both after writing the test scenarios to /scenarios/scenarios.md), question or rejected.`
+    : phase === "build" && mode === "update"
+      ? `Phase **Build**, update only: rebase, verify, wait for the required checks, then end with updated (or built if the feature's code had to change).`
     : phase === "build"
       ? `Phase **Build**: the check has passed (see history). Start with \`factory-report architecture "..."\` (for a change request or a return from acceptance, start directly with implementing). End with built.`
       : `Phase **Acceptance**: you are the independent tester for the PR ${prUrl ?? ""}. End with accepted, rework or (only in the last round) unresolved.`;
@@ -883,7 +893,7 @@ async function checkBuild(repo: string, issue: number, dir: string, t: ReturnTyp
 /** Wertet einen beendeten Container aus und räumt ihn weg. `reason` = Grund, warum der Runner ihn beendet hat. */
 async function finish(cfg: Config, c: Container, reason?: string) {
   const dir = jobDir(cfg, c.repo, c.issue);
-  const status: { status?: string; step?: string; pr?: string; unresolved?: boolean } = readJobJson(join(dir, "status.json")) ?? {};
+  const status: { status?: string; step?: string; pr?: string; unresolved?: boolean; update?: boolean } = readJobJson(join(dir, "status.json")) ?? {};
   let result: any = {};
   const tail = readJobFile(join(dir, "claude.jsonl"), 500_000) ?? "";
   try { result = JSON.parse(tail.trim().split("\n").pop() ?? ""); } catch {}
@@ -893,11 +903,14 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     build: ["accepting", "question", "failed"],
     accept: ["review", "working", "question", "failed"], // working = Rückgabe an die Entwicklung
   };
+  // Ein Update-Lauf vor dem Review (Rebase auf den neuen Stand) endet mit review, wenn sich am Feature nichts ändern musste
+  if (c.mode === "update") endStates.build = [...endStates.build, "review"];
   const t = texts(await projectLanguage(c.repo));
   let problem = reason ?? null;
   if (!problem && !(status.status && endStates[c.phase].includes(status.status))) problem = t.noResult;
   if (!problem && (c.exitCode !== 0 || result.is_error)) problem = t.cliError(c.exitCode);
-  if (!problem && c.phase === "build" && status.status === "accepting") problem = await checkBuild(c.repo, c.issue, dir, t, status.pr);
+  // Auch nach dem Update gilt: Checks grün auf genau dem gepushten Stand, keine Merge-Commits, Spec unverändert
+  if (!problem && c.phase === "build" && (status.status === "accepting" || status.status === "review")) problem = await checkBuild(c.repo, c.issue, dir, t, status.pr);
   const ended = !problem;
   const errTail = redact(readJobFile(join(dir, "claude.err"), 1500) ?? "");
   // Vom Nutzungslimit unterbrochen (nicht vom Runner beendet): später mit demselben Arbeitsstand fortsetzen
@@ -906,7 +919,10 @@ async function finish(cfg: Config, c: Container, reason?: string) {
   const resumeCount = (state.resume?.count ?? 0) + 1;
   const pause = resumeAt && resumeCount <= MAX_RESUMES;
   if (resumeAt && !pause) problem = t.limitExhausted(MAX_RESUMES);
-  const metricStatus = ended ? (status.status === "review" && status.unresolved ? "unresolved" : status.status) : pause ? "paused" : "failed";
+  // Abnahme bestanden, aber erst noch ein Update des Branches (Status working): zählt als bestanden, nicht als Rückgabe
+  const metricStatus = ended
+    ? (status.status === "review" && status.unresolved ? "unresolved" : c.phase === "accept" && status.update ? "review" : status.status)
+    : pause ? "paused" : "failed";
 
   log("job:finished", {
     repo: c.repo, issue: c.issue, phase: c.phase, exitCode: c.exitCode, status: metricStatus, problem,
@@ -1518,10 +1534,10 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
   // Review abgeschlossen: PR gemergt → Fertig
   const closed: Issue[] = JSON.parse(await gh(["issue", "list", "-R", repo, "--label", "factory:review", "--state", "closed",
     "--json", "number,title,body,url,labels,comments", "--limit", "20"]));
-  let merged = false;
+  const merged: Issue[] = [];
   for (const issue of [...closed, ...issues.filter((i) => stageOf(i) === "review")]) {
     if (await findPr(repo, issue.number, "merged")) {
-      merged = true;
+      merged.push(issue);
       await setStage(repo, issue, "done");
       await syncBoard(cfg, issue.url, "done");
       rmSync(jobDir(cfg, repo, issue.number), { recursive: true, force: true });
@@ -1560,9 +1576,10 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     else if (current === "approved") phase = "build";
     else if (current === "working") {
       phase = "build";
-      mode = marker?.status === "rework" ? "rework" : "retry";                                  // Rückgabe aus der Abnahme oder Job verloren
+      // Rückgabe aus der Abnahme, Update vor dem Review (Abnahme bestanden, Standard-Branch weiter) oder Job verloren
+      mode = marker?.status === "rework" ? "rework" : marker?.status === "update" ? "update" : "retry";
       lost = mode === "retry";
-      if (mode === "rework") prUrl = (await findPr(repo, issue.number, "open"))?.url;
+      if (mode !== "retry") prUrl = (await findPr(repo, issue.number, "open"))?.url;
     }
     else if (current === "accepting") { phase = "accept"; prUrl = (await findPr(repo, issue.number, "open"))?.url; }
     else if (answered && current === "question") { phase = (marker?.phase as Phase) ?? "check"; mode = "answer"; }
