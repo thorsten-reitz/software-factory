@@ -89,6 +89,12 @@ if [ "$RESUME" = "1" ] && [ -s "$SESSION_FILE" ]; then
 fi
 [ "$RESUME" = "1" ] || rm -f "$SESSION_FILE"   # neue Phase oder neuer Versuch: alte Session gilt nicht mehr
 
+# Git-Hooks der Factory für alle Git-Aufrufe des Agents (Leitplanken beim Commit und Push, /factory/hooks/factory-hook).
+# Über die Umgebung statt mit git config: Das gilt vor der Konfiguration des Repos, die z. B. husky bei jedem npm install
+# neu setzt. Die eigenen Hooks des Repos ruft factory-hook danach weiter auf. Erst hier, damit Klonen, Checkout und
+# Installation oben wie bisher laufen.
+export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/factory/hooks
+
 log "Starte Claude Code ($MODEL, Phase: $PHASE, Workflow: $WORKFLOW) für $REPO#$ISSUE auf $BRANCH"
 set +e
 claude -p "$PROMPT" "${RESUME_ARGS[@]}" \
