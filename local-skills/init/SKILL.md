@@ -123,7 +123,7 @@ After the documents are approved:
      }
    }
    ```
-   `language` is the project language from the first question (BCP 47). `dev` and `preview` must listen on `$PORT` and on all interfaces (`0.0.0.0`). Remove the `_hinweis` key.
+   `language` is the project language from the first question (BCP 47). `dev` and `preview` must listen on `$PORT` and on all interfaces (`0.0.0.0`). **No web interface** (library, CLI, worker without HTTP): set `"preview": false` and leave out `dev`; then the factory starts no preview and posts no preview link. Remove the `_hinweis` key.
    **Platform checks:** add `delivery-config` and `workflows` now (the schema version in the URL is the same as in the caller workflow). The other platform checks (`dockerfile`, `compose-test`, `compose` or `helm`) belong to the files PROJ-2 and PROJ-4 create; those specs add them. The full list is in `conventions/README.md`. Install `check-jsonschema` (`uv tool install check-jsonschema`) and `actionlint` locally if they are missing, or tell the user.
 3. **Write `.factory/delivery.json`** from `conventions/templates/delivery.example.json`, with the Operations decisions:
    - `project` (repo name in lower case), `tier`, `provisioning`, `image`, `state`, `backup`, `health.components`, `observability`, `watchdog`, `flags` (`enabled: false`).

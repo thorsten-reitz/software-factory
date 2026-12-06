@@ -42,7 +42,7 @@ export const BOARD: Record<Lang, BoardText> = {
       approved: { name: "Freigegeben", description: "Prüfung bestanden, wartet auf einen freien Platz" },
       working: { name: "In Arbeit", description: "Architektur, Umsetzung, Tests" },
       accepting: { name: "Abnahme", description: "Ein unabhängiger Agent testet den Pull Request" },
-      review: { name: "Review", description: "PR und Vorschau sind bereit, du bist dran" },
+      review: { name: "Review", description: "PR ist bereit (mit Vorschau, wenn die App eine hat), du bist dran" },
       done: { name: "Fertig", description: "Gemergt" },
       failed: { name: "Fehlgeschlagen", description: "Technisch hängen geblieben, Kommentar startet neuen Versuch" },
       paused: { name: "Pausiert", description: "Nutzungslimit erreicht, setzt nach dem Reset automatisch fort" },
@@ -60,7 +60,7 @@ export const BOARD: Record<Lang, BoardText> = {
       approved: { name: "Approved", description: "Check passed, waiting for a free slot" },
       working: { name: "In progress", description: "Architecture, implementation, tests" },
       accepting: { name: "Acceptance", description: "An independent agent is testing the pull request" },
-      review: { name: "Review", description: "PR and preview are ready, your turn" },
+      review: { name: "Review", description: "PR is ready (with a preview if the app has one), your turn" },
       done: { name: "Done", description: "Merged" },
       failed: { name: "Failed", description: "Technically stuck, a comment starts a new attempt" },
       paused: { name: "Paused", description: "Usage limit reached, resumes automatically after the reset" },
@@ -141,7 +141,7 @@ export const TEXT: Record<Lang, ProjectText> = {
     lost: `### ⚠️ Der Lauf ist wiederholt verloren gegangen\n\nDie Factory startet ihn nicht noch einmal automatisch, damit keine Endlosschleife entsteht.\n\n_Schreib einen Kommentar, dann versucht sie es erneut._`,
     preview: (link) =>
       `### 🔍 Vorschau zum Durchklicken\n\n${link}\n\nLogin: \`factory\` · Passwort: steht in \`/etc/software-factory/config.json\` auf dem Server.\n\n` +
-      `_Die Vorschau braucht nach jedem neuen Stand 1–2 Minuten zum Starten. Nach Merge oder Schließen des PRs wird sie entfernt._`,
+      `_Die Vorschau läuft jetzt. Nach jedem neuen Stand startet sie neu (1–2 Minuten). Nach Merge oder Schließen des PRs wird sie entfernt._`,
     noVerify: "Die Pflicht-Checks wurden nicht ausgeführt oder sind nicht grün (`factory-verify`).",
     notPushed: (branch) => `Der Branch \`${branch}\` wurde nicht gepusht.`,
     shaMismatch: (ran, pushed) => `Die Checks liefen auf \`${ran}\`, gepusht ist aber \`${pushed}\`. Nach dem letzten Commit muss \`factory-verify\` erneut laufen.`,
@@ -181,7 +181,7 @@ export const TEXT: Record<Lang, ProjectText> = {
     lost: `### ⚠️ The run was lost repeatedly\n\nThe factory will not restart it automatically again, to avoid an endless loop.\n\n_Write a comment and it will try again._`,
     preview: (link) =>
       `### 🔍 Preview to click through\n\n${link}\n\nLogin: \`factory\` · Password: in \`/etc/software-factory/config.json\` on the server.\n\n` +
-      `_After every new commit the preview needs 1–2 minutes to start. It is removed when the PR is merged or closed._`,
+      `_The preview is running now. After every new commit it restarts (1–2 minutes). It is removed when the PR is merged or closed._`,
     noVerify: "The mandatory checks were not run or are not green (`factory-verify`).",
     notPushed: (branch) => `The branch \`${branch}\` was not pushed.`,
     shaMismatch: (ran, pushed) => `The checks ran on \`${ran}\`, but \`${pushed}\` is pushed. \`factory-verify\` must run again after the last commit.`,
