@@ -23,7 +23,7 @@ Server provisioning: {{PROVISIONING}} (template `factory-pipelines/templates/clo
 
 - **Tier:** {{TIER}}
 - **Reason:** _criteria from the guide: number of services and hosts, downtime during deploys, experience, cost_
-- **Target tier later:** _only if different, e.g. "kamal, once factory-pipelines v0.2 is available"_
+- **Target tier later:** _only if different, e.g. "k3s with several nodes, once factory-pipelines provides distributed storage"_
 
 **Capacity of the factory server** (only if an environment runs there):
 

@@ -31,7 +31,7 @@
 
 ## Akzeptanzkriterien
 - [ ] AK-1: Angenommen das Repo, dann enthält `.factory/delivery.json` unter `environments.staging` `port: {{STAGING_PORT}}`, `domain: "{{STAGING_DOMAIN}}"`, `autoDeploy: true` und `data: "{{STAGING_DATA}}"`, und der Check `delivery-config` ist grün.
-<!-- nur wenn: tier compose -->
+<!-- nur wenn: tier compose oder kamal -->
 - [ ] AK-2: Angenommen `deploy/compose.yml`, dann enthält sie keine Secrets, jeder Dienst hat ein Speicherlimit, die App lauscht nur auf `127.0.0.1:${PORT}`, Migrationen laufen im Dienst `migrate` (Profil `migrate`), und der Check `compose` (`docker compose config`) ist grün.
 <!-- nur wenn: tier k3s -->
 - [ ] AK-2: Angenommen das Helm-Chart unter `deploy/helm/app`, dann enthält es keine Secrets, jeder Container hat Ressourcen-Limits und Probes auf `/livez` und `/readyz`, Migrationen laufen als Job vor dem Rollout, und der Check `helm` (`helm lint` und `kubeconform`) ist grün.

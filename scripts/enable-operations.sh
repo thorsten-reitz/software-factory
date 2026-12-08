@@ -2,7 +2,7 @@
 # Richtet auf dem Factory-Server den Betrieb für ein Projekt ein, dessen staging bzw. production hier läuft
 # (Stufen compose und kamal). Läuft als root im Factory-Ordner, mehrfach ausführen ist ok.
 #
-#   ./scripts/enable-operations.sh --repo besitzer/repo [--project name] [--pipelines v0.3.0]
+#   ./scripts/enable-operations.sh --repo besitzer/repo [--project name] [--pipelines v0.3.2]
 #
 # Einmal pro Server:  Host-Skripte von factory-pipelines, Infisical-CLI, Host-Identität (Infisical, Universal Auth),
 #                     Deploy-Schlüssel, healthchecks.io-API-Schlüssel für den Incident-Intake.
@@ -16,7 +16,7 @@ FACTORY_DIR="$(pwd)"
 CONF=/etc/software-factory/config.json
 SECRETS=/etc/software-factory/secrets.env
 SITES=/etc/software-factory/sites.d
-REPO=""; PROJECT=""; PIPELINES=v0.3.0
+REPO=""; PROJECT=""; PIPELINES=v0.3.2
 
 say() { printf "\n\033[1m▶ %s\033[0m\n" "$*"; }
 die() { echo "FEHLER: $*" >&2; exit 1; }
