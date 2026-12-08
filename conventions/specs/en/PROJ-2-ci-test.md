@@ -17,7 +17,10 @@
 
 ## Out of Scope
 - The full health standard with `/health` and components (PROJ-3); only a minimal `/livez` and `/readyz` here, because the test environment checks them
+<!-- only if: operating mode deployed -->
 - Deploying to staging or production (PROJ-4, PROJ-5)
+<!-- only if: operating mode delivered -->
+- Deploy, staging and production (up to {{DEPLOYED_BY}})
 - Pipeline logic of its own in the project: the logic lives in `factory-pipelines`
 
 ## Acceptance Criteria
@@ -28,7 +31,10 @@
 - [ ] AC-5: Given the app runs but a critical dependency (e.g. the database) is unreachable, when `/livez` and `/readyz` are requested, then `/livez` answers 200 and `/readyz` answers 503.
 - [ ] AC-6: Given the test environment runs, when CI runs the `e2e` command from `.factory/setup.json` with `BASE_URL`, then at least one E2E test (the start page or entry point of the app loads) passes.
 - [ ] AC-7: Given `factory-verify` runs, then `.factory/setup.json` contains the checks `delivery-config`, `workflows`, `dockerfile` and `compose-test` and all of them are green.
+<!-- only if: operating mode deployed -->
 - [ ] AC-8: Given a push to `main`, when the workflow runs, then it builds the image and deploys nothing, because `.factory/delivery.json` has no `staging` or `production` environment yet. _(after merge)_
+<!-- only if: operating mode delivered -->
+- [ ] AC-8: Given a push to `main`, when the workflow runs, then it builds the image and deploys nothing, because `.factory/delivery.json` has only the `test` environment. _(after merge)_
 - [ ] AC-9: Given the repo, then neither the workflow nor `deploy/compose.test.yml` nor the `Dockerfile` contain secrets other than recognizable test values (e.g. `test-health-token`).
 
 ## Edge Cases

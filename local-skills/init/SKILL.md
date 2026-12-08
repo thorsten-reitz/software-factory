@@ -53,12 +53,20 @@ Resolve before the feature map. Ask what the product must run on (web app, API, 
 - Typical recommendation for web apps with accounts and data: Next.js + TypeScript + Tailwind + shadcn/ui, **self-hosted Postgres** with a migration tool (e.g. Drizzle Kit) and a login library (e.g. Better Auth), Vitest + Playwright. Stack packs `nextjs` and `postgres`.
 - Supabase (database + login as a managed service) stays an option, e.g. when the user already uses it or wants no database operations of their own. Stack pack `supabase`; backups then come from Supabase, which is a deviation recorded in `docs/operations.md`.
 - Without accounts or shared data: no backend, local storage.
+- Java (service or library): Maven with the Maven Wrapper, JUnit 5 + AssertJ, Spotless, Error Prone + NullAway. Stack pack `java-maven`; with self-hosted Postgres also `postgres`.
 - Any other stack is equally fine (Python/FastAPI + Alembic, Laravel, Rails, SvelteKit, Go …). With self-hosted Postgres, add the `postgres` stack pack whatever the framework.
 
 Resolve with the user: language/runtime, framework, UI, data storage, migration tool, login, tests, package manager, hosting.
 
 ### Mandatory: Operations
-Right after the stack decision, before the design system. Same rules as the rest of the interview: **one question per turn, always with a recommendation** derived from the briefing, the stack and `conventions/README.md`. Every project that runs as a service gets this section. If the product is not deployed as a service (library, CLI, mobile app without backend), say so, record it in `docs/operations.md`, and generate only PROJ-1 and PROJ-2 of the platform specs.
+Right after the stack decision, before the design system. Same rules as the rest of the interview: **one question per turn, always with a recommendation** derived from the briefing, the stack and `conventions/README.md`.
+
+**First question: the operating mode** (section "Betriebsart" in the guide). Recommend one from the briefing:
+- **deployed** (default): this project runs the app itself in staging and production. Topics 1–6 below; platform specs PROJ-1 to PROJ-7.
+- **delivered**: the project delivers an image or a runnable JAR that runs as a service, but another project deploys it (e.g. the briefing names a combined deployment of several components). Ask which project that is (`{{DEPLOYED_BY}}`: its repo, or a description if it does not exist yet). Topics as adapted below; platform specs PROJ-1 to PROJ-3.
+- **not a service**: library, CLI, mobile app without backend. Skip topics 1–5 and ask only topic 6; platform specs PROJ-1 and PROJ-2.
+
+The operating mode is a regular choice of the convention, never a deviation: do not list it under "Deviations" in `docs/operations.md`.
 
 Work through these topics in this order. Each topic may take more than one question:
 
@@ -77,6 +85,14 @@ Work through these topics in this order. Each topic may take more than one quest
 5. **Observability and watchdog.** Recommend: logs and host metrics to the central Grafana on the factory server (on for production, also for staging if capacity allows), app metrics off unless needed; watchdog healthchecks.io; GitHub Actions probe off (costs Actions minutes in private repos, scheduled runs get disabled after 60 days of inactivity in public repos); external HTTP check off (UptimeRobot as an option, alerts by email only).
 6. **Requirements beyond the briefing and the convention:** availability target, retention obligations, data location, customer requirements. Map each to a decision, or record that there are none.
 
+With **delivered**, the topics shrink to what the deploying project needs to know from this one:
+1. Environments: only `test` in CI. No domains, ports, hosts, provisioning or capacity check.
+2. Tier: none of its own (`tier` stays `compose` only because the schema requires it). Ask instead for the resources per instance: memory, CPU, volumes, whether several instances may run side by side.
+3. State: derive and confirm it as usual, and for each entry whether the deploying project must back it up. No questions on backup schedule, PITR, staging data or the offline key.
+4. Health components: as usual. This project builds the endpoints (PROJ-3); the deploying project uses them for its health gates and heartbeats.
+5. Observability and watchdog: off here. Ask what the app provides for them (log format, `/metrics`).
+6. Requirements: as usual. Secrets: names only, and whether the app reads them from environment variables or mounted files; no Infisical project here.
+
 Feature flags are not a question of their own: `flags.enabled` stays `false` until the first feature that needs a flag sets up OpenFeature with flagd.
 
 Summarize all operations decisions in one short list at the end and get the user's confirmation before writing the files.
@@ -89,11 +105,11 @@ Options: file/link from the user, a short description (colors, fonts, feel), or 
 Write them in the project language. The project template may contain German headings and placeholder texts; if the project language is not German, translate them while filling in the documents.
 
 1. **`docs/PRD.md`**: vision, target group, core functions (2–3 sentences, no feature table), success criteria, constraints (incl. lines for data protection, hosting and **UI language(s)**, e.g. `Datenschutz:`, `Hosting:`, `UI-Sprache(n):` in German or `Data protection:`, `Hosting:`, `UI language(s):` in English), non-goals.
-2. **`docs/stack.md`**: fill every line of the template. Under **Stack-Packs** list the factory packs that apply (`nextjs`, `postgres`, `supabase`, … — only names that exist in the Software Factory repo under `workflows/starter-kit/stacks/`; if none fits, write "none" in the project language and put the key conventions directly under the conventions heading, **Konventionen** in the German template).
-3. **`docs/operations.md`** from `conventions/templates/operations.<lang>.md` (`de` for German, `en` for every other language, translated into the project language). Fill every placeholder and every italic fill-in hint from the Operations section: environments and placement, tier with reason and the capacity calculation, state and backup, location of the offline key copy, health components, observability and watchdog, secret names (fixed names plus every app secret the stack needs, e.g. `DATABASE_URL`, `POSTGRES_PASSWORD`, login secrets), additional requirements, deviations with reason and date. Remove lines whose `<!-- nur wenn: … -->` / `<!-- only if: … -->` condition does not hold. Never write a secret value.
+2. **`docs/stack.md`**: fill every line of the template. Under **Stack-Packs** list the factory packs that apply (`nextjs`, `postgres`, `supabase`, `java-maven`, … — only names that exist in the Software Factory repo under `workflows/starter-kit/stacks/`; if none fits, write "none" in the project language and put the key conventions directly under the conventions heading, **Konventionen** in the German template).
+3. **`docs/operations.md`** from `conventions/templates/operations.<lang>.md` (`de` for German, `en` for every other language, translated into the project language). Fill every placeholder and every italic fill-in hint from the Operations section: environments and placement, tier with reason and the capacity calculation, state and backup, location of the offline key copy, health components, observability and watchdog, secret names (fixed names plus every app secret the stack needs, e.g. `DATABASE_URL`, `POSTGRES_PASSWORD`, login secrets), additional requirements, deviations with reason and date. Keep the variants for the chosen operating mode (`<!-- nur wenn: Betriebsart … -->` / `<!-- only if: operating mode … -->`) and replace `{{DEPLOYED_BY}}`. Remove lines, table rows and sections whose condition does not hold (the three forms of the comment are explained in `conventions/README.md`); with **not a service**, keep the variants for deployed (as before the operating mode existed) and write "not applicable" with the reason wherever they do not apply. The same holds for the platform specs. Never write a secret value.
 4. **`docs/design-system.md`**
-5. **Platform specs** from `conventions/specs/de/` (German) or `conventions/specs/en/` (every other language, translated): PROJ-1 to PROJ-7, each saved as `features/<file name without .md>/spec.md` (e.g. `features/PROJ-4-deploy-staging/spec.md`). For each one: replace every `{{…}}` placeholder (table in `conventions/README.md`), remove lines whose condition comment does not hold and the comments of those that do, renumber the acceptance criteria without gaps. Skip PROJ-6 if the project has no state, PROJ-7 if both observability and watchdog are off (record either in `docs/operations.md`). Show the user the list of platform specs with one line each and the prerequisites (human) of each; they approve them like any spec. Status `Planned`.
-6. **`features/INDEX.md`**: feature map with a type column. Columns: ID, Feature, Type (German: Typ), Status, Folder (German: Ordner). Type is `Plattform` (German) / `Platform` (English) for the platform specs and `Produkt` / `Product` for product features. Platform specs come first (PROJ-1 … PROJ-7, status `Planned`, folder set), product features follow from the next ID (normally PROJ-8, status `Roadmap`, folder empty). Under the table: the **build order** with priorities and dependencies (German: `Bau-Reihenfolge`), e.g.
+5. **Platform specs** from `conventions/specs/de/` (German) or `conventions/specs/en/` (every other language, translated): PROJ-1 to PROJ-7, each saved as `features/<file name without .md>/spec.md` (e.g. `features/PROJ-4-deploy-staging/spec.md`). For each one: replace every `{{…}}` placeholder (table in `conventions/README.md`), remove lines whose condition comment does not hold and the comments of those that do, renumber the acceptance criteria without gaps. Skip PROJ-6 if the project has no state, PROJ-7 if both observability and watchdog are off (record either in `docs/operations.md`). Operating mode **delivered**: only PROJ-1 to PROJ-3; **not a service**: only PROJ-1 and PROJ-2. Show the user the list of platform specs with one line each and the prerequisites (human) of each; they approve them like any spec. Status `Planned`.
+6. **`features/INDEX.md`**: feature map with a type column. Columns: ID, Feature, Type (German: Typ), Status, Folder (German: Ordner). Type is `Plattform` (German) / `Platform` (English) for the platform specs and `Produkt` / `Product` for product features. Platform specs come first (PROJ-1 … PROJ-7, status `Planned`, folder set), product features follow from the next ID (PROJ-8; PROJ-4 when delivered, PROJ-3 when not a service; status `Roadmap`, folder empty). Under the table: the **build order** with priorities and dependencies (German: `Bau-Reihenfolge`), e.g.
    ```
    P0: PROJ-1 → PROJ-2 → PROJ-3 → PROJ-4 → PROJ-5
    P1: PROJ-6 (braucht PROJ-4) · PROJ-7 (braucht PROJ-4)
@@ -123,12 +139,14 @@ After the documents are approved:
      }
    }
    ```
+   **No check repeats another.** Every check runs in `factory-verify` and again in CI. The separate `lint`, `typecheck`, `test` and `build` of the npm example fit because each is a different tool there. In a compiled stack (Java/Maven, Gradle, .NET, Rust, Go …) `build`/`verify` already compiles and runs every test: add no separate `test` check, and no `lint` that compiles, beside it, or the tests run twice. Java with Maven: only `format` and `verify` (stack pack `java-maven`).
    `language` is the project language from the first question (BCP 47). `dev` and `preview` must listen on `$PORT` and on all interfaces (`0.0.0.0`). **No web interface** (library, CLI, worker without HTTP): set `"preview": false` and leave out `dev`; then the factory starts no preview and posts no preview link. Remove the `_hinweis` key.
    **Platform checks:** add `delivery-config` and `workflows` now (the schema version in the URL is the same as in the caller workflow). The other platform checks (`dockerfile`, `compose-test`, `compose` or `helm`) belong to the files PROJ-2 and PROJ-4 create; those specs add them. The full list is in `conventions/README.md`. Install `check-jsonschema` (`uv tool install check-jsonschema`) and `actionlint` locally if they are missing, or tell the user.
 3. **Write `.factory/delivery.json`** from `conventions/templates/delivery.example.json`, with the Operations decisions:
    - `project` (repo name in lower case), `tier`, `provisioning`, `image`, `state`, `backup`, `health.components`, `observability`, `watchdog`, `flags` (`enabled: false`).
    - `environments` gets **only `test`** for now. `staging` and `production` are added by PROJ-4 and PROJ-5 once host and secrets exist; otherwise the first push to `main` would try to deploy. The planned domains, ports and hosts are in `docs/operations.md`.
    - No state → `"state": []` and `"backup": { "enabled": false }`.
+   - Operating mode **delivered**: `environments` keeps only `test` for good; `"tier": "compose"`, `"state": []` (the state is documented in `docs/operations.md` for the deploying project), `"backup": { "enabled": false }`, `"observability": { "enabled": false, "metrics": false }`, `"watchdog": { "provider": "none" }`, no `provisioning`.
    - Keep `$schema`. Validate: `check-jsonschema --schemafile <URL from the check> .factory/delivery.json`.
 4. **Write the caller workflow `.github/workflows/delivery.yml`** from the template `templates/delivery.yml` of factory-pipelines `v0.3.2` (it calls `thorsten-reitz/factory-pipelines/.github/workflows/delivery.yml@<version>` with `config: .factory/delivery.json`). Set the `@<version>` of that call to `PIPELINES_VERSION` (`@v0.3.2`), the same version as in `delivery-config`: the template of v0.3.2 still names `@v0.3.1`. Change one thing more: under `on:` keep only `workflow_dispatch` (with its inputs) and add the comment `# pull_request and push are enabled by PROJ-2 (CI)` in the project language. Without a Dockerfile and test environment every PR would fail; PROJ-2 builds them and switches the triggers on in its own PR.
 5. **Write `.github/CODEOWNERS`** from the template `templates/CODEOWNERS`, with `@OWNER` replaced by the user's GitHub login (`gh api user --jq .login`). It covers `/.github/`, `/.factory/delivery.json` and `/deploy/`.
@@ -140,7 +158,7 @@ After the documents are approved:
    RUN apt-get update && apt-get install -y --no-install-recommends php-cli composer && rm -rf /var/lib/apt/lists/*
    USER pwuser
    ```
-   Java (Maven or Gradle): install `openjdk-21-jdk-headless` here. In CI the checks of factory-pipelines (since v0.3.1) set up the JDK themselves from the build file, in the version of `.java-version` (default 21); write `.java-version` when the minimum version is not 21.
+   Java (Maven or Gradle): install `openjdk-21-jdk-headless` here. In CI the checks of factory-pipelines (since v0.3.1) set up the JDK themselves from the build file, in the version of `.java-version` (default 21). Always write `.java-version` with the minimum version (Maven: equal to `maven.compiler.release`). Maven projects follow the stack pack `java-maven`: Maven Wrapper, `.mvn/maven.config` with retries, `.mvn/wgetrc`, the enforcer rule for `.java-version`, and an own `.github/workflows/ci.yml` for further JDK versions (25).
 8. **Accounts and servers:** do not create them yourself. Give the user a checklist in their language of what only they can do, in the order the platform specs need it (each spec repeats its part under "Prerequisites (human)" / "Voraussetzungen (Mensch)", and the factory asks as long as an item there is not ticked):
    - **Infisical** (Cloud EU): project with environments `staging` and `production`; machine identity for GitHub with OIDC (subject per environment), machine identity per host with Universal Auth; repo variables `INFISICAL_PROJECT_ID` and `INFISICAL_IDENTITY_ID`; the secrets listed in `docs/operations.md`.
    - **S3 bucket** and access keys; offline copy of `RESTIC_PASSWORD` at the place named in `docs/operations.md`.
@@ -149,24 +167,27 @@ After the documents are approved:
    - **healthchecks.io** account and checks (heartbeat per environment, backup, restore test).
    - **GitHub environments** `staging` and `production` (production: the user as required reviewer, `main` only). `scripts/add-repo.sh` of the factory creates them.
    For local development the app reads its settings from `.env.local` (never committed). With Supabase: project in region `eu-central-1` for EU users.
+   Operating mode **delivered**: of this list only GitHub Actions and GHCR (PROJ-2) remain. Instead, the deploying project takes over state, health components, secret names and resources from `docs/operations.md`; put that on the checklist.
 
 ## Checklist Before Completion
 - [ ] Briefing read, only gaps asked
 - [ ] Project language confirmed and saved in `.factory/setup.json` → `language`
 - [ ] UI language(s) of the app recorded in the PRD
 - [ ] `docs/PRD.md`, `docs/stack.md`, `docs/design-system.md` written and approved
+- [ ] Operating mode chosen (deployed, delivered, not a service); with delivered, the deploying project named
 - [ ] Operations section done, `docs/operations.md` written and approved
 - [ ] Platform specs in `features/PROJ-*/spec.md`, placeholders replaced, approved
 - [ ] `features/INDEX.md` with platform specs (type Platform), product features, build order, next free ID
 - [ ] Stack scaffolded, test framework with one green test
 - [ ] `.factory/setup.json` filled incl. platform checks `delivery-config` and `workflows`, all checks pass locally
 - [ ] `.factory/delivery.json` valid against the schema, `environments` only `test`
+- [ ] No check in `.factory/setup.json` repeats another (compiled stacks: no `test` beside `build`/`verify`)
 - [ ] `.github/workflows/delivery.yml` (manual trigger only) and `.github/CODEOWNERS` written
 - [ ] `.factory/Dockerfile` if the runtime needs it
 - [ ] Checklist of human steps given to the user
 
 ## Handoff
-Tell the user, in their language: the project is set up and the platform specs are written. Next step is `/to-factory PROJ-1` (conventions check), then hand over PROJ-2 to PROJ-7 in the build order as their prerequisites are done. Product features start with `/write-spec PROJ-8` and can go to the factory once PROJ-2 is done.
+Tell the user, in their language: the project is set up and the platform specs are written. Next step is `/to-factory PROJ-1` (conventions check), then hand over PROJ-2 to PROJ-7 in the build order as their prerequisites are done. Product features start with `/write-spec PROJ-8` and can go to the factory once PROJ-2 is done. Operating mode delivered: PROJ-2 and PROJ-3, product features from PROJ-4; not a service: PROJ-2, product features from PROJ-3.
 
 ## Git Commit
 Prefix in English, text in the project language, e.g.:

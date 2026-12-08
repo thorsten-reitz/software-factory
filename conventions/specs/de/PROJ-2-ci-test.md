@@ -17,7 +17,10 @@
 
 ## Außerhalb des Umfangs
 - Vollständiger Health-Standard mit `/health` und Komponenten (PROJ-3); hier nur ein minimales `/livez` und `/readyz`, weil die Test-Umgebung sie prüft
+<!-- nur wenn: Betriebsart betrieben -->
 - Deploy nach staging oder production (PROJ-4, PROJ-5)
+<!-- nur wenn: Betriebsart ausgeliefert -->
+- Deploy, staging und production (Sache von {{DEPLOYED_BY}})
 - Eigene Pipeline-Logik im Projekt: die Logik liegt in `factory-pipelines`
 
 ## Akzeptanzkriterien
@@ -28,7 +31,10 @@
 - [ ] AK-5: Angenommen die App läuft, aber eine kritische Abhängigkeit (z. B. die Datenbank) ist nicht erreichbar, wenn `/livez` und `/readyz` abgefragt werden, dann antwortet `/livez` mit 200 und `/readyz` mit 503.
 - [ ] AK-6: Angenommen die Test-Umgebung läuft, wenn CI den Befehl `e2e` aus `.factory/setup.json` mit `BASE_URL` ausführt, dann läuft mindestens ein E2E-Test (Startseite bzw. Einstiegspunkt der App lädt) grün.
 - [ ] AK-7: Angenommen `factory-verify` läuft, dann enthält `.factory/setup.json` die Checks `delivery-config`, `workflows`, `dockerfile` und `compose-test` und alle sind grün.
+<!-- nur wenn: Betriebsart betrieben -->
 - [ ] AK-8: Angenommen ein Push auf `main`, wenn der Workflow läuft, dann baut er das Image und deployt nichts, weil `.factory/delivery.json` noch keine Umgebung `staging` oder `production` enthält. _(nach dem Merge)_
+<!-- nur wenn: Betriebsart ausgeliefert -->
+- [ ] AK-8: Angenommen ein Push auf `main`, wenn der Workflow läuft, dann baut er das Image und deployt nichts, weil `.factory/delivery.json` nur die Umgebung `test` enthält. _(nach dem Merge)_
 - [ ] AK-9: Angenommen das Repo, dann enthalten weder Workflow noch `deploy/compose.test.yml` noch `Dockerfile` Secrets außer erkennbaren Testwerten (z. B. `test-health-token`).
 
 ## Edge Cases

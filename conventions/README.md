@@ -19,6 +19,25 @@ Leitfaden für den Betrieb jedes Projekts, das die Software Factory baut. Hinter
 - **Gemergt und freigegeben wird vom Menschen.** Die Factory merged nie, production braucht immer eine Freigabe.
 - **Die Factory sieht nie Produktions-Secrets oder -Daten.** Secret-Namen stehen in `docs/operations.md`, die Werte setzt der Mensch in Infisical.
 
+## Betriebsart
+
+Die erste Frage von `/init` im Abschnitt Betrieb. Sie entscheidet, welche Teile dieses Leitfadens gelten.
+
+| Betriebsart | Passt, wenn | Umgebungen | Plattform-Specs |
+|---|---|---|---|
+| **betrieben** (Standard) | dieses Projekt betreibt die App selbst | test, staging, production | PROJ-1 bis PROJ-7 |
+| **ausgeliefert** | das Projekt liefert ein Image oder ein ausführbares JAR, das als Dienst läuft, aber ein anderes Projekt betreibt es (z. B. ein gemeinsames Deployment mehrerer Komponenten) | nur test | PROJ-1 bis PROJ-3 |
+| **kein Dienst** | Bibliothek, CLI, mobile App ohne Backend | keine, nur CI | PROJ-1 und PROJ-2 |
+
+**ausgeliefert** im Einzelnen:
+- `.factory/delivery.json`: `environments` enthält dauerhaft nur `test`, dazu `state: []`, `backup.enabled: false`, `observability.enabled: false` und `watchdog.provider: "none"`. `tier` bleibt `compose`, weil das Schema eine Stufe verlangt; ohne staging und production wird nichts deployt.
+- `docs/operations.md` hält für das betreibende Projekt fest, was es zum Betrieb braucht: Zustand und was davon zu sichern ist, Health-Komponenten, Secret-Namen und wie die App sie liest, Ressourcenbedarf je Instanz, was die App für Logs und Metriken mitbringt. Die Vorlage hat dafür eigene Varianten (`<!-- nur wenn: Betriebsart ausgeliefert -->`).
+- Kein Infisical-Projekt, keine Hosts, kein S3-Bucket, kein healthchecks.io in diesem Projekt. Die Werte der Secrets stellt das betreibende Projekt bereit.
+- Die Health-Endpunkte (PROJ-3) baut dieses Projekt: Das betreibende Projekt nutzt sie für seine Health-Gates und Heartbeats.
+- Die Betriebsart ist keine Abweichung und steht nicht unter „Abweichungen“.
+
+**kein Dienst:** Wie bisher gelten die Zeilen und Abschnitte für `betrieben`; `/init` passt sie an und schreibt bei allem, was nicht zutrifft, „entfällt“ mit Grund.
+
 ## Dateien im Projekt
 
 | Datei | Von wem | Inhalt |
@@ -36,7 +55,7 @@ Leitfaden für den Betrieb jedes Projekts, das die Software Factory baut. Hinter
 
 `/init` legt `.github/workflows/delivery.yml` an, aber nur mit dem Auslöser `workflow_dispatch`. Ohne `Dockerfile` und Test-Umgebung wäre jeder PR rot, auch der PR der Factory für PROJ-1. PROJ-2 baut Image und Test-Umgebung und schaltet im selben PR `pull_request` und `push` ein. Der Lauf auf diesem PR ist dann schon der Beleg für die Abnahme.
 
-Aus demselben Grund enthält `.factory/delivery.json` nach `/init` unter `environments` nur `test`. Die Einträge `staging` (PROJ-4) und `production` (PROJ-5) kommen erst mit ihren Specs, wenn die Voraussetzungen erfüllt sind. Sonst würde schon der erste Push auf `main` einen Deploy ohne Host und Secrets versuchen. Geplante Domains, Ports und Hosts stehen bis dahin in `docs/operations.md`.
+Aus demselben Grund enthält `.factory/delivery.json` nach `/init` unter `environments` nur `test`. Die Einträge `staging` (PROJ-4) und `production` (PROJ-5) kommen erst mit ihren Specs, wenn die Voraussetzungen erfüllt sind. Sonst würde schon der erste Push auf `main` einen Deploy ohne Host und Secrets versuchen. Geplante Domains, Ports und Hosts stehen bis dahin in `docs/operations.md`. Bei Betriebsart ausgeliefert bleibt es bei `test`.
 
 ## Umgebungen und Ort
 
@@ -122,6 +141,8 @@ P1: PROJ-6 Backup + Restore-Test (braucht PROJ-4) · PROJ-7 Observability + Watc
 Produkt-Features ab PROJ-8, starten sobald PROJ-2 fertig ist
 ```
 
+Bei Betriebsart ausgeliefert: `P0: PROJ-1 → PROJ-2 → PROJ-3`, Produkt-Features ab PROJ-4. Bei kein Dienst: `P0: PROJ-1 → PROJ-2`, Produkt-Features ab PROJ-3.
+
 | Vorlage | Inhalt |
 |---|---|
 | `PROJ-1-conventions-check.md` | Factory gleicht Brief, PRD, Stack, Code und `docs/operations.md` ab und schließt Lücken |
@@ -151,8 +172,9 @@ Produkt-Features ab PROJ-8, starten sobald PROJ-2 fertig ist
 | `{{HEALTH_COMPONENTS}}` | Liste der Komponenten, z. B. „`db` (kritisch), `mail`“ |
 | `{{WATCHDOG}}` | z. B. „healthchecks.io“, „healthchecks.io und GitHub-Actions-Probe alle 30 Minuten“ |
 | `{{PIPELINES_VERSION}}` | Version von factory-pipelines im Aufruf-Workflow, derzeit `v0.3.2` |
+| `{{DEPLOYED_BY}}` | nur bei Betriebsart ausgeliefert: das betreibende Projekt, z. B. sein Repo oder „das gemeinsame Deployment von …“ |
 
-Der Kommentar `<!-- nur wenn: … -->` bzw. `<!-- only if: … -->` gilt für die Zeile direkt darunter. Trifft die Bedingung nicht zu, entfernt `/init` die Zeile, sonst nur den Kommentar. Danach nummeriert `/init` die Akzeptanzkriterien lückenlos durch. Kursive Hinweise (`_…_`) in den Vorlagen sind Ausfüllhilfen und werden ersetzt.
+Der Kommentar `<!-- nur wenn: … -->` bzw. `<!-- only if: … -->` gilt für die Zeile direkt darunter. In einer Tabellenzeile steht er stattdessen in der letzten Zelle und gilt für diese Zeile (eine eigene Kommentarzeile würde die Tabelle trennen). Am Ende einer Überschrift gilt er für den ganzen Abschnitt bis zur nächsten Überschrift derselben Ebene; so stehen Varianten eines Abschnitts für die Betriebsarten nebeneinander. Trifft die Bedingung nicht zu, entfernt `/init` die Zeile bzw. den Abschnitt, sonst nur den Kommentar. Danach nummeriert `/init` die Akzeptanzkriterien lückenlos durch. Kursive Hinweise (`_…_`) in den Vorlagen sind Ausfüllhilfen und werden ersetzt.
 
 ## Plattform-Checks in `.factory/setup.json`
 
@@ -182,3 +204,5 @@ Einmal pro Projekt bzw. Server, nichts davon per SSH:
 - GitHub-Umgebungen `staging` und `production` (macht `scripts/add-repo.sh`), production freigeben, PRs mergen.
 
 Jede Plattform-Spec führt ihren Teil davon als Checkliste unter „Voraussetzungen (Mensch)“.
+
+Bei Betriebsart ausgeliefert entfällt das bis auf GitHub Actions und GHCR (PROJ-2). Dafür übernimmt das betreibende Projekt Zustand, Health-Komponenten, Secret-Namen und Ressourcenbedarf aus `docs/operations.md`.
