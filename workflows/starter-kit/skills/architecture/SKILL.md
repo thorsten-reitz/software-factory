@@ -43,6 +43,7 @@ If the project has `docs/operations.md` and `.factory/delivery.json`, it follows
 - **New secrets** (API keys, credentials) → names only, listed in `docs/operations.md`. The human sets the values in Infisical; never plan a value into the repo.
 - **Bigger features** (new user-facing area, changed core flow, anything risky to switch on for everyone at once) → behind an OpenFeature flag in `flags/flags.json`, off in production at first. If the spec asks for a flag or the feature is big, plan it; if `flags.enabled` is still `false`, the build sets up OpenFeature with flagd first.
 - **Platform specs** (`**Typ:** Plattform` / `**Type:** Platform`): plan with the templates from `factory-pipelines` (see the playbook), not with pipelines of your own.
+- **Operating mode delivered** (the line "Betriebsart" / "Operating mode" at the top of `docs/operations.md`): another project deploys the app. New state goes into section 3 of `docs/operations.md` with whether that project must back it up, and `state` in `.factory/delivery.json` stays empty; that project sets the secret values, not Infisical.
 
 ## After Saving
 - Do not change `features/INDEX.md`: the board shows the progress, and the runner sets the final status after the merge.

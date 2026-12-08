@@ -49,6 +49,7 @@ Applies when the project has `docs/operations.md` and `.factory/delivery.json` (
 - **New secrets → names in `docs/operations.md`.** Read them from the environment, add the name to the "Secrets" section with its purpose and environments. Never write a value into code, config, tests or the PR; for tests use obvious test values. The human sets the real values in Infisical. Mention new secret names in the PR body, because the deploy fails until they exist.
 - **Bigger features behind a flag.** If `design.md` plans a flag or the spec asks for one: evaluate it through the OpenFeature SDK, define it in `flags/flags.json` with `off` for production. If `flags.enabled` in `.factory/delivery.json` is still `false`, set up OpenFeature with the flagd provider (in-process, reading `flags/flags.json`) first and set `flags.enabled` to `true`.
 - **Migrations** follow expand/contract (stack pack `postgres`): every migration works with the previous app version.
+- **Operating mode delivered** (top of `docs/operations.md`): another project deploys the app. New state goes into section 3 of `docs/operations.md` instead of `state` (which stays empty), and the deploying project sets the secret values instead of Infisical.
 - Every change to `.github/`, `.factory/delivery.json` or `deploy/` is listed in the PR body (playbook, "Changes to pipeline and operations configuration").
 
 ## Step 6: Tests

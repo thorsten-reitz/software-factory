@@ -523,6 +523,17 @@ async function readRepoFile(repo: string, path: string, ref: string): Promise<{ 
   }
 }
 
+/**
+ * Nachricht für den direkten Status-Commit auf dem Standard-Branch: mit `[skip ci]` in der ersten Zeile. Der Commit
+ * ändert nur Status-Zellen in INDEX.md, die Commits davor hat die CI schon geprüft (PR und Merge auf dem Standard-Branch).
+ * Ohne den Vermerk lief die volle CI noch einmal, bei kompilierten Stacks samt Tests und Image. Nicht für den Docs-PR:
+ * Dort stünden Pflicht-Checks ohne Lauf für immer auf "ausstehend", und der PR ließe sich nicht mergen.
+ */
+export function skipCi(message: string): string {
+  const [subject, ...rest] = message.split("\n");
+  return [`${subject} [skip ci]`, ...rest].join("\n");
+}
+
 /** Ein einziger Docs-PR mit genau diesem Inhalt, auf dem aktuellen Stand des Standard-Branches */
 async function indexPullRequest(repo: string, base: string, text: string, message: string, pr: { title: string; body: string }) {
   const baseSha = (await gh(["api", `repos/${repo}/git/ref/heads/${base}`, "--jq", ".object.sha"])).trim();
@@ -576,7 +587,7 @@ async function syncIndex(cfg: Config, repo: string, merged: { number: number; bo
   if (state.direct) {
     try {
       await gh(["api", "-X", "PUT", `repos/${repo}/contents/${INDEX_PATH}`, "--input", "-"],
-        JSON.stringify({ message: t.indexCommit(features), content: Buffer.from(text, "utf8").toString("base64"), sha: file.sha, branch: base }));
+        JSON.stringify({ message: skipCi(t.indexCommit(features)), content: Buffer.from(text, "utf8").toString("base64"), sha: file.sha, branch: base }));
       log("index:updated", { repo, features: changed, via: "commit" });
       return;
     } catch (e) {
@@ -586,7 +597,7 @@ async function syncIndex(cfg: Config, repo: string, merged: { number: number; bo
       log("index:direct-refused", { repo, error: String(e).slice(0, 300) });
     }
   }
-  await indexPullRequest(repo, base, text, t.indexCommit(features), t.indexPr(features));
+  await indexPullRequest(repo, base, text, t.indexCommit(features), t.indexPr(features)); // ohne [skip ci], s. skipCi
   log("index:updated", { repo, features: changed, via: "pr" });
 }
 
