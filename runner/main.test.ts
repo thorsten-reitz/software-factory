@@ -1293,7 +1293,7 @@ test("Hooks des Repos laufen nach den Prüfungen weiter: .git/hooks (git-lfs) un
 
 // ---------- Feature-Status in features/INDEX.md nach dem Merge ----------
 
-import { featureIdOf, INDEX_BRANCH, markIndexDone } from "./main.ts";
+import { featureIdOf, INDEX_BRANCH, markIndexDone, skipCi } from "./main.ts";
 
 // Die beiden Formate aus echten Projekten: Status als dritte bzw. vierte Spalte, Ordner als Text bzw. Link
 const INDEX_A = [
@@ -1334,6 +1334,12 @@ test("featureIdOf: Feature-ID aus der Spec-Zeile, ohne Spec keine", () => {
   assert.equal(featureIdOf({ body: "Login ist kaputt" }), null);
 });
 
+test("skipCi: [skip ci] ans Ende der ersten Zeile, der Rest der Nachricht bleibt", () => {
+  assert.equal(skipCi("docs(features): Status Done für PROJ-1 nach dem Merge\n\n- PROJ-1 (#12)"),
+    "docs(features): Status Done für PROJ-1 nach dem Merge [skip ci]\n\n- PROJ-1 (#12)");
+  assert.equal(skipCi("docs: x"), "docs: x [skip ci]");
+});
+
 const doneIssue = (number: number, folder: string) => ({ number, title: "x", body: `Spec: features/${folder}/spec.md\n\nText` });
 const jsonInput = (call: Call | undefined) => JSON.parse(call?.stdin || "null");
 
@@ -1349,6 +1355,8 @@ test("Nach dem Merge: Status Done direkt auf dem Standard-Branch, wenn das Repo 
   const text = Buffer.from(body.content, "base64").toString("utf8");
   assert.ok(text.includes("| PROJ-1 | App shell | Done |") && text.includes("| Login \\| Logout | Done |"), text);
   assert.ok(body.message.startsWith("docs(features): Status Done für PROJ-1, PROJ-2 nach dem Merge") && body.message.includes("- PROJ-1 (#12)"), body.message);
+  // Kein weiterer CI-Lauf auf dem Standard-Branch für einen Commit, der nur Status-Zellen ändert
+  assert.ok(body.message.split("\n")[0].endsWith(" [skip ci]"), body.message);
   assert.ok(!calls.some((x) => x.cmd[1] === "pr" && x.cmd[2] === "create"));
   // Ohne neuen Merge gleicht der nächste Durchlauf erst nach 30 Minuten wieder ab
   calls.length = 0;
@@ -1368,6 +1376,9 @@ test("Nach dem Merge: verbieten die Regeln des Repos direkte Commits, ein einzig
   assert.ok(tree.tree[0].content.includes("| PROJ-11 | External check protocol | Product | Done |"), JSON.stringify(tree));
   const commit = jsonInput(calls.find((x) => x.cmd[3] === "POST" && String(x.cmd[4]).endsWith("/git/commits")));
   assert.deepEqual(commit.parents, [headSha]); // auf dem aktuellen Stand des Standard-Branches
+  // Im Docs-PR müssen die Pflicht-Checks laufen, sonst bleiben sie ausstehend und der PR lässt sich nicht mergen
+  assert.ok(commit.message.startsWith("docs(features): Status Done für PROJ-11 nach dem Merge"), commit.message);
+  assert.ok(!/\[(skip ci|ci skip|no ci|skip actions|actions skip)\]/i.test(commit.message), commit.message);
   assert.ok(calls.some((x) => x.cmd[3] === "PATCH" && String(x.cmd[4]).endsWith(`/git/refs/heads/${INDEX_BRANCH}`)));
   const pr = calls.find((x) => x.cmd[1] === "pr" && x.cmd[2] === "create");
   assert.ok(pr?.cmd.includes(INDEX_BRANCH) && pr.cmd.includes("docs(features): Status Done in features/INDEX.md"), pr?.cmd.join(" "));
