@@ -11,7 +11,7 @@ Gilt, wenn `docs/stack.md` unter „Stack-Packs“ `java-maven` nennt. Gelernt a
   </evaluateBeanshell>
   ```
 - Die Checks von factory-pipelines (ab v0.3.1) richten das JDK aus `.java-version` ein. Die Factory baut mit dem JDK aus `.factory/Dockerfile` (unten).
-- CI testet auch auf der neuesten LTS (derzeit 25), in einem eigenen Workflow `.github/workflows/ci.yml` mit Matrix (unten).
+- CI testet auch auf der neuesten LTS (derzeit 25): `java_versions: "21 25"` im Aufruf von factory-pipelines (ab v0.4.0, unten), kein eigener Workflow dafür.
 
 ## Maven Wrapper und Netz
 - Immer `./mvnw` (Maven Wrapper, `distributionType=only-script`, Maven-Version in `.mvn/wrapper/maven-wrapper.properties`), nie ein systemweites `mvn`.
@@ -31,7 +31,9 @@ Gilt, wenn `docs/stack.md` unter „Stack-Packs“ `java-maven` nennt. Gelernt a
   ```
 
 ## Maven-Cache in CI
-In eigenen Workflows `actions/cache` statt `cache: maven` von `actions/setup-java`. Dessen Schlüssel muss exakt passen: Nach jeder POM-Änderung (Versionssprung, Dependabot) lädt der Lauf alles neu und läuft öfter in die Drosselung. Mit `restore-keys` kommt der vorige Stand zurück, und nur Geändertes wird geladen. `~/.m2/wrapper` gehört dazu, sonst lädt jeder Lauf Maven neu.
+factory-pipelines (ab v0.4.0) macht das in `delivery.yml` und `checks.yml` selbst: Cache mit `restore-keys` einschließlich `~/.m2/wrapper`, Retries gegen HTTP 429 über `MAVEN_OPTS` (für Maven 3.9 und 3.10), Download des Wrappers mit bis zu 20 Versuchen. `.mvn/maven.config` und `.mvn/wgetrc` (oben) braucht das Projekt trotzdem, für die Factory und den Docker-Build.
+
+Nur in eigenen Workflows (z. B. einem Gate vor dem Release): `actions/cache` statt `cache: maven` von `actions/setup-java`. Dessen Schlüssel muss exakt passen: Nach jeder POM-Änderung (Versionssprung, Dependabot) lädt der Lauf alles neu und läuft öfter in die Drosselung. Mit `restore-keys` kommt der vorige Stand zurück, und nur Geändertes wird geladen. `~/.m2/wrapper` gehört dazu, sonst lädt jeder Lauf Maven neu.
 ```yaml
 - uses: actions/cache@<sha> # v6
   with:
@@ -95,8 +97,14 @@ dazu die Plattform-Checks aus `conventions/README.md`.
 - Laufzeit `eclipse-temurin:<version>-jre`, Nicht-root-Nutzer, Build-Argumente `GIT_COMMIT` und `APP_VERSION`. Basis-Images per Digest gepinnt (Dependabot hält sie aktuell).
 - Speicher der JVM über `-XX:MaxRAMPercentage`, nicht über ein festes `-Xmx`: Das Speicherlimit setzt die Umgebung.
 
-## CI für weitere JDK-Versionen (`.github/workflows/ci.yml`)
-- Matrix über die JDK-Versionen, jeweils `format` und `verify` (Schritte wie die Checks, Cache wie oben), `fail-fast: false`.
-- Mit `delivery.yml` von factory-pipelines laufen alle Checks schon dort, auf der Version aus `.java-version`. `ci.yml` prüft dann nur die weiteren Versionen (25), sonst läuft `verify` auf 21 zweimal. Ohne `delivery.yml` (Bibliothek) gehören alle Versionen in die Matrix.
-- `concurrency` mit `cancel-in-progress` nur für Pull Requests; Läufe auf `main` laufen zu Ende.
-- Ist der Job ein Pflicht-Check, filtert der Workflow nicht mit `paths-ignore`: Der Check bliebe ausstehend und blockierte den Merge. Stattdessen erkennt der Job reine Doku-Änderungen selbst und überspringt die teuren Schritte (Beispiel: off-core, `.github/scripts/docs-only`).
+## Weitere JDK-Versionen und Bibliotheken
+- **Anwendungen** (`delivery.yml`): `java_versions: "21 25"` unter `with:` im Aufruf. Die Version aus `.java-version` prüft der Job „Checks, Image, Test-Umgebung“; jede weitere bekommt einen Job „Checks (Java 25)“ nur mit `install` und den Checks. Deploys warten nicht darauf, das Image läuft mit der Mindestversion.
+- **Bibliotheken und CLIs ohne Image:** `.github/workflows/ci.yml` aus `templates/checks.yml` von factory-pipelines (ab v0.4.0), ebenfalls mit `java_versions`. Pflicht-Checks in der Branch-Regel: `ci / Checks (Java 21)`, `ci / Checks (Java 25)`.
+- Beide überspringen reine Doku-Änderungen und schon geprüfte Code-Stände im Job und melden trotzdem Erfolg. Als Pflicht-Check also kein `paths-ignore` und keine eigene Erkennung. Checks, die die JDK-Version kennen müssen, lesen sie aus `FACTORY_JAVA_VERSION`.
+- Kein eigener Workflow mit JDK-Matrix daneben, sonst läuft `verify` doppelt. Projekte mit eigener Matrix (off-core, off-engine, off-catalogue) stellen beim Wechsel auf v0.4.0 um und passen die Pflicht-Checks der Branch-Regel an.
+
+## Releases
+- Veröffentlichen (Maven Central, Image in GHCR, lauffähiges JAR, GitHub Release) über die Release-Komponente von factory-pipelines (ab v0.4.0): `.github/workflows/release.yml` aus `templates/java-release.yml`, `.factory/release.json` nach `templates/release.example.json`, Einrichtung nach `java-release/README.md` (Umgebung `release` mit Pflicht-Freigabe, Tag-Regel ohne Bypass, Secrets, GitHub App). Keine eigenen Release-Skripte, im POM kein `maven-gpg-plugin` und kein `central-publishing-maven-plugin`: Signieren und Hochladen macht die Komponente.
+- Vor dem ersten echten Tag ein Probelauf mit `vX.Y.Z-rc.1`; er findet fehlende Secrets, Rechte und Umgebungen, ohne etwas auf Maven Central zu veröffentlichen.
+- Fix forward: Tags werden nie verschoben oder gelöscht. Scheitert ein Release vor der Freigabe oder in der Komponente, folgt die nächste Patch-Version (Runbook in `java-release/README.md`).
+- Eine Plattform-Spec für Releases gibt es noch nicht; das Release ist ein Feature des Projekts mit eigener Spec.
