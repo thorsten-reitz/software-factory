@@ -31,7 +31,7 @@
 
 ## Acceptance Criteria
 - [ ] AC-1: Given the repo, then `.factory/delivery.json` has under `environments.staging` `port: {{STAGING_PORT}}`, `domain: "{{STAGING_DOMAIN}}"`, `autoDeploy: true` and `data: "{{STAGING_DATA}}"`, and the check `delivery-config` is green.
-<!-- only if: tier compose -->
+<!-- only if: tier compose or kamal -->
 - [ ] AC-2: Given `deploy/compose.yml`, then it contains no secrets, every service has a memory limit, the app only listens on `127.0.0.1:${PORT}`, migrations run in the `migrate` service (profile `migrate`), and the check `compose` (`docker compose config`) is green.
 <!-- only if: tier k3s -->
 - [ ] AC-2: Given the Helm chart in `deploy/helm/app`, then it contains no secrets, every container has resource limits and probes on `/livez` and `/readyz`, migrations run as a job before the rollout, and the check `helm` (`helm lint` and `kubeconform`) is green.

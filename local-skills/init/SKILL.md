@@ -24,7 +24,7 @@ Interview the user until you reach a **complete shared understanding**:
 3. Talk to the user in the language they write in. Everything you write into the project follows the **project language** (next section).
 4. **Find the factory repo.** This skill is a symlink into the Software Factory repo. Resolve it: `FACTORY_REPO="$(cd "$(dirname "$(realpath ~/.claude/skills/init/SKILL.md)")/../.." && pwd)"` and check that `$FACTORY_REPO/conventions/README.md` exists. Read that guide completely: it is the basis for the Operations section. If it cannot be found, ask the user for the path of their Software Factory checkout.
    Below, `conventions/…` always means `$FACTORY_REPO/conventions/…`.
-5. **Pipeline templates** come from the public repo `thorsten-reitz/factory-pipelines` at the pinned version **`v0.1.0`** (`PIPELINES_VERSION`). Fetch a template with `gh api -H "Accept: application/vnd.github.raw" "repos/thorsten-reitz/factory-pipelines/contents/<path>?ref=v0.1.0"`.
+5. **Pipeline templates** come from the public repo `thorsten-reitz/factory-pipelines` at the pinned version **`v0.3.2`** (`PIPELINES_VERSION`). Fetch a template with `gh api -H "Accept: application/vnd.github.raw" "repos/thorsten-reitz/factory-pipelines/contents/<path>?ref=v0.3.2"`.
 
 ## Mandatory First Question: Project Language
 The project language decides what language the factory writes in for this project: PRD and all other documents, specs, issue comments, pull requests and the text of commit messages.
@@ -68,11 +68,11 @@ Work through these topics in this order. Each topic may take more than one quest
    - `kamal`: one to a few hosts, deploys without interruption required.
    - `k3s` (+ Helm + Argo CD): from about 6–8 services, several nodes, self-healing or scaling needed, Kubernetes ecosystem jobs/operators, or the customer requires Kubernetes. Never on the factory server.
    - Managed Kubernetes: only documented (multi-zone HA, compliance). No templates.
-   - When in doubt, the simpler tier. factory-pipelines v0.1 only deploys `compose`; if the project needs another tier, recommend `compose` for now and record the target tier with its reason.
+   - When in doubt, the simpler tier. factory-pipelines v0.3.2 deploys all three tiers: `compose`, `kamal` and `k3s`. Its `k3s` runs one node per cluster (state lives on the node); several nodes need distributed storage, which the templates do not provide, so record that as a deviation. For managed Kubernetes, recommend the closest delivered tier and record the target tier with its reason.
    - **Capacity check** whenever an environment goes onto the factory server. Ask for the server's RAM (default 16 GB), `maxParallel` (default 2) and what else runs there, then show the calculation:
      `free = RAM − maxParallel × 3 GB (agent runs) − 1.5 GB (observability) − 1 GB (system, runner, Caddy) − 0.5 GB per open preview − memory limits of environments already there`.
      An environment needs the sum of its memory limits (template: app 768 MB + Postgres 512 MB ≈ 1.3 GB). With less than 1 GB left over, recommend its own VM. Example for the default server: 16 − 6 − 1.5 − 1 = 7.5 GB free.
-3. **State and backup.** Derive the state from the stack and the PRD (Postgres database, upload volumes, other files) and confirm it. Backups: restic to S3, daily, 7/4/12, weekly restore test (default). Ask whether point-in-time recovery is needed (only if losing up to a day of data is not acceptable; not yet in factory-pipelines v0.1). Staging data: `seed` (default, synthetic data) or `anonymized-copy` (warn about GDPR, especially with staging on the factory server, and that the anonymization SQL must be maintained with every schema change). Ask where the offline copy of the backup key (`RESTIC_PASSWORD`) will be kept — the location only, never the key.
+3. **State and backup.** Derive the state from the stack and the PRD (Postgres database, upload volumes, other files) and confirm it. Backups: restic to S3, daily, 7/4/12, weekly restore test (default). Ask whether point-in-time recovery is needed (only if losing up to a day of data is not acceptable; not yet in factory-pipelines v0.3.2). Staging data: `seed` (default, synthetic data) or `anonymized-copy` (warn about GDPR, especially with staging on the factory server, and that the anonymization SQL must be maintained with every schema change). Ask where the offline copy of the backup key (`RESTIC_PASSWORD`) will be kept — the location only, never the key.
 4. **Health components.** Derive them from the stack and PRD (e.g. `db` critical, `storage` critical, `mail` not critical) and let the user confirm which are critical.
 5. **Observability and watchdog.** Recommend: logs and host metrics to the central Grafana on the factory server (on for production, also for staging if capacity allows), app metrics off unless needed; watchdog healthchecks.io; GitHub Actions probe off (costs Actions minutes in private repos, scheduled runs get disabled after 60 days of inactivity in public repos); external HTTP check off (UptimeRobot as an option, alerts by email only).
 6. **Requirements beyond the briefing and the convention:** availability target, retention obligations, data location, customer requirements. Map each to a decision, or record that there are none.
@@ -118,7 +118,7 @@ After the documents are approved:
        "typecheck": "npx tsc --noEmit",
        "test": "npm test",
        "build": "npm run build",
-       "delivery-config": "check-jsonschema --schemafile https://raw.githubusercontent.com/thorsten-reitz/factory-pipelines/v0.1.0/schema/delivery.schema.json .factory/delivery.json",
+       "delivery-config": "check-jsonschema --schemafile https://raw.githubusercontent.com/thorsten-reitz/factory-pipelines/v0.3.2/schema/delivery.schema.json .factory/delivery.json",
        "workflows": "actionlint"
      }
    }
@@ -130,7 +130,7 @@ After the documents are approved:
    - `environments` gets **only `test`** for now. `staging` and `production` are added by PROJ-4 and PROJ-5 once host and secrets exist; otherwise the first push to `main` would try to deploy. The planned domains, ports and hosts are in `docs/operations.md`.
    - No state → `"state": []` and `"backup": { "enabled": false }`.
    - Keep `$schema`. Validate: `check-jsonschema --schemafile <URL from the check> .factory/delivery.json`.
-4. **Write the caller workflow `.github/workflows/delivery.yml`** from the template `templates/delivery.yml` of factory-pipelines `v0.1.0` (it calls `thorsten-reitz/factory-pipelines/.github/workflows/delivery.yml@v0.1.0` with `config: .factory/delivery.json`). Change one thing: under `on:` keep only `workflow_dispatch` (with its inputs) and add the comment `# pull_request and push are enabled by PROJ-2 (CI)` in the project language. Without a Dockerfile and test environment every PR would fail; PROJ-2 builds them and switches the triggers on in its own PR.
+4. **Write the caller workflow `.github/workflows/delivery.yml`** from the template `templates/delivery.yml` of factory-pipelines `v0.3.2` (it calls `thorsten-reitz/factory-pipelines/.github/workflows/delivery.yml@<version>` with `config: .factory/delivery.json`). Set the `@<version>` of that call to `PIPELINES_VERSION` (`@v0.3.2`), the same version as in `delivery-config`: the template of v0.3.2 still names `@v0.3.1`. Change one thing more: under `on:` keep only `workflow_dispatch` (with its inputs) and add the comment `# pull_request and push are enabled by PROJ-2 (CI)` in the project language. Without a Dockerfile and test environment every PR would fail; PROJ-2 builds them and switches the triggers on in its own PR.
 5. **Write `.github/CODEOWNERS`** from the template `templates/CODEOWNERS`, with `@OWNER` replaced by the user's GitHub login (`gh api user --jq .login`). It covers `/.github/`, `/.factory/delivery.json` and `/deploy/`.
 6. **Run every check once locally** and fix until all pass, including `delivery-config` and `workflows`.
 7. **Runtime not covered by the factory?** The factory job image has Node and Python (uv). For anything else (PHP, Ruby, Go, Java …) create `.factory/Dockerfile`:
@@ -140,11 +140,12 @@ After the documents are approved:
    RUN apt-get update && apt-get install -y --no-install-recommends php-cli composer && rm -rf /var/lib/apt/lists/*
    USER pwuser
    ```
+   Java (Maven or Gradle): install `openjdk-21-jdk-headless` here. In CI the checks of factory-pipelines (since v0.3.1) set up the JDK themselves from the build file, in the version of `.java-version` (default 21); write `.java-version` when the minimum version is not 21.
 8. **Accounts and servers:** do not create them yourself. Give the user a checklist in their language of what only they can do, in the order the platform specs need it (each spec repeats its part under "Prerequisites (human)" / "Voraussetzungen (Mensch)", and the factory asks as long as an item there is not ticked):
    - **Infisical** (Cloud EU): project with environments `staging` and `production`; machine identity for GitHub with OIDC (subject per environment), machine identity per host with Universal Auth; repo variables `INFISICAL_PROJECT_ID` and `INFISICAL_IDENTITY_ID`; the secrets listed in `docs/operations.md`.
    - **S3 bucket** and access keys; offline copy of `RESTIC_PASSWORD` at the place named in `docs/operations.md`.
    - **DNS** records for the staging and production domains.
-   - **Servers:** new VMs via the cloud-init template `templates/cloud-init/compose-host.yaml` of factory-pipelines; the factory server via `host/install.sh` (see the factory-pipelines README).
+   - **Servers:** new VMs via the cloud-init template `templates/cloud-init/compose-host.yaml` of factory-pipelines (tiers `compose` and `kamal`) or `templates/cloud-init/k3s-host.yaml` (tier `k3s`); the factory server via `host/install.sh` (see the factory-pipelines README).
    - **healthchecks.io** account and checks (heartbeat per environment, backup, restore test).
    - **GitHub environments** `staging` and `production` (production: the user as required reviewer, `main` only). `scripts/add-repo.sh` of the factory creates them.
    For local development the app reads its settings from `.env.local` (never committed). With Supabase: project in region `eu-central-1` for EU users.

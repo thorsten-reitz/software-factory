@@ -23,7 +23,7 @@ Server bereitstellen: {{PROVISIONING}} (Vorlage `factory-pipelines/templates/clo
 
 - **Stufe:** {{TIER}}
 - **Begründung:** _Kriterien aus dem Leitfaden: Anzahl Dienste und Hosts, Downtime beim Deploy, Erfahrung, Kosten_
-- **Zielstufe später:** _nur wenn abweichend, z. B. „kamal, sobald factory-pipelines v0.2 verfügbar ist“_
+- **Zielstufe später:** _nur wenn abweichend, z. B. „k3s mit mehreren Knoten, sobald factory-pipelines verteilten Speicher mitbringt“_
 
 **Kapazität des Factory-Servers** (nur wenn eine Umgebung dort läuft):
 
