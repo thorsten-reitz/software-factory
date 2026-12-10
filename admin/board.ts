@@ -11,6 +11,7 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { gh, redact, type Config } from "../runner/main.ts";
+import { latestRelease, pipelineCalls, pipelinesView, type PipelinesView } from "./health.ts";
 
 /** Status der Factory-Issues, die einen Menschen brauchen (Label factory:<status>) */
 export const ATTENTION = ["question", "rejected", "failed", "review", "paused"];
@@ -64,6 +65,8 @@ export type IssueRow = {
 export type RepoCard = {
   repo: string; url: string; error: string | null; deploys: Deploy[]; items: BoardItem[];
   progress: IssueRow[]; done: IssueRow[];
+  /** factory-pipelines: aufgerufene Version, neueste, Renovate-PR (#51). null: kein Aufruf */
+  pipelines: PipelinesView | null;
 };
 
 const short = (s: unknown, max = 300) => redact(String(s ?? "")).replace(/\s+/g, " ").trim().slice(0, max);
@@ -219,6 +222,7 @@ export const BOARD_QUERY = `query($owner: String!, $name: String!, $label: Strin
     url
     defaultBranchRef { name }
     index: object(expression: "HEAD:features/INDEX.md") { ... on Blob { text } }
+    workflows: object(expression: "HEAD:.github/workflows") { ... on Tree { entries { name object { ... on Blob { text } } } } }
     factory: issues(states: OPEN, labels: [$label], first: 100) {
       nodes {
         number title url createdAt updatedAt
@@ -528,7 +532,7 @@ async function readSpecs(repo: string, wanted: { path: string; text: boolean }[]
 }
 
 /** Karte eines Repos. Fehler bleiben auf der Karte; was trotzdem lesbar ist, erscheint. */
-export async function repoCard(cfg: Config, repo: string): Promise<RepoCard> {
+export async function repoCard(cfg: Config, repo: string, now = Date.now()): Promise<RepoCard> {
   const errors: string[] = [];
   const [owner, name] = repo.split("/");
   const [graph, waiting] = await Promise.all([
@@ -548,7 +552,10 @@ export async function repoCard(cfg: Config, repo: string): Promise<RepoCard> {
   for (const i of nodes(graph?.factory)) if (["question", "review"].includes(statusOf(i) ?? "")) wantRuns.add(i.number);
   for (const p of nodes(graph?.merged)) { const m = String(p.headRefName ?? "").match(FACTORY_BRANCH); if (m) wantRuns.add(Number(m[1])); }
   const { deploys, items, progress, done } = deriveRepo(repo, { graph, specs, waiting, summaries: runSummaries(cfg, repo, wantRuns) });
-  return { repo, url: httpsUrl(graph?.url) ?? `https://github.com/${repo}`, error: errors.length ? errors.join(" · ") : null, deploys, items, progress, done };
+  // factory-pipelines: Aufrufe aus den Workflows (in derselben Abfrage), neueste Version höchstens stündlich
+  const calls = pipelineCalls(graph?.workflows);
+  const pipelines = calls.length ? pipelinesView(calls, await latestRelease(calls[0].repo, now), nodes(graph?.prs)) : null;
+  return { repo, url: httpsUrl(graph?.url) ?? `https://github.com/${repo}`, error: errors.length ? errors.join(" · ") : null, deploys, items, progress, done, pipelines };
 }
 
 const cache = new Map<string, { at: number; card: RepoCard }>();
@@ -559,7 +566,7 @@ export async function board(cfg: Config, now = Date.now()): Promise<{ total: num
   const cards = await Promise.all(cfg.repos.map(async (repo) => {
     const hit = cache.get(repo);
     if (hit && now - hit.at < BOARD_TTL_MS) return hit.card;
-    const card = await repoCard(cfg, repo);
+    const card = await repoCard(cfg, repo, now);
     cache.set(repo, { at: now, card });
     return card;
   }));

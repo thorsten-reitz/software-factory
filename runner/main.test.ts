@@ -1655,3 +1655,39 @@ test("events.jsonl: Issue von vor der Datei bekommt erst beim nächsten echten W
   recordStatus(config, "a/b", 9, "accepting", { before: "accepting" });
   assert.equal(events(config).length, 4);
 });
+
+// ---------- Zustand der Checks für die Admin-Seite (#51) ----------
+
+test("Intake schreibt alle Checks ohne Ping-URL in den Runner-Zustand; ohne Schlüssel entfällt er, bei Fehler bleibt er markiert", async () => {
+  const config = icfg();
+  hcResponse = { checks: [
+    { name: "shop-production-readyz", slug: "shop-production-readyz", tags: "prod", status: "up", last_ping: "2026-12-10T11:58:00+00:00",
+      ping_url: "https://hc-ping.com/geheim-uuid", unique_key: "abc" },
+    { name: "shop-production-backup", slug: "shop-production-backup", tags: "", status: "grace", last_ping: "2026-12-09T03:00:00+00:00" },
+    { name: "neu", slug: "neu", status: "new", last_ping: null },
+  ] };
+  await fetchHealthchecks(config);
+  const hc = readRunnerState(config).healthchecks!;
+  assert.ok(Number.isFinite(Date.parse(hc.at!)));
+  assert.deepEqual(hc.checks.map((c) => [c.name, c.status, c.lastPing]), [
+    ["shop-production-readyz", "up", "2026-12-10T11:58:00+00:00"], ["shop-production-backup", "grace", "2026-12-09T03:00:00+00:00"], ["neu", "new", null]]);
+  assert.equal(hc.checks[0].tags, "prod");
+  assert.ok(!JSON.stringify(readRunnerState(config)).includes("geheim-uuid"), "keine Ping-URL im Zustand");
+  // Nicht erreichbar: letzter Stand bleibt, mit Fehler
+  const orig = globalThis.fetch;
+  (globalThis as any).fetch = async () => new Response("kaputt", { status: 503, statusText: "Service Unavailable" });
+  try { assert.equal(await fetchHealthchecks(config), null); } finally { (globalThis as any).fetch = orig; }
+  const failed = readRunnerState(config).healthchecks!;
+  assert.equal(failed.checks.length, 3);
+  assert.ok(failed.error?.includes("503"), failed.error);
+  assert.equal(failed.at, hc.at);
+  // Wieder erreichbar: Fehler weg
+  await fetchHealthchecks(config);
+  assert.equal(readRunnerState(config).healthchecks!.error, undefined);
+  // Ohne Schlüssel: kein Stand mehr (die Seite blendet die Zeile aus)
+  const key = process.env.HEALTHCHECKS_API_KEY;
+  delete process.env.HEALTHCHECKS_API_KEY;
+  try { await fetchHealthchecks(config); } finally { process.env.HEALTHCHECKS_API_KEY = key; }
+  assert.equal(readRunnerState(config).healthchecks, undefined);
+  hcResponse = { checks: [] };
+});

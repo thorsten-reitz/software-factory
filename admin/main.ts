@@ -18,6 +18,7 @@ import { PAGE_CSS, PAGE_JS, pageHtml } from "./page.ts";
 import { ATTENTION, board, resetBoardCache, type RepoCard } from "./board.ts";
 import { comparePeriods, computeStats, statRows, statsCommand, type Lang } from "./stats.ts";
 import { currentStep, eventsAll, issueTimeline, metricsOf, needsOf } from "./timeline.ts";
+import { checksView, grafanaLinks, serverCapacity } from "./health.ts";
 
 export { ATTENTION };
 
@@ -317,6 +318,11 @@ export async function status(cfg: Config, login: string) {
   ]);
   const active = maybeActive ?? { runs: [], improve: null };
   const state = readRunnerState(cfg);
+  // Gesundheit (#51): Checks aus dem Zustand des Runners, Kapazität lokal, Links nach Grafana
+  const checks = checksView(cfg, state);
+  const grafana = grafanaLinks(cfg);
+  const capacity = await serverCapacity(cfg, previews.filter((p) => p.running).length).catch(() => null);
+  const withHealth = (c: RepoCard) => ({ ...c, checks: checks ? checks.byRepo[c.repo] ?? [] : null, grafana: grafana?.project(c.repo) ?? null });
   // Ohne Docker lässt sich nicht prüfen, ob Läufe aktiv sind: dann keine Aktion
   const idle = !!maybeActive && active.runs.length === 0 && !active.improve;
   const busy = !!action && !action.result;
@@ -328,7 +334,11 @@ export async function status(cfg: Config, login: string) {
     runner: { ...runner, pid: state.pid ?? null, startedAt: state.startedAt ?? null, tickAt: state.tickAt ?? null, pollSeconds: cfg.pollSeconds },
     version, repos: cfg.repos, statDays: STAT_DAYS, dockerError,
     runs: active.runs.map((r) => ({ ...r, stopping: stopping.has(r.name) })), improve: active.improve,
-    board: { total: cards.total, repos: cards.repos.map((c) => withProgress(cfg, withPreviews(cfg, c, previews), active.runs, progressData)) },
+    board: { total: cards.total, repos: cards.repos.map((c) => withHealth(withProgress(cfg, withPreviews(cfg, c, previews), active.runs, progressData))) },
+    health: {
+      checks: checks ? { at: checks.at, error: checks.error, errorAt: checks.errorAt, unassigned: checks.unassigned } : null,
+      capacity, grafana: grafana?.host ?? null,
+    },
     limitUntil: limitUntil(cfg) > Date.now() ? new Date(limitUntil(cfg)).toISOString() : null,
     holdUntil: heldUntil(cfg) ? new Date(heldUntil(cfg)).toISOString() : null,
     previews: previews.filter((p) => p.running).map((p) => ({ repo: p.repo, issue: p.issue, link: previewLink(cfg, p.slot) })),

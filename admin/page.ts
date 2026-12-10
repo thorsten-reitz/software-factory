@@ -41,6 +41,7 @@ export function pageHtml(t: AdminText, login: string, csrf: string, lang: string
     </div>
     <div class="body"></div>
   </section>
+  <section id="capacity"><h2>${escapeHtml(t.capacity)}</h2><div class="body"></div></section>
   <section id="runner"><h2>${escapeHtml(t.runner)}</h2><div class="body"></div></section>
   <section id="actions"><h2>${escapeHtml(t.actions)}</h2><div class="body"></div></section>
   <section id="runs"><h2>${escapeHtml(t.runs)}</h2><div class="body"></div></section>
@@ -113,6 +114,12 @@ details.review[open] > summary .what::after { content: " ▾"; }
 .summary-card .indent { padding-left: 14px; }
 .item .tl-toggle, .issue-row .tl-toggle { font-size: 12px; padding: 0 6px; margin-left: 6px; }
 details.list { margin: 6px 0 0; }
+.health { font-size: 13px; margin: 2px 0; overflow-wrap: anywhere; }
+.health .check { margin-right: 10px; white-space: nowrap; }
+table.cap { border-collapse: collapse; font-size: 14px; }
+table.cap td { padding: 1px 12px 1px 0; vertical-align: baseline; }
+table.cap td.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+table.cap tr.sum td { border-top: 1px solid var(--line); font-weight: 600; }
 details.list > summary { color: var(--muted); font-size: 13px; }
 .issue-row { display: flex; flex-wrap: wrap; gap: 2px 10px; align-items: baseline; padding: 2px 0 2px 14px; font-size: 14px; }
 .issue-row .state { color: var(--muted); font-size: 13px; }
@@ -434,11 +441,68 @@ function itemNode(repo, i) {
   if (what) what.append(timelineButton(repo, i.number));
   return [node, timelineNode(repo, i.number)];
 }
+// ---------- Gesundheit (#51) ----------
+const CHECK_CLASS = { up: "ok", late: "warn", down: "bad", paused: "muted", never: "muted", unknown: "warn" };
+const BAD_CHECK = new Set(["late", "down", "unknown", "never"]);
+function checkNode(c) {
+  return el("span", { class: "check" }, el("span", { class: CHECK_CLASS[c.state] ?? "" }, "● "), c.name, " ",
+    el("span", { class: CHECK_CLASS[c.state] ?? "" }, T["check_" + c.state] ?? c.state),
+    c.lastPing ? el("span", { class: "muted" }, " (" + fmt("lastPing", { duration: duration(c.lastPing) }) + ")") : null);
+}
+function pipelinesNode(p) {
+  const latest = p.latest ? (p.outdated ? fmt("pipelinesLatest", { latest: p.latest }) : T.pipelinesCurrent) : T.pipelinesLatestUnknown;
+  return el("div", { class: "health" + (p.outdated ? " warn" : "") }, fmt("pipelines", { versions: p.versions.join(", ") || "–" }), " · ", latest,
+    p.unknown ? el("span", { class: "muted" }, " · " + fmt("pipelinesRefs", { refs: p.unknown.join(", ") })) : null,
+    p.renovate ? [" · ", el("a", { href: p.renovate.url }, fmt("renovatePr", { n: p.renovate.number }))] : null);
+}
+/** Checks und Pipelines-Version. Eingeklappte Karten (nichts offen) zeigen sie nur, wenn etwas nicht stimmt. */
+function healthNodes(c, empty) {
+  const checks = c.checks ?? [];
+  const showChecks = checks.length && (!empty || checks.some((x) => BAD_CHECK.has(x.state)));
+  const showPipes = c.pipelines && (!empty || c.pipelines.outdated);
+  return [showChecks ? el("div", { class: "health" }, T.checks + ": ", checks.map(checkNode)) : null, showPipes ? pipelinesNode(c.pipelines) : null];
+}
+function unassignedNode(h) {
+  const ch = h && h.checks;
+  if (!ch) return null;
+  const stale = ch.at && Date.now() - Date.parse(ch.at) > 10 * 60000;
+  return el("div", { class: "card" },
+    ch.error ? el("p", { class: "warn" }, fmt("checksError", { error: ch.error, time: time(ch.at) })) : stale ? el("p", { class: "warn" }, fmt("checksStale", { time: time(ch.at) })) : null,
+    ch.unassigned.length ? el("div", { class: "health" }, el("b", {}, T.checksUnassigned + ": "),
+      ch.unassigned.map((x) => [checkNode(x), x.project ? el("span", { class: "muted" }, "(" + x.project + (x.repo ? " → " + x.repo : "") + ") ") : null])) : null);
+}
+const gb = (b, min = 1) => (b / 1073741824).toLocaleString(LANG, { minimumFractionDigits: min, maximumFractionDigits: 1 });
+/** Platte dezimal wie du und docker system df */
+const gbDisk = (b) => Math.round(b / 1e9).toLocaleString(LANG);
+function renderCapacity(s) {
+  const c = s.health && s.health.capacity;
+  if (!c) { fill("capacity", el("p", { class: "muted" }, T.capUnavailable)); return; }
+  const line = (label, bytes, cls, detail) => el("tr", { class: cls || "" }, el("td", {}, label), el("td", { class: "num" }, gb(bytes) + " GB"),
+    el("td", { class: "muted" }, detail || ""));
+  const rows = c.lines.map((l) => line(fmt("cap_" + l.key, { n: l.n, per: l.per ? gb(l.per, 0) : "" }), l.bytes, "",
+    l.detail ? l.detail.map((e) => e.name + " " + gb(e.bytes)).join(" · ") : ""));
+  rows.push(line(T.cap_reserve, c.reserveBytes, "sum " + (c.warnings.includes("reserve") ? "bad" : "ok")));
+  const unlimited = c.lines.find((l) => l.key === "environments")?.detail?.filter((e) => e.unlimited > 0) ?? [];
+  const d = c.disk;
+  fill("capacity",
+    el("div", { class: "row" }, el("b", {}, fmt("capRam", { gb: gb(c.totalBytes) })), s.health.grafana ? el("a", { href: s.health.grafana }, T.grafana) : null),
+    el("table", { class: "cap" }, el("tbody", {}, rows)),
+    el("div", { class: d && c.warnings.includes("disk") ? "bad" : "" }, d ? fmt("capDisk", { pct: d.usedPct }) : T.capDiskUnknown,
+      d && (d.dataBytes !== null || d.dockerBytes !== null) ? el("span", { class: "muted" }, " (" + fmt("capDiskParts", {
+        data: d.dataBytes === null ? "?" : gbDisk(d.dataBytes), docker: d.dockerBytes === null ? "?" : gbDisk(d.dockerBytes) }) + ")") : null),
+    c.warnings.includes("reserve") ? el("p", { class: "banner bad" }, T.capWarnReserve) : null,
+    c.warnings.includes("disk") ? el("p", { class: "banner bad" }, T.capWarnDisk) : null,
+    unlimited.length ? el("p", { class: "warn" }, fmt("capWarnUnlimited", { names: unlimited.map((e) => e.name).join(", ") })) : null,
+    c.environmentsUnknown ? el("p", { class: "warn" }, T.capEnvUnknown) : null);
+}
+
 function cardNode(c) {
   const empty = !c.items.length;
   return el("div", { class: "card" + (empty ? " empty" : "") },
     el("div", { class: "card-head" }, el("a", { href: c.url, class: "repo" }, c.repo), c.deploys.map(deployNode),
-      empty && !c.error ? el("span", { class: "muted" }, T.nothingOpen) : null),
+      empty && !c.error ? el("span", { class: "muted" }, T.nothingOpen) : null,
+      c.grafana ? el("a", { href: c.grafana, class: "deploy" }, T.grafana) : null),
+    healthNodes(c, empty),
     c.error ? el("p", { class: "bad muted" }, fmt("repoError", { error: c.error })) : null,
     empty ? null : el("div", { class: "items" }, c.items.map((i) => itemNode(c.repo, i))),
     listNode(c, "progress"), listNode(c, "done"));
@@ -447,7 +511,7 @@ function renderBoard(s) {
   const b = s.board;
   document.getElementById("needs").textContent = fmt("needsYou", { n: b.total });
   document.title = (b.total ? "(" + b.total + ") " : "") + T.title;
-  fill("board", b.repos.length ? b.repos.map(cardNode) : el("p", { class: "muted" }, T.noRepos));
+  fill("board", b.repos.length ? b.repos.map(cardNode) : el("p", { class: "muted" }, T.noRepos), unassignedNode(s.health));
 }
 
 function renderState(s) {
@@ -550,7 +614,7 @@ function render(s) {
   last = s;
   document.getElementById("error").hidden = true;
   document.getElementById("updated").textContent = fmt("updated", { time: new Date().toLocaleTimeString(LANG) });
-  renderBoard(s); renderRunner(s); renderActions(s); renderRuns(s); renderVersion(s); renderState(s); renderRepoOptions(s);
+  renderBoard(s); renderCapacity(s); renderRunner(s); renderActions(s); renderRuns(s); renderVersion(s); renderState(s); renderRepoOptions(s);
   fillStatsControls(s);
   if (Date.now() - statsAt > 60000) loadStats();
 }

@@ -285,7 +285,11 @@ export function stopRequests(cfg: Config): Map<string, { login: string }> {
 export type RunnerState = {
   pid?: number; version?: string | null; startedAt?: string; tickAt?: string;
   heartbeat?: { at: string; ok: boolean };
+  /** Alle Checks von healthchecks.io beim letzten Abruf des Incident-Intakes (für die Admin-Seite, die keinen Schlüssel hat) */
+  healthchecks?: { at?: string; checks: HealthcheckState[]; error?: string; errorAt?: string };
 };
+/** Zustand eines Checks ohne Ping-URL und Schlüssel: Name, Slug, Tags für die Zuordnung, Status, letzter Ping */
+export type HealthcheckState = { name: string; slug: string; tags: string; status: string; lastPing: string | null };
 export const runnerStateFile = (cfg: Config) => join(cfg.dataDir, "runner.json");
 export function readRunnerState(cfg: Config): RunnerState {
   try { return JSON.parse(readFileSync(runnerStateFile(cfg), "utf8")); } catch { return {}; }
@@ -1435,11 +1439,18 @@ export function projectForCheck(check: { tags?: string; slug?: string; name?: st
 /** Checks von healthchecks.io mit Status "down". null: Quelle aus oder nicht erreichbar (dann schließt der Runner nichts). */
 export async function fetchHealthchecks(cfg: Config): Promise<Alert[] | null> {
   const key = process.env.HEALTHCHECKS_API_KEY;
-  if (!key) return null;
+  // Ohne Schlüssel: auch kein alter Stand für die Admin-Seite
+  if (!key) { if (readRunnerState(cfg).healthchecks) updateRunnerState(cfg, { healthchecks: undefined }); return null; }
   const base = cfg.incidents?.healthchecks?.apiUrl || "https://healthchecks.io/api/v3/";
   try {
     const data = await getJson(new URL("checks/", base.endsWith("/") ? base : `${base}/`).toString(), { "X-Api-Key": key });
     if (!Array.isArray(data?.checks)) throw new Error("Antwort ohne checks");
+    // Zustand aller Checks für die Admin-Seite (#51): nur diese Felder, keine Ping-URL
+    const str = (v: unknown, max = 200) => String(v ?? "").slice(0, max);
+    updateRunnerState(cfg, { healthchecks: { at: new Date().toISOString(), checks: data.checks.slice(0, 500).map((c: any): HealthcheckState => ({
+      name: str(c?.name), slug: str(c?.slug), tags: str(c?.tags, 500), status: str(c?.status, 20),
+      lastPing: typeof c?.last_ping === "string" ? c.last_ping : null,
+    })) } });
     return data.checks.filter((c: any) => c?.status === "down").map((c: any): Alert => {
       // Nur-lesende Schlüssel liefern unique_key statt der Ping-URL
       const id = safeKey(c.unique_key ?? String(c.ping_url ?? "").split("/").pop() ?? c.slug);
@@ -1457,6 +1468,9 @@ export async function fetchHealthchecks(cfg: Config): Promise<Alert[] | null> {
     });
   } catch (e) {
     log("incident:source-error", { source: "healthchecks", error: String(e) });
+    // Letzten Stand behalten, aber als nicht erreichbar markieren
+    const prev = readRunnerState(cfg).healthchecks;
+    updateRunnerState(cfg, { healthchecks: { ...(prev ?? { checks: [] }), error: redact(String(e)).slice(0, 300), errorAt: new Date().toISOString() } });
     return null;
   }
 }
