@@ -7,8 +7,9 @@ Basiert auf dem [AI Coding Starter Kit](https://github.com/AlexPEClub/ai-coding-
 - **Du (lokal mit Claude Code):** Spec schreiben mit `/write-spec` (Interview), prüfen, auf den Standard-Branch pushen, mit `/to-factory` an die Factory übergeben. Die Spec ist die Basis für alles und wird von dir abgenommen.
 - **Factory (auf dem Server):** Architektur, Umsetzung, QA, Pull Request.
 - **Du:** Pull Request prüfen und mergen.
+- **Du, von Zeit zu Zeit:** Architektur festhalten und abgleichen mit `/document-architecture` (siehe „Ablage“).
 
-Die lokalen Skills liegen unter `local-skills/` im Factory-Repo. Kopiere sie in `.claude/skills/` deines Projekts.
+Die lokalen Skills liegen unter `local-skills/` im Factory-Repo. Installiert werden sie einmal pro Rechner mit `./scripts/install-local-skills.sh` und gelten dann in allen Projekten.
 
 ## Ablage
 
@@ -21,7 +22,13 @@ features/
     spec.md                        WAS: User Stories, Akzeptanzkriterien, Edge Cases (Vertrag, von dir)
     design.md                      WIE: Komponenten, Datenmodell, Tech-Entscheidungen (Factory)
     qa-report.md                   ERGEBNIS: Testlauf gegen die Akzeptanzkriterien (Factory)
+docs/
+  architecture.md                  GESAMTBILD: Bausteine, Abläufe, Daten, Schnittstellen, Schulden (von dir, mit /document-architecture)
+  decisions/
+    PROJ-20-runner-fuehrt-keinen-pruefcode-aus.md   Entscheidung, die spätere Features bindet (eine Datei je Entscheidung)
 ```
+
+**Architektur und Entscheidungen.** `docs/architecture.md` beschreibt das Projekt, wie es auf dem Standard-Branch ist: neun feste Abschnitte, etwa 300 Zeilen, Diagramme in Mermaid. Entscheidungen, die nur ein Feature betreffen, bleiben im Decision Log seines `design.md`. Was spätere Features bindet (z. B. „der Runner führt keinen Prüfcode aus“), steht in `docs/decisions/`, je Entscheidung eine Datei, benannt nach dem Feature, das sie getroffen hat, mit dem Status „in Kraft“ oder „ersetzt durch …“; ersetzte Einträge bleiben liegen. Beides schreibt der lokale Skill `/document-architecture`: beim ersten Aufruf aus Code, Designs und Dokumenten, mit Rückfragen nur zu Lücken und Widersprüchen; bei jedem weiteren Aufruf gleicht er Dokument und Entscheidungen mit dem Code ab. Er schreibt nur Dokumente, committen tust du. Für neue Projekte legt `/init` eine erste Fassung an.
 
 ## Plattform-Specs
 

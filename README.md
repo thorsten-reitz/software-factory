@@ -40,7 +40,7 @@ Eigener Docker-Container pro Issue
 - **Workflow** (`workflows/starter-kit/`): wie entwickelt wird. Standard ist der Workflow aus dem [AI Coding Starter Kit](https://github.com/AlexPEClub/ai-coding-starter-kit): `architecture → build → qa` auf Basis deiner Spec, mit getrennten Dateien pro Feature (`spec.md`, `design.md`, `qa-report.md`). Austauschbar, siehe [workflow.md](workflows/starter-kit/workflow.md).
 - **Stack-Packs** (`workflows/starter-kit/stacks/`): Regeln für einen bestimmten Stack (z. B. `nextjs`, `postgres`, `supabase`, `java-maven`). Welche gelten, steht in `docs/stack.md` des Projekts. Die Factory ist stack-unabhängig.
 - **Betriebskonventionen** (`conventions/`): wie Factory-Projekte betrieben werden (Umgebungen, Orchestrierungs-Stufe, Secrets, Backup, Health, Observability), Vorlagen für `docs/operations.md` und `.factory/delivery.json` sowie die Plattform-Specs PROJ-1 bis PROJ-7. Die Pipelines selbst liegen im Repo [factory-pipelines](https://github.com/thorsten-reitz/factory-pipelines). Leitfaden: [conventions/README.md](conventions/README.md).
-- **Lokale Skills** (`local-skills/`): `init` (Projekt aufsetzen inkl. Stack und Betrieb), `write-spec` (Spec im Interview erarbeiten), `to-factory` (an die Factory übergeben). Einmal pro Rechner installieren: `./scripts/install-local-skills.sh`.
+- **Lokale Skills** (`local-skills/`): `init` (Projekt aufsetzen inkl. Stack und Betrieb), `write-spec` (Spec im Interview erarbeiten), `to-factory` (an die Factory übergeben), `document-architecture` (Architekturdokument `docs/architecture.md` und Entscheidungen in `docs/decisions/` aus Code und Designs erarbeiten, in jedem Repo und jederzeit; erneut aufgerufen gleicht es beides mit dem Code ab). Einmal pro Rechner installieren: `./scripts/install-local-skills.sh`.
 - **Projekt-Vorlage**: [factory-template](https://github.com/AlexPEClub/factory-template), stack-unabhängig. Neues Projekt: `./scripts/new-project.sh mein-projekt`.
 
 ## Voraussetzungen
@@ -61,7 +61,7 @@ Danach:
 1. **Claude-Login:** auf deinem Rechner `claude setup-token` ausführen und den Token als `CLAUDE_CODE_OAUTH_TOKEN=...` in `/etc/software-factory/secrets.env` eintragen
 2. **GitHub-Login** auf dem Server: `gh auth login -s project`
 3. **Factory starten:** `systemctl restart software-factory`
-4. **Auf deinem Rechner:** `./scripts/install-local-skills.sh`, dann `FACTORY_SERVER=root@DEINE-IP ./scripts/new-project.sh mein-projekt`. Legt das Repo aus der Vorlage an und bindet es samt Labels und Kanban-Board an die Factory an. Ein bestehendes Repo bindest du stattdessen auf dem Server mit `./scripts/add-repo.sh dein-name/dein-repo` an.
+4. **Auf deinem Rechner:** `./scripts/install-local-skills.sh`, dann `FACTORY_SERVER=root@DEINE-IP ./scripts/new-project.sh mein-projekt`. Legt das Repo aus der Vorlage an und bindet es samt Labels und Kanban-Board an die Factory an. Ein bestehendes Repo bindest du stattdessen auf dem Server mit `./scripts/add-repo.sh dein-name/dein-repo` an; `/document-architecture` hält dann im Projekt fest, wie es gebaut ist.
 5. Im Projekt: Briefing in `docs/briefing.md` → `/init` (legt auch Betrieb und Plattform-Specs an) → Plattform-Specs mit `/to-factory` übergeben → pro Produkt-Feature `/write-spec` → `/to-factory`
 
 Die ausführliche Schritt-für-Schritt-Anleitung (inkl. Server bei Hostinger): [docs/hostinger-vps-setup.md](docs/hostinger-vps-setup.md).
