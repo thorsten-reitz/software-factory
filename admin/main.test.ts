@@ -84,9 +84,10 @@ const {
 } = await import("./main.ts");
 const {
   board, deriveRepo, openPrerequisites, parseIndex, reportFields, resetBoardCache, runSummaries, sortCards, specPath, specsToRead,
-  titleHasId, BOARD_QUERY,
+  titleHasId, BOARD_QUERY, depLevel, isDepBot, isSecurityUpdate, parseDepTitle,
 } = await import("./board.ts");
 const { ADMIN_TEXT } = await import("./strings.ts");
+const { PAGE_JS } = await import("./page.ts");
 const { resetReleaseCache } = await import("./health.ts");
 const {
   highestTag, notReversible, parseReleases, readReleaseState, releasesBetween, repoFromRemote, resetReleasesCache, rollbackTarget,
@@ -607,6 +608,91 @@ test("Karten: nach dem am längsten wartenden Eintrag, dann Fehler, dann Repos o
     card("x/alt", ["2026-12-09T11:00:00Z", "2026-12-10T11:30:00Z"]), card("x/ohne-zeit", [null]),
   ]);
   assert.deepEqual(sorted.map((c) => c.repo), ["x/alt", "x/neu", "x/ohne-zeit", "x/fehler", "x/leer"]);
+});
+
+// ---------- Abhängigkeits-Updates von Bots (#79) ----------
+
+const depGraph = () => ({
+  url: "https://github.com/a/b",
+  prs: { nodes: [
+    ghPr(30, "dependabot/maven/surefire", "build(deps): bump org.apache.maven.plugins:maven-surefire-plugin from 3.2.2 to 3.2.5", "2026-12-05T10:00:00Z", "SUCCESS", { author: { login: "dependabot" } }),
+    ghPr(31, "dependabot/pip/cryptography", "Bump cryptography from 50.0.0 to 51.0.0 in the pip group", "2026-12-06T10:00:00Z", "FAILURE", { author: { login: "app/dependabot" } }),
+    ghPr(32, "renovate/temurin", "chore(deps): update eclipse-temurin docker tag to v25", "2026-12-07T10:00:00Z", "PENDING", { author: { login: "renovate[bot]" } }),
+    ghPr(33, "dependabot/npm/lodash", "Bump lodash from 4.17.20 to 4.17.21", "2026-12-04T10:00:00Z", "SUCCESS",
+      { author: { login: "dependabot[bot]" }, labels: { nodes: [{ name: "dependencies" }, { name: "security" }] } }),
+    ghPr(34, "renovate/jackson", "Update dependency com.fasterxml.jackson.core:jackson-databind to v2.15.1 [SECURITY]", "2026-12-04T11:00:00Z", "SUCCESS", { author: { login: "renovate[bot]" } }),
+    ghPr(35, "renovate/factory-pipelines-1.x", "Update thorsten-reitz/factory-pipelines action to v1.4.0", "2026-12-03T10:00:00Z", "SUCCESS", { author: { login: "renovate[bot]" } }),
+    ghPr(36, "factory/9", "Bump x from 1.0.0 to 2.0.0", "2026-12-02T10:00:00Z", "SUCCESS", { author: { login: "dependabot[bot]" } }),
+    ghPr(37, "feature/y", "Mensch-PR", "2026-12-08T10:00:00Z"),
+  ] },
+});
+
+test("Abhängigkeits-Updates: Bot-PRs in der Gruppe, Sicherheits-Updates, factory-pipelines und factory/-Branches bleiben Einträge", () => {
+  const { items, deps } = derive({ graph: depGraph(), specs: {}, waiting: [], summaries: new Map() });
+  assert.deepEqual(deps.map((d) => d.number), [30, 31, 32], "älteste zuerst");
+  assert.deepEqual(items.map((i) => `${i.kind}:${i.number}`), ["pr:36", "pr:35", "pr:33", "pr:34", "pr:37"]);
+  assert.deepEqual(deps[0], {
+    number: 30, url: "https://github.com/a/b/pull/30", since: "2026-12-05T10:00:00Z", level: "patch",
+    title: "build(deps): bump org.apache.maven.plugins:maven-surefire-plugin from 3.2.2 to 3.2.5",
+    checks: { state: "success", passed: 4, total: 4 },
+    dependency: "org.apache.maven.plugins:maven-surefire-plugin", from: "3.2.2", to: "3.2.5",
+  });
+  assert.equal(deps[1].level, "major");
+  assert.equal(deps[1].checks.state, "failure");
+  assert.deepEqual([deps[2].level, deps[2].dependency, deps[2].from, deps[2].to], ["major", "eclipse-temurin", undefined, "v25"]);
+});
+
+test("Abhängigkeits-Updates: zählen nicht als 'braucht dich' und ändern die Reihenfolge der Karten nicht", () => {
+  const graph = depGraph();
+  graph.prs.nodes = graph.prs.nodes.filter((p: any) => [30, 31, 32].includes(p.number));
+  const old = derive({ graph, specs: {}, waiting: [], summaries: new Map() });
+  assert.equal(old.items.length, 0);
+  assert.equal(old.deps.length, 3);
+  const fresh = derive({ graph: { url: "https://github.com/c/d", prs: { nodes: [ghPr(5, "feature/z", "Neu", "2026-12-10T11:00:00Z")] } }, specs: {}, waiting: [], summaries: new Map() });
+  const card = (repo: string, d: { items: any[]; deps: any[] }) => ({ repo, url: `https://github.com/${repo}`, error: null, deploys: [], progress: [], done: [], pipelines: null, ...d });
+  const cards = [card("a/b", old), card("c/d", fresh)];
+  assert.deepEqual(sortCards(cards).map((c) => c.repo), ["c/d", "a/b"], "die alten Updates ziehen a/b nicht nach oben");
+  assert.equal(cards.reduce((n, c) => n + c.items.length, 0), 1);
+});
+
+test("Abhängigkeits-Updates: Stufe aus dem Titel", () => {
+  const p = (t: string) => parseDepTitle(t);
+  assert.deepEqual(p("Bump lodash from 4.17.20 to 4.17.21"), { level: "patch", dependency: "lodash", from: "4.17.20", to: "4.17.21" });
+  assert.deepEqual(p("build(deps-dev): bump vite from 5.1.0 to 5.2.0 in /web"), { level: "minor", dependency: "vite", from: "5.1.0", to: "5.2.0" });
+  assert.deepEqual(p("Bump cryptography from 50.0.0 to 51.0.0 in the pip group"), { level: "major", dependency: "cryptography", from: "50.0.0", to: "51.0.0" });
+  assert.equal(p("Bump eclipse-temurin from 21-jre to 25-jre").level, "major");
+  assert.equal(p("Bump actions/checkout from v4 to v4.1.0").level, "minor");
+  assert.equal(p("Update dependency foo to v5").level, "major");
+  // Digest, Gruppe ohne Versionen, Unlesbares: unbekannt, ohne Angaben (die Seite zeigt dann den Titel)
+  assert.deepEqual(p("Bump node from `1a2b3c4` to `5d6e7f8`"), { level: "unknown" });
+  assert.deepEqual(p("chore(deps): update docker/build-push-action digest to 4f58ea7"), { level: "unknown" });
+  assert.deepEqual(p("Bump the maven group across 1 directory with 3 updates"), { level: "unknown" });
+  assert.deepEqual(p("Update all non-major dependencies"), { level: "unknown" });
+  assert.deepEqual(p("Update dependency foo to v1.2.3"), { level: "unknown" });
+  assert.deepEqual(p("Bump x from 1.2.3 to 1.2.3-rc1"), { level: "unknown" });
+  assert.deepEqual(p("Weekly maintenance"), { level: "unknown" });
+  assert.equal(depLevel("1.2", "1.2.1"), "patch");
+  assert.equal(depLevel("abc", "1.0.0"), "unknown");
+});
+
+test("Abhängigkeits-Updates: Bots in jeder Schreibweise, Sicherheits-Signal aus Labels und Titel", () => {
+  for (const l of ["dependabot[bot]", "app/dependabot", "dependabot", "renovate[bot]", "app/renovate", "renovate-bot"]) assert.ok(isDepBot(l), l);
+  for (const l of ["someone", "github-actions[bot]", undefined]) assert.ok(!isDepBot(l), String(l));
+  assert.ok(isSecurityUpdate({ title: "x", labels: { nodes: [{ name: "Security" }] } }));
+  assert.ok(isSecurityUpdate({ title: "Update dependency x to v2 [SECURITY]" }));
+  assert.ok(!isSecurityUpdate({ title: "Bump x from 1 to 2", labels: { nodes: [{ name: "dependencies" }] } }));
+});
+
+test("Abhängigkeits-Updates: die Seite rendert die Gruppe eingeklappt und hält sie über das Neuladen offen", () => {
+  assert.match(PAGE_JS, /function depsNode\(c\)/);
+  assert.match(PAGE_JS, /c\.repo \+ ":deps"/);
+  assert.match(PAGE_JS, /openLists\.has\(key\)/);
+  assert.match(PAGE_JS, /listNode\(c, "done"\), depsNode\(c\)/);
+  for (const lang of ["de", "en"] as const) for (const k of ["depsList", "level_patch", "level_minor", "level_major", "level_unknown", "depNoChecks"]) {
+    assert.ok((ADMIN_TEXT[lang] as Record<string, string>)[k], `${lang}.${k}`);
+  }
+  assert.equal(ADMIN_TEXT.de.depsList, "Abhängigkeits-Updates ({n})");
+  assert.equal(ADMIN_TEXT.en.level_unknown, "unknown");
 });
 
 test("INDEX.md, Spec-Pfade und Voraussetzungen", () => {
