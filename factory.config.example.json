@@ -26,6 +26,7 @@
     "max": 1
   },
   "factoryRepo": "AUTO",
+  "pipelinesRepo": "thorsten-reitz/factory-pipelines",
   "releaseImage": "",
   "improve": {
     "everyDays": 0
