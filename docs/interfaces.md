@@ -1,0 +1,33 @@
+# Interfaces
+
+**As of:** commit `719b9a8` on `main`, 2026-12-10
+
+What the factory provides to people, agents and project repos, and what it consumes. Part of [architecture.md, section 5](architecture.md#5-interfaces).
+
+## Provided
+
+| Interface | Kind | For whom | Defined in |
+|---|---|---|---|
+| Label `factory` and the line `Spec: features/<folder>/spec.md` | GitHub contract | humans, `/to-factory` | `local-skills/to-factory/SKILL.md`, `playbooks/factory.md` |
+| Status labels, comment markers, branch `factory/<n>` | GitHub contract | humans, admin board, improvement run | [architecture.md, section 3.1](architecture.md#31-the-life-of-an-issue), `image/bin/factory-report` |
+| `.factory/setup.json` (`language`, `install`, `dev`, `checks`, `preview`, `docs`), `.factory/Dockerfile` | file format in project repos | `/init`, project owners | `README.md`, `image/bin/factory-verify`, `image/preview.sh` |
+| `factory-report`, `factory-verify`, `factory-screenshot` | CLI in the job | agents | `image/bin/` |
+| Job container contract: env `REPO`, `ISSUE`, `BRANCH`, `PHASE`, `MODEL`, `WORKFLOW`, `FACTORY_LANGUAGE`, `RESUME`; mounts `/work`, `/scenarios` | container | runner | `runner/main.ts` (`launch`), `image/entrypoint.sh` |
+| `factory-stats`, `factory-improve`, `factory-rollout`, `factory-admin`, `factory-obs` | CLI on the server | operator | `setup.sh` |
+| Admin page: `GET /`, `/api/status`, `/api/log`, `/api/action/log`; `POST /api/action/{rollout,restart,improve}`, `/api/stop` | HTTP, behind oauth2-proxy | owner, `admin.users` | `admin/main.ts` |
+| Preview per PR in review: `https://<preview.domain>:<4000+slot>` | HTTP, basic auth | reviewers | `runner/main.ts` (`syncPreviews`) |
+| Runner log: one JSON object per line, `event` field | journald | operator, admin page | `runner/main.ts` (`log`) |
+
+## Consumed
+
+| Interface | Kind | Used by | What for |
+|---|---|---|---|
+| GitHub REST, GraphQL and Projects via `gh` (root's login) | API | runner, admin page, job containers | issues, labels, comments, PRs, board, contents |
+| Docker Engine (`docker` CLI) | service | runner, admin page (read) | job, preview, improvement and Caddy containers |
+| Claude Code CLI (`claude -p`, stream-json) | program | job and improvement containers | the agents |
+| healthchecks.io API v3 (read-only key), heartbeat URL | API | runner | incident intake, watchdog of the runner |
+| Grafana Alertmanager API | API | runner | incident intake |
+| systemd, journald (`systemctl`, `systemd-run`, `journalctl`) | service | admin page | runner health, actions, log stream |
+| Caddy (`caddy:2-alpine`), oauth2-proxy | containers | runner, `ops/admin/admin.sh` | HTTPS and basic auth for previews and admin page |
+| Bun | runtime | runner, admin page, `factory-stats` | TypeScript without a build step |
+| factory-pipelines templates at a pinned tag | GitHub repo | build agents, `/init` | CI/CD files in projects |

@@ -29,10 +29,12 @@ Niemand liest diesen Chat mit. Dein Ergebnis ist ein Pull Request im Factory-Rep
 
 ## Grenzen (nie verändern oder aufweichen)
 
-- Die Spec ist der Vertrag, die Factory ändert sie nie.
-- Die Factory mergt nie selbst. Gemergt wird vom Menschen.
-- Die Abnahme bleibt unabhängig, die Testszenarien bleiben für den Entwickler-Agent unsichtbar.
-- Unklarheit führt zur Rückfrage, nicht zum Raten.
-- Der Secret-Scan läuft immer. Ausnahmen davon (`.gitleaksignore`, `.gitleaks.toml`, `gitleaks:allow`) setzt nur der Mensch.
-- Factory-Branches werden per Rebase aktualisiert, nie per Merge.
-- Keine Änderungen an `runner/`, `image/`, `scripts/` oder Konfiguration. Keine Zugangsdaten, keine Inhalte aus Kundenprojekten über das Nötigste hinaus in den PR.
+Jede Grenze steht mit Begründung und Prüfung als Entscheidung in `docs/decisions/`. Dort gelten auch alle übrigen Entscheidungen mit Status „in force“: Keine Verbesserung darf ihnen widersprechen. Wie die Teile der Factory zusammenspielen, beschreibt `docs/architecture.md`.
+
+- Die Spec ist der Vertrag, die Factory ändert sie nie ([spec-is-the-contract](../docs/decisions/spec-is-the-contract.md)).
+- Die Factory mergt nie selbst. Gemergt wird vom Menschen ([factory-never-merges](../docs/decisions/factory-never-merges.md)).
+- Die Abnahme bleibt unabhängig, die Testszenarien bleiben für den Entwickler-Agent unsichtbar ([acceptance-stays-independent](../docs/decisions/acceptance-stays-independent.md)).
+- Unklarheit führt zur Rückfrage, nicht zum Raten ([unclear-means-ask](../docs/decisions/unclear-means-ask.md)).
+- Der Secret-Scan läuft immer. Ausnahmen davon (`.gitleaksignore`, `.gitleaks.toml`, `gitleaks:allow`) setzt nur der Mensch ([secret-scan-always-runs](../docs/decisions/secret-scan-always-runs.md)).
+- Factory-Branches werden per Rebase aktualisiert, nie per Merge ([factory-branches-are-rebased](../docs/decisions/factory-branches-are-rebased.md)).
+- Keine Änderungen an `runner/`, `image/`, `scripts/` oder Konfiguration. Keine Zugangsdaten, keine Inhalte aus Kundenprojekten über das Nötigste hinaus in den PR ([improve-run-changes-only-playbooks-and-workflows](../docs/decisions/improve-run-changes-only-playbooks-and-workflows.md)).

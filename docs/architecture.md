@@ -1,0 +1,317 @@
+# Architecture: Software Factory
+
+**As of:** commit `719b9a8` on `main`, 2026-12-10
+
+This document describes the system as it is on the default branch, not plans. It stays at about 300 lines; a topic that needs more room gets its own file under `docs/` and a link. Decisions that bind later features are in [decisions/](decisions/); decisions of a single feature are in its `design.md`. Maintained with `/document-architecture`: running it again checks this document against the code.
+
+## 1. Context
+
+The Software Factory turns GitHub issues into reviewed pull requests, around the clock, on a server of its owner. A long-running runner polls the issues labelled `factory` in the bound repos and hands each one to Claude Code agents in throw-away containers: one run checks the spec, one builds, an independent one accepts. The human writes specs locally, answers questions on the issue and merges; the factory never merges.
+
+```mermaid
+flowchart LR
+  owner["Owner and allowed users"] -->|"specs, answers, merge"| github["GitHub: project repos, issues, PRs, board"]
+  owner -->|"/init, /write-spec, /to-factory"| local["Local skills on the owner's machine"]
+  local --> github
+  owner -->|"admin page, SSH"| server["Factory server: runner, job containers, admin page"]
+  server -->|"labels, comments, PRs via gh"| github
+  server -->|"agent runs"| claude["Claude API"]
+  server -->|"reads alerts"| monitors["healthchecks.io, Grafana"]
+  github -->|"CI and deploys of projects"| pipelines["factory-pipelines"]
+```
+
+| Neighbour | Relation | Repo / link |
+|---|---|---|
+| Project repos | The factory builds in them: issues, branches `factory/<n>`, PRs, `.factory/setup.json` | bound with `scripts/add-repo.sh`, listed in `config.json` → `repos` |
+| GitHub Projects board | One board for all repos; the runner keeps the column (`Status`) and the field `Step` | `config.json` → `project` |
+| Claude Code / Claude API | Runs every agent, with the owner's subscription token or an API key | [code.claude.com](https://code.claude.com/docs/en/authentication) |
+| factory-pipelines | Reusable CI/CD workflows, host scripts and templates; the build agent copies its templates into projects | [thorsten-reitz/factory-pipelines](https://github.com/thorsten-reitz/factory-pipelines) |
+| factory-template | Template for new project repos (`scripts/new-project.sh`) | [AlexPEClub/factory-template](https://github.com/AlexPEClub/factory-template) |
+| healthchecks.io, Grafana | Heartbeat of the runner; alerts become `incident` issues (read-only) | `config.json` → `heartbeatUrl`, `incidents` |
+| Original repo | Origin of the code; development has diverged, nothing is synced either way | [AlexPEClub/software-factory](https://github.com/AlexPEClub/software-factory) |
+
+## 2. Building blocks
+
+```mermaid
+flowchart TD
+  ops["Server setup"] --> runner["Runner"]
+  ops --> admin["Admin page"]
+  ops --> image["Job image"]
+  admin --> runner
+  runner --> image
+  image --> playbooks["Playbooks"]
+  image --> workflows["Workflow skills"]
+  image --> conventions["Conventions"]
+  image --> localskills["Local skills"]
+  localskills --> conventions
+```
+
+An arrow means "may depend on". A dependency that is not drawn is not allowed.
+
+| Building block | Path | Responsible for | Public part | May depend on |
+|---|---|---|---|---|
+| Runner | `runner/` | Polls the issues, starts and evaluates the agent containers, sets labels, board and comments, keeps previews, the incident intake and the status in `features/INDEX.md`. Writes no code. | the exports of `runner/main.ts` marked "for the admin page", `runner/strings.ts` | Job image (container contract, `image/hooks/protected-paths`) |
+| Job image | `image/` | The container of every agent run: Claude Code, `gh`, git, Node, Python (uv), Chromium, the platform-check tools and gitleaks; entrypoints for job, preview and improvement run; the git hooks | `factory-report`, `factory-verify`, `factory-screenshot`, `/factory/entrypoint.sh`, `preview.sh`, `improve.sh`, `/factory/hooks/` | Playbooks, Workflow skills, Conventions, Local skills (`check-rules.md` only) |
+| Admin page | `admin/` | Web page for the owner: board per repo, active runs, runner log, hold and stop requests, rollout, restart, improvement run. Changes no label, comment or container itself. | HTTP routes in `admin/main.ts` | Runner |
+| Playbooks | `playbooks/` | Fixed rules of every agent run (`factory.md`, appended to the system prompt) and of the improvement run (`improve.md`) | the two files | – |
+| Workflow skills | `workflows/starter-kit/` | How a feature is built: `architecture → build → qa`, templates, stack packs; exchangeable via `config.json` → `workflow` | `workflow.md`, `skills/`, `stacks/` | – |
+| Local skills | `local-skills/` | The human's side on their own machine: `/init`, `/write-spec`, `/to-factory`, `/document-architecture` | each `SKILL.md`; `to-factory/check-rules.md` is shared with the server check | Conventions |
+| Conventions | `conventions/` | How factory projects are operated; templates for `docs/operations.md` and `.factory/delivery.json`; platform specs PROJ-1 to PROJ-7 | `README.md`, `templates/`, `specs/` | – |
+| Server setup | `setup.sh`, `scripts/`, `deploy/`, `ops/` | Installs and operates the server: systemd units, commands `factory-*`, binding repos, observability stack, admin infrastructure (oauth2-proxy, Caddy site), `factory-stats` | the commands and scripts | Runner, Admin page, Job image |
+
+**Rules:**
+- The runner never writes code and never runs project code on the host; everything a project brings (install, checks, app) runs in a container.
+- The admin page uses only the exports of `runner/main.ts` and `runner/strings.ts`, and talks to the runner only through request files in the data folder (section 4).
+- Two files are deliberately shared across blocks, so one rule has one source: `image/hooks/protected-paths` (read by the git hooks in the job and by the runner after a build) and `local-skills/to-factory/check-rules.md` (copied into the job's playbook and read by `/to-factory`).
+- Instructions to agents (playbooks, skills, prompt) are in English; everything people read is written in the project language (`.factory/setup.json` → `language`).
+- `factory-pipelines` is a separate repo: the factory and its agents only copy its templates at a pinned version; no block here depends on its code.
+
+## 3. Key flows
+
+### 3.1 The life of an issue
+
+An issue moves through twelve statuses, kept as the label `factory:<status>`. The runner starts a run and sets the running status; the agent ends it with `factory-report`, which sets the end status and writes a comment with a marker; the runner then reads labels, markers and the data folder on every tick (every `pollSeconds`, default 60 s) to decide what comes next. Every transition with its trigger, marker and run mode: [issue-lifecycle.md](issue-lifecycle.md).
+
+```mermaid
+stateDiagram-v2
+  direction LR
+  [*] --> new : runner, label factory without status
+  new --> checking : runner starts check run
+  checking --> approved : agent approved
+  checking --> waiting : agent waiting with needs
+  checking --> question : agent question
+  checking --> rejected : agent rejected
+  approved --> working : runner starts build run
+  waiting --> checking : runner, all needs merged or human comment
+  waiting --> question : runner, a need closed or missing
+  working --> accepting : agent built, runner checks it
+  working --> question : agent question
+  working --> review : agent updated, update run
+  accepting --> working : agent rework or accepted while behind, runner reverify
+  accepting --> review : agent accepted or unresolved
+  accepting --> question : agent question
+  review --> working : runner, change request, PR behind or in conflict
+  review --> done : runner, PR merged
+  checking --> paused : runner, usage limit
+  working --> paused : runner, usage limit
+  accepting --> paused : runner, usage limit
+  checking --> failed : agent or runner
+  working --> failed : agent or runner
+  accepting --> failed : agent or runner
+  state again <<choice>>
+  question --> again : runner, human answer
+  rejected --> again : runner, human comment
+  failed --> again : runner, human comment
+  paused --> again : runner, reset time or comment
+  again --> checking : phase check
+  again --> working : phase build
+  again --> accepting : phase accept
+  done --> [*]
+```
+
+**Legend.** "agent" means `factory-report` inside the job container; "runner" means `runner/main.ts`. A human comment counts only from the factory's own login or `allowedUsers` (section 6). The runner also sets `failed` when a run ends without a valid end status, the CLI fails, the job times out (`jobTimeoutMinutes`), the admin page stops it, a run is lost twice, the usage limit hit five times, or the build check fails (`verify.json` not green on the pushed commit, spec or scanner exception changed). Rejected and waiting always return to the check phase; question, failed and paused to the phase in the last marker.
+
+| Status label | Board column | Meaning |
+|---|---|---|
+| `factory:new` | New | labelled, not checked yet |
+| `factory:checking` | Checking | check run active |
+| `factory:question` | Question | waits for an answer from a human |
+| `factory:rejected` | Rejected | not buildable like this, spec needs revising |
+| `factory:waiting` | Waiting | checked, waits for handed-over issues to be merged |
+| `factory:approved` | Approved | check passed, waits for a free slot |
+| `factory:working` | In progress | build run active; field `Step`: Architecture, Implementation, Tests |
+| `factory:accepting` | Acceptance | acceptance run active |
+| `factory:review` | Review | PR ready for the human |
+| `factory:done` | Done | PR merged |
+| `factory:failed` | Failed | technically stuck |
+| `factory:paused` | Paused | usage limit; resumes after the reset |
+
+Other labels: `factory` (hand-over, set by the human or `/to-factory`), `incident` (alerts, set by the runner's intake, never handed over automatically), `deploy-failed` (set by factory-pipelines). Labels of the first version are migrated by the runner: `queued` → new, `triage` → checking, `investigating`/`implementing`/`verifying` → working, `pr` → review.
+
+**Comment markers** (`<!-- software-factory:<status>:<phase> -->`, phase `check`, `build` or `accept`); the runner reads them only from comments of its own login, and matches `approved`, `review`, `rework` and `waiting` with any phase.
+
+| Marker | Written by | Effect |
+|---|---|---|
+| `claimed` | runner, first check run | none (once per issue) |
+| `approved:check`, `rejected:check`, `question:<phase>`, `failed:<phase>` | agent | an answer restarts the phase in the marker |
+| `waiting:check` plus `<!-- software-factory-needs: 12 15 -->` | agent | runner watches the issues listed |
+| `accepting:build` | agent (`built`) | none |
+| `rework:accept` | agent | build run in mode `rework`; counts acceptance rounds (`maxReworks`, default 2) |
+| `review:accept`, `review:build` | agent (`accepted`, `unresolved`, `updated`) | resets the round count |
+| `update:accept` | agent (`accepted` while the default branch moved) | build run in mode `update` |
+| `update:review` | runner (PR in review conflicts or is behind) | build run in mode `update`, once per default-branch SHA |
+| `reverify:build` | runner (others pushed to the branch after verification) | build run in mode `reverify` |
+| `paused:<phase>`, `failed:<phase>` | runner | resume or retry in that phase |
+| `question:check` | runner (a needed issue is closed or missing) | waits for a human |
+| `released:check` | runner (all needs merged) | check run in mode `dependencies-merged` follows |
+| `acceptance` (PR), `preview` (PR) | agent, runner | none |
+| `incident:<key>` (issue body), `incident:duplicate`, `incident:resolved` | runner (intake) | maps an alert to its issue; never a factory status |
+
+### 3.2 One agent run
+
+The runner starts a container for one issue and one phase, the agent works and reports, the runner evaluates and cleans up. Files: `runner/main.ts` (`tick`, `tickRepo`, `launch`, `finish`, `checkBuild`), `image/entrypoint.sh`, `image/bin/factory-report`, `image/bin/factory-verify`.
+
+```mermaid
+sequenceDiagram
+  participant r as Runner
+  participant d as Data folder
+  participant c as Job container
+  participant g as GitHub
+  r->>g: list open issues with label factory
+  r->>d: write jobs/.../prompt.md, clear old outputs
+  r->>g: set factory:checking, working or accepting
+  r->>c: docker run with GH_TOKEN, Claude token, /work, /scenarios
+  c->>g: clone, checkout factory/n, push, open PR
+  c->>g: factory-report sets label and comment with marker
+  c->>d: status.json, verify.json, claude.jsonl
+  r->>d: read outputs on the next tick, write runs/ and metrics.jsonl
+  r->>g: after a build check verify SHA, merges, spec diff
+  r->>g: failed, paused or reverify comment if needed
+```
+
+### 3.3 From spec to merge
+
+The human's side: a spec is written and checked locally, handed over, and merged by the human. Files: `local-skills/write-spec/`, `local-skills/to-factory/`, `runner/main.ts` (`tickRepo`, `syncIndex`).
+
+```mermaid
+sequenceDiagram
+  participant h as Human
+  participant l as Local skills
+  participant g as GitHub
+  participant r as Runner
+  h->>l: /write-spec, then push spec.md
+  h->>l: /to-factory PROJ-n
+  l->>g: pre-check with check-rules.md, issue with label factory and Spec line
+  r->>g: check, build, acceptance runs as in 3.2
+  r->>g: factory:review, preview link on the PR
+  h->>g: review and merge the PR
+  r->>g: factory:done, features/INDEX.md status Done
+```
+
+`features/INDEX.md` is set to `Done` by a direct commit with `[skip ci]`, or, where branch rules forbid that, through one docs PR on `factory/index-status` that the runner keeps current.
+
+### 3.4 Admin requests
+
+The admin page never acts on GitHub or containers itself; it leaves a request, the runner acts on its next tick. Files: `admin/main.ts` (`startAction`, `requestStop`, `requestImprove`), `runner/main.ts` (`tick`, `heldUntil`, `stopRequests`, `maybeImprove`).
+
+```mermaid
+sequenceDiagram
+  participant o as Owner
+  participant a as Admin page
+  participant d as Data folder
+  participant r as Runner
+  o->>a: stop run, rollout, restart or improvement run
+  a->>d: stop/container.json, hold.json or improve-requested
+  a->>a: rollout or restart as a systemd-run unit, only without active runs
+  r->>d: read requests on the next tick
+  r->>r: kill and fail the run, start no new runs, or start sf-improve
+```
+
+## 4. Data and state
+
+The data folder is `config.json` → `dataDir`, default `/var/lib/software-factory` (created by `setup.sh`). `<repo>` is `owner__name`, `<n>` the issue number.
+
+| What | Where (in the data folder) | Owner (writes) | Read by | If missing |
+|---|---|---|---|---|
+| Usage-limit lock `{until}` | `limit.json` | runner, after a run hit the limit; never shortened | runner (no new runs until then), admin page | no lock |
+| Hold signal `{until, login, action}` | `hold.json` | admin page, before rollout or restart; removed when the action ends, expires after 45 min | runner (no new runs), admin page | no hold |
+| Stop request `{login, at}` | `stop/<container>.json` | admin page | runner: kills the run, comments "stopped by", deletes the file | no stop |
+| Runner state `{pid, version, startedAt, tickAt, heartbeat}` | `runner.json` | runner, at start, every tick, every heartbeat | admin page | page shows no version, tick or heartbeat |
+| Issue state `{lostRetries, resume, updatedFor}` | `state/<repo>__<n>.json` | runner; deleted at done | runner | a lost run gets another automatic restart; a paused issue resumes at once; a PR in review may get one more update run |
+| Job folder, mounted as `/work` | `jobs/<repo>__<n>/` | runner (`prompt.md`), job container (`repo/`, `status.json`, `verify.json`, `verify.md`, `claude.jsonl`, `claude.err`, `setup.log`, `claude-session`, `claude-sessions/`, `screenshots/`); deleted at done | runner (`status.json`, `verify.json`, `claude.jsonl`, `claude.err`) | the next run clones again; a resume starts without the session; a run without `status.json` counts as failed |
+| Test scenarios | `scenarios/<repo>__<n>/scenarios.md` | check run (mounted read-write); deleted at done | acceptance run (read-only); never mounted in a build run | acceptance derives scenarios from the spec and says so |
+| Run summaries | `runs/<time>__<repo>__<n>__<phase>.json` | runner, after every run; never deleted | improvement run (read-only), admin board (questions, review summary, secrets) | board falls back to titles |
+| Metrics, one line per run | `metrics.jsonl` | runner (append) | `factory-stats`, improvement run (read-only) | statistics empty |
+| Incident issues per alert | `incidents.json` | runner (intake) | runner | an alert whose issue a human closed opens a new one; a "resolved" comment may repeat |
+| Improvement run requested | `improve-requested` | `factory-improve`, admin page | runner: starts the run, deletes the file | nothing requested |
+| Last improvement run | `improve-last` | runner | runner (`improve.everyDays`) | due at once if scheduled |
+| Improvement run work folder | `improve-work/` | runner, `sf-improve` container | `sf-improve` | recreated |
+| Project image Dockerfile | `images/<repo>/Dockerfile` | runner, copy of the repo's `.factory/Dockerfile` | `docker build` | rewritten when the image tag is missing |
+| Preview sources | `previews/<container>/app/` | runner, via a short clone container; deleted with the preview | preview container (`/app`) | cloned again at the next start |
+| CSRF key | `admin/secret` | admin page | admin page | new key; open pages need a reload |
+| Last admin action | `admin/action.json` | admin page | admin page | no action shown |
+| Exit code of an action | `admin/exit-<id>` | the `systemd-run` unit the admin page starts | admin page; deleted after reading | result from the unit state, else "unknown" |
+
+State outside the data folder:
+- **GitHub** holds the issue state: status labels, comment markers, branches `factory/<n>`, `factory/index-status`, `factory-assets` (screenshots), `improve/<date>` in the factory repo, the board's `Status` and `Step`.
+- **`/etc/software-factory/`** (root only): `config.json` (re-read every tick), `secrets.env`, `Caddyfile` and the temporary `Caddyfile.check` (written by the runner), `sites.d/*.caddy` (other services' Caddy sites), `admin/oauth2-proxy.env`, `observability/`.
+- **Docker:** labels `software-factory=1`, `sf.repo`, `sf.issue`, `sf.phase`, `sf.mode` on job containers and `sf.preview=1`, `sf.sha`, `sf.slot` on previews are how the runner finds them after a restart; volume `sf-caddy-data` keeps certificates.
+- **In memory of the runner only:** board item IDs, language cache (5 min), preview attempts, last INDEX sync. Lost at a restart and rebuilt.
+
+Backup and restore: the data folder is not backed up. GitHub holds everything needed to continue an issue; run history and metrics would be lost (section 9).
+
+## 5. Interfaces
+
+Provided: the hand-over contract on GitHub (label `factory`, line `Spec: features/<folder>/spec.md`), the status labels and comment markers of section 3.1, the file format `.factory/setup.json` in project repos, the tools `factory-report`, `factory-verify` and `factory-screenshot` for agents, the commands `factory-*` on the server, the admin page's HTTP API and a preview per PR. Consumed: GitHub through `gh`, Docker, the Claude Code CLI, healthchecks.io and Grafana (read-only), systemd and journald, Caddy and oauth2-proxy, Bun, and the templates of factory-pipelines. Both lists with kinds and definitions: [interfaces.md](interfaces.md).
+
+## 6. Cross-cutting
+
+- **Errors:** a run's failure becomes `factory:failed` with a `failed:<phase>` comment that quotes the redacted end of the output; a human comment starts a retry. Errors of one repo or one container are logged and do not stop the others. Start-up errors a human must fix (missing job image, no Claude token) end the runner with exit code 78, which systemd does not restart.
+- **Logging:** `console.log` of one JSON object per line (`t`, `event`, data) to journald; events ending in `:error` are errors. Everything that goes to GitHub or the admin page passes `redact()` (tokens, `NAME=value` of known secrets).
+- **Configuration:** `/etc/software-factory/config.json` (defaults in `loadConfig`, example `factory.config.example.json`), re-read every tick; secrets only in `secrets.env` as environment of the runner unit.
+- **Language:** factory language (`config.json` → `language`) for board columns and server hints; project language for everything in a project (`runner/strings.ts`, `factory-report`, `factory-verify`).
+- **Testing:** `node --test runner/main.test.ts admin/main.test.ts` (Node 22.6+), without GitHub, Docker or systemd. No CI workflow in this repo.
+
+### Security and trust boundaries
+
+| Boundary | Rule | Where |
+|---|---|---|
+| Whose comments count | Only comments by the factory's login (the server's `gh` user) and `config.json` → `allowedUsers` start a run or count as an answer. Other comments reach the agent as "Comment hidden". Markers count only from the factory's login. | `isTrusted`, `isFactoryComment`, `buildPrompt` |
+| Who hands over | Whoever can set the label `factory` (triage rights) hands the issue to the agents. Title and body reach every prompt unfiltered, as they are at that moment, whoever wrote them (section 9). | `tickRepo`, `buildPrompt` |
+| Job container | Non-root user of the image, `--memory`/`--pids-limit`, no Docker socket, no daemon. Mounts only its job folder and, in check and acceptance, its scenarios. Network: Docker's default bridge without egress limit; it reaches the internet and what the host exposes publicly, not services bound to 127.0.0.1 (section 9). | `launch`, `agentLimits` |
+| Runner as root | Reads files from job folders without following symlinks (`O_NOFOLLOW`, regular files only), writes them as the container user. | `readJobFile`, `writeJobFile` |
+| Preview container | Gets no credentials at all; the source is cloned by a separate short container; port bound to 127.0.0.1, reachable only through Caddy with basic auth. | `syncPreviews`, `image/preview.sh` |
+| Admin page | Listens on 127.0.0.1; Caddy → oauth2-proxy (GitHub login, `admin.users`) → page, which checks the login again; every POST needs the right `Origin` and a CSRF token. Its unit gets no `secrets.env`. | `admin/main.ts`, `ops/admin/admin.sh`, `deploy/software-factory-admin.service` |
+| Spec and secret scan | Git hooks refuse commits and pushes that change the spec or scanner exceptions or contain key material; the runner rejects the PR after the build on the same rules. | `image/hooks/`, `checkBuild` |
+
+**Secrets and who sees them:**
+
+| Secret | Stored in | Seen by |
+|---|---|---|
+| `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` | `secrets.env` | runner; every job and improvement container (environment) |
+| GitHub token of root's `gh` login | `gh` config of root | runner, admin page; every job, improvement and preview-clone container as `GH_TOKEN`, with the full scope of that login (section 9) |
+| `HEALTHCHECKS_API_KEY` (read-only), `GRAFANA_TOKEN` (viewer) | `secrets.env` | runner only |
+| `ADMIN_OAUTH_CLIENT_SECRET`, `ADMIN_COOKIE_SECRET` | `secrets.env`, `admin/oauth2-proxy.env` | oauth2-proxy |
+| `GRAFANA_ADMIN_PASSWORD`, ingest users | `secrets.env`, `observability/ingest-users` (bcrypt) | Grafana, Caddy |
+| Preview password | `config.json` → `preview.password` | Caddy (as hash), reviewers |
+| Infisical client secret, deploy SSH key | `/etc/factory-host/credentials` (systemd-creds), printed once | host scripts of factory-pipelines (`scripts/enable-operations.sh`) |
+
+Production secrets and data of projects never reach the factory: their names are in each project's `docs/operations.md`, their values in Infisical (`conventions/README.md`).
+
+## 7. Deployment
+
+One Ubuntu server (tested: 24.04, 2 vCPU, 8 GB). `setup.sh` installs Docker, `gh`, Bun, builds the job image `software-factory-job:latest` and installs the systemd unit `software-factory` (runner) and, with `admin.domain`, `software-factory-admin`. `factory-rollout` pulls `main`, rebuilds the image and restarts both. Step-by-step guide: [hostinger-vps-setup.md](hostinger-vps-setup.md); observability stack: [ops/observability/README.md](../ops/observability/README.md).
+
+## 8. Decisions
+
+| Record | Decision | Status |
+|---|---|---|
+| [spec-is-the-contract](decisions/spec-is-the-contract.md) | The spec is the contract; only the human changes `spec.md` | in force |
+| [factory-never-merges](decisions/factory-never-merges.md) | The factory never merges, enables auto-merge or pushes to a default branch | in force |
+| [acceptance-stays-independent](decisions/acceptance-stays-independent.md) | Acceptance is a separate run; test scenarios live outside the repo and never reach the build | in force |
+| [unclear-means-ask](decisions/unclear-means-ask.md) | An open decision ends the run with a question on the issue, never a guess | in force |
+| [secret-scan-always-runs](decisions/secret-scan-always-runs.md) | The secret scan always runs; only the human grants exceptions | in force |
+| [factory-branches-are-rebased](decisions/factory-branches-are-rebased.md) | Factory branches are updated by rebase, never by merge | in force |
+| [runner-writes-no-code](decisions/runner-writes-no-code.md) | The runner orchestrates only; code changes happen in containers | in force |
+| [admin-page-only-writes-requests](decisions/admin-page-only-writes-requests.md) | The admin page writes requests to the data folder; the runner acts | in force |
+| [only-trusted-comments-count](decisions/only-trusted-comments-count.md) | Only comments of the factory login and `allowedUsers` count; markers only from the factory login | in force |
+| [incidents-are-handed-over-by-the-human](decisions/incidents-are-handed-over-by-the-human.md) | The incident intake never sets the label `factory` | in force |
+| [improve-run-changes-only-playbooks-and-workflows](decisions/improve-run-changes-only-playbooks-and-workflows.md) | The improvement run changes only playbooks, workflows and check rules | in force |
+| [previews-run-without-credentials](decisions/previews-run-without-credentials.md) | Preview containers get no credentials | in force |
+| [one-file-per-shared-rule-set](decisions/one-file-per-shared-rule-set.md) | Protected paths and check rules each live in one file read by both enforcers | in force |
+| [factory-prs-leave-index-alone](decisions/factory-prs-leave-index-alone.md) | Factory PRs never edit `features/INDEX.md`; the runner sets Done after the merge | in force |
+| [output-in-the-project-language](decisions/output-in-the-project-language.md) | Output in the project language, instructions to agents in English | in force |
+
+The first six are the fixed limits of the improvement run ([playbooks/improve.md](../playbooks/improve.md)). Operations choices of factory projects: [conventions/README.md](../conventions/README.md) and [proposals/betriebskonventionen.md](proposals/betriebskonventionen.md).
+
+## 9. Known debt
+
+| Debt or risk | Where | Why accepted | Since |
+|---|---|---|---|
+| The runner is one file of about 1,900 lines | `runner/main.ts` | splitting is planned in #55 | 2026-12-10 |
+| Label colours and descriptions exist twice; a new status needs both places, and the script writes German descriptions in any factory language | `scripts/add-repo.sh`, `runner/main.ts` (`LABEL_COLORS`), `runner/strings.ts` | the shell script cannot read the TypeScript tables; the runner creates any label the script misses | 2026-12-10 |
+| A lost acceptance run is restarted without limit; check and build hand over to the human after one lost retry | `runner/main.ts` (`tickRepo`, `lostJob`) | not addressed yet | 2026-12-10 |
+| Issue title and body reach the agent unfiltered, also after the author edits them once the label is set | `runner/main.ts` (`buildPrompt`) | only people with triage rights can set the label, and the factory repos are private | 2026-12-10 |
+| Job containers have unrestricted outbound network | `runner/main.ts` (`launch`) | builds need package registries, an allow-list would break stacks; non-root user, memory and process limits, no Docker socket | 2026-12-10 |
+| Every container with GitHub access gets the full scope of the server's `gh` login, not only the issue's repo | `runner/main.ts` (`launch`, `syncPreviews`, `maybeImprove`) | one login keeps the setup simple; separation via a dedicated GitHub account or a fine-grained token (README) | 2026-12-10 |
+| `runs/` and `metrics.jsonl` are not backed up; a server loss deletes the run history | data folder | not built yet | 2026-12-10 |
