@@ -23,148 +23,10 @@ import {
 import { incidentIntake, heartbeat } from "./incidents.ts";
 import { initBoard, syncBoard } from "./board.ts";
 import { waitingFor, type DependencyState, dependencyStates } from "./dependencies.ts";
+import { syncIndex } from "./feature-index.ts";
 
 /** Exit-Code bei Konfigurationsfehlern (EX_CONFIG). Die systemd-Unit startet den Runner danach nicht neu. */
 export const EXIT_CONFIG = 78;
-
-// ---------- Feature-Status in features/INDEX.md, nach dem Merge ----------
-// Factory-PRs ändern INDEX.md nicht (zwei parallele PRs kollidierten in der Tabelle). Der Runner setzt den Status
-// gemergter Features auf dem Standard-Branch auf "Done": direkt, wenn die Regeln des Repos das erlauben, sonst über
-// einen einzigen Docs-PR (Branch factory/index-status), den er bei jedem Abgleich auf den neuen Stand bringt.
-// Abgleich nach jedem Merge und sonst alle 30 Minuten; er rechnet alles neu aus Standard-Branch und Issues factory:done.
-
-const INDEX_PATH = "features/INDEX.md";
-export const INDEX_BRANCH = "factory/index-status";
-const INDEX_DONE = "Done";
-/** Status, die der Runner nicht überschreibt: endgültig ("Deployed" setzt der Mensch, wenn das Projekt ihn führt) */
-const INDEX_FINAL = new Set(["done", "deployed"]);
-const INDEX_SYNC_MS = 30 * 60_000;
-const indexSync = new Map<string, { at: number; direct: boolean }>();
-
-/** Feature-ID eines Issues aus der Zeile "Spec: features/<ID>-…/spec.md", z. B. PROJ-3. Ohne Spec (Bug): null. */
-export function featureIdOf(issue: { body?: string }): string | null {
-  const folder = (issue.body ?? "").match(/Spec:\s*`?features\/([^/\s`]+)\/spec\.md/)?.[1];
-  return folder?.match(/^([A-Za-z][A-Za-z0-9]*-\d+)(?:-|$)/)?.[1] ?? null;
-}
-
-/** Trennzeile einer Markdown-Tabelle: |---|:---:| */
-const TABLE_RULE = /^\s*\|?\s*:?-{3,}/;
-
-/**
- * Setzt in den Tabellen von INDEX.md den Status der Features `ids` auf "Done": Spalte mit der Überschrift "Status",
- * Zeile über die ID in der ersten Spalte. Endgültige Status bleiben, ebenso alles andere am Text (auch CRLF).
- */
-export function markIndexDone(text: string, ids: Set<string>): { text: string; changed: string[] } {
-  const eol = text.includes("\r\n") ? "\r\n" : "\n";
-  const lines = text.split(/\r?\n/);
-  const changed: string[] = [];
-  let statusCol = -1;
-  for (let i = 0; i < lines.length; i++) {
-    if (!lines[i].trim().startsWith("|")) { statusCol = -1; continue; }
-    const parts = lines[i].split(/(?<!\\)\|/);
-    if (statusCol < 0) {
-      // Kopfzeile einer Tabelle: die nächste Zeile ist die Trennzeile
-      if (TABLE_RULE.test(lines[i + 1] ?? "")) statusCol = parts.findIndex((p) => p.trim().toLowerCase() === "status");
-      continue;
-    }
-    if (TABLE_RULE.test(lines[i])) continue;
-    const id = parts[1]?.trim().replace(/^\[([^\]]+)\]\([^)]*\)$/, "$1");
-    if (!id || !ids.has(id) || statusCol >= parts.length - 1) continue;
-    if (INDEX_FINAL.has(parts[statusCol].trim().toLowerCase())) continue;
-    parts[statusCol] = ` ${INDEX_DONE} `;
-    lines[i] = parts.join("|");
-    changed.push(id);
-  }
-  return { text: lines.join(eol), changed };
-}
-
-async function readRepoFile(repo: string, path: string, ref: string): Promise<{ text: string; sha: string } | null> {
-  try {
-    const f = JSON.parse(await gh(["api", `repos/${repo}/contents/${path}?ref=${encodeURIComponent(ref)}`]));
-    return { text: Buffer.from(f.content ?? "", "base64").toString("utf8"), sha: f.sha };
-  } catch (e) {
-    if (/not found|404/i.test(String(e))) return null;
-    throw e;
-  }
-}
-
-/**
- * Nachricht für den direkten Status-Commit auf dem Standard-Branch: mit `[skip ci]` in der ersten Zeile. Der Commit
- * ändert nur Status-Zellen in INDEX.md, die Commits davor hat die CI schon geprüft (PR und Merge auf dem Standard-Branch).
- * Ohne den Vermerk lief die volle CI noch einmal, bei kompilierten Stacks samt Tests und Image. Nicht für den Docs-PR:
- * Dort stünden Pflicht-Checks ohne Lauf für immer auf "ausstehend", und der PR ließe sich nicht mergen.
- */
-export function skipCi(message: string): string {
-  const [subject, ...rest] = message.split("\n");
-  return [`${subject} [skip ci]`, ...rest].join("\n");
-}
-
-/** Ein einziger Docs-PR mit genau diesem Inhalt, auf dem aktuellen Stand des Standard-Branches */
-async function indexPullRequest(repo: string, base: string, text: string, message: string, pr: { title: string; body: string }) {
-  const baseSha = (await gh(["api", `repos/${repo}/git/ref/heads/${base}`, "--jq", ".object.sha"])).trim();
-  let exists = true;
-  let fresh = false;
-  try {
-    const parent = (await gh(["api", `repos/${repo}/commits/${INDEX_BRANCH}`, "--jq", ".parents[0].sha"])).trim();
-    // Schon auf dem aktuellen Stand und mit genau diesem Inhalt: nichts pushen (kein erneuter CI-Lauf)
-    if (parent === baseSha) fresh = (await readRepoFile(repo, INDEX_PATH, INDEX_BRANCH))?.text === text;
-  } catch (e) {
-    if (!/not found|404|no commit found/i.test(String(e))) throw e;
-    exists = false;
-  }
-  if (!fresh) {
-    // Neuer Commit direkt auf dem Stand des Standard-Branches, dann der Branch in einem Schritt darauf. Ein Zwischenstand
-    // mit dem Branch auf dem Standard-Branch würde GitHub den offenen PR als gemergt werten lassen.
-    const baseTree = (await gh(["api", `repos/${repo}/git/commits/${baseSha}`, "--jq", ".tree.sha"])).trim();
-    const tree = (await gh(["api", "-X", "POST", `repos/${repo}/git/trees`, "--jq", ".sha", "--input", "-"],
-      JSON.stringify({ base_tree: baseTree, tree: [{ path: INDEX_PATH, mode: "100644", type: "blob", content: text }] }))).trim();
-    const commit = (await gh(["api", "-X", "POST", `repos/${repo}/git/commits`, "--jq", ".sha", "--input", "-"],
-      JSON.stringify({ message, tree, parents: [baseSha] }))).trim();
-    if (exists) await gh(["api", "-X", "PATCH", `repos/${repo}/git/refs/heads/${INDEX_BRANCH}`, "--input", "-"], JSON.stringify({ sha: commit, force: true }));
-    else await gh(["api", "-X", "POST", `repos/${repo}/git/refs`, "--input", "-"], JSON.stringify({ ref: `refs/heads/${INDEX_BRANCH}`, sha: commit }));
-  }
-  const open = JSON.parse(await gh(["pr", "list", "-R", repo, "--head", INDEX_BRANCH, "--state", "open", "--json", "number"]) || "[]");
-  if (!open.length) await gh(["pr", "create", "-R", repo, "--base", base, "--head", INDEX_BRANCH, "--title", pr.title, "--body-file", "-"], pr.body);
-}
-
-/**
- * Abgleich des Status in INDEX.md mit den gemergten Issues. `merged`: in diesem Durchlauf gemergt, dann gleich
- * (sonst höchstens alle 30 Minuten). Sie zählen auch, wenn die Liste nach Label sie noch nicht führt: GitHub zeigt
- * ein gerade gesetztes Label dort mit Verzögerung, und der Commit kam sonst erst 30 Minuten später, mitten in den
- * nächsten Bau (off-engine#56).
- */
-async function syncIndex(cfg: Config, repo: string, merged: { number: number; body?: string }[] = []) {
-  const state = indexSync.get(repo) ?? { at: 0, direct: true };
-  if (!merged.length && Date.now() - state.at < INDEX_SYNC_MS) return;
-  indexSync.set(repo, { ...state, at: Date.now() });
-  const done: { number: number; body: string }[] = JSON.parse(await gh(["issue", "list", "-R", repo, "--label", "factory:done", "--state", "all",
-    "--json", "number,body", "--limit", "500"]) || "[]");
-  const issueOf = new Map<string, number>();
-  for (const i of [...merged, ...done]) { const id = featureIdOf(i); if (id && !issueOf.has(id)) issueOf.set(id, i.number); }
-  if (!issueOf.size) return;
-  const base = (await gh(["api", `repos/${repo}`, "--jq", ".default_branch"])).trim();
-  const file = await readRepoFile(repo, INDEX_PATH, base);
-  if (!file) return;                                                                            // Projekt ohne INDEX.md
-  const { text, changed } = markIndexDone(file.text, new Set(issueOf.keys()));
-  if (!changed.length) return;
-  const features = changed.map((id) => ({ id, issue: issueOf.get(id)! }));
-  const t = texts(await projectLanguage(repo));
-  if (state.direct) {
-    try {
-      await gh(["api", "-X", "PUT", `repos/${repo}/contents/${INDEX_PATH}`, "--input", "-"],
-        JSON.stringify({ message: skipCi(t.indexCommit(features)), content: Buffer.from(text, "utf8").toString("base64"), sha: file.sha, branch: base }));
-      log("index:updated", { repo, features: changed, via: "commit" });
-      return;
-    } catch (e) {
-      // Regeln des Repos (PR und Checks Pflicht): ab jetzt bis zum Neustart nur noch über den Docs-PR
-      if (!/rule violation|protected branch|pull request|status check|not permitted|forbidden|\b403\b/i.test(String(e))) throw e;
-      indexSync.set(repo, { at: Date.now(), direct: false });
-      log("index:direct-refused", { repo, error: String(e).slice(0, 300) });
-    }
-  }
-  await indexPullRequest(repo, base, text, t.indexCommit(features), t.indexPr(features)); // ohne [skip ci], s. skipCi
-  log("index:updated", { repo, features: changed, via: "pr" });
-}
 
 // ---------- Jobs ----------
 
@@ -1140,5 +1002,6 @@ export {
 } from "./incidents.ts";
 export { boardStatusRestore } from "./board.ts";
 export { waitingFor, type DependencyState, dependencyState } from "./dependencies.ts";
+export { INDEX_BRANCH, featureIdOf, markIndexDone, skipCi } from "./feature-index.ts";
 
 if ((import.meta as any).main) main().catch((e) => startupFailed(e));
