@@ -114,7 +114,7 @@ main() {
   # Nie zwei Rollouts gleichzeitig (Admin-Seite und Konsole)
   exec 9>/run/software-factory-rollout.lock
   flock -n 9 || die "Ein Rollout läuft schon"
-  trap 'echo "Rollout nicht vollständig. Stand: factory-rollout --status. Anleitung: docs/hostinger-vps-setup.md, Veröffentlichungen." >&2' ERR
+  trap 'echo "Rollout nicht vollständig. Stand: factory-rollout --status. Anleitung: docs/server-setup.md, Veröffentlichungen." >&2' ERR
   case "$arg" in
     --main) rollout_main; return ;;
     --previous)

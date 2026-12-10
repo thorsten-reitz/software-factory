@@ -6,14 +6,14 @@
 #
 # Einstellungen (Umgebungsvariablen oder ~/.config/software-factory/env):
 #   FACTORY_SERVER    SSH-Ziel deines Servers, z. B. root@203.0.113.10
-#   FACTORY_TEMPLATE  Template-Repo (Standard: AlexPEClub/factory-template)
+#   FACTORY_TEMPLATE  Template-Repo (Standard: thorsten-reitz/factory-template)
 #   FACTORY_DIR       Pfad der Factory auf dem Server (Standard: /opt/software-factory)
 set -euo pipefail
 [ -f "$HOME/.config/software-factory/env" ] && . "$HOME/.config/software-factory/env"
 
 NAME="${1:?Aufruf: ./scripts/new-project.sh <projektname> [--public]}"
 VISIBILITY="--private"; [ "${2:-}" = "--public" ] && VISIBILITY="--public"
-TEMPLATE="${FACTORY_TEMPLATE:-AlexPEClub/factory-template}"
+TEMPLATE="${FACTORY_TEMPLATE:-thorsten-reitz/factory-template}"
 SERVER="${FACTORY_SERVER:?FACTORY_SERVER fehlt, z. B. export FACTORY_SERVER=root@1.2.3.4}"
 FDIR="${FACTORY_DIR:-/opt/software-factory}"
 OWNER=$(gh api user --jq .login)
