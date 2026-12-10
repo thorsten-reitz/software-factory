@@ -299,6 +299,57 @@ function updateRunnerState(cfg: Config, patch: RunnerState) {
   }
 }
 
+// ---------- Statuswechsel (Zeitleiste und Statistik der Admin-Seite, factory-stats) ----------
+// Eine Zeile je Wechsel in events.jsonl: {"t","repo","issue","from","to"}, bei "waiting" mit "needs" (Issue-Nummern).
+// Erfasst, wo der Runner das Label setzt, und beim Durchlauf, wenn ein anderer (der Agent über factory-report, ein
+// Mensch) es geändert hat. Der zuletzt bekannte Status je Issue kommt nach einem Neustart aus der Datei: kein Wechsel,
+// keine Zeile. Ein Issue ohne bekannten Status (älter als diese Datei) bekommt erst beim nächsten echten Wechsel eine Zeile.
+
+export type StatusEvent = { t: string; repo: string; issue: number; from: string | null; to: string; needs?: number[] };
+export const eventsFile = (cfg: Config) => join(cfg.dataDir, "events.jsonl");
+const knownStatus = new Map<string, Map<string, string>>(); // Datenordner → "repo#issue" → Status
+/** Für Tests: Wirkung eines Neustarts (bekannte Status neu aus der Datei lesen) */
+export const forgetKnownStatus = () => knownStatus.clear();
+
+function statusMap(cfg: Config): Map<string, string> {
+  let m = knownStatus.get(cfg.dataDir);
+  if (m) return m;
+  m = new Map();
+  let text = "";
+  try { text = readFileSync(eventsFile(cfg), "utf8"); } catch {}
+  for (const line of text.split("\n")) {
+    try { const e = JSON.parse(line); if (e?.repo && e.issue && e.to) m.set(`${e.repo}#${e.issue}`, String(e.to)); } catch {}
+  }
+  knownStatus.set(cfg.dataDir, m);
+  return m;
+}
+
+/**
+ * Status eines Issues festhalten. `before`: Status laut Label unmittelbar vor dem Setzen (null: keiner); fehlt er, ist
+ * das eine Beobachtung beim Durchlauf. Schreibt nur bei einem Wechsel gegenüber dem zuletzt bekannten Status.
+ */
+export function recordStatus(cfg: Config, repo: string, issue: number, to: string, opts: { before?: string | null; needs?: number[] } = {}) {
+  try {
+    const known = statusMap(cfg);
+    const key = `${repo}#${issue}`;
+    const append = (from: string | null, status: string, needs?: number[]) => {
+      const e: StatusEvent = { t: new Date().toISOString(), repo, issue, from, to: status, ...(needs?.length ? { needs } : {}) };
+      mkdirSync(cfg.dataDir, { recursive: true });
+      appendFileSync(eventsFile(cfg), JSON.stringify(e) + "\n");
+      known.set(key, status);
+    };
+    let last = known.get(key);
+    // Label inzwischen von anderen geändert und noch nicht beobachtet: diesen Wechsel zuerst
+    if (opts.before && last !== undefined && last !== opts.before) { append(last, opts.before); last = opts.before; }
+    if (last === undefined && opts.before === undefined) { known.set(key, to); return; } // nur merken, Wechsel unbekannt
+    const from = last ?? opts.before ?? null;
+    if (from === to) return;
+    append(from, to, to === "waiting" ? opts.needs : undefined);
+  } catch (e) {
+    log("events:error", { repo, issue, error: String(e) });
+  }
+}
+
 // ---------- Dauerhafter Zustand pro Issue (nur für den Runner) ----------
 
 /** resume: Lauf wurde vom Nutzungslimit unterbrochen und wird ab `at` mit demselben Arbeitsstand fortgesetzt. */
@@ -318,10 +369,12 @@ function setState(cfg: Config, repo: string, n: number, s: IssueState) {
 const stageOf = (issue: { labels: { name: string }[] }) =>
   issue.labels.map((l) => l.name).find((n) => n.startsWith("factory:"))?.slice("factory:".length);
 
-async function setStage(repo: string, issue: Issue, stage: string) {
+async function setStage(cfg: Config, repo: string, issue: Issue, stage: string) {
   const args = ["issue", "edit", String(issue.number), "-R", repo, "--add-label", `factory:${stage}`];
   for (const l of issue.labels) if (l.name.startsWith("factory:") && l.name !== `factory:${stage}`) args.push("--remove-label", l.name);
+  const before = stageOf(issue) ?? null;
   await gh(args);
+  recordStatus(cfg, repo, issue.number, stage, { before });
   issue.labels = issue.labels.filter((l) => !l.name.startsWith("factory:")).concat({ name: `factory:${stage}` });
 }
 
@@ -825,7 +878,7 @@ export async function launch(cfg: Config, repo: string, issue: Issue, phase: Pha
   mkdirSync(scen, { recursive: true });
   chownSync(scen, CONTAINER_UID, CONTAINER_UID);
   const scenarioMount = phase === "check" ? ["-v", `${scen}:/scenarios`] : phase === "accept" ? ["-v", `${scen}:/scenarios:ro`] : [];
-  await setStage(repo, issue, status);
+  await setStage(cfg, repo, issue, status);
   await syncBoard(cfg, issue.url, status);
 
   const ghToken = (await gh(["auth", "token"])).trim();
@@ -1021,7 +1074,7 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     if (reverify) {
       // Statt Abnahme: erst ein Lauf, der rebased und erneut prüft (Modus reverify, über den Marker beim nächsten Durchlauf)
       const issue = JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo, "--json", "number,title,body,url,labels,comments"]));
-      await setStage(c.repo, issue, "working");
+      await setStage(cfg, c.repo, issue, "working");
       await syncBoard(cfg, issue.url, "working");
       await comment(c.repo, c.issue, "reverify:build", t.reverifying(reverify.map((x) => `\`${x.sha}\` ${x.subject} (${x.author})`)));
       log("build:reverify", { repo: c.repo, issue: c.issue, commits: reverify.map((x) => x.sha) });
@@ -1030,7 +1083,7 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     setLimitUntil(cfg, resumeAt);
     setState(cfg, c.repo, c.issue, { ...state, resume: { at: resumeAt.toISOString(), phase: c.phase, count: resumeCount } });
     const issue = JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo, "--json", "number,title,body,url,labels,comments"]));
-    await setStage(c.repo, issue, "paused");
+    await setStage(cfg, c.repo, issue, "paused");
     await syncBoard(cfg, issue.url, "paused");
     const when = resumeAt.toISOString().replace("T", " ").slice(0, 16) + " UTC";
     await comment(c.repo, c.issue, `paused:${c.phase}`, t.paused(when, resumeCount, MAX_RESUMES));
@@ -1041,7 +1094,7 @@ async function finish(cfg: Config, c: Container, reason?: string) {
     detail = redact(detail).replace(/```/g, "'''").trim();
     if (state.resume) setState(cfg, c.repo, c.issue, { ...state, resume: undefined });
     const issue = JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo, "--json", "number,title,body,url,labels,comments"]));
-    await setStage(c.repo, issue, "failed");
+    await setStage(cfg, c.repo, issue, "failed");
     await syncBoard(cfg, issue.url, "failed");
     await comment(c.repo, c.issue, `failed:${c.phase}`, t.failed(problem ?? "", detail));
   }
@@ -1576,7 +1629,7 @@ export async function heartbeat(cfg: Config) {
 async function lostJob(cfg: Config, repo: string, issue: Issue): Promise<boolean> {
   const s = getState(cfg, repo, issue.number);
   if ((s.lostRetries ?? 0) < 1) { setState(cfg, repo, issue.number, { ...s, lostRetries: (s.lostRetries ?? 0) + 1 }); return true; }
-  await setStage(repo, issue, "failed");
+  await setStage(cfg, repo, issue, "failed");
   await syncBoard(cfg, issue.url, "failed");
   await comment(repo, issue.number, `failed:${lastFactoryMarker(issue)?.phase ?? "build"}`, texts(await projectLanguage(repo)).lost);
   setState(cfg, repo, issue.number, {});
@@ -1602,7 +1655,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
   // Alte Labels aus der ersten Version umstellen
   for (const issue of issues) {
     const legacy = LEGACY[stageOf(issue) ?? ""];
-    if (legacy) await setStage(repo, issue, legacy);
+    if (legacy) await setStage(cfg, repo, issue, legacy);
   }
 
   // Review abgeschlossen: PR gemergt → Fertig
@@ -1612,7 +1665,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
   for (const issue of [...closed, ...issues.filter((i) => stageOf(i) === "review")]) {
     if (await findPr(repo, issue.number, "merged")) {
       merged.push(issue);
-      await setStage(repo, issue, "done");
+      await setStage(cfg, repo, issue, "done");
       await syncBoard(cfg, issue.url, "done");
       rmSync(jobDir(cfg, repo, issue.number), { recursive: true, force: true });
       rmSync(scenarioDir(cfg, repo, issue.number), { recursive: true, force: true });
@@ -1625,6 +1678,8 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
 
   for (const issue of issues) {
     const status = stageOf(issue);
+    // Wechsel durch andere (factory-report im Lauf, ein Mensch) seit dem letzten Durchlauf
+    if (status) recordStatus(cfg, repo, issue.number, status, status === "waiting" ? { needs: waitingFor(issue) } : {});
     const running = containers.find((c) => c.repo === repo && c.issue === issue.number && openNumbers.has(c.issue));
     if (running) {
       // Genauen Schritt aus dem laufenden Job aufs Board bringen
@@ -1632,7 +1687,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       if (status) await syncBoard(cfg, issue.url, status, step);
       continue;
     }
-    if (!status) { await setStage(repo, issue, "new"); }
+    if (!status) { await setStage(cfg, repo, issue, "new"); }
     const current = stageOf(issue)!;
     await syncBoard(cfg, issue.url, current);
     if (current === "done") continue;
@@ -1669,7 +1724,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
         catch (e) { log("waiting:error", { repo, issue: issue.number, error: String(e) }); continue; }
         const broken = needs.filter((n) => states[n] === "closed" || states[n] === "missing");
         if (broken.length) {                                                                    // würde nie gemergt: der Mensch entscheidet
-          await setStage(repo, issue, "question");
+          await setStage(cfg, repo, issue, "question");
           await syncBoard(cfg, issue.url, "question");
           await comment(repo, issue.number, "question:check", texts(await projectLanguage(repo)).dependencyBroken(broken));
           log("waiting:broken", { repo, issue: issue.number, broken });

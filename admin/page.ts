@@ -31,6 +31,16 @@ export function pageHtml(t: AdminText, login: string, csrf: string, lang: string
 <main>
   <p id="error" class="banner bad" hidden></p>
   <section id="board" class="wide"><h2>${escapeHtml(t.board)}</h2><div class="body"></div></section>
+  <section id="stats" class="wide">
+    <h2>${escapeHtml(t.stats)}</h2>
+    <div class="controls">
+      <select id="stats-repo"><option value="">${escapeHtml(t.allRepos)}</option></select>
+      <select id="stats-days"></select>
+      <select id="stats-mode"><option value="previous">${escapeHtml(t.statsVsPrevious)}</option><option value="date">${escapeHtml(t.statsVsDate)}</option></select>
+      <input type="date" id="stats-date" hidden>
+    </div>
+    <div class="body"></div>
+  </section>
   <section id="runner"><h2>${escapeHtml(t.runner)}</h2><div class="body"></div></section>
   <section id="actions"><h2>${escapeHtml(t.actions)}</h2><div class="body"></div></section>
   <section id="runs"><h2>${escapeHtml(t.runs)}</h2><div class="body"></div></section>
@@ -101,7 +111,29 @@ details.review[open] > summary .what::after { content: " ▾"; }
 .summary-card { grid-column: 1 / -1; margin: 4px 0 6px calc(14em + 20px); padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); font-size: 13px; }
 .summary-card div { margin: 2px 0; overflow-wrap: anywhere; }
 .summary-card .indent { padding-left: 14px; }
+.item .tl-toggle, .issue-row .tl-toggle { font-size: 12px; padding: 0 6px; margin-left: 6px; }
+details.list { margin: 6px 0 0; }
+details.list > summary { color: var(--muted); font-size: 13px; }
+.issue-row { display: flex; flex-wrap: wrap; gap: 2px 10px; align-items: baseline; padding: 2px 0 2px 14px; font-size: 14px; }
+.issue-row .state { color: var(--muted); font-size: 13px; }
+.timeline { margin: 4px 0 8px 14px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); font-size: 13px; }
+.timeline .tl-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; font-weight: 600; }
+.tl-line { display: grid; grid-template-columns: 7.5em 12em 6em 1fr; gap: 2px 10px; align-items: baseline; padding: 1px 0; }
+.tl-line .when, .tl-line .len { color: var(--muted); white-space: nowrap; }
+.tl-line .len { text-align: right; }
+.tl-line .rest { min-width: 0; overflow-wrap: anywhere; }
+.tl-line .full { grid-column: 2 / -1; overflow-wrap: anywhere; }
+.tl-you { color: var(--warn); font-weight: 600; }
+.tl-totals { margin-top: 6px; border-top: 1px solid var(--line); padding-top: 4px; }
+table.stats { border-collapse: collapse; margin-top: 8px; font-size: 14px; }
+table.stats th, table.stats td { text-align: left; padding: 2px 14px 2px 0; vertical-align: baseline; }
+table.stats td.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+table.stats td.prev { color: var(--muted); }
+table.stats td.indent { padding-left: 16px; }
 @media (max-width: 640px) {
+  .tl-line { grid-template-columns: 6em 1fr; }
+  .tl-line .len { text-align: left; }
+  .tl-line .rest, .tl-line .full { grid-column: 1 / -1; }
   .item { grid-template-columns: 5em 1fr; }
   .item .kind { grid-column: 2; justify-self: start; }
   .item .what, .item .more { grid-column: 1 / -1; }
@@ -131,11 +163,11 @@ function el(tag, attrs = {}, ...children) {
     else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
     else e.setAttribute(k, v === true ? "" : v);
   }
-  for (const c of children.flat()) if (c !== null && c !== undefined && c !== false) e.append(c instanceof Node ? c : document.createTextNode(String(c)));
+  for (const c of children.flat(Infinity)) if (c !== null && c !== undefined && c !== false) e.append(c instanceof Node ? c : document.createTextNode(String(c)));
   return e;
 }
 const body = (id) => document.querySelector("#" + id + " .body");
-const fill = (id, ...nodes) => body(id).replaceChildren(...nodes.flat().filter(Boolean));
+const fill = (id, ...nodes) => body(id).replaceChildren(...nodes.flat(Infinity).filter(Boolean));
 
 let last = null;
 let repoOptionsFilled = false;
@@ -287,13 +319,129 @@ function deployNode(d) {
     d.approval ? [waitingOnly ? null : " · ", el("span", { class: "warn" }, fmt("approvalWaiting", { duration: since(d.approval.since) })),
       " ", el("a", { href: d.approval.url }, T.runLink)] : null);
 }
+// ---------- Verlauf eines Issues (#50) ----------
+/** Offene Verläufe: "repo#nr" → { data, error, at }. Bleiben beim Neuladen offen; Daten höchstens eine Minute alt. */
+const openTimelines = new Map();
+const FACTORY_KINDS = new Set(["question", "rejected", "failed", "paused", "review"]);
+function span(ms) {
+  const m = Math.max(0, Math.round(ms / 60000));
+  if (m >= 2880) return Math.floor(m / 1440) + " d " + Math.floor((m % 1440) / 60) + " h";
+  return m >= 60 ? Math.floor(m / 60) + " h " + String(m % 60).padStart(2, "0") + " min" : m + " min";
+}
+const clock = (iso) => new Date(iso).toLocaleString(LANG, { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
+async function fetchTimeline(repo, number) {
+  const key = repo + "#" + number;
+  const t = openTimelines.get(key);
+  if (!t || t.loading) return;
+  t.loading = true;
+  try {
+    const res = await fetch("/api/timeline?" + new URLSearchParams({ repo, issue: String(number) }), { credentials: "same-origin" });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    t.data = await res.json(); t.error = null;
+  } catch (e) { t.error = String(e.message ?? e); }
+  t.at = Date.now(); t.loading = false;
+  if (last && openTimelines.has(key)) renderBoard(last);
+}
+function toggleTimeline(ev, repo, number) {
+  ev.preventDefault(); ev.stopPropagation();
+  const key = repo + "#" + number;
+  if (openTimelines.has(key)) openTimelines.delete(key);
+  else { openTimelines.set(key, { data: null, error: null, at: 0 }); fetchTimeline(repo, number); }
+  if (last) renderBoard(last);
+}
+function timelineButton(repo, number) {
+  const open = openTimelines.has(repo + "#" + number);
+  return el("button", { type: "button", class: "tl-toggle", "aria-expanded": open ? "true" : "false",
+    onclick: (ev) => toggleTimeline(ev, repo, number) }, T.timeline + (open ? " ▾" : " ▸"));
+}
+function gapText(e) {
+  if (e.category === "you") return T["kind_" + e.status] ?? (e.status === "waiting" ? T.prog_waitingNone : e.status ?? "");
+  if (e.category === "queued") return T.gapNoSlot;
+  if (e.category === "dependencies") return (e.needs ?? []).map((n) => "#" + n).join(", ");
+  return e.status ?? "";
+}
+function entryNode(e) {
+  const when = el("span", { class: "when" }, clock(e.at));
+  switch (e.kind) {
+    case "start": return el("div", { class: "tl-line" }, when, el("span", {}, T.tl_start));
+    case "end": return el("div", { class: "tl-line" }, when, el("span", { class: "ok" }, T.tl_end));
+    case "comment": return el("div", { class: "tl-line" }, when, el("span", { class: "muted full" }, e.url ? el("a", { href: e.url }, fmt("tl_comment", { login: e.login })) : fmt("tl_comment", { login: e.login })));
+    case "gap": return el("div", { class: "tl-line" }, when, el("span", { class: e.category === "you" ? "tl-you" : "" }, T["gap_" + e.category] ?? e.category),
+      el("span", { class: "len" }, span(e.ms)), el("span", { class: "rest muted" }, gapText(e)));
+    case "run": {
+      const failed = e.result === "failed";
+      const head = el("div", { class: "tl-line" }, when,
+        el("span", {}, (T["phase_" + e.phase] ?? e.phase) + " · " + (T["mode_" + e.mode] ?? e.mode)),
+        el("span", { class: "len" }, span(e.ms)),
+        el("span", { class: "rest" }, el("span", { class: failed ? "bad" : "" }, T["result_" + e.result] ?? e.result),
+          e.turns ? el("span", { class: "muted" }, " · " + fmt("tl_steps", { n: e.turns })) : null));
+      const reason = e.problem || e.detail ? el("div", { class: "tl-line" }, el("span", {}), el("span", { class: "full bad" },
+        fmt("tl_reason", { text: [e.problem, e.detail].filter(Boolean).join(" – ") }))) : null;
+      const more = e.summary || e.question ? el("details", {}, el("summary", { class: "muted" }, T.tl_details),
+        el("div", { class: "tl-line" }, el("span", {}), el("span", { class: "full" }, [e.question, e.summary].filter(Boolean).join(" – ")))) : null;
+      return [head, reason, more];
+    }
+  }
+  return null;
+}
+function timelineNode(repo, number) {
+  const t = openTimelines.get(repo + "#" + number);
+  if (!t) return null;
+  if (t.at && Date.now() - t.at > 60000) fetchTimeline(repo, number);
+  if (!t.data) return el("div", { class: "timeline" + (t.error ? " bad" : " muted") }, t.error ? fmt("timelineError", { error: t.error }) : T.timelineLoading);
+  const d = t.data, s = d.totals;
+  return el("div", { class: "timeline" },
+    el("div", { class: "tl-head" }, el("span", {}, "#" + d.issue + " " + d.title),
+      el("span", {}, d.start ? fmt(d.open ? "tl_soFar" : "tl_total", { duration: span(s.total) }) : "")),
+    d.source === "github" ? el("div", { class: "muted" }, T.timelineGithub) : null,
+    d.error ? el("div", { class: "warn" }, fmt("timelinePartial", { error: d.error })) : null,
+    d.entries.map(entryNode),
+    d.start ? el("div", { class: "tl-totals" }, fmt("tl_totals", { agent: span(s.agent), you: span(s.you), queued: span(s.queued), other: span(s.other) })) : null,
+    el("div", { class: "row" }, el("a", { href: d.url }, T.link_issue), d.links.pr ? el("a", { href: d.links.pr }, T.link_pr) : null,
+      d.links.checks ? el("a", { href: d.links.checks }, T.link_checks) : null, d.links.preview ? el("a", { href: d.links.preview }, T.link_preview) : null));
+}
+
+// ---------- In Arbeit und fertig (#50) ----------
+const openLists = new Set();
+function progressText(p) {
+  const parts = [];
+  if (p.status === "waiting") parts.push(p.needs && p.needs.length ? fmt("prog_waiting", { needs: p.needs.map((n) => "#" + n).join(", ") }) : T.prog_waitingNone);
+  else parts.push(T["prog_" + p.status] ?? p.status);
+  if (p.step) parts.push(fmt("stepLine", { step: p.step }));
+  if (!p.run && ["checking", "working", "accepting"].includes(p.status)) parts.push(T.queuedSlot);
+  return parts.join(", ");
+}
+function issueRow(repo, p, done) {
+  return [el("div", { class: "issue-row" },
+    el("a", { href: p.url }, "#" + p.number), el("span", {}, p.title),
+    el("span", { class: "state" }, done ? fmt("doneAgo", { duration: since(p.since) })
+      : progressText(p) + (p.run ? " · " + fmt("runLine", { n: p.run.n, duration: duration(p.run.startedAt) }) : " · " + since(p.since))),
+    timelineButton(repo, p.number)), timelineNode(repo, p.number)];
+}
+function listNode(c, kind) {
+  const list = kind === "progress" ? c.progress : c.done;
+  if (!list || !list.length) return null;
+  const key = c.repo + ":" + kind;
+  return el("details", { class: "list", open: openLists.has(key) || undefined,
+    ontoggle: (ev) => { if (ev.target.open) openLists.add(key); else openLists.delete(key); } },
+    el("summary", {}, fmt(kind === "progress" ? "progressList" : "doneList", { n: list.length })),
+    list.map((p) => issueRow(c.repo, p, kind === "done")));
+}
+function itemNode(repo, i) {
+  const node = i.kind === "review" && i.summary ? reviewNode(repo, i) : itemRow(i);
+  if (!FACTORY_KINDS.has(i.kind) || !i.number) return node;
+  const what = node.querySelector(".what");
+  if (what) what.append(timelineButton(repo, i.number));
+  return [node, timelineNode(repo, i.number)];
+}
 function cardNode(c) {
   const empty = !c.items.length;
   return el("div", { class: "card" + (empty ? " empty" : "") },
     el("div", { class: "card-head" }, el("a", { href: c.url, class: "repo" }, c.repo), c.deploys.map(deployNode),
       empty && !c.error ? el("span", { class: "muted" }, T.nothingOpen) : null),
     c.error ? el("p", { class: "bad muted" }, fmt("repoError", { error: c.error })) : null,
-    empty ? null : el("div", { class: "items" }, c.items.map((i) => (i.kind === "review" && i.summary ? reviewNode(c.repo, i) : itemRow(i)))));
+    empty ? null : el("div", { class: "items" }, c.items.map((i) => itemNode(c.repo, i))),
+    listNode(c, "progress"), listNode(c, "done"));
 }
 function renderBoard(s) {
   const b = s.board;
@@ -358,11 +506,53 @@ function openActionLog() {
 }
 let actionText = "";
 
+// ---------- Statistik (#50) ----------
+const statsCtl = { repo: document.getElementById("stats-repo"), days: document.getElementById("stats-days"),
+  mode: document.getElementById("stats-mode"), date: document.getElementById("stats-date") };
+let statsFilled = false;
+let statsAt = 0;
+function fillStatsControls(s) {
+  if (statsFilled) return;
+  for (const r of s.repos) statsCtl.repo.append(el("option", { value: r }, r));
+  for (const n of s.statDays ?? [7, 14, 30, 90]) statsCtl.days.append(el("option", { value: String(n) }, fmt("statsDays", { n })));
+  statsCtl.days.value = "14";
+  statsFilled = true;
+  loadStats();
+}
+async function loadStats() {
+  statsCtl.date.hidden = statsCtl.mode.value !== "date";
+  const params = new URLSearchParams({ days: statsCtl.days.value || "14" });
+  if (statsCtl.repo.value) params.set("repo", statsCtl.repo.value);
+  if (statsCtl.mode.value === "date") { if (!statsCtl.date.value) return; params.set("split", statsCtl.date.value); }
+  statsAt = Date.now();
+  try {
+    const res = await fetch("/api/stats?" + params, { credentials: "same-origin" });
+    if (!res.ok) throw new Error("HTTP " + res.status);
+    renderStats(await res.json());
+  } catch (e) { fill("stats", el("p", { class: "bad" }, fmt("statsError", { error: e.message ?? e }))); }
+}
+function renderStats(d) {
+  const date = d.split ? new Date(d.split).toLocaleDateString(LANG) : null;
+  const head = el("tr", {}, el("th", {}, ""), el("th", {}, date ? fmt("statsFrom", { date }) : T.statsNow),
+    el("th", {}, date ? fmt("statsBefore", { date }) : T.statsPrevious));
+  const rows = d.current.rows.map((r, n) => el("tr", {},
+    el("td", { class: r.indent ? "indent" : "" }, T["stat_" + r.key] ?? r.key),
+    el("td", { class: "num" }, r.text), el("td", { class: "num prev" }, "(" + d.previous.rows[n].text + ")")));
+  const noEvents = d.current.summary.ereignisse === null || d.previous.summary.ereignisse === null;
+  fill("stats",
+    el("table", { class: "stats" }, el("thead", {}, head), el("tbody", {}, rows)),
+    noEvents ? el("p", { class: "muted" }, d.eventsSince ? fmt("statsNoEvents", { date: time(d.eventsSince) }) : T.statsNoEventsYet) : null,
+    el("p", { class: "muted" }, T.statsCommand, el("br"), el("code", {}, d.current.command), el("br"), el("code", {}, d.previous.command)));
+}
+for (const c of [statsCtl.repo, statsCtl.days, statsCtl.mode, statsCtl.date]) c.addEventListener("change", loadStats);
+
 function render(s) {
   last = s;
   document.getElementById("error").hidden = true;
   document.getElementById("updated").textContent = fmt("updated", { time: new Date().toLocaleTimeString(LANG) });
   renderBoard(s); renderRunner(s); renderActions(s); renderRuns(s); renderVersion(s); renderState(s); renderRepoOptions(s);
+  fillStatsControls(s);
+  if (Date.now() - statsAt > 60000) loadStats();
 }
 
 async function load() {

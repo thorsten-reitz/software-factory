@@ -1597,3 +1597,61 @@ test("Nach dem Erneut-prüfen-Marker startet ein Lauf im Modus reverify, der mit
   const prompt = readFileSync(join(dataDir, "jobs", "a__b__7", "prompt.md"), "utf8");
   assert.ok(prompt.includes("Re-verify") && prompt.includes("re-verify only") && prompt.includes("report `built`"), prompt);
 });
+
+// ---------- Statuswechsel in events.jsonl (#50) ----------
+
+import { eventsFile, forgetKnownStatus, recordStatus } from "./main.ts";
+
+const events = (config: Config) => existsSync(eventsFile(config))
+  ? readFileSync(eventsFile(config), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
+const statusTick = async (config: Config, labels: string[], comments: any[] = []) => {
+  listIssues = JSON.stringify([{ ...issue(comments), labels: labels.map((name) => ({ name })) }]);
+  calls.length = 0;
+  try { await tick(config); } finally { listIssues = "[]"; }
+};
+
+test("events.jsonl: eine Zeile je Statuswechsel, vom Runner gesetzt oder beim Durchlauf beobachtet; keine ohne Wechsel, auch nach einem Neustart", async () => {
+  const config = cfg({ repos: ["a/b"], maxParallel: 2 });
+  // Übergabe: Der Runner setzt new, startet die Prüfung und setzt checking
+  await statusTick(config, ["factory"]);
+  assert.deepEqual(events(config).map((e) => [e.from, e.to]), [[null, "new"], ["new", "checking"]]);
+  const first = events(config)[0];
+  assert.equal(first.repo, "a/b");
+  assert.equal(first.issue, 7);
+  assert.ok(Number.isFinite(Date.parse(first.t)));
+  // Der Agent setzt per factory-report eine Rückfrage: beim nächsten Durchlauf erfasst
+  await statusTick(config, ["factory", "factory:question"]);
+  assert.deepEqual(events(config).slice(2).map((e) => [e.from, e.to]), [["checking", "question"]]);
+  // Unverändert: keine Zeile, auch nicht nach einem Neustart des Runners
+  await statusTick(config, ["factory", "factory:question"]);
+  forgetKnownStatus();
+  await statusTick(config, ["factory", "factory:question"]);
+  assert.equal(events(config).length, 3);
+  // Warten auf Abhängigkeiten: mit den Nummern aus dem Kommentar der Factory (5 und 6 sind noch offen)
+  for (const n of [5, 6]) issueViews[n] = { number: n, state: "OPEN", labels: [] };
+  await statusTick(config, ["factory", "factory:waiting"], [c("alex", "<!-- software-factory:waiting:check -->\n<!-- software-factory-needs: 5 6 -->\nWartet")]);
+  assert.deepEqual(events(config).slice(3).map((e) => [e.from, e.to, e.needs]), [["question", "waiting", [5, 6]]]);
+  // Neustart, dann ändert der Runner den Status selbst: von dem Status, der zuletzt in der Datei steht
+  forgetKnownStatus();
+  await statusTick(config, ["factory", "factory:waiting"], [c("alex", "<!-- software-factory:waiting:check -->\n<!-- software-factory-needs: 5 6 -->\nWartet"),
+    c("alex", "Ergänzung: bitte auch 7 abwarten")]);
+  assert.deepEqual(events(config).slice(4).map((e) => [e.from, e.to]), [["waiting", "checking"]], "der Mensch hat ergänzt: neu prüfen");
+  for (const n of [5, 6]) delete issueViews[n];
+});
+
+test("events.jsonl: Issue von vor der Datei bekommt erst beim nächsten echten Wechsel eine Zeile; Wechsel anderer vor dem eigenen zuerst", () => {
+  const config = cfg();
+  recordStatus(config, "a/b", 8, "review");               // erste Beobachtung: nur merken
+  assert.deepEqual(events(config), []);
+  recordStatus(config, "a/b", 8, "review");
+  assert.deepEqual(events(config), []);
+  recordStatus(config, "a/b", 8, "done", { before: "review" });
+  assert.deepEqual(events(config).map((e) => [e.issue, e.from, e.to]), [[8, "review", "done"]]);
+  // Bekannt ist question, das Label steht aber schon auf working (ein Mensch), der Runner setzt accepting
+  recordStatus(config, "a/b", 9, "question", { before: null });
+  recordStatus(config, "a/b", 9, "accepting", { before: "working" });
+  assert.deepEqual(events(config).filter((e) => e.issue === 9).map((e) => [e.from, e.to]), [[null, "question"], ["question", "working"], ["working", "accepting"]]);
+  // Label gesetzt, das schon stand: keine Zeile
+  recordStatus(config, "a/b", 9, "accepting", { before: "accepting" });
+  assert.equal(events(config).length, 4);
+});

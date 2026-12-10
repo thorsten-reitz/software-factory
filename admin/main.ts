@@ -16,6 +16,8 @@ import { textLang } from "../runner/strings.ts";
 import { ADMIN_TEXT } from "./strings.ts";
 import { PAGE_CSS, PAGE_JS, pageHtml } from "./page.ts";
 import { ATTENTION, board, resetBoardCache, type RepoCard } from "./board.ts";
+import { comparePeriods, computeStats, statRows, statsCommand, type Lang } from "./stats.ts";
+import { currentStep, eventsAll, issueTimeline, metricsOf, needsOf } from "./timeline.ts";
 
 export { ATTENTION };
 
@@ -269,6 +271,43 @@ function withPreviews(cfg: Config, card: RepoCard, previews: { repo: string; iss
   return { ...card, items };
 }
 
+/**
+ * Live-Angaben zur Liste "In Arbeit": laufender Lauf (wievielter, seit wann), Schritt aus dem Job, Abhängigkeiten eines
+ * wartenden Issues. Nicht im Cache des Boards, weil sich der Schritt laufend ändert.
+ */
+export function withProgress(cfg: Config, card: RepoCard, runs: Run[], data: { metrics: { repo: string; issue: number }[]; events: any[] }): RepoCard {
+  const progress = card.progress.map((p) => {
+    const r = runs.find((x) => x.repo === card.repo && x.issue === p.number);
+    const needs = p.status === "waiting" ? needsOf(data.events, card.repo, p.number) : [];
+    const step = r ? currentStep(cfg, card.repo, p.number) : null;
+    return {
+      ...p,
+      ...(r ? { run: { n: data.metrics.filter((m) => m.repo === card.repo && m.issue === p.number).length + 1, startedAt: r.startedAt, phase: r.phase } } : {}),
+      ...(step ? { step } : {}), ...(needs.length ? { needs } : {}),
+    };
+  });
+  return { ...card, progress };
+}
+
+// ---------- Statistik und Zeitleiste ----------
+
+export const STAT_DAYS = [7, 14, 30, 90];
+
+/** Kennzahlen für Repo und Zeitraum neben dem Vergleichszeitraum, mit dem Aufruf von factory-stats für dieselben Zahlen */
+export function statsFor(cfg: Config, opts: { repo?: string; days: number; split?: string | null }, now = Date.now()) {
+  const lang: Lang = textLang(cfg.language) === "en" ? "en" : "de";
+  const runs = metricsOf(cfg);
+  const events = eventsAll(cfg);
+  const { current, previous } = comparePeriods(opts.days, opts.split ?? null, now);
+  const side = (f: typeof current) => {
+    const filter = { ...f, ...(opts.repo ? { repo: opts.repo } : {}) };
+    const summary = computeStats(runs, events, filter, now);
+    return { command: statsCommand(filter), summary, rows: statRows(summary, lang) };
+  };
+  const first = events.reduce((m: string | null, e) => (typeof e.t === "string" && (!m || e.t < m) ? e.t : m), null);
+  return { repo: opts.repo ?? null, days: opts.days, split: opts.split ?? null, eventsSince: first, current: side(current), previous: side(previous) };
+}
+
 export async function status(cfg: Config, login: string) {
   let dockerError: string | null = null;
   const [runner, version, maybeActive, cards, previews, action] = await Promise.all([
@@ -282,12 +321,14 @@ export async function status(cfg: Config, login: string) {
   const idle = !!maybeActive && active.runs.length === 0 && !active.improve;
   const busy = !!action && !action.result;
   const stopping = new Set(stopRequests(cfg).keys());
+  // Nur lesen, wenn eine Karte Issues in Arbeit hat
+  const progressData = cards.repos.some((c) => c.progress.length) ? { metrics: metricsOf(cfg), events: eventsAll(cfg) } : { metrics: [], events: [] };
   return {
     login, language: textLang(cfg.language),
     runner: { ...runner, pid: state.pid ?? null, startedAt: state.startedAt ?? null, tickAt: state.tickAt ?? null, pollSeconds: cfg.pollSeconds },
-    version, repos: cfg.repos, dockerError,
+    version, repos: cfg.repos, statDays: STAT_DAYS, dockerError,
     runs: active.runs.map((r) => ({ ...r, stopping: stopping.has(r.name) })), improve: active.improve,
-    board: { total: cards.total, repos: cards.repos.map((c) => withPreviews(cfg, c, previews)) },
+    board: { total: cards.total, repos: cards.repos.map((c) => withProgress(cfg, withPreviews(cfg, c, previews), active.runs, progressData)) },
     limitUntil: limitUntil(cfg) > Date.now() ? new Date(limitUntil(cfg)).toISOString() : null,
     holdUntil: heldUntil(cfg) ? new Date(heldUntil(cfg)).toISOString() : null,
     previews: previews.filter((p) => p.running).map((p) => ({ repo: p.repo, issue: p.issue, link: previewLink(cfg, p.slot) })),
@@ -388,6 +429,23 @@ export function createHandler(getConfig: () => Config) {
           if (repo && !cfg.repos.includes(repo)) return json(400, { error: "bad-repo" });
           return sse(["journalctl", "-u", RUNNER_UNIT, "-o", "cat", "-n", "200", "-f", "--no-pager"],
             logFilter({ errors: url.searchParams.get("errors") === "1", repo }));
+        }
+        case "/api/timeline": {
+          const repo = url.searchParams.get("repo") ?? "";
+          const issue = Number(url.searchParams.get("issue"));
+          if (!cfg.repos.includes(repo)) return json(400, { error: "bad-repo" });
+          if (!Number.isSafeInteger(issue) || issue <= 0) return json(400, { error: "bad-issue" });
+          const p = (await listPreviews().catch(() => [])).find((x) => x.running && x.repo === repo && x.issue === issue);
+          return json(200, await issueTimeline(cfg, repo, issue, p ? previewLink(cfg, p.slot) : null));
+        }
+        case "/api/stats": {
+          const repo = url.searchParams.get("repo") || undefined;
+          if (repo && !cfg.repos.includes(repo)) return json(400, { error: "bad-repo" });
+          const days = Number(url.searchParams.get("days") ?? 14);
+          if (!STAT_DAYS.includes(days)) return json(400, { error: "bad-days" });
+          const split = url.searchParams.get("split") || null;
+          if (split && (!/^\d{4}-\d{2}-\d{2}$/.test(split) || !Number.isFinite(Date.parse(split)))) return json(400, { error: "bad-date" });
+          return json(200, statsFor(cfg, { repo, days, split }));
         }
         case "/api/action/log": {
           const a = readAction(cfg);

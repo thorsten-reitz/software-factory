@@ -275,6 +275,16 @@ Was die Seite tut, steht im Log der Seite: `journalctl -u software-factory-admin
 - Optionen einer Rückfrage, die Review-Zusammenfassung und die Secret-Namen kommen aus den strukturierten Feldern der Berichte (`factory-report`). Melden Läufe sie nicht, zeigt die Rückfrage nur ihren Titel, das Review bleibt eine Zeile, und Secret-To-dos entfallen.
 - Alle Texte kommen als reiner Text auf die Seite: kein Markdown, keine Bilder von außen, Links nur mit `https`.
 
+**In Arbeit, fertig und der Verlauf eines Issues.** Unter den Einträgen jeder Karte stehen zwei eingeklappte Listen: **In Arbeit** (übergeben, Prüfung, freigegeben, Bau mit dem aktuellen Schritt und der Nummer des Laufs, Abnahme, wartet auf `#…`) und **Fertig in den letzten 7 Tagen**. Sie zählen nicht zu „Wartet auf dich“. Der Knopf **Verlauf** an jedem Factory-Issue klappt dessen Zeitleiste auf:
+
+- jeder Lauf mit Phase, Modus (neu, Antwort, Änderungswunsch, Nacharbeit, Update …), Ergebnis, Dauer und Schritten; ein fehlgeschlagener Lauf mit dem Grund aus der Lauf-Zusammenfassung (bereinigt), ein Lauf mit Rückfrage oder Zusammenfassung aufklappbar;
+- jede Lücke dazwischen benannt: **wartet auf dich** (Rückfrage, abgelehnt, fehlgeschlagen, Review), **Warteschlange** (kein freier Platz), **wartet auf Abhängigkeiten**, **pausiert** (Nutzungslimit);
+- eine Summenzeile (Agent, wartet auf dich, Warteschlange, anderes Warten), deren Teile genau die Gesamtzeit ergeben, und Links auf Issue, PR, CI und Vorschau.
+
+Grundlage ist `events.jsonl` im Datenordner: Der Runner schreibt dort jeden Statuswechsel eines Issues als eine Zeile, z. B. `{"t":"2026-12-10T09:07:20.512Z","repo":"acme/shop","issue":85,"from":"checking","to":"approved"}`, beim Status `waiting` mit `"needs":[91]`. Er erfasst Wechsel, die er selbst setzt, und solche, die der Agent oder ein Mensch gesetzt hat, beim nächsten Durchlauf (also bis zu `pollSeconds` später). Ändert sich nichts, entsteht keine Zeile, auch nicht nach einem Neustart. Kurze Lücken unter 2 Minuten direkt an einem Lauf zählen zum Lauf (Takt des Runners). Für Issues, die älter sind als die Datei, baut die Seite den Verlauf beim Aufklappen aus den Label-Wechseln und Kommentaren auf GitHub; Kommentare von Menschen stehen darin mit Login und Link, ohne Inhalt. Jedes Aufklappen kostet eine lesende GraphQL-Abfrage (Titel, PR, Label-Wechsel), die etwa eine Minute vorgehalten wird.
+
+**Statistik.** Unter den Karten stehen die Zahlen von `factory-stats` für ein gewähltes Repo und die letzten 7, 14, 30 oder 90 Tage, jeweils neben derselben Zahl für die Tage davor, oder für dieselbe Anzahl Tage vor und ab einem gewählten Datum (z. B. einem Rollout). Die Seite und `factory-stats` rechnen mit demselben Code (`admin/stats.ts`); unter der Tabelle stehen die beiden Aufrufe von `factory-stats`, die dieselben Zahlen liefern. Neu sind die **Durchlaufzeit bis Merge** und ihre Teile **wartet auf dich** und **Warteschlange** (je Median über die im Zeitraum gemergten Issues). Sie kommen aus `events.jsonl` und erscheinen erst für Zeiträume, die nach deren erster Zeile beginnen; davor steht „–“.
+
 ## 7. Deinen Rechner vorbereiten
 
 Ab hier arbeitest du **auf deinem Rechner**. Die Specs schreibst du lokal mit Claude Code; die Factory bekommt nur das fertige Ergebnis.
