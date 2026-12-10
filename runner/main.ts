@@ -6,7 +6,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, chownSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
-import { BOARD, DEFAULT_LANGUAGE, TEXT, languageName, normalizeLanguage, textLang, type IncidentInfo } from "./strings.ts";
+import { BOARD, DEFAULT_LANGUAGE, languageName, type IncidentInfo } from "./strings.ts";
 import {
   type Config, type Comment, type Issue, type Container, type Phase, type Mode, CONFIG_PATH, FACTORY_DIR, loadConfig,
 } from "./config.ts";
@@ -15,130 +15,20 @@ import { CONTAINER_UID, setContainerUid, readJobFile, writeJobFile, readJobJson,
 import { MAX_RESUMES, limitResumeAt, limitUntil, setLimitUntil } from "./limit.ts";
 import { heldUntil, stopDir, stopRequests, type HealthcheckState, readRunnerState, updateRunnerState } from "./control.ts";
 import { recordStatus } from "./events.ts";
+import { boardText, texts, projectLanguage } from "./language.ts";
+import {
+  MARK, LEGACY, FACTORY_LOGIN, setFactoryLogin, stateFile, getState, setState, stageOf, setStage, comment, loginOf,
+  isFactoryComment, isTrusted, isIntakeComment, lastFactoryMarker, reworksSinceApproval, humanCommentsSinceFactory, findPr,
+  ensureStatusLabels,
+} from "./issues.ts";
 
 /** Exit-Code bei Konfigurationsfehlern (EX_CONFIG). Die systemd-Unit startet den Runner danach nicht neu. */
 export const EXIT_CONFIG = 78;
-const MARK = "<!-- software-factory:";
 // Status eines Issues (Label factory:<status>) und die Spalte dazu auf dem Board. Namen in der Factory-Sprache (strings.ts).
 const STATUS_COLORS: Record<string, string> = {
   new: "GRAY", checking: "BLUE", question: "YELLOW", rejected: "RED", waiting: "PURPLE", approved: "PURPLE", working: "ORANGE",
   accepting: "BLUE", review: "PINK", done: "GREEN", failed: "RED", paused: "GRAY",
 };
-/** Farben der Labels factory:<status> im Repo (wie in scripts/add-repo.sh) */
-const LABEL_COLORS: Record<string, string> = {
-  new: "D4C5F9", checking: "BFD4F2", question: "FBCA04", rejected: "B60205", waiting: "C5DEF5", approved: "8250DF",
-  working: "F9A03F", accepting: "1D76DB", review: "E99695", done: "0E8A16", failed: "D93F0B", paused: "EDEDED",
-};
-const boardText = (cfg: Config) => BOARD[textLang(cfg.language)];
-/** Projekt-Texte (Kommentare in Issues und PRs) für einen Sprachcode */
-const texts = (language: string) => TEXT[textLang(language)];
-// Alte Labels (vor dem neuen Status-Modell) → neue. "waiting" ist seit dem Status "Wartet" wieder ein eigener Status;
-// ein altes factory:waiting ohne Abhängigkeiten verhält sich wie früher eine Rückfrage (wartet auf einen Kommentar).
-const LEGACY: Record<string, string> = {
-  queued: "new", triage: "checking", investigating: "working", implementing: "working",
-  verifying: "working", pr: "review",
-};
-/** GitHub-Login, unter dem die Factory kommentiert. Nur Marker dieses Logins zählen als Factory-Zustand. */
-let FACTORY_LOGIN = "";
-export const setFactoryLogin = (login: string) => { FACTORY_LOGIN = login; };
-
-// ---------- Dauerhafter Zustand pro Issue (nur für den Runner) ----------
-
-/** resume: Lauf wurde vom Nutzungslimit unterbrochen und wird ab `at` mit demselben Arbeitsstand fortgesetzt. */
-/** updatedFor: Stand des Standard-Branches (SHA), für den der PR im Review zuletzt aktualisiert wurde (keine Schleifen) */
-type IssueState = { lostRetries?: number; resume?: { at: string; phase: Phase; count: number }; updatedFor?: string };
-const stateFile = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "state", `${repo.replace("/", "__")}__${n}.json`);
-function getState(cfg: Config, repo: string, n: number): IssueState {
-  try { return JSON.parse(readFileSync(stateFile(cfg, repo, n), "utf8")); } catch { return {}; }
-}
-function setState(cfg: Config, repo: string, n: number, s: IssueState) {
-  mkdirSync(join(cfg.dataDir, "state"), { recursive: true });
-  writeFileSync(stateFile(cfg, repo, n), JSON.stringify(s));
-}
-
-// ---------- GitHub ----------
-
-const stageOf = (issue: { labels: { name: string }[] }) =>
-  issue.labels.map((l) => l.name).find((n) => n.startsWith("factory:"))?.slice("factory:".length);
-
-async function setStage(cfg: Config, repo: string, issue: Issue, stage: string) {
-  const args = ["issue", "edit", String(issue.number), "-R", repo, "--add-label", `factory:${stage}`];
-  for (const l of issue.labels) if (l.name.startsWith("factory:") && l.name !== `factory:${stage}`) args.push("--remove-label", l.name);
-  const before = stageOf(issue) ?? null;
-  await gh(args);
-  recordStatus(cfg, repo, issue.number, stage, { before });
-  issue.labels = issue.labels.filter((l) => !l.name.startsWith("factory:")).concat({ name: `factory:${stage}` });
-}
-
-async function comment(repo: string, n: number, stage: string, text: string) {
-  await gh(["issue", "comment", String(n), "-R", repo, "--body-file", "-"], `${MARK}${stage} -->\n${text}`);
-}
-
-/** Liest `language` aus `.factory/setup.json` vom Standard-Branch. Ohne Datei oder Angabe: Standardsprache. */
-export function languageFromSetup(content: string | null | undefined): string {
-  try { return normalizeLanguage(JSON.parse(content ?? "").language); } catch { return DEFAULT_LANGUAGE; }
-}
-
-// Projektsprache je Repo, einige Minuten zwischengespeichert, damit nicht jeder Durchlauf GitHub fragt
-const LANGUAGE_TTL_MS = 5 * 60_000;
-const languageCache = new Map<string, { language: string; at: number }>();
-/** Projektsprache eines Repos (`.factory/setup.json` → `language`, BCP 47). Bei einem Fehler bleibt der letzte bekannte Wert. */
-export async function projectLanguage(repo: string): Promise<string> {
-  const cached = languageCache.get(repo);
-  if (cached && Date.now() - cached.at < LANGUAGE_TTL_MS) return cached.language;
-  let language = cached?.language ?? DEFAULT_LANGUAGE;
-  try {
-    const file = JSON.parse(await gh(["api", `repos/${repo}/contents/.factory/setup.json`]));
-    language = languageFromSetup(Buffer.from(file.content ?? "", "base64").toString("utf8"));
-  } catch (e) {
-    // Datei fehlt (404): Standardsprache. Andere Fehler: letzten bekannten Wert behalten.
-    if (/not found|404/i.test(String(e))) language = DEFAULT_LANGUAGE;
-  }
-  languageCache.set(repo, { language, at: Date.now() });
-  return language;
-}
-
-const loginOf = (c: Comment) => c.author?.login ?? "";
-/** Kommentar der Factory selbst: Marker zählen nur, wenn sie vom Login der Factory stammen. */
-export const isFactoryComment = (c: Comment) => !!FACTORY_LOGIN && loginOf(c) === FACTORY_LOGIN && c.body.includes(MARK);
-/** Darf diese Person der Factory antworten oder Änderungen wünschen? */
-export const isTrusted = (cfg: Config, login: string) =>
-  !!login && (login === FACTORY_LOGIN || (cfg.allowedUsers ?? []).some((u) => u.toLowerCase() === login.toLowerCase()));
-
-/** Kommentar des Incident-Intakes (Alarm vorbei, doppelt): kein Status der Factory und keine Antwort eines Menschen. */
-const isIntakeComment = (c: Comment) => c.body.includes(`${MARK}incident:`);
-
-/** Letzter Kommentar der Factory: Status und Phase aus dem Marker. */
-export function lastFactoryMarker(issue: Issue): { status: string; phase?: Phase } | null {
-  for (let i = issue.comments.length - 1; i >= 0; i--) {
-    if (!isFactoryComment(issue.comments[i]) || isIntakeComment(issue.comments[i])) continue;
-    const m = issue.comments[i].body.match(/<!-- software-factory:(\w+)(?::(\w+))? -->/);
-    if (m) return { status: m[1], phase: m[2] as Phase | undefined };
-  }
-  return null;
-}
-
-/** Wie oft die Abnahme seit der letzten Freigabe bzw. dem letzten Review zurückgegeben hat. */
-export function reworksSinceApproval(issue: Issue): number {
-  let n = 0;
-  for (const c of issue.comments.filter(isFactoryComment)) {
-    if (c.body.includes(`${MARK}approved:`) || c.body.includes(`${MARK}review:`)) n = 0;
-    else if (c.body.includes(`${MARK}rework:`)) n++;
-  }
-  return n;
-}
-
-/** Kommentare berechtigter Menschen nach dem letzten Kommentar der Factory. */
-export function humanCommentsSinceFactory(cfg: Config, issue: Issue): Comment[] {
-  let last = -1;
-  issue.comments.forEach((c, i) => { if (isFactoryComment(c) && !isIntakeComment(c)) last = i; });
-  return issue.comments.slice(last + 1).filter((c) => !c.body.includes(MARK) && isTrusted(cfg, loginOf(c)));
-}
-
-async function findPr(repo: string, n: number, state: "open" | "merged" | "all") {
-  const prs = JSON.parse(await gh(["pr", "list", "-R", repo, "--head", `factory/${n}`, "--state", state, "--json", "number,url,state"]));
-  return prs[0] as { number: number; url: string; state: string } | undefined;
-}
 
 // ---------- Warten auf Abhängigkeiten (Status "waiting") ----------
 // Die Prüfung meldet `factory-report waiting … --needs "12 15"`. Der Kommentar trägt neben dem Status-Marker
@@ -190,21 +80,6 @@ async function dependencyStates(repo: string, needs: number[]): Promise<Record<n
     result[n] = view && view.number === n ? dependencyState(view) : "missing";
   }
   return result;
-}
-
-/** Legt fehlende Labels factory:<status> an (einmal pro Repo und Runner-Start). Ohne Label scheitert jeder Statuswechsel dorthin. */
-const statusLabelsReady = new Set<string>();
-async function ensureStatusLabels(cfg: Config, repo: string) {
-  if (statusLabelsReady.has(repo)) return;
-  const have = new Set((JSON.parse(await gh(["label", "list", "-R", repo, "--limit", "500", "--json", "name"])) as { name: string }[]).map((l) => l.name));
-  const text = boardText(cfg);
-  for (const [status, color] of Object.entries(LABEL_COLORS)) {
-    if (have.has(`factory:${status}`)) continue;
-    const description = `Factory: ${text.status[status]?.description ?? status}`.slice(0, 100);
-    await gh(["label", "create", `factory:${status}`, "-R", repo, "--color", color, "--description", description]);
-    log("label:created", { repo, label: `factory:${status}` });
-  }
-  statusLabelsReady.add(repo);
 }
 
 // ---------- Feature-Status in features/INDEX.md, nach dem Merge ----------
@@ -1615,7 +1490,7 @@ async function main() {
   }
   const image = await inspectJobImage(cfg);
   setContainerUid(image.uid);
-  FACTORY_LOGIN = (await gh(["api", "user", "--jq", ".login"])).trim();
+  setFactoryLogin((await gh(["api", "user", "--jq", ".login"])).trim());
   await initBoard(cfg);
   const version = await factoryVersion();
   updateRunnerState(cfg, { pid: process.pid, version, startedAt: new Date().toISOString(), tickAt: undefined });
@@ -1657,5 +1532,9 @@ export {
   readRunnerState,
 } from "./control.ts";
 export { type StatusEvent, eventsFile, forgetKnownStatus, recordStatus } from "./events.ts";
+export { languageFromSetup, projectLanguage } from "./language.ts";
+export {
+  setFactoryLogin, isFactoryComment, isTrusted, lastFactoryMarker, reworksSinceApproval, humanCommentsSinceFactory,
+} from "./issues.ts";
 
 if ((import.meta as any).main) main().catch((e) => startupFailed(e));
