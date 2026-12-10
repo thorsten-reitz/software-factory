@@ -11,7 +11,8 @@
 //   factory-stats --aufwand build=high    ebenso für den Aufwand (default = ohne Angabe, Standard von Claude Code)
 //   factory-stats --json          Rohdaten zusammengefasst als JSON
 //
-// metrics.jsonl hat außer den Läufen auch Wartezeiten auf CI ("kind":"ci", #59); Läufe zählen nur die Läufe.
+// metrics.jsonl hat außer den Läufen auch Wartezeiten auf CI ("kind":"ci", #59) und Triage-Läufe für Abhängigkeits-Updates
+// ("kind":"triage", #79); Läufe zählen nur die Läufe der Issues, die Triage steht in einem eigenen Abschnitt.
 // Durchlaufzeit, "wartet auf dich", "Warteschlange" und "wartet auf CI" kommen aus events.jsonl (Statuswechsel, seit #50) im selben
 // Ordner. Für Zeiträume, die vor der ersten Zeile dieser Datei beginnen, gibt es sie nicht ("–").
 
@@ -34,7 +35,7 @@ if (!existsSync(file)) { console.log(`Noch keine Daten (${file} fehlt).`); proce
 const allRuns = readJsonl<MetricRun>(file) ?? [];
 const events = readJsonl<StatusEvent>(eventsPath);
 const summary = computeStats(allRuns, events, { days, repo: repoFilter, since, until, model, effort });
-if (summary.laeufe === 0) { console.log("Keine Läufe im gewählten Zeitraum."); process.exit(0); }
+if (summary.laeufe === 0 && summary.triage.laeufe === 0) { console.log("Keine Läufe im gewählten Zeitraum."); process.exit(0); }
 
 if (process.argv.includes("--json")) { console.log(JSON.stringify(summary, null, 2)); process.exit(0); }
 
@@ -78,4 +79,9 @@ for (const phase of ["check", "build", "accept", "update"]) {
   if (m) console.log(`  ${phase.padEnd(27)}${Object.entries(m).map(([k, n]) => `${k} ${n}`).join(" · ")}`);
 }
 console.log(`\nFehlgeschlagen               ${summary.fehlgeschlagen}`);
-console.log(`Kosten-Gegenwert (API-Preis) ${usd(summary.kostenGegenwertUsd)}  · läuft über dein Abo, zählt gegen dessen Limits\n`);
+console.log(`Kosten-Gegenwert (API-Preis) ${usd(summary.kostenGegenwertUsd)}  · läuft über dein Abo, zählt gegen dessen Limits`);
+const tr = summary.triage;
+console.log(`\nTriage (Abhängigkeits-Updates, nicht in den Zahlen oben)`);
+console.log(`  Läufe                      ${tr.laeufe}${tr.laeufe ? ` · ${tr.prs} Pull Requests · ${tr.fehlgeschlagen} fehlgeschlagen` : ""}`);
+if (tr.laeufe) console.log(`  Modelle                    ${Object.entries(tr.modelle).map(([k, n]) => `${k} ${n}`).join(" · ")}`);
+console.log(`  Kosten-Gegenwert           ${usd(tr.kostenGegenwertUsd)}\n`);

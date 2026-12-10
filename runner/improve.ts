@@ -30,15 +30,16 @@ export async function improveRunning(cfg: Config): Promise<boolean> {
   return running;
 }
 
-export async function maybeImprove(cfg: Config, freeSlots: number) {
-  if (freeSlots <= 0) return;
+/** Startet den Verbesserungs-Lauf, wenn er angefordert oder fällig ist und ein Platz frei ist. Rückgabe: gestartet. */
+export async function maybeImprove(cfg: Config, freeSlots: number): Promise<boolean> {
+  if (freeSlots <= 0) return false;
   const requested = join(cfg.dataDir, "improve-requested");
   const lastRun = join(cfg.dataDir, "improve-last");
   const days = cfg.improve?.everyDays;
   const due = !!days && (!existsSync(lastRun) || Date.now() - statSync(lastRun).mtimeMs > days * 86400000);
-  if (!existsSync(requested) && !due) return;
+  if (!existsSync(requested) && !due) return false;
   rmSync(requested, { force: true });
-  if (!cfg.factoryRepo) { log("improve:error", { error: "factoryRepo fehlt in der Config" }); return; }
+  if (!cfg.factoryRepo) { log("improve:error", { error: "factoryRepo fehlt in der Config" }); return false; }
   writeFileSync(lastRun, new Date().toISOString());
 
   const work = join(cfg.dataDir, "improve-work");
@@ -55,4 +56,5 @@ export async function maybeImprove(cfg: Config, freeSlots: number) {
     "-v", `${work}:/work`, "-v", `${runs}:/data/runs:ro`, "-v", `${metrics}:/data/metrics.jsonl:ro`,
     "--entrypoint", "/factory/improve.sh", cfg.image], { GH_TOKEN: ghToken });
   log("improve:started", { repo: cfg.factoryRepo });
+  return true;
 }

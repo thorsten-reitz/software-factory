@@ -10,7 +10,8 @@
     "check": {},
     "build": {},
     "accept": {},
-    "update": {}
+    "update": {},
+    "triage": {}
   },
   "workflow": "starter-kit",
   "pollSeconds": 60,

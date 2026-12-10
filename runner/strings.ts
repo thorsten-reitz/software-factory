@@ -146,7 +146,27 @@ type ProjectText = {
   cliError: (code: number) => string;
   limitExhausted: (max: number) => string;
   timeout: (minutes: number) => string;
+  /** Einschätzung eines Abhängigkeits-Updates als Kommentar im PR (#79). Texte des Agents sind schon bereinigt. */
+  triage: (v: TriageText, sha: string, login: string) => string;
 };
+
+/** Felder eines Urteils für den Kommentar (runner/triage.ts, TriageVerdict) */
+export type TriageText = {
+  verdict: "merge" | "reject" | "delay"; risk: "low" | "medium" | "high"; reason: string;
+  ignore?: "version" | "major"; until?: string; checked: string[]; notChecked: string[];
+};
+const triageBody = (v: TriageText, sha: string, login: string, l: {
+  heading: string; verdict: Record<TriageText["verdict"], string>; risk: string; level: Record<TriageText["risk"], string>;
+  reason: Record<TriageText["verdict"], string>; ignore: string; ignoreWhat: Record<"version" | "major", string>; until: string;
+  checked: string; notChecked: string; nothing: string; footer: (sha: string, login: string) => string;
+}) =>
+  `### 🔎 ${l.heading}: **${l.verdict[v.verdict]}** · ${l.risk} **${l.level[v.risk]}**\n\n` +
+  `**${l.reason[v.verdict]}:** ${v.reason}\n` +
+  (v.verdict === "reject" && v.ignore ? `\n**${l.ignore}:** ${l.ignoreWhat[v.ignore]}\n` : "") +
+  (v.verdict === "delay" && v.until ? `\n**${l.until}:** ${v.until}\n` : "") +
+  `\n**${l.checked}**\n${v.checked.map((x) => `- ${x}`).join("\n")}\n` +
+  `\n**${l.notChecked}**\n${v.notChecked.length ? v.notChecked.map((x) => `- ${x}`).join("\n") : `- ${l.nothing}`}\n` +
+  `\n_${l.footer(sha, login)}_`;
 
 export const TEXT: Record<Lang, ProjectText> = {
   de: {
@@ -236,6 +256,15 @@ export const TEXT: Record<Lang, ProjectText> = {
     cliError: (code) => `Claude Code wurde mit einem Fehler beendet (Exit-Code ${code}).`,
     limitExhausted: (max) => `Nutzungslimit erreicht, der Lauf wurde bereits ${max}-mal fortgesetzt.`,
     timeout: (minutes) => `Zeitlimit von ${minutes} Minuten überschritten.`,
+    triage: (v, sha, login) => triageBody(v, sha, login, {
+      heading: "Einschätzung des Updates", verdict: { merge: "Mergen", reject: "Ablehnen", delay: "Zurückstellen" },
+      risk: "Risiko", level: { low: "niedrig", medium: "mittel", high: "hoch" },
+      reason: { merge: "Warum unbedenklich", reject: "Grund", delay: "Warum warten" },
+      ignore: "Ignorieren", ignoreWhat: { version: "nur diese Version", major: "die ganze Hauptversion" }, until: "Zurückstellen bis",
+      checked: "Geprüft", notChecked: "Nicht geprüft", nothing: "nichts",
+      footer: (sha, login) => `Eingeschätzt wurde der Stand \`${sha}\`, angefordert von \`${login}\` auf der Admin-Seite. ` +
+        `Das ist ein Rat: Die Factory mergt, schließt und labelt diesen Pull Request nicht. Mit einem neuen Commit gilt die Einschätzung als veraltet.`,
+    }),
   },
   en: {
     incidentTitle: (a) => `Incident: ${a.title}`,
@@ -324,5 +353,14 @@ export const TEXT: Record<Lang, ProjectText> = {
     cliError: (code) => `Claude Code exited with an error (exit code ${code}).`,
     limitExhausted: (max) => `Usage limit reached, the run has already been resumed ${max} times.`,
     timeout: (minutes) => `Time limit of ${minutes} minutes exceeded.`,
+    triage: (v, sha, login) => triageBody(v, sha, login, {
+      heading: "Assessment of this update", verdict: { merge: "Merge", reject: "Reject", delay: "Delay" },
+      risk: "risk", level: { low: "low", medium: "medium", high: "high" },
+      reason: { merge: "Why it is safe", reject: "Reason", delay: "Why wait" },
+      ignore: "Ignore", ignoreWhat: { version: "this version only", major: "the whole major version" }, until: "Delay until",
+      checked: "Checked", notChecked: "Not checked", nothing: "nothing",
+      footer: (sha, login) => `Assessed commit \`${sha}\`, requested by \`${login}\` on the admin page. ` +
+        `This is advice: the factory does not merge, close or label this pull request. A new commit makes this assessment outdated.`,
+    }),
   },
 };
