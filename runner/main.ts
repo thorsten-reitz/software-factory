@@ -17,7 +17,7 @@ import {
   reworksSinceApproval, humanCommentsSinceFactory, findPr, ensureStatusLabels,
 } from "./issues.ts";
 import { incidentIntake, heartbeat } from "./incidents.ts";
-import { initBoard, syncBoard } from "./board.ts";
+import { ensureBoard, syncBoard } from "./board.ts";
 import { waitingFor, type DependencyState, dependencyStates } from "./dependencies.ts";
 import { syncIndex } from "./feature-index.ts";
 import { branchRules, isOwnRebase, reviewUpdateReason } from "./build-check.ts";
@@ -337,6 +337,8 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
 }
 
 async function tick(cfg: Config) {
+  // Board (#77): nur neu einrichten, wenn sich project in der Config geändert hat; ohne Board nichts
+  await ensureBoard(cfg).catch((e) => log("board:error", { error: String(e).slice(0, 500) }));
   let containers = await listContainers();
   const stops = stopRequests(cfg);
 
@@ -508,7 +510,7 @@ async function main() {
   setContainerUid(image.uid);
   const efforts = await checkModelConfig(cfg);
   setFactoryLogin((await gh(["api", "user", "--jq", ".login"])).trim());
-  await initBoard(cfg);
+  await ensureBoard(cfg);
   const version = await factoryVersion();
   // login: der Login der Factory, dem der Runner wie allowedUsers vertraut (die Admin-Seite zeigt ihm die Triage, #79)
   updateRunnerState(cfg, { pid: process.pid, version, startedAt: new Date().toISOString(), tickAt: undefined, login: FACTORY_LOGIN });

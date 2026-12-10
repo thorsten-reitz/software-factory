@@ -1045,7 +1045,7 @@ test("Admin-Seite: Haltesignal verhindert neue Läufe und läuft von selbst ab",
 
 // ---------- Warten auf Abhängigkeiten (Status "waiting") ----------
 
-import { boardStatusRestore } from "./board.ts";
+import { boardStatusRestore, ensureBoard, resetBoardForTests, syncBoard } from "./board.ts";
 import { dependencyState, waitingFor } from "./dependencies.ts";
 import { BOARD } from "./strings.ts";
 
@@ -1091,6 +1091,93 @@ test("Board: nach dem Neuanlegen der Spalten kommt jede Karte zurück in ihre Sp
   assert.deepEqual(boardStatusRestore(items, BOARD.en), [{ id: "a", name: "Done" }, { id: "b", name: "Question" }]);
   assert.deepEqual(boardStatusRestore([{ id: "a", status: "Fertig" }], BOARD.de), [{ id: "a", name: "Fertig" }]);
   for (const b of Object.values(BOARD)) assert.ok(b.status.waiting, "Spalte Wartet / Waiting");
+});
+
+// ---------- Board optional (#77) ----------
+
+/** gh project … für ein erreichbares Board mit fertigen Spalten (Factory-Sprache de) */
+function withProject<T>(fn: () => Promise<T>): Promise<T> {
+  const spawn = (globalThis as any).Bun.spawn;
+  const reply = (out: string) => ({ stdout: new Blob([out]).stream(), stderr: new Blob([""]).stream(), kill() {}, exited: Promise.resolve(0) });
+  (globalThis as any).Bun.spawn = (cmd: string[], opts: any) => {
+    if (cmd[0] === "gh" && cmd[1] === "project" && failWith(cmd) === null) {
+      calls.push({ cmd, stdin: "" });
+      if (cmd[2] === "view") return reply(JSON.stringify({ id: "PVT_1", title: "Software Factory" }));
+      if (cmd[2] === "field-list") return reply(JSON.stringify({ fields: [
+        { id: "F_status", name: "Status", options: Object.values(BOARD.de.status).map((x, i) => ({ id: `o${i}`, name: x.name })) },
+        { id: "F_step", name: BOARD.de.stepField, options: Object.values(BOARD.de.steps).map((x, i) => ({ id: `s${i}`, name: x })) },
+      ] }));
+      if (cmd[2] === "item-add") return reply(JSON.stringify({ id: "ITEM_1" }));
+      return reply("");
+    }
+    return spawn(cmd, opts);
+  };
+  return fn().finally(() => { (globalThis as any).Bun.spawn = spawn; });
+}
+const runnerJson = (c: Config) => JSON.parse(readFileSync(join(c.dataDir, "runner.json"), "utf8"));
+
+test("Board optional: ohne project läuft die Factory ohne Board, ohne Aufruf an GitHub und ohne Fehler im Log", async () => {
+  resetBoardForTests();
+  const config = cfg({ language: "de" });
+  calls.length = 0;
+  const lines = await captureLog(async () => {
+    await ensureBoard(config);
+    await ensureBoard(config); // zweiter Durchlauf: nichts Neues
+    await syncBoard(config, "https://github.com/a/b/issues/7", "working", "build");
+  });
+  assert.equal(calls.filter((c) => c.cmd[1] === "project").length, 0);
+  assert.equal(lines.filter((l) => String(l.event).endsWith(":error")).length, 0);
+  assert.equal(lines.filter((l) => l.event === "board:off").length, 1, "einmal, nicht bei jedem Durchlauf");
+  assert.equal(runnerJson(config).board.state, "off");
+});
+
+test("Board optional: ein erreichbares Board wird eingerichtet und aktuell gehalten", async () => {
+  resetBoardForTests();
+  const config = cfg({ language: "de", project: { owner: "org", number: 3 } });
+  calls.length = 0;
+  await withProject(async () => {
+    await ensureBoard(config);
+    await syncBoard(config, "https://github.com/a/b/issues/7", "working", "build");
+  });
+  assert.equal(runnerJson(config).board.state, "ready");
+  assert.equal(runnerJson(config).board.project, "org/3");
+  const project = calls.filter((c) => c.cmd[1] === "project").map((c) => c.cmd[2]);
+  assert.ok(project.includes("item-add") && project.includes("item-edit"), project.join(" "));
+});
+
+test("Board optional: ein nicht erreichbares Board wird einmal gemeldet, danach arbeitet die Factory ohne es", async () => {
+  resetBoardForTests();
+  const config = cfg({ language: "de", project: { owner: "someone", number: 1 } });
+  failWith = (cmd) => (cmd[0] === "gh" && cmd[1] === "project" ? "GraphQL: Resource not accessible by integration" : null);
+  calls.length = 0;
+  try {
+    const lines = await captureLog(async () => {
+      await ensureBoard(config);
+      await ensureBoard(config);
+      await syncBoard(config, "https://github.com/a/b/issues/7", "working", "build");
+    });
+    const reported = lines.filter((l) => l.event === "board:error");
+    assert.equal(reported.length, 1);
+    assert.equal(reported[0].unreachable, true);
+    assert.equal(calls.filter((c) => c.cmd[1] === "project").length, 1, "nur der eine Versuch beim Einrichten");
+    const state = runnerJson(config).board;
+    assert.equal(state.state, "unreachable");
+    assert.match(state.error, /not accessible/);
+  } finally { failWith = () => null; }
+
+  // Rechte gehen später verloren: einmal melden, nicht bei jedem Durchlauf
+  resetBoardForTests();
+  const later = cfg({ language: "de", project: { owner: "org", number: 3 } });
+  await withProject(() => ensureBoard(later));
+  failWith = (cmd) => (cmd[0] === "gh" && cmd[1] === "project" && cmd[2] === "item-add" ? "HTTP 403: Resource not accessible" : null);
+  try {
+    const lines = await captureLog(() => withProject(async () => {
+      await syncBoard(later, "https://github.com/a/b/issues/8", "working");
+      await syncBoard(later, "https://github.com/a/b/issues/9", "review");
+    }));
+    assert.equal(lines.filter((l) => l.event === "board:error").length, 1);
+    assert.equal(runnerJson(later).board.state, "unreachable");
+  } finally { failWith = () => null; resetBoardForTests(); }
 });
 
 test("factory-report waiting: Marker mit den Issues, Text in der Projektsprache, nur in der Prüfung", () => {

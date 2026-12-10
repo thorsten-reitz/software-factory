@@ -83,12 +83,14 @@ Mehr dazu: [Authentication](https://code.claude.com/docs/en/authentication) und 
 ## 5. GitHub anmelden
 
 ```bash
-gh auth login -s project,workflow
+gh auth login -s workflow
 ```
 
 Wähle **GitHub.com**, **HTTPS** und die Anmeldung über den Browser. Du bekommst einen Code angezeigt, den du auf deinem Rechner unter github.com/login/device eingibst.
 
-`-s project` gibt der Factory zusätzlich das Recht, dein Kanban-Board (GitHub Projects) zu bearbeiten. Ohne diese Berechtigung kann sie die Karten nicht verschieben. `workflow` braucht sie, um Pipeline-Dateien (`.github/workflows/`) zu pushen, etwa für die Plattform-Specs. Ein bestehender Login bekommt beides nachträglich mit `gh auth refresh -h github.com -s project,workflow`.
+`workflow` braucht die Factory, um Pipeline-Dateien (`.github/workflows/`) zu pushen, etwa für die Plattform-Specs. Ein bestehender Login bekommt es nachträglich mit `gh auth refresh -h github.com -s workflow`.
+
+**GitHub-Board (optional).** Ein Kanban-Board in GitHub Projects braucht die Factory nicht: Der Status jedes Issues steht im Label `factory:<status>`, und die Admin-Seite (Schritt 6d) zeigt pro Repo, was auf dich wartet, den Deploy-Stand, die Zeitleiste und die Gesundheit. Willst du zusätzlich ein Board, gib dem Login den Scope `project` (`gh auth refresh -h github.com -s project`) und lege es beim Anbinden mit `./scripts/add-repo.sh dein-name/dein-repo --new-board` an, oder trag ein vorhandenes als `"project": {"owner": "…", "number": 1}` in die Config ein. Ist das eingetragene Board mit dem Login der Factory nicht erreichbar, meldet der Runner das einmal im Log (`board:error` mit `unreachable`) und auf der Admin-Seite und arbeitet ohne Board weiter.
 
 ## 6. Die Factory starten
 
@@ -351,7 +353,7 @@ Die Skills sind Verknüpfungen auf diesen Ordner. Updates holst du dir mit `git 
 
 ## 8. Ein Projekt anbinden
 
-Die Factory arbeitet nur in Repos, die du ihr ausdrücklich gibst. Dabei legt sie die Status-Labels und die Labels `incident` und `deploy-failed` im Repo an, dazu die GitHub-Umgebungen `staging` und `production` für Deploys (nur Branch `main`, production zusätzlich mit deiner Freigabe), trägt es in ihre Konfiguration ein und erstellt beim ersten Mal das Kanban-Board „Software Factory“ in deinem GitHub-Account.
+Die Factory arbeitet nur in Repos, die du ihr ausdrücklich gibst. Dabei legt sie die Status-Labels und die Labels `incident` und `deploy-failed` im Repo an, dazu die GitHub-Umgebungen `staging` und `production` für Deploys (nur Branch `main`, production zusätzlich mit deiner Freigabe), trägt es in ihre Konfiguration ein und verknüpft es mit dem GitHub-Board, wenn eins eingetragen ist (optional, Schritt 5; anlegen nur mit `--new-board`).
 
 ### Neues Projekt (empfohlen)
 
@@ -368,7 +370,7 @@ Das Skript erledigt drei Dinge auf einmal:
 
 1. Es legt auf GitHub ein privates Repo aus der Vorlage an. Mit `--public` am Ende wird es öffentlich.
 2. Es klont das Repo in den aktuellen Ordner.
-3. Es bindet das Repo per SSH an deine Factory an, inklusive Labels und Board. Den Link zum Board zeigt es am Ende an.
+3. Es bindet das Repo per SSH an deine Factory an, inklusive Labels (und Board, falls eins eingetragen ist).
 
 Dann im neuen Projektordner:
 
@@ -387,7 +389,7 @@ cd /opt/software-factory
 
 Führ danach im Projekt auf deinem Rechner ebenfalls `/init` aus, damit die Factory Stack und Prüfbefehle kennt.
 
-Für jedes weitere Projekt wiederholst du einfach einen der beiden Wege. Alle Repos landen auf demselben Board; einen Neustart der Factory brauchst du nicht.
+Für jedes weitere Projekt wiederholst du einfach einen der beiden Wege; einen Neustart der Factory brauchst du nicht. Mit Board landen alle Repos auf demselben.
 
 ### Betrieb auf dem Factory-Server (staging bzw. production hier)
 
@@ -407,7 +409,7 @@ Vorher legst du in Infisical die Maschinen-Identität des Servers an (Universal 
 3. Commit und push.
 4. `/to-factory`. Prüft die Spec zuerst lokal mit denselben Regeln wie die Factory (Widersprüche, fehlende Verträge zu anderen Features, offene Voraussetzungen, nicht gemergte Abhängigkeiten), damit du Probleme in der Spec behebst, bevor sie zur Rückfrage im Issue werden. Danach legt es ein GitHub Issue mit dem Label `factory` an, das auf die Spec zeigt.
 
-Innerhalb einer Minute übernimmt die Factory. Den Fortschritt siehst du auf dem Board:
+Innerhalb einer Minute übernimmt die Factory. Den Fortschritt siehst du am Label des Issues, auf der Admin-Seite und, falls eingerichtet, auf dem GitHub-Board:
 
 | Status | Was passiert | Was du tust |
 |---|---|---|
@@ -528,13 +530,14 @@ Die Konfiguration liegt in `/etc/software-factory/config.json`. Die wichtigsten 
 | `maxParallel` | `2` | Wie viele Agent-Läufe gleichzeitig laufen (Prüfung, Entwicklung, Abnahme, Verbesserung, Triage), über alle Repos zusammen |
 | `model` | `opus` | Modell für alle Agents, soweit `models` für eine Phase nichts anderes sagt |
 | `models` | leer | Modell und Aufwand je Phase, siehe unten. Ohne Einträge ändert sich nichts |
-| `language` | `de` | Factory-Sprache: Spalten des gemeinsamen Boards und Hinweise auf dem Server (`de` oder `en`). Die Sprache der Ausgaben in einem Projekt (Issues, PRs, Dokumente) steht in dessen `.factory/setup.json` → `language`, siehe README |
+| `language` | `de` | Factory-Sprache: Admin-Seite, Spalten des GitHub-Boards (falls eingerichtet) und Hinweise auf dem Server (`de` oder `en`). Die Sprache der Ausgaben in einem Projekt (Issues, PRs, Dokumente) steht in dessen `.factory/setup.json` → `language`, siehe README |
 | `jobTimeoutMinutes` | `90` | Danach wird ein Lauf abgebrochen |
 | `ciWaitMinutes` | `60` | So lange wartet der Runner nach einem Push auf ein Ergebnis der CI-Checks des PRs; danach ist das Issue fehlgeschlagen (ein Kommentar startet einen neuen Versuch) |
 | `containerMemory` | `3g` | Arbeitsspeicher pro Agent-Container |
 | `preview.max` | `1` | Gleichzeitige Vorschauen |
 | `preview.domain` | leer | Subdomain für HTTPS-Vorschauen (Schritt 6b) |
 | `preview.domainBlock` | `true` | `false`: Die Factory bedient die Vorschau-Domain auf Port 443 nicht selbst, weil ein anderer Dienst sie über `sites.d` bedient (Schritt 6b) |
+| `project` | leer (aus) | GitHub-Projects-Board, z. B. `{"owner": "dein-name", "number": 1}`. Optional: Ohne steht der Status in den Labels und auf der Admin-Seite; nicht erreichbar wird einmal gemeldet, die Factory arbeitet weiter (Schritt 5) |
 | `allowedUsers` | `[]` | Weitere GitHub-Nutzer, deren Antworten und Änderungswünsche die Factory annimmt. Dein eigener Login zählt immer |
 | `improve.everyDays` | `0` (aus) | Automatischer Verbesserungs-Lauf alle X Tage. Sonst nur mit `factory-improve` |
 | `heartbeatUrl` | leer (aus) | Ping-URL eines healthchecks.io-Checks, der Runner meldet sich nach jedem Durchlauf (Schritt 6c) |
@@ -594,7 +597,7 @@ Der Standard `maxParallel: 2` passt zum KVM 2: zwei Läufe mit je bis zu 3 GB pl
 | Admin-Seite nicht erreichbar | DNS-Eintrag prüfen (Schritt 6d), `factory-admin status`. Zeigt GitHub einen Fehler zur `redirect_uri`, stimmt die Callback-URL der OAuth App nicht. „403 Forbidden“ nach dem Login: Dein Login fehlt in `admin.users`: `sudo factory-admin configure` |
 | `config:error … Job-Image … fehlt`, Runner steht | Das Job-Image wurde gelöscht, meist durch `docker image prune -a` oder `docker system prune -a` (es wird nur während der Läufe benutzt). Neu holen: `factory-rollout` (bzw. `factory-rollout --main` auf einem Server, der `main` nutzt) oder auf der Admin-Seite **Rollout** (der Knopf **Runner neu starten** allein reicht nicht). Kommt es wieder, löscht ein Aufräum-Job es regelmäßig: `grep -rn prune /etc/cron* /var/spool/cron` zeigt ihn, z. B. `/etc/cron.d/docker-image-prune`. In dessen Zeile nach `prune` den Filter `--filter "label!=software-factory.keep"` ergänzen (mit `nano`, gerade Anführungszeichen); das Job-Image und die Projekt-Images tragen dieses Label. `setup.sh` warnt bei solchen Jobs ohne den Filter |
 | Beim Token-Einfügen landet ein Teil als Befehl in der Shell | Der Token wurde umgebrochen. `history -c` ausführen (löscht den Rest aus dem Verlauf), dann Schritt 4 mit Strg+D wiederholen |
-| `board:error` in den Logs | `gh auth refresh -s project`, dann `systemctl restart software-factory` |
+| `board:error` mit `unreachable` in den Logs, Hinweis auf der Admin-Seite | Die Factory arbeitet ohne Board weiter. Board gewünscht: `gh auth refresh -s project`, dann `systemctl restart software-factory`; sonst `project` aus der Config entfernen |
 | Status **Fehlgeschlagen** | Der Fehler steht als Kommentar im Issue. Ursache beheben, dann im Issue kommentieren |
 | Vorschau lädt nicht bzw. kein Link im PR | Der Link kommt erst, wenn die App antwortet; nach jedem neuen Stand dauert das 1–2 Minuten. `preview:crashed` im Log (`journalctl -u software-factory`): Der `preview`-Befehl in `.factory/setup.json` passt nicht. Ist schon eine Vorschau aktiv (`preview.max`), bekommt der PR keine weitere. Mit Domain: Zeigt die Subdomain auf den Server und sind Port 80 und 443 offen? |
 | Claude-Limit erreicht | Das Issue steht auf **Pausiert**, die Factory macht nach dem Reset von selbst weiter. Früher fortsetzen: `/var/lib/software-factory/limit.json` löschen und im Issue kommentieren. Passiert es oft: `maxParallel` senken oder auf API-Key umsteigen |

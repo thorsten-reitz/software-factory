@@ -489,6 +489,19 @@ export function withTriage(cfg: Config, card: RepoCard): RepoCard {
 
 // ---------- Status für die Seite ----------
 
+export type BoardView = { state: "off" | "ready" | "unreachable" | "pending"; project?: string; error?: string; at?: string };
+/**
+ * GitHub-Projects-Board (#77) für die Seite: aus, wenn die Config keins nennt; sonst der Zustand, den der Runner für
+ * genau dieses Board gemeldet hat, oder "pending", solange er es noch nicht versucht hat (Config gerade geändert).
+ */
+export function boardView(cfg: Config, state: { board?: { state: string; project?: string; error?: string; at?: string } }): BoardView {
+  if (!cfg.project) return { state: "off" };
+  const project = `${cfg.project.owner}/${cfg.project.number}`;
+  const b = state.board;
+  if (!b || b.project !== project || !["ready", "unreachable"].includes(b.state)) return { state: "pending", project };
+  return { state: b.state as BoardView["state"], project, ...(b.error ? { error: redact(String(b.error)).slice(0, 500) } : {}), ...(b.at ? { at: b.at } : {}) };
+}
+
 /** Vorschau-Link an Reviews hängen. Die Vorschauen kommen live von Docker, nicht aus dem Cache des Boards. */
 function withPreviews(cfg: Config, card: RepoCard, previews: { repo: string; issue: number; slot: number; running: boolean }[]): RepoCard {
   const items = card.items.map((i) => {
@@ -570,6 +583,7 @@ export async function status(cfg: Config, login: string) {
     holdUntil: heldUntil(cfg) ? new Date(heldUntil(cfg)).toISOString() : null,
     previews: previews.filter((p) => p.running).map((p) => ({ repo: p.repo, issue: p.issue, link: previewLink(cfg, p.slot) })),
     heartbeat: { configured: !!cfg.heartbeatUrl, ...(state.heartbeat ?? {}) },
+    projectBoard: boardView(cfg, state),
     incidents: !!cfg.incidents?.enabled,
     action,
     can: {

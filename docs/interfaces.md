@@ -29,7 +29,7 @@ What the factory provides to people, agents and project repos, and what it consu
 
 | Interface | Kind | Used by | What for |
 |---|---|---|---|
-| GitHub REST, GraphQL and Projects via `gh` (root's login) | API | runner, admin page, job containers (not triage containers) | issues, labels, comments, PRs, board, contents; for the CI gate: branch rules and protection, check runs, commit statuses, job logs (read-only); for the triage: pull request, diff, check runs and job logs of its head (read), one comment per verdict (write) |
+| GitHub REST, GraphQL and Projects via `gh` (root's login) | API | runner, admin page, job containers (not triage containers) | issues, labels, comments, PRs, the optional Projects board (scope `project`, only where `config.json` → `project` is set), contents; for the CI gate: branch rules and protection, check runs, commit statuses, job logs (read-only); for the triage: pull request, diff, check runs and job logs of its head (read), one comment per verdict (write) |
 | Docker Engine (`docker` CLI) | service | runner, admin page (read) | job, preview, improvement and Caddy containers |
 | Claude Code CLI (`claude -p`, stream-json, `--model`, `--effort`; in the triage container `--allowedTools`, `--disallowedTools`) | program | job, improvement and triage containers; runner reads `claude --help` of the job image at start-up when `models` sets an effort | the agents |
 | healthchecks.io API v3 (read-only key), heartbeat URL | API | runner | incident intake, watchdog of the runner |

@@ -86,7 +86,7 @@ const streamOf = (s: string) => new Blob([s]).stream();
 };
 
 const {
-  ATTENTION, adminSecret, createHandler, csrfToken, lastConfigError, logFilter, loginOf, parseShow, readAction,
+  ATTENTION, adminSecret, boardView, createHandler, csrfToken, lastConfigError, logFilter, loginOf, parseShow, readAction,
   reconcileAction, requestStop, runnerHealth, sse, startAction, status,
 } = await import("./main.ts");
 const {
@@ -1956,4 +1956,27 @@ test("Seite: Steuerelemente nur mit can.act, Formulare überstehen das Neuladen,
     ...["stale", "not-on-board", "not-trusted", "empty", "too-long", "bad-option", "no-pr", "already"].map((e) => `error_${e}`)];
   for (const lang of ["de", "en"] as const) for (const key of keys) assert.ok((ADMIN_TEXT[lang] as Record<string, string>)[key], `${lang}.${key}`);
   assert.equal(itemKey({ action: "answer", issue: 85 }), "issue-85");
+});
+
+// ---------- GitHub-Board optional (#77) ----------
+
+test("GitHub-Board: aus ohne project, sonst der Zustand, den der Runner für genau dieses Board meldet", async () => {
+  assert.deepEqual(boardView(cfg(), {}), { state: "off" });
+  assert.deepEqual(boardView(cfg(), { board: { state: "ready", project: "org/3" } }), { state: "off" }, "Config zählt, nicht ein alter Zustand");
+  const withBoard = cfg({ project: { owner: "org", number: 3 } });
+  assert.deepEqual(boardView(withBoard, {}), { state: "pending", project: "org/3" });
+  assert.deepEqual(boardView(withBoard, { board: { state: "ready", project: "org/1" } }), { state: "pending", project: "org/3" });
+  assert.equal(boardView(withBoard, { board: { state: "ready", project: "org/3", at: "x" } }).state, "ready");
+  const down = boardView(withBoard, { board: { state: "unreachable", project: "org/3", error: "HTTP 403 GH_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789", at: "x" } });
+  assert.equal(down.state, "unreachable");
+  assert.doesNotMatch(down.error ?? "", /ghp_/);
+  // Die Seite zeigt den Zustand unter "Zustand" in beiden Sprachen
+  reset();
+  const c = cfg({ repos: [] });
+  writeFileSync(join(c.dataDir, "runner.json"), JSON.stringify({ board: { state: "off", at: "x" } }));
+  assert.deepEqual((await status(c, "thorsten-reitz")).projectBoard, { state: "off" });
+  assert.match(PAGE_JS, /projectBoardNode/);
+  for (const k of ["projectBoardOff", "projectBoardReady", "projectBoardPending", "projectBoardUnreachable"]) {
+    assert.ok((ADMIN_TEXT.de as any)[k] && (ADMIN_TEXT.en as any)[k], k);
+  }
 });

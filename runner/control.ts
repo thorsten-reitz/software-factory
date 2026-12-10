@@ -41,6 +41,8 @@ export type RunnerState = {
   heartbeat?: { at: string; ok: boolean };
   /** Alle Checks von healthchecks.io beim letzten Abruf des Incident-Intakes (für die Admin-Seite, die keinen Schlüssel hat) */
   healthchecks?: { at?: string; checks: HealthcheckState[]; error?: string; errorAt?: string };
+  /** GitHub-Projects-Board (#77): aus (kein project), bereit, oder nicht erreichbar mit dem Grund. Einmal je Board gesetzt. */
+  board?: { state: "off" | "ready" | "unreachable"; project?: string; error?: string; at: string };
 };
 /** Zustand eines Checks ohne Ping-URL und Schlüssel: Name, Slug, Tags für die Zuordnung, Status, letzter Ping */
 export type HealthcheckState = { name: string; slug: string; tags: string; status: string; lastPing: string | null };

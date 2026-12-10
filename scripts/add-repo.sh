@@ -1,10 +1,20 @@
 #!/usr/bin/env bash
 # Bindet ein GitHub-Repo an die Factory an: legt die Labels und die GitHub-Umgebungen staging und production an,
-# trägt das Repo in die Config ein und verknüpft es mit dem Board. Gibt es noch kein Board, wird eins angelegt.
-#   ./scripts/add-repo.sh besitzer/repo
+# trägt das Repo in die Config ein und verknüpft es mit dem GitHub-Board, wenn eins eingetragen ist.
+#   ./scripts/add-repo.sh besitzer/repo [--new-board]
+# Das Board ist optional (#77): Ohne steht der Status in den Labels und auf der Admin-Seite. --new-board legt eins an
+# (braucht den Scope project: gh auth refresh -s project), wenn noch keins eingetragen ist.
 # Für jedes weitere Repo einfach erneut ausführen; alle Repos teilen sich ein Board.
 set -euo pipefail
-REPO="${1:?Aufruf: ./scripts/add-repo.sh besitzer/repo}"
+REPO=""; NEW_BOARD_WANTED=0
+for arg in "$@"; do
+  case "$arg" in
+    --new-board) NEW_BOARD_WANTED=1 ;;
+    -*) echo "Unbekannte Option: $arg"; exit 2 ;;
+    *) [ -z "$REPO" ] || { echo "Nur ein Repo angeben."; exit 2; }; REPO="$arg" ;;
+  esac
+done
+[ -n "$REPO" ] || { echo "Aufruf: ./scripts/add-repo.sh besitzer/repo [--new-board]"; exit 2; }
 CONF="${FACTORY_CONFIG:-/etc/software-factory/config.json}"
 
 gh repo view "$REPO" --json name >/dev/null 2>&1 || { echo "Repo $REPO nicht gefunden oder kein Zugriff (gh auth status prüfen)."; exit 1; }
@@ -81,27 +91,28 @@ if [ -f "$CONF" ] && jq -e '.factoryRepo == "AUTO"' "$CONF" >/dev/null 2>&1; the
   else echo "Hinweis: Für Verbesserungs-Vorschläge brauchst du eine eigene Kopie der Factory (Fork), siehe Anleitung."; fi
 fi
 
-# Board: vorhandenes verknüpfen, sonst einmalig anlegen
-NEW_BOARD=0
+# Board (optional, #77): verknüpfen, wenn eins eingetragen ist; anlegen nur mit --new-board
 if [ -f "$CONF" ]; then
   if ! jq -e '(.project.number | type) == "number" and .project.owner != "DEIN-GITHUB-NAME"' "$CONF" >/dev/null 2>&1; then
-    OWNER="${REPO%%/*}"
-    echo "Noch kein Board eingetragen, lege eins an ($OWNER):"
-    NR=$(gh project create --owner "$OWNER" --title "Software Factory" --format json --jq .number) \
-      || { echo "Board konnte nicht angelegt werden. Fehlt die Berechtigung? → gh auth refresh -s project"; exit 1; }
-    TMP=$(mktemp)
-    jq --arg o "$OWNER" --argjson n "$NR" '.project = {owner: $o, number: $n}' "$CONF" > "$TMP" && mv "$TMP" "$CONF"
-    echo "  ✓ Board $NR angelegt und in $CONF eingetragen"
-    NEW_BOARD=1
+    if [ "$NEW_BOARD_WANTED" = 1 ]; then
+      OWNER="${REPO%%/*}"
+      echo "Lege ein Board an ($OWNER):"
+      NR=$(gh project create --owner "$OWNER" --title "Software Factory" --format json --jq .number) \
+        || { echo "Board konnte nicht angelegt werden. Fehlt die Berechtigung? → gh auth refresh -s project"; exit 1; }
+      TMP=$(mktemp)
+      jq --arg o "$OWNER" --argjson n "$NR" '.project = {owner: $o, number: $n}' "$CONF" > "$TMP" && mv "$TMP" "$CONF"
+      echo "  ✓ Board $NR angelegt und in $CONF eingetragen (der Runner richtet die Spalten beim nächsten Durchlauf ein)"
+    else
+      echo "Kein GitHub-Board eingetragen: Der Status steht in den Labels und auf der Admin-Seite (Board anlegen: --new-board)."
+    fi
   fi
-  OWNER=$(jq -r '.project.owner' "$CONF"); NR=$(jq -r '.project.number' "$CONF")
-  gh project link "$NR" --owner "$OWNER" --repo "$REPO" >/dev/null 2>&1 && echo "Mit Board $OWNER/$NR verknüpft." || true
-  URL=$(gh project view "$NR" --owner "$OWNER" --format json --jq .url 2>/dev/null || true)
-  [ -n "$URL" ] && echo "Board: $URL"
+  if jq -e '(.project.number | type) == "number" and .project.owner != "DEIN-GITHUB-NAME"' "$CONF" >/dev/null 2>&1; then
+    OWNER=$(jq -r '.project.owner' "$CONF"); NR=$(jq -r '.project.number' "$CONF")
+    if gh project link "$NR" --owner "$OWNER" --repo "$REPO" >/dev/null 2>&1; then echo "Mit Board $OWNER/$NR verknüpft."
+    else echo "  ! Board $OWNER/$NR nicht erreichbar oder nicht verknüpfbar (Scope project?). Die Factory arbeitet ohne Board weiter."; fi
+    URL=$(gh project view "$NR" --owner "$OWNER" --format json --jq .url 2>/dev/null || true)
+    [ -n "$URL" ] && echo "Board: $URL"
+  fi
 fi
 
-# Neues Board: Runner neu starten, damit er die Spalten einrichtet
-if [ "$NEW_BOARD" = 1 ] && systemctl is-active --quiet software-factory 2>/dev/null; then
-  systemctl restart software-factory && echo "Runner neu gestartet, die Spalten erscheinen in wenigen Sekunden."
-fi
 echo "Fertig. Die Factory übernimmt Issues mit Label 'factory' in $REPO ab der nächsten Minute."

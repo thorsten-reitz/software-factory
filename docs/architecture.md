@@ -23,7 +23,7 @@ flowchart LR
 | Neighbour | Relation | Repo / link |
 |---|---|---|
 | Project repos | The factory builds in them: issues, branches `factory/<n>`, PRs, `.factory/setup.json` | bound with `scripts/add-repo.sh`, listed in `config.json` → `repos` |
-| GitHub Projects board | One board for all repos; the runner keeps the column (`Status`) and the field `Step` | `config.json` → `project` |
+| GitHub Projects board (optional, #77) | One board for all repos; where one is configured and reachable, the runner keeps the column (`Status`) and the field `Step`. Without one, status is in the labels and on the admin page | `config.json` → `project` |
 | Claude Code / Claude API | Runs every agent, with the owner's subscription token or an API key | [code.claude.com](https://code.claude.com/docs/en/authentication) |
 | factory-pipelines | Reusable CI/CD workflows, host scripts and templates; the build agent copies its templates into projects | [thorsten-reitz/factory-pipelines](https://github.com/thorsten-reitz/factory-pipelines) |
 | factory-template | Template for new project repos (`scripts/new-project.sh`) | [AlexPEClub/factory-template](https://github.com/AlexPEClub/factory-template) |
@@ -63,7 +63,7 @@ An arrow means "may depend on". A dependency that is not drawn is not allowed.
 
 | Module | Responsible for |
 |---|---|
-| `main.ts` | Start-up (config, job image, login, board, `runner.json`, exit code 78) and the main loop: `tick`, `tickRepo` (what comes next for each issue), `lostJob` |
+| `main.ts` | Start-up (config, job image, login, optional board, `runner.json`, exit code 78) and the main loop: `tick`, `tickRepo` (what comes next for each issue), `lostJob` |
 | `config.ts` | `Config`, `loadConfig`, shared types (`Issue`, `Comment`, `Container`, `Phase`, `Mode`), `CONFIG_PATH`, `FACTORY_DIR` |
 | `shell.ts` | Log lines (`log`) and external commands (`run`, `gh`, `docker`) |
 | `jobfiles.ts` | Reading and writing files in job folders without following links, the container user, `redact` |
@@ -74,7 +74,7 @@ An arrow means "may depend on". A dependency that is not drawn is not allowed.
 | `issues.ts` | Status labels, comments, markers, trusted comments, issue state `state/`, factory login |
 | `dependencies.ts` | Waiting for other issues (status `waiting`) |
 | `feature-index.ts` | Status in `features/INDEX.md` after the merge (direct commit or docs PR); reading its tables (`parseIndex`, also for the admin board and the hand-over from the board) |
-| `board.ts` | GitHub Projects board: columns, field `Step`, cards |
+| `board.ts` | GitHub Projects board (optional): set up when `project` changes (`ensureBoard`), columns, field `Step`, cards; state `off`, `ready` or `unreachable` in `runner.json`, an unreachable board reported once |
 | `prompt.ts` | The assignment to the agent (`prompt.md`) and the language rule |
 | `report.ts` | Structured report data (#46): validating the fields of `status.json` for the run summary (`reportData`), an answer of just a letter to a question with options (`chosenLetter`, `chosenOption`) |
 | `jobs.ts` | Job containers: project image, `launch`, `finish` (evaluation, `runs/`, `metrics.jsonl`, end status) |
@@ -285,7 +285,7 @@ The data folder is `config.json` → `dataDir`, default `/var/lib/software-facto
 | Usage-limit lock `{until}` | `limit.json` | runner, after a run hit the limit; never shortened | runner (no new runs until then), admin page | no lock |
 | Hold signal `{until, login, action}` | `hold.json` | admin page, before rollout or restart; removed when the action ends, expires after 45 min | runner (no new runs), admin page | no hold |
 | Stop request `{login, at}` | `stop/<container>.json` | admin page | runner: kills the run, comments "stopped by", deletes the file | no stop |
-| Runner state `{pid, version, startedAt, tickAt, heartbeat, login}` | `runner.json` | runner, at start, every tick, every heartbeat | admin page (`login`: who may request a triage besides `allowedUsers`) | page shows no version, tick or heartbeat; triage only for `allowedUsers` |
+| Runner state `{pid, version, startedAt, tickAt, heartbeat, login, board}` | `runner.json` | runner, at start, every tick, every heartbeat; `board` (`{state: off, ready or unreachable, project, error, at}`) once per configured board | admin page (`login`: who may request a triage besides `allowedUsers`; `board`: the board line under "State") | page shows no version, tick or heartbeat; triage only for `allowedUsers` |
 | Installed version `{mode, version, previous, commit, at}` | `release.json` | `factory-rollout` (`ops/rollout.sh`), `setup.sh` | admin page (Version section, target of the way back) | page shows the running commit only and offers no way back |
 | Issue state `{lostRetries, resume (with model and effort of the paused run), updatedFor, noRebaseFor, ci, platform, rebased}` | `state/<repo>__<n>.json` | runner; deleted at done | runner; admin page (`ci`: "waiting for CI") | a lost run gets another automatic restart; a paused issue resumes at once; a PR in review may get one more update run; the CI wait starts again from now; the spec type is read again |
 | Job folder, mounted as `/work` | `jobs/<repo>__<n>/` | runner (`prompt.md`, `ci-failed.log`, `build-verify.json`/`.md`, copied into an acceptance of the same commit as `verify.*`), job container (`repo/`, `status.json`, `steps.jsonl`, `verify.json`, `verify.md`, `claude.jsonl`, `claude.err`, `setup.log`, `claude-session`, `claude-sessions/`, `screenshots/`); deleted at done | runner (`status.json`, `verify.json`, `claude.jsonl`, `claude.err`) | the next run clones again; a resume starts without the session; a run without `status.json` counts as failed |
@@ -309,10 +309,10 @@ The data folder is `config.json` → `dataDir`, default `/var/lib/software-facto
 | Exit code of an action | `admin/exit-<id>` | the `systemd-run` unit the admin page starts | admin page; deleted after reading | result from the unit state, else "unknown" |
 
 State outside the data folder:
-- **GitHub** holds the issue state: status labels, comment markers, branches `factory/<n>`, `factory/index-status`, `factory-assets` (screenshots), `improve/<date>` in the factory repo, the board's `Status` and `Step`.
+- **GitHub** holds the issue state: status labels, comment markers, branches `factory/<n>`, `factory/index-status`, `factory-assets` (screenshots), `improve/<date>` in the factory repo, and, where a board is configured, its `Status` and `Step` (a copy of the labels, never read back).
 - **`/etc/software-factory/`** (root only): `config.json` (re-read every tick), `secrets.env`, `Caddyfile` and the temporary `Caddyfile.check` (written by the runner), `sites.d/*.caddy` (other services' Caddy sites), `admin/oauth2-proxy.env`, `observability/`.
 - **Docker:** labels `software-factory=1`, `sf.repo`, `sf.issue`, `sf.phase`, `sf.mode`, `sf.model` and `sf.effort` (the model and effort the run started with) on job containers, `sf.triage=1`, `sf.repo`, `sf.prs`, `sf.model`, `sf.effort` on triage containers and `sf.preview=1`, `sf.sha`, `sf.slot` on previews are how the runner finds them after a restart; volume `sf-caddy-data` keeps certificates.
-- **In memory of the runner only:** board item IDs, language cache (5 min), preview attempts, last INDEX sync. Lost at a restart and rebuilt.
+- **In memory of the runner only:** board item IDs and the board last set up, language cache (5 min), preview attempts, last INDEX sync. Lost at a restart and rebuilt.
 
 Backup and restore: the data folder is not backed up. GitHub holds everything needed to continue an issue; run history and metrics would be lost (section 9).
 
@@ -322,7 +322,7 @@ Provided: the hand-over contract on GitHub (label `factory`, line `Spec: feature
 
 ## 6. Cross-cutting
 
-- **Errors:** a run's failure becomes `factory:failed` with a `failed:<phase>` comment that quotes the redacted end of the output; a human comment starts a retry. Errors of one repo or one container are logged and do not stop the others. Start-up errors a human must fix (missing job image, no Claude token) end the runner with exit code 78, which systemd does not restart.
+- **Errors:** a run's failure becomes `factory:failed` with a `failed:<phase>` comment that quotes the redacted end of the output; a human comment starts a retry. Errors of one repo or one container are logged and do not stop the others. Start-up errors a human must fix (missing job image, no Claude token) end the runner with exit code 78, which systemd does not restart. A configured GitHub board that the factory's login cannot reach is reported once (log `board:error` with `unreachable`, admin page) and the factory carries on without it; without `project` it runs without a board and logs nothing about it on later passes (#77).
 - **Logging:** `console.log` of one JSON object per line (`t`, `event`, data) to journald; events ending in `:error` are errors. Everything that goes to GitHub or the admin page passes `redact()` (tokens, `NAME=value` of known secrets).
 - **Configuration:** `/etc/software-factory/config.json` (defaults in `loadConfig`, example `factory.config.example.json`), re-read every tick; secrets only in `secrets.env` as environment of the runner unit. `models` (model and effort per phase: `check`, `build`, `accept`, `update`, `triage`) is validated at start-up against the `--effort` values of Claude Code in the job image (exit code 78 on an error); a later invalid change is not applied.
 - **Language:** factory language (`config.json` → `language`) for board columns and server hints; project language for everything in a project (`runner/strings.ts`, `factory-report`, `factory-verify`).

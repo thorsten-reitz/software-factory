@@ -702,6 +702,15 @@ function renderBoard(s) {
   fill("board", b.repos.length ? b.repos.map(cardNode) : el("p", { class: "muted" }, T.noRepos), unassignedNode(s.health));
 }
 
+/** GitHub-Projects-Board (#77): optional; nicht erreichbar heißt, die Factory arbeitet ohne es weiter */
+function projectBoardNode(b) {
+  if (!b) return null;
+  if (b.state === "off") return el("div", { class: "muted" }, T.projectBoardOff);
+  if (b.state === "ready") return el("div", { class: "muted" }, fmt("projectBoardReady", { project: b.project }));
+  if (b.state === "pending") return el("div", { class: "muted" }, fmt("projectBoardPending", { project: b.project }));
+  return el("div", { class: "banner warn" }, el("div", {}, fmt("projectBoardUnreachable", { project: b.project, time: time(b.at) })),
+    b.error ? el("div", { class: "muted" }, b.error) : null);
+}
 function renderState(s) {
   const hb = s.heartbeat;
   fill("state",
@@ -710,6 +719,7 @@ function renderState(s) {
     el("div", { class: !hb.configured ? "muted" : hb.ok === false ? "bad" : "" },
       !hb.configured ? T.heartbeatOff : !hb.at ? T.heartbeatNone : fmt(hb.ok ? "heartbeatOk" : "heartbeatFailed", { time: time(hb.at) })),
     el("div", { class: "muted" }, s.incidents ? T.incidentsOn : T.incidentsOff),
+    projectBoardNode(s.projectBoard),
     el("h2", { class: "sub" }, T.previews),
     s.previews.length ? el("ul", {}, s.previews.map((p) => el("li", {}, el("a", { href: p.link }, p.repo + "#" + p.issue))))
       : el("p", { class: "muted" }, T.noPreviews));
