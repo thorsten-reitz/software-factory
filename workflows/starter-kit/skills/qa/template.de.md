@@ -15,6 +15,10 @@
 ## Edge Cases
 - ✅ EC-1: …
 
+## Gemessene Grenzen
+- ✅ AK-7: 0,6 s bei 10.000 Einträgen (Grenze 1 s) · Methode: Einträge per Seed-Skript erzeugt, Zeit vom Klick bis zur letzten Zeile mit Playwright, Median aus 5 Läufen
+- _oder: kein Kriterium nennt eine Grenze_
+
 ## Bugs
 - **B-1 (High):** Beschreibung · Schritte: 1. … 2. … · Erwartet: … · Tatsächlich: …
 
