@@ -2,6 +2,8 @@
 
 Leitfaden für den Betrieb jedes Projekts, das die Software Factory baut. Hintergrund und Begründungen: [Vorschlag Betriebskonventionen](../docs/proposals/betriebskonventionen.md). Die Pipelines, Host-Skripte und Projektvorlagen liegen im öffentlichen Repo [`thorsten-reitz/factory-pipelines`](https://github.com/thorsten-reitz/factory-pipelines).
 
+**Version von factory-pipelines:** Die Version, die neue Projekte bekommen, steht nur in [`pipelines-version`](pipelines-version) (eine Zeile, `vX.Y.Z`). `/init` liest sie von dort, die Agents im Job-Image aus `/factory/conventions/pipelines-version` (Umgebungsvariable `FACTORY_PIPELINES_VERSION`). Eine neue Version ist ein PR, der nur diese Zeile ändert. In diesem Leitfaden steht dafür `<PIPELINES_VERSION>`: in einem neuen Projekt der Inhalt der Datei, in einem bestehenden die Version, die sein Aufruf-Workflow nennt (sie bleibt, bis Renovate sie anhebt). Eine Versionsnummer im Text nennt nur, ab welcher Version es etwas gibt (Form `ab vX.Y.Z`).
+
 `/init` arbeitet diesen Leitfaden im Interview ab (Abschnitt „Betrieb“), schreibt die Entscheidungen in das Projekt und erzeugt aus [`specs/`](specs/) die Plattform-Specs, mit denen die Factory die Pipelines baut.
 
 ## Inhalt
@@ -45,7 +47,7 @@ Die erste Frage von `/init` im Abschnitt Betrieb. Sie entscheidet, welche Teile 
 | `docs/operations.md` | `/init`, ergänzt von PROJ-1 und jedem Feature mit neuem Zustand oder Secret | Betriebsentscheidungen, Abweichungen, Secret-Namen, Runbooks |
 | `.factory/delivery.json` | `/init`, ergänzt von den Plattform-Specs | Betriebsschalter, Schema: `factory-pipelines/schema/delivery.schema.json` |
 | `.factory/setup.json` | `/init` | `install`, `checks` (inkl. Plattform-Checks), `e2e`, `seed`; `docs` nur, wenn Build oder Tests Dateien unter den Doku-Mustern lesen (`docs.except`) |
-| `.github/workflows/delivery.yml` | `/init` (nur manueller Start), PROJ-2 schaltet PR und Push ein | Aufruf von `thorsten-reitz/factory-pipelines/.github/workflows/delivery.yml@v0.4.0`, bei Java mit weiteren JDK-Versionen `java_versions` |
+| `.github/workflows/delivery.yml` | `/init` (nur manueller Start), PROJ-2 schaltet PR und Push ein | Aufruf von `thorsten-reitz/factory-pipelines/.github/workflows/delivery.yml@<PIPELINES_VERSION>`, bei Java mit weiteren JDK-Versionen `java_versions` |
 | `.github/CODEOWNERS` | `/init` | Review für `.github/`, `.factory/delivery.json`, `deploy/` |
 | `Dockerfile`, `.dockerignore`, `deploy/compose.test.yml` | PROJ-2 | Image und Test-Umgebung in CI |
 | `deploy/compose.yml` | PROJ-4 | staging und production (Stufe compose) |
@@ -80,7 +82,7 @@ production auf dem Factory-Server ist erlaubt. Dann gilt: Ressourcen werden mit 
 
 Weitere Kriterien: verfügbare Kapazität (unten), Betriebserfahrung im Team, Kosten. **Im Zweifel die einfachere Stufe.** Ein späterer Wechsel bleibt überschaubar, weil Image und `delivery.json` gleich bleiben. k3s läuft immer auf eigenen Hosts, nie auf dem Factory-Server.
 
-`factory-pipelines` v0.4.0 liefert alle drei Stufen aus. k3s läuft dort mit einem Knoten pro Cluster (der Zustand liegt auf dem Knoten); mehrere Knoten brauchen verteilten Speicher, den die Vorlagen nicht mitbringen, also eine Abweichung in `docs/operations.md`. Für verwaltetes Kubernetes empfiehlt `/init` die nächstliegende ausgelieferte Stufe und hält die Zielstufe mit Begründung in `docs/operations.md` fest.
+`factory-pipelines` liefert alle drei Stufen aus. k3s läuft dort mit einem Knoten pro Cluster (der Zustand liegt auf dem Knoten); mehrere Knoten brauchen verteilten Speicher, den die Vorlagen nicht mitbringen, also eine Abweichung in `docs/operations.md`. Für verwaltetes Kubernetes empfiehlt `/init` die nächstliegende ausgelieferte Stufe und hält die Zielstufe mit Begründung in `docs/operations.md` fest.
 
 ### Kapazitätsrechnung für den Factory-Server
 
@@ -101,7 +103,7 @@ Beim Standard-Server (KVM 4, 16 GB, `maxParallel: 2`, ohne Vorschauen und ohne a
 
 - **Alles mit Zustand** steht in `.factory/delivery.json` unter `state`: Postgres (`{"type": "postgres", "service": "db"}`) und Volumes (`{"type": "volume", "name": "uploads"}`). Was dort fehlt, wird weder gesichert noch im Restore-Test geprüft.
 - **Backup:** restic nach S3 (Anbieter frei), täglich und vor jedem Produktions-Deploy, Aufbewahrung 7 täglich / 4 wöchentlich / 12 monatlich, wöchentlicher Restore-Test auf dem Host.
-- **PITR** (`state[].pitr: true`, WAL-G) nur, wenn ein Datenverlust von bis zu einem Tag nicht tragbar ist. Noch nicht in factory-pipelines (Stand v0.4.0); bei Bedarf als Abweichung festhalten.
+- **PITR** (`state[].pitr: true`, WAL-G) nur, wenn ein Datenverlust von bis zu einem Tag nicht tragbar ist. Noch nicht in factory-pipelines; bei Bedarf als Abweichung festhalten.
 - **Schlüssel:** `RESTIC_PASSWORD` liegt in Infisical **und** offline. `docs/operations.md` nennt den Ort der Offline-Kopie, nie den Schlüssel.
 - **Supabase** statt eigenem Postgres: Backup übernimmt Supabase (abhängig vom Tarif). Dann kein `postgres`-Eintrag in `state`, Abweichung in `docs/operations.md` begründen.
 
@@ -171,7 +173,7 @@ Bei Betriebsart ausgeliefert: `P0: PROJ-1 → PROJ-2 → PROJ-3`, Produkt-Featur
 | `{{STATE}}` | Liste der `state`-Einträge, z. B. „Postgres `db`, Volume `uploads`“ |
 | `{{HEALTH_COMPONENTS}}` | Liste der Komponenten, z. B. „`db` (kritisch), `mail`“ |
 | `{{WATCHDOG}}` | z. B. „healthchecks.io“, „healthchecks.io und GitHub-Actions-Probe alle 30 Minuten“ |
-| `{{PIPELINES_VERSION}}` | Version von factory-pipelines im Aufruf-Workflow, derzeit `v0.4.0` |
+| `{{PIPELINES_VERSION}}` | Version von factory-pipelines im Aufruf-Workflow: der Inhalt von `pipelines-version` |
 | `{{DEPLOYED_BY}}` | nur bei Betriebsart ausgeliefert: das betreibende Projekt, z. B. sein Repo oder „das gemeinsame Deployment von …“ |
 
 Der Kommentar `<!-- nur wenn: … -->` bzw. `<!-- only if: … -->` gilt für die Zeile direkt darunter. In einer Tabellenzeile steht er stattdessen in der letzten Zelle und gilt für diese Zeile (eine eigene Kommentarzeile würde die Tabelle trennen). Am Ende einer Überschrift gilt er für den ganzen Abschnitt bis zur nächsten Überschrift derselben Ebene; so stehen Varianten eines Abschnitts für die Betriebsarten nebeneinander. Trifft die Bedingung nicht zu, entfernt `/init` die Zeile bzw. den Abschnitt, sonst nur den Kommentar. Danach nummeriert `/init` die Akzeptanzkriterien lückenlos durch. Kursive Hinweise (`_…_`) in den Vorlagen sind Ausfüllhilfen und werden ersetzt.
@@ -182,7 +184,7 @@ Die Checks laufen in der Factory (`factory-verify`) und in CI (Job „Checks“ 
 
 | Check | Befehl | Ab |
 |---|---|---|
-| `delivery-config` | `check-jsonschema --schemafile https://raw.githubusercontent.com/thorsten-reitz/factory-pipelines/v0.4.0/schema/delivery.schema.json .factory/delivery.json` | `/init` |
+| `delivery-config` | `check-jsonschema --schemafile https://raw.githubusercontent.com/thorsten-reitz/factory-pipelines/<PIPELINES_VERSION>/schema/delivery.schema.json .factory/delivery.json` | `/init` |
 | `workflows` | `actionlint` | `/init` |
 | `dockerfile` | `hadolint --failure-threshold error Dockerfile` | PROJ-2 |
 | `compose-test` | `IMAGE=check docker compose -f deploy/compose.test.yml config -q` | PROJ-2 |

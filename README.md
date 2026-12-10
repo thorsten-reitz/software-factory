@@ -22,7 +22,7 @@ Wie die Teile zusammenspielen, beschreibt das **[Architekturdokument](docs/archi
 
 Zum Einstieg in die einzelnen Teile:
 - **Workflow:** [workflows/starter-kit/workflow.md](workflows/starter-kit/workflow.md), Standard ist der Workflow aus dem [AI Coding Starter Kit](https://github.com/AlexPEClub/ai-coding-starter-kit) (`architecture → build → qa`), austauschbar; Stack-Packs unter `workflows/starter-kit/stacks/`.
-- **Betrieb der Projekte:** [conventions/README.md](conventions/README.md), Pipelines im Repo [factory-pipelines](https://github.com/thorsten-reitz/factory-pipelines).
+- **Betrieb der Projekte:** [conventions/README.md](conventions/README.md), Pipelines im Repo [factory-pipelines](https://github.com/thorsten-reitz/factory-pipelines) in der Version aus [`conventions/pipelines-version`](conventions/pipelines-version), der einzigen Stelle, die sie nennt: Eine neue Version ist ein PR, der diese eine Zeile ändert.
 - **Lokale Skills** (`local-skills/`): `init`, `write-spec`, `to-factory`, `document-architecture`; einmal pro Rechner installieren mit `./scripts/install-local-skills.sh`.
 - **Projekt-Vorlage:** [factory-template](https://github.com/AlexPEClub/factory-template), neues Projekt mit `./scripts/new-project.sh mein-projekt`.
 
@@ -117,7 +117,7 @@ Die Factory startet die **unveränderte, offizielle Claude Code CLI** auf deinem
 - Getestet: Ubuntu 24.04 auf Hostinger KVM 2, Next.js-Projekte. Weitere Stacks sind vorgesehen, aber noch nicht erprobt.
 - Alle Vertrauensgrenzen, Zugangsdaten und bekannten Risiken: [Architekturdokument, Abschnitte 6 und 9](docs/architecture.md#security-and-trust-boundaries).
 
-Tests für Runner und Admin-Seite: `node --test runner/main.test.ts admin/main.test.ts` (Node 22.6+, ohne GitHub, Docker und systemd).
+Tests für Runner, Admin-Seite und die Version von factory-pipelines: `node --test runner/main.test.ts admin/main.test.ts scripts/pipelines-version.test.ts` (Node 22.6+, ohne GitHub, Docker und systemd).
 
 ## Lizenz
 

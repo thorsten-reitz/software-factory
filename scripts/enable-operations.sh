@@ -2,7 +2,9 @@
 # Richtet auf dem Factory-Server den Betrieb für ein Projekt ein, dessen staging bzw. production hier läuft
 # (Stufen compose und kamal). Läuft als root im Factory-Ordner, mehrfach ausführen ist ok.
 #
-#   ./scripts/enable-operations.sh --repo besitzer/repo [--project name] [--pipelines v0.4.0]
+#   ./scripts/enable-operations.sh --repo besitzer/repo [--project name] [--pipelines vX.Y.Z]
+#
+# --pipelines: Version der Host-Skripte von factory-pipelines, Standard: conventions/pipelines-version.
 #
 # Einmal pro Server:  Host-Skripte von factory-pipelines, Infisical-CLI, Host-Identität (Infisical, Universal Auth),
 #                     Deploy-Schlüssel, healthchecks.io-API-Schlüssel für den Incident-Intake.
@@ -16,7 +18,7 @@ FACTORY_DIR="$(pwd)"
 CONF=/etc/software-factory/config.json
 SECRETS=/etc/software-factory/secrets.env
 SITES=/etc/software-factory/sites.d
-REPO=""; PROJECT=""; PIPELINES=v0.4.0
+REPO=""; PROJECT=""; PIPELINES=$(tr -d '[:space:]' 2>/dev/null < conventions/pipelines-version || true)
 
 say() { printf "\n\033[1m▶ %s\033[0m\n" "$*"; }
 die() { echo "FEHLER: $*" >&2; exit 1; }
@@ -32,7 +34,7 @@ done
 [[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || die "--repo besitzer/repo fehlt"
 [ -n "$PROJECT" ] || PROJECT=$(basename "$REPO" | tr '[:upper:]_.' '[:lower:]--' | cut -c1-40)
 [[ "$PROJECT" =~ ^[a-z0-9][a-z0-9-]{0,39}$ ]] || die "Ungültiger Projektname: $PROJECT"
-[[ "$PIPELINES" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "--pipelines im Format vX.Y.Z"
+[[ "$PIPELINES" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "Version von factory-pipelines im Format vX.Y.Z fehlt (--pipelines oder conventions/pipelines-version): '$PIPELINES'"
 for cmd in jq curl docker gh ssh-keygen systemd-creds; do command -v "$cmd" >/dev/null || die "$cmd fehlt"; done
 [ -f "$CONF" ] || die "$CONF fehlt, erst ./setup.sh ausführen"
 
