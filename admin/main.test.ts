@@ -704,7 +704,7 @@ test("Texte der Seite: gleiche Schlüssel auf Deutsch und Englisch, alle Zustän
 
 // ---------- Verlauf und Statistik (#50) ----------
 
-const { classify, comparePeriods, computeStats, statRows, totals } = await import("./stats.ts");
+const { classify, comparePeriods, computeStats, statRows, statsCommand, totals } = await import("./stats.ts");
 const { buildTimeline, issueTimeline, parseIssueGraph, resetTimelineCache } = await import("./timeline.ts");
 const { issueLists } = await import("./board.ts");
 const { spawnSync } = await import("node:child_process");
@@ -1430,4 +1430,73 @@ test("Seite: Version und Weg zurück nur als Text, Skript gültig, Texte in beid
   for (const t of [ADMIN_TEXT.de, ADMIN_TEXT.en] as Record<string, string>[]) {
     for (const k of ["action_back", "backTo", "confirmBack", "backWarning", "notReversibleIn", "versionLatest", "versionNewer", "confirmRolloutTo"]) assert.ok(t[k], k);
   }
+});
+
+// ---------- Warten auf CI und Zeit je Bau-Schritt (#59) ----------
+
+test("Warten auf CI: eigene Art in der Zeitleiste (statt Warteschlange), Zahlen in Statistik und factory-stats", async () => {
+  const t0 = at("2026-12-08T10:00:00Z");
+  const iso = (min: number) => new Date(t0 + min * 60_000).toISOString();
+  const lines = [
+    { t: iso(30), repo: "a/b", issue: 7, phase: "build", mode: "new", status: "accepting", seconds: 1500, turns: 9, costUsd: 1, model: "opus",
+      steps: { architecture: 300, implementing: 900, verifying: 300 } },
+    { t: iso(50), repo: "a/b", issue: 7, phase: "accept", mode: "new", status: "review", seconds: 600, turns: 5, costUsd: 1, model: "opus" },
+    // CI vom Push (Minute 29) bis Minute 65: Die Abnahme (40–50) läuft parallel, danach wartet das Issue nur noch auf CI
+    { t: iso(65), kind: "ci", repo: "a/b", issue: 7, sha: "abc1234", result: "green", seconds: 36 * 60, checks: "required" },
+  ];
+  const changes = [{ at: t0, to: "new" }, { at: t0 + 60_000, to: "working" }, { at: t0 + 30 * 60_000, to: "accepting" }, { at: t0 + 65.5 * 60_000, to: "review" }];
+  const segs = classify(changes as any, lines as any, t0, t0 + 70 * 60_000);
+  const t = totals(segs);
+  assert.equal(t.total, t.agent + t.you + t.queued + t.ci + t.other, "die Teile ergeben die Summe");
+  assert.equal(t.ci, 15 * 60_000, "50–65: wartet auf CI");
+  assert.ok(segs.some((s) => s.category === "ci" && s.status === "accepting"));
+  assert.ok(!segs.some((s) => s.category === "ci" && s.run), "ein Lauf geht vor");
+  // Statistik: Läufe zählen ohne die CI-Zeilen; Wartezeit und Schritte als eigene Zahlen
+  const s = computeStats(lines as any, null, {}, t0 + 70 * 60_000);
+  assert.equal(s.laeufe, 2);
+  assert.deepEqual(s.ci, { commits: 1, medianSek: 2160, schnittSek: 2160, rot: 0, ohneErgebnis: 0 });
+  assert.deepEqual(s.schritte, { architecture: { laeufe: 1, medianSek: 300 }, implementing: { laeufe: 1, medianSek: 900 }, verifying: { laeufe: 1, medianSek: 300 } });
+  const rows = statRows(s, "de");
+  assert.equal(rows.find((r) => r.key === "ciWaitMedian")?.text, "36 min (1)");
+  assert.equal(rows.find((r) => r.key === "step_implementing")?.text, "15,0 Min. (1)");
+  const { ADMIN_TEXT } = await import("./strings.ts");
+  for (const r of rows) for (const l of ["de", "en"] as const) assert.ok((ADMIN_TEXT[l] as any)["stat_" + r.key], `${l}: Text für stat_${r.key}`);
+  // factory-stats zeigt dieselben Zahlen
+  const dir = mkdtempSync(join(tmpdir(), "sf-ci-"));
+  writeFileSync(join(dir, "metrics.jsonl"), lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+  const text = cli(dir, []);
+  assert.ok(text.includes("Läufe insgesamt              2"), text);
+  assert.ok(text.includes("Wartezeit auf CI             Median 36 min · Schnitt 36 min (1 Commits)"), text);
+  assert.ok(text.includes("Schritt Umsetzung          Median 15,0 Min. (1 Läufe)"), text);
+});
+
+// ---------- Filter nach Modell und Aufwand einer Phase (#61) ----------
+
+test("factory-stats filtert nach dem Modell bzw. Aufwand einer Phase; Seite und Kommandozeile rechnen gleich", () => {
+  const t = (h: number) => new Date(at("2026-12-01T10:00:00Z") + h * 3600_000).toISOString();
+  const run = (h: number, issue: number, phase: string, mode: string, status: string, model: string, effort: string | null = null) =>
+    ({ t: t(h), repo: "a/b", issue, phase, mode, status, seconds: 600, turns: 3, costUsd: 1, model, effort });
+  const lines = [
+    run(0, 1, "check", "new", "approved", "opus"), run(1, 1, "build", "new", "accepting", "opus", "high"), run(2, 1, "accept", "new", "review", "opus"),
+    run(3, 2, "check", "new", "approved", "opus"), run(4, 2, "build", "new", "accepting", "sonnet"), run(5, 2, "accept", "new", "working", "opus"),
+    run(6, 2, "build", "rework", "accepting", "sonnet"), run(7, 2, "accept", "new", "review", "opus"),
+    run(8, 2, "build", "update", "review", "haiku"),
+    { t: t(9), kind: "ci", repo: "a/b", issue: 2, sha: "abc1234", result: "green", seconds: 300, checks: "required" },
+  ];
+  const sonnet = computeStats(lines as any, null, { model: "build=sonnet" });
+  assert.equal(sonnet.laeufe, 6, "nur Issue 2, alle seine Läufe");
+  assert.equal(sonnet.abnahme.zurueckgegeben, 1);
+  assert.equal(sonnet.ci.commits, 1);
+  assert.deepEqual(sonnet.modelle, { check: { opus: 1 }, build: { sonnet: 2 }, accept: { opus: 2 }, update: { haiku: 1 } });
+  assert.equal(computeStats(lines as any, null, { model: "update=haiku" }).laeufe, 6, "update = Bau im Modus update");
+  assert.equal(computeStats(lines as any, null, { effort: "build=high" }).laeufe, 3);
+  assert.equal(computeStats(lines as any, null, { effort: "build=default" }).laeufe, 6, "ohne Aufwand: default");
+  assert.equal(computeStats(lines as any, null, { model: "build=opus", effort: "build=high" }).laeufe, 3);
+  assert.equal(computeStats(lines as any, null, { model: "accept=sonnet" }).laeufe, 0);
+  const dir = mkdtempSync(join(tmpdir(), "sf-models-"));
+  writeFileSync(join(dir, "metrics.jsonl"), lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+  assert.deepEqual(JSON.parse(cli(dir, ["--modell", "build=sonnet", "--json"])), JSON.parse(JSON.stringify(sonnet)));
+  const text = cli(dir, ["--modell", "build=sonnet"]);
+  assert.ok(text.includes("Modell build=sonnet") && text.includes("build                      sonnet 2"), text);
+  assert.equal(statsCommand({ days: 14, model: "build=sonnet", effort: "build=high" }), "factory-stats --tage 14 --modell build=sonnet --aufwand build=high");
 });

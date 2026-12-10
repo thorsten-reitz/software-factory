@@ -9,11 +9,14 @@
 #                     factory-report waiting   "<result of the check>" --needs "<issue numbers, e.g. 12 15>"   (buildable once they are merged)
 # Phase "build":      factory-report architecture | implementing | verifying  "<what you are doing>"
 #                     factory-report built     "<summary>" --pr <url> [--body-file <file>]   (PR open, acceptance follows)
-#                     factory-report updated   "<summary>" --pr <url>   (update run only: branch rebased, checks green, ready for review)
+#                     factory-report updated   "<summary>" --pr <url>   (update run only: branch rebased and verified; review follows once CI is green)
 #                     factory-report question  "..." --question "..."
 # Phase "acceptance": factory-report accepted  "<summary>" --pr <url> --body-file <acceptance report>
 #                     (if the default branch has moved since the build, this reports "accepted, updating the branch"
 #                     instead of review, and the runner starts a short update run before the review)
+# The CI gate (#59): accepted, unresolved and updated do not set factory:review. The label keeps the running status and the
+# marker says the run is done (passed:accept, unresolved:accept, updated:build); the runner sets review once the checks of
+# the pull request are green, or returns the issue to the build when they are red. Nobody waits for CI inside a run.
 #                     factory-report rework    "<summary of findings>" --body-file <findings>
 #                     factory-report unresolved "<summary>" --pr <url> --body-file <report>   (last round only: failed, the human decides)
 # Always:             factory-report failed    "<reason>"
@@ -74,16 +77,32 @@ if [ "$PHASE" = "accept" ] && { [ "$STAGE" = "accepted" ] || [ "$STAGE" = "revie
   if [ "$BEHIND" -gt 0 ]; then STATUS="working"; fi
 fi
 
-# Swap the status label
-CURRENT=$(gh issue view "$ISSUE" -R "$REPO" --json labels --jq '.labels[].name' | grep '^factory:' || true)
-ARGS=(--add-label "factory:$STATUS")
-for L in $CURRENT; do [ "$L" != "factory:$STATUS" ] && ARGS+=(--remove-label "$L"); done
-gh issue edit "$ISSUE" -R "$REPO" "${ARGS[@]}" >/dev/null
-
+# Label and marker. Review waits for the CI gate of the runner: the label keeps the running status, the marker says the
+# run is done (see the header).
+LABEL="$STATUS"
 MARK="<!-- software-factory:$STATUS:$PHASE -->"
 [ "$STAGE" = "rework" ] && MARK="<!-- software-factory:rework:$PHASE -->"
-# The runner starts the update run on this marker (status working, mode "update")
-[ "$BEHIND" -gt 0 ] && MARK="<!-- software-factory:update:$PHASE -->"
+if [ "$BEHIND" -gt 0 ]; then
+  # The runner starts the update run on this marker (status working, mode "update")
+  MARK="<!-- software-factory:update:$PHASE -->"
+elif [ "$STATUS" = "review" ]; then
+  case "$STAGE" in
+    updated) LABEL="working"; MARK="<!-- software-factory:updated:$PHASE -->" ;;
+    unresolved) LABEL="accepting"; MARK="<!-- software-factory:unresolved:$PHASE -->" ;;
+    *) LABEL="accepting"; MARK="<!-- software-factory:passed:$PHASE -->" ;;
+  esac
+fi
+
+# Swap the status label
+CURRENT=$(gh issue view "$ISSUE" -R "$REPO" --json labels --jq '.labels[].name' | grep '^factory:' || true)
+ARGS=(--add-label "factory:$LABEL")
+for L in $CURRENT; do [ "$L" != "factory:$LABEL" ] && ARGS+=(--remove-label "$L"); done
+gh issue edit "$ISSUE" -R "$REPO" "${ARGS[@]}" >/dev/null
+
+# Time per build step: one line per step report, the runner sums them up into metrics.jsonl
+if [ -n "$STEP" ]; then
+  jq -cn --arg step "$STEP" '{step:$step, at:(now|todate)}' >> "${FACTORY_WORK:-/work}/steps.jsonl" || true
+fi
 comment() { gh issue comment "$ISSUE" -R "$REPO" --body-file - >/dev/null; }
 
 # Fixed texts in the project language
@@ -94,12 +113,12 @@ case "$(printf '%s' "${FACTORY_LANGUAGE:-de}" | cut -d- -f1 | tr '[:upper:]' '[:
     T_REJECTED="### ⛔ So kann die Factory das nicht umsetzen"; T_REJECTED_NOTE="_Wenn du die Spec angepasst hast, schreib hier einen kurzen Kommentar. Dann prüft die Factory erneut._"
     T_WAITING="### ⏳ Geprüft, wartet auf Abhängigkeiten"; T_WAITING_FOR="Wartet auf:"; T_WAITING_NOTE="_Du musst nichts tun. Sobald diese Issues gemergt sind, gleicht die Factory die Spec kurz mit dem neuen Stand ab und baut dann von selbst._"
     T_BUILT="### 🔎 Pull Request erstellt, unabhängige Abnahme folgt:"
-    T_ACCEPTED="### 👀 Abnahme bestanden, bereit zum Review:"; T_ACCEPTED_NOTE="_Review und Merge machst du. Änderungswünsche einfach hier ins Issue schreiben. Den Branch hält die Factory selbst aktuell (per Rebase, wenn der Standard-Branch weiter ist); bitte nicht den Standard-Branch hineinmergen._"
+    T_ACCEPTED="### ✅ Abnahme bestanden:"; T_ACCEPTED_NOTE="_Sobald die CI-Checks des Pull Requests grün sind, setzt die Factory das Issue auf Review. Du musst nichts tun._"
     T_UPDATING="### ✅ Abnahme bestanden, die Factory bringt den Branch noch auf den neuen Stand:"
     T_UPDATING_NOTE="_\`${FACTORY_DEFAULT_BRANCH:-main}\` hat seit dem Bau $BEHIND neue(n) Commit(s). Die Factory rebased den Branch, lässt die Checks laufen und meldet dann Review. Du musst nichts tun._"
-    T_UPDATED="### 👀 Branch auf dem neuen Stand, bereit zum Review:"
+    T_UPDATED="### ✅ Branch auf dem neuen Stand:"
     T_ACCEPTANCE_PR="### ✅ Unabhängige Abnahme"
-    T_UNRESOLVED="### ⚠️ Abnahme nicht bestanden, du entscheidest:"; T_UNRESOLVED_NOTE="_Die Factory hat die Befunde nach mehreren Runden nicht beheben können. Prüf den PR selbst: Änderungswünsche hier ins Issue schreiben, oder PR schließen._"
+    T_UNRESOLVED="### ⚠️ Abnahme nicht bestanden, du entscheidest:"; T_UNRESOLVED_NOTE="_Die Factory hat die Befunde nach mehreren Runden nicht beheben können. Sobald die CI-Checks ein Ergebnis haben, kommt der PR ins Review: Prüf ihn dann selbst, Änderungswünsche hier ins Issue schreiben, oder PR schließen._"
     T_UNRESOLVED_PR="### ⚠️ Unabhängige Abnahme: nicht bestanden"
     T_REWORK="### 🔁 Abnahme nicht bestanden, zurück in die Entwicklung"
     T_FAILED="### ⚠️ Die Factory kommt nicht weiter"; T_FAILED_NOTE="_Schreib einen Kommentar mit einem Hinweis, dann versucht sie es erneut._" ;;
@@ -109,12 +128,12 @@ case "$(printf '%s' "${FACTORY_LANGUAGE:-de}" | cut -d- -f1 | tr '[:upper:]' '[:
     T_REJECTED="### ⛔ The factory cannot build it like this"; T_REJECTED_NOTE="_Once you have updated the spec, write a short comment here. The factory then checks again._"
     T_WAITING="### ⏳ Checked, waiting for dependencies"; T_WAITING_FOR="Waiting for:"; T_WAITING_NOTE="_Nothing to do for you. Once these issues are merged, the factory briefly compares the spec with the new state and then builds by itself._"
     T_BUILT="### 🔎 Pull request created, independent acceptance follows:"
-    T_ACCEPTED="### 👀 Acceptance passed, ready for review:"; T_ACCEPTED_NOTE="_Review and merge are yours. Just write change requests here in the issue. The factory keeps the branch up to date itself (by rebasing when the default branch moves on); please do not merge the default branch into it._"
+    T_ACCEPTED="### ✅ Acceptance passed:"; T_ACCEPTED_NOTE="_As soon as the CI checks of the pull request are green, the factory sets the issue to Review. Nothing to do for you._"
     T_UPDATING="### ✅ Acceptance passed, the factory is bringing the branch up to date first:"
     T_UPDATING_NOTE="_\`${FACTORY_DEFAULT_BRANCH:-main}\` has $BEHIND new commit(s) since the build. The factory rebases the branch, runs the checks and then reports review. Nothing to do for you._"
-    T_UPDATED="### 👀 Branch up to date, ready for review:"
+    T_UPDATED="### ✅ Branch up to date:"
     T_ACCEPTANCE_PR="### ✅ Independent acceptance"
-    T_UNRESOLVED="### ⚠️ Acceptance failed, your decision:"; T_UNRESOLVED_NOTE="_The factory could not fix the findings after several rounds. Check the PR yourself: write change requests here in the issue, or close the PR._"
+    T_UNRESOLVED="### ⚠️ Acceptance failed, your decision:"; T_UNRESOLVED_NOTE="_The factory could not fix the findings after several rounds. Once the CI checks have a result, the PR goes to review: check it yourself then, write change requests here in the issue, or close the PR._"
     T_UNRESOLVED_PR="### ⚠️ Independent acceptance: failed"
     T_REWORK="### 🔁 Acceptance failed, back to development"
     T_FAILED="### ⚠️ The factory is stuck"; T_FAILED_NOTE="_Write a comment with a hint and it will try again._" ;;

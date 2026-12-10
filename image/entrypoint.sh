@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Startet einen Factory-Job: Repo holen, Branch auschecken, Claude Code mit Playbook laufen lassen.
 # Erwartet: REPO, ISSUE, BRANCH, MODEL, WORKFLOW, GH_TOKEN, CLAUDE_CODE_OAUTH_TOKEN (oder ANTHROPIC_API_KEY),
+# optional EFFORT (Aufwand für claude --effort: low, medium, high, xhigh, max; leer: Standard von Claude Code),
 # FACTORY_LANGUAGE (Projektsprache, BCP 47, Standard de) und /work/prompt.md (vom Runner geschrieben). RESUME=1: Fortsetzung nach dem Nutzungslimit mit demselben
 # Arbeitsstand und derselben Claude-Session.
 set -euo pipefail
@@ -12,6 +13,13 @@ log() { echo "[factory] $*"; }
 
 : "${REPO:?}" "${ISSUE:?}" "${BRANCH:?}"
 MODEL="${MODEL:-opus}"
+EFFORT="${EFFORT:-}"
+# Der Runner prüft den Wert beim Start; hier nur Werte durchlassen, die die CLI kennt
+case "$EFFORT" in ""|low|medium|high|xhigh|max) ;; *) log "Ungültiger Aufwand EFFORT=$EFFORT"; exit 1 ;; esac
+EFFORT_ARGS=()
+if [ -n "$EFFORT" ]; then EFFORT_ARGS=(--effort "$EFFORT"); fi
+# Eine Umgebungsvariable hätte bei Claude Code Vorrang vor --effort: nur der Runner bestimmt den Aufwand
+unset CLAUDE_CODE_EFFORT_LEVEL
 export PHASE="${PHASE:-build}"   # check = prüfen, build = entwickeln, accept = unabhängige Abnahme
 WORKFLOW="${WORKFLOW:-starter-kit}"
 RESUME="${RESUME:-}"
@@ -100,12 +108,12 @@ fi
 # Installation oben wie bisher laufen.
 export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/factory/hooks
 
-log "Starte Claude Code ($MODEL, Phase: $PHASE, Workflow: $WORKFLOW) für $REPO#$ISSUE auf $BRANCH"
+log "Starte Claude Code ($MODEL${EFFORT:+, Aufwand $EFFORT}, Phase: $PHASE, Workflow: $WORKFLOW) für $REPO#$ISSUE auf $BRANCH"
 set +e
 claude -p "$PROMPT" "${RESUME_ARGS[@]}" \
   --append-system-prompt-file /factory/playbook.md \
   --add-dir "/factory/workflows/$WORKFLOW" \
-  --model "$MODEL" \
+  --model "$MODEL" "${EFFORT_ARGS[@]}" \
   --dangerously-skip-permissions \
   --output-format stream-json --verbose \
   > /work/claude.jsonl 2> /work/claude.err

@@ -78,13 +78,14 @@ An arrow means "may depend on". A dependency that is not drawn is not allowed.
 | `prompt.ts` | The assignment to the agent (`prompt.md`) and the language rule |
 | `jobs.ts` | Job containers: project image, `launch`, `finish` (evaluation, `runs/`, `metrics.jsonl`, end status) |
 | `build-check.ts` | Check after a build: `verify.json`, protected paths, merge commits, commits of others; review update reason |
+| `ci.ts` | CI gate: required checks and checks of a PR's head commit, the gate result per commit, review / return to the build / failure at the gate, CI-wait metrics, platform-spec detection; the request to GitHub to rebase a PR in review (`REBASE` only) |
 | `previews.ts` | Previews per PR and the Caddy configuration |
 | `improve.ts` | Improvement run |
 | `incidents.ts` | Incident intake (healthchecks.io, Grafana) and heartbeat |
 | `strings.ts` | All fixed texts in `de` and `en` |
 
 **Rules:**
-- The runner never writes code and never runs project code on the host; everything a project brings (install, checks, app) runs in a container.
+- The runner never writes code and never runs project code on the host; everything a project brings (install, checks, app) runs in a container. Its only writes to a project branch are asking GitHub to rebase a factory PR in review that is merely behind ([record](decisions/runner-writes-no-code.md)) and the `features/INDEX.md` status after a merge.
 - The admin page imports from the runner's modules directly (`config`, `shell`, `jobfiles`, `control`, `limit`, `jobs`, `previews`, `incidents`, `strings`), never from `runner/main.ts`, and talks to the runner only through request files in the data folder (section 4).
 - Two files are deliberately shared across blocks, so one rule has one source: `image/hooks/protected-paths` (read by the git hooks in the job and by the runner after a build) and `local-skills/to-factory/check-rules.md` (copied into the job's playbook and read by `/to-factory`).
 - Instructions to agents (playbooks, skills, prompt) are in English; everything people read is written in the project language (`.factory/setup.json` → `language`).
@@ -111,11 +112,12 @@ stateDiagram-v2
   waiting --> question : runner, a need closed or missing
   working --> accepting : agent built, runner checks it
   working --> question : agent question
-  working --> review : agent updated, update run
-  accepting --> working : agent rework or accepted while behind, runner reverify
-  accepting --> review : agent accepted or unresolved
+  working --> review : runner, CI gate green after agent updated
+  accepting --> working : agent rework or accepted while behind, runner reverify or CI red
+  accepting --> review : runner, CI gate green after agent accepted or unresolved
   accepting --> question : agent question
-  review --> working : runner, change request, PR behind or in conflict
+  review --> working : runner, change request, conflict or CI red
+  review --> review : runner, GitHub rebases a PR that is behind
   review --> done : runner, PR merged
   checking --> paused : runner, usage limit
   working --> paused : runner, usage limit
@@ -134,7 +136,7 @@ stateDiagram-v2
   done --> [*]
 ```
 
-**Legend.** "agent" means `factory-report` inside the job container; "runner" means the modules in `runner/` (loop in `runner/main.ts`). A human comment counts only from the factory's own login or `allowedUsers` (section 6). The runner also sets `failed` when a run ends without a valid end status, the CLI fails, the job times out (`jobTimeoutMinutes`), the admin page stops it, a run is lost twice, the usage limit hit five times, or the build check fails (`verify.json` not green on the pushed commit, spec or scanner exception changed). Rejected and waiting always return to the check phase; question, failed and paused to the phase in the last marker.
+**Legend.** "agent" means `factory-report` inside the job container; "runner" means the modules in `runner/` (loop in `runner/main.ts`). A human comment counts only from the factory's own login or `allowedUsers` (section 6). The runner also sets `failed` when a run ends without a valid end status, the CLI fails, the job times out (`jobTimeoutMinutes`), the admin page stops it, a run is lost twice, the usage limit hit five times, the build check fails (`verify.json` not green on the pushed commit, spec or scanner exception changed), the CI gate is red a third time since the approval, or it has no result after `ciWaitMinutes`. **CI gate:** no agent waits for CI; `review` is set only by the runner, when the acceptance has passed (or an update run is done) and the checks of the PR's head commit are green; until then the issue keeps its status and the board field `Step` shows "waiting for CI" ([issue-lifecycle.md, CI gate](issue-lifecycle.md#ci-gate)). Rejected and waiting always return to the check phase; question, failed and paused to the phase in the last marker.
 
 | Status label | Board column | Meaning |
 |---|---|---|
@@ -144,8 +146,8 @@ stateDiagram-v2
 | `factory:rejected` | Rejected | not buildable like this, spec needs revising |
 | `factory:waiting` | Waiting | checked, waits for handed-over issues to be merged |
 | `factory:approved` | Approved | check passed, waits for a free slot |
-| `factory:working` | In progress | build run active; field `Step`: Architecture, Implementation, Tests |
-| `factory:accepting` | Acceptance | acceptance run active |
+| `factory:working` | In progress | build run active or queued; field `Step`: Architecture, Implementation, Tests, or Waiting for CI after an update run |
+| `factory:accepting` | Acceptance | acceptance run active or queued, or passed and waiting for CI (field `Step`: Waiting for CI) |
 | `factory:review` | Review | PR ready for the human |
 | `factory:done` | Done | PR merged |
 | `factory:failed` | Failed | technically stuck |
@@ -160,11 +162,14 @@ Other labels: `factory` (hand-over, set by the human or `/to-factory`), `inciden
 | `claimed` | runner, first check run | none (once per issue) |
 | `approved:check`, `rejected:check`, `question:<phase>`, `failed:<phase>` | agent | an answer restarts the phase in the marker |
 | `waiting:check` plus `<!-- software-factory-needs: 12 15 -->` | agent | runner watches the issues listed |
-| `accepting:build` | agent (`built`) | none |
+| `accepting:build` | agent (`built`) | acceptance follows (platform spec: once the CI gate has a result) |
+| `passed:accept`, `unresolved:accept` | agent (`accepted`, `unresolved`) | waits for the CI gate, then review |
+| `updated:build` | agent (`updated`) | waits for the CI gate, then review |
+| `cifailed:build` | runner (CI gate red) | build run in mode `ci-failed`; at most 2 since the last `approved`, then `failed:build` |
 | `rework:accept` | agent | build run in mode `rework`; counts acceptance rounds (`maxReworks`, default 2) |
-| `review:accept`, `review:build` | agent (`accepted`, `unresolved`, `updated`) | resets the round count |
+| `review:accept`, `review:build` | runner (CI gate green after a passed acceptance or an update; before #59 the agent) | resets the round count |
 | `update:accept` | agent (`accepted` while the default branch moved) | build run in mode `update` |
-| `update:review` | runner (PR in review conflicts or is behind) | build run in mode `update`, once per default-branch SHA |
+| `update:review` | runner (PR in review conflicts, or is behind where GitHub cannot rebase it) | build run in mode `update`, once per default-branch SHA |
 | `reverify:build` | runner (others pushed to the branch after verification) | build run in mode `reverify` |
 | `paused:<phase>`, `failed:<phase>` | runner | resume or retry in that phase |
 | `question:check` | runner (a needed issue is closed or missing) | waits for a human |
@@ -192,6 +197,7 @@ sequenceDiagram
   r->>d: read outputs on the next tick, write runs/ and metrics.jsonl
   r->>g: after a build check verify SHA, merges, spec diff
   r->>g: failed, paused or reverify comment if needed
+  r->>g: every tick while accepting: checks of the PR head (CI gate), review when passed and green
 ```
 
 ### 3.3 From spec to merge
@@ -245,11 +251,11 @@ The data folder is `config.json` → `dataDir`, default `/var/lib/software-facto
 | Stop request `{login, at}` | `stop/<container>.json` | admin page | runner: kills the run, comments "stopped by", deletes the file | no stop |
 | Runner state `{pid, version, startedAt, tickAt, heartbeat}` | `runner.json` | runner, at start, every tick, every heartbeat | admin page | page shows no version, tick or heartbeat |
 | Installed version `{mode, version, previous, commit, at}` | `release.json` | `factory-rollout` (`ops/rollout.sh`), `setup.sh` | admin page (Version section, target of the way back) | page shows the running commit only and offers no way back |
-| Issue state `{lostRetries, resume, updatedFor}` | `state/<repo>__<n>.json` | runner; deleted at done | runner | a lost run gets another automatic restart; a paused issue resumes at once; a PR in review may get one more update run |
-| Job folder, mounted as `/work` | `jobs/<repo>__<n>/` | runner (`prompt.md`), job container (`repo/`, `status.json`, `verify.json`, `verify.md`, `claude.jsonl`, `claude.err`, `setup.log`, `claude-session`, `claude-sessions/`, `screenshots/`); deleted at done | runner (`status.json`, `verify.json`, `claude.jsonl`, `claude.err`) | the next run clones again; a resume starts without the session; a run without `status.json` counts as failed |
+| Issue state `{lostRetries, resume (with model and effort of the paused run), updatedFor, noRebaseFor, ci, platform, rebased}` | `state/<repo>__<n>.json` | runner; deleted at done | runner; admin page (`ci`: "waiting for CI") | a lost run gets another automatic restart; a paused issue resumes at once; a PR in review may get one more update run; the CI wait starts again from now; the spec type is read again |
+| Job folder, mounted as `/work` | `jobs/<repo>__<n>/` | runner (`prompt.md`, `ci-failed.log`, `build-verify.json`/`.md`, copied into an acceptance of the same commit as `verify.*`), job container (`repo/`, `status.json`, `steps.jsonl`, `verify.json`, `verify.md`, `claude.jsonl`, `claude.err`, `setup.log`, `claude-session`, `claude-sessions/`, `screenshots/`); deleted at done | runner (`status.json`, `verify.json`, `claude.jsonl`, `claude.err`) | the next run clones again; a resume starts without the session; a run without `status.json` counts as failed |
 | Test scenarios | `scenarios/<repo>__<n>/scenarios.md` | check run (mounted read-write); deleted at done | acceptance run (read-only); never mounted in a build run | acceptance derives scenarios from the spec and says so |
 | Run summaries | `runs/<time>__<repo>__<n>__<phase>.json` | runner, after every run; never deleted | improvement run (read-only), admin board (questions, review summary, secrets) | board falls back to titles |
-| Metrics, one line per run | `metrics.jsonl` | runner (append) | `factory-stats`, improvement run (read-only) | statistics empty |
+| Metrics, one line per run (with model and effort; build runs with seconds per step), plus one line `"kind":"ci"` per CI gate result | `metrics.jsonl` | runner (append) | `factory-stats`, admin page, improvement run (read-only) | statistics empty |
 | Incident issues per alert | `incidents.json` | runner (intake) | runner | an alert whose issue a human closed opens a new one; a "resolved" comment may repeat |
 | Improvement run requested | `improve-requested` | `factory-improve`, admin page | runner: starts the run, deletes the file | nothing requested |
 | Last improvement run | `improve-last` | runner | runner (`improve.everyDays`) | due at once if scheduled |
@@ -263,7 +269,7 @@ The data folder is `config.json` → `dataDir`, default `/var/lib/software-facto
 State outside the data folder:
 - **GitHub** holds the issue state: status labels, comment markers, branches `factory/<n>`, `factory/index-status`, `factory-assets` (screenshots), `improve/<date>` in the factory repo, the board's `Status` and `Step`.
 - **`/etc/software-factory/`** (root only): `config.json` (re-read every tick), `secrets.env`, `Caddyfile` and the temporary `Caddyfile.check` (written by the runner), `sites.d/*.caddy` (other services' Caddy sites), `admin/oauth2-proxy.env`, `observability/`.
-- **Docker:** labels `software-factory=1`, `sf.repo`, `sf.issue`, `sf.phase`, `sf.mode` on job containers and `sf.preview=1`, `sf.sha`, `sf.slot` on previews are how the runner finds them after a restart; volume `sf-caddy-data` keeps certificates.
+- **Docker:** labels `software-factory=1`, `sf.repo`, `sf.issue`, `sf.phase`, `sf.mode`, `sf.model` and `sf.effort` (the model and effort the run started with) on job containers and `sf.preview=1`, `sf.sha`, `sf.slot` on previews are how the runner finds them after a restart; volume `sf-caddy-data` keeps certificates.
 - **In memory of the runner only:** board item IDs, language cache (5 min), preview attempts, last INDEX sync. Lost at a restart and rebuilt.
 
 Backup and restore: the data folder is not backed up. GitHub holds everything needed to continue an issue; run history and metrics would be lost (section 9).
@@ -276,7 +282,7 @@ Provided: the hand-over contract on GitHub (label `factory`, line `Spec: feature
 
 - **Errors:** a run's failure becomes `factory:failed` with a `failed:<phase>` comment that quotes the redacted end of the output; a human comment starts a retry. Errors of one repo or one container are logged and do not stop the others. Start-up errors a human must fix (missing job image, no Claude token) end the runner with exit code 78, which systemd does not restart.
 - **Logging:** `console.log` of one JSON object per line (`t`, `event`, data) to journald; events ending in `:error` are errors. Everything that goes to GitHub or the admin page passes `redact()` (tokens, `NAME=value` of known secrets).
-- **Configuration:** `/etc/software-factory/config.json` (defaults in `loadConfig`, example `factory.config.example.json`), re-read every tick; secrets only in `secrets.env` as environment of the runner unit.
+- **Configuration:** `/etc/software-factory/config.json` (defaults in `loadConfig`, example `factory.config.example.json`), re-read every tick; secrets only in `secrets.env` as environment of the runner unit. `models` (model and effort per phase: `check`, `build`, `accept`, `update`) is validated at start-up against the `--effort` values of Claude Code in the job image (exit code 78 on an error); a later invalid change is not applied.
 - **Language:** factory language (`config.json` → `language`) for board columns and server hints; project language for everything in a project (`runner/strings.ts`, `factory-report`, `factory-verify`).
 - **Testing:** `node --test runner/main.test.ts admin/main.test.ts scripts/pipelines-version.test.ts` (Node 22.6+), without GitHub, Docker or systemd. The only workflow in this repo is `release` (`.github/workflows/release.yml`), which runs these tests before it publishes a version; pull requests have no CI.
 
@@ -322,7 +328,7 @@ One Ubuntu server (tested: 24.04, 2 vCPU, 8 GB). `setup.sh` installs Docker, `gh
 | [unclear-means-ask](decisions/unclear-means-ask.md) | An open decision ends the run with a question on the issue, never a guess | in force |
 | [secret-scan-always-runs](decisions/secret-scan-always-runs.md) | The secret scan always runs; only the human grants exceptions | in force |
 | [factory-branches-are-rebased](decisions/factory-branches-are-rebased.md) | Factory branches are updated by rebase, never by merge | in force |
-| [runner-writes-no-code](decisions/runner-writes-no-code.md) | The runner orchestrates only; code changes happen in containers | in force |
+| [runner-writes-no-code](decisions/runner-writes-no-code.md) | The runner orchestrates only; code changes happen in containers; only exception: asking GitHub to rebase a factory PR in review that is merely behind | in force |
 | [admin-page-only-writes-requests](decisions/admin-page-only-writes-requests.md) | The admin page writes requests to the data folder; the runner acts | in force |
 | [only-trusted-comments-count](decisions/only-trusted-comments-count.md) | Only comments of the factory login and `allowedUsers` count; markers only from the factory login | in force |
 | [incidents-are-handed-over-by-the-human](decisions/incidents-are-handed-over-by-the-human.md) | The incident intake never sets the label `factory` | in force |

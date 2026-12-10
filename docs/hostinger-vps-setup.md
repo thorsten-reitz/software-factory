@@ -280,12 +280,12 @@ Was die Seite tut, steht im Log der Seite: `journalctl -u software-factory-admin
 **In Arbeit, fertig und der Verlauf eines Issues.** Unter den Einträgen jeder Karte stehen zwei eingeklappte Listen: **In Arbeit** (übergeben, Prüfung, freigegeben, Bau mit dem aktuellen Schritt und der Nummer des Laufs, Abnahme, wartet auf `#…`) und **Fertig in den letzten 7 Tagen**. Sie zählen nicht zu „Wartet auf dich“. Der Knopf **Verlauf** an jedem Factory-Issue klappt dessen Zeitleiste auf:
 
 - jeder Lauf mit Phase, Modus (neu, Antwort, Änderungswunsch, Nacharbeit, Update …), Ergebnis, Dauer und Schritten; ein fehlgeschlagener Lauf mit dem Grund aus der Lauf-Zusammenfassung (bereinigt), ein Lauf mit Rückfrage oder Zusammenfassung aufklappbar;
-- jede Lücke dazwischen benannt: **wartet auf dich** (Rückfrage, abgelehnt, fehlgeschlagen, Review), **Warteschlange** (kein freier Platz), **wartet auf Abhängigkeiten**, **pausiert** (Nutzungslimit);
-- eine Summenzeile (Agent, wartet auf dich, Warteschlange, anderes Warten), deren Teile genau die Gesamtzeit ergeben, und Links auf Issue, PR, CI und Vorschau.
+- jede Lücke dazwischen benannt: **wartet auf dich** (Rückfrage, abgelehnt, fehlgeschlagen, Review), **Warteschlange** (kein freier Platz), **wartet auf CI** (Abnahme bzw. Update bestanden, der Runner wartet nur noch auf die Checks), **wartet auf Abhängigkeiten**, **pausiert** (Nutzungslimit);
+- eine Summenzeile (Agent, wartet auf dich, Warteschlange, wartet auf CI, anderes Warten), deren Teile genau die Gesamtzeit ergeben, und Links auf Issue, PR, CI und Vorschau.
 
 Grundlage ist `events.jsonl` im Datenordner: Der Runner schreibt dort jeden Statuswechsel eines Issues als eine Zeile, z. B. `{"t":"2026-12-10T09:07:20.512Z","repo":"acme/shop","issue":85,"from":"checking","to":"approved"}`, beim Status `waiting` mit `"needs":[91]`. Er erfasst Wechsel, die er selbst setzt, und solche, die der Agent oder ein Mensch gesetzt hat, beim nächsten Durchlauf (also bis zu `pollSeconds` später). Ändert sich nichts, entsteht keine Zeile, auch nicht nach einem Neustart. Kurze Lücken unter 2 Minuten direkt an einem Lauf zählen zum Lauf (Takt des Runners). Für Issues, die älter sind als die Datei, baut die Seite den Verlauf beim Aufklappen aus den Label-Wechseln und Kommentaren auf GitHub; Kommentare von Menschen stehen darin mit Login und Link, ohne Inhalt. Jedes Aufklappen kostet eine lesende GraphQL-Abfrage (Titel, PR, Label-Wechsel), die etwa eine Minute vorgehalten wird.
 
-**Statistik.** Unter den Karten stehen die Zahlen von `factory-stats` für ein gewähltes Repo und die letzten 7, 14, 30 oder 90 Tage, jeweils neben derselben Zahl für die Tage davor, oder für dieselbe Anzahl Tage vor und ab einem gewählten Datum (z. B. einem Rollout). Die Seite und `factory-stats` rechnen mit demselben Code (`admin/stats.ts`); unter der Tabelle stehen die beiden Aufrufe von `factory-stats`, die dieselben Zahlen liefern. Neu sind die **Durchlaufzeit bis Merge** und ihre Teile **wartet auf dich** und **Warteschlange** (je Median über die im Zeitraum gemergten Issues). Sie kommen aus `events.jsonl` und erscheinen erst für Zeiträume, die nach deren erster Zeile beginnen; davor steht „–“.
+**Statistik.** Unter den Karten stehen die Zahlen von `factory-stats` für ein gewähltes Repo und die letzten 7, 14, 30 oder 90 Tage, jeweils neben derselben Zahl für die Tage davor, oder für dieselbe Anzahl Tage vor und ab einem gewählten Datum (z. B. einem Rollout). Die Seite und `factory-stats` rechnen mit demselben Code (`admin/stats.ts`); unter der Tabelle stehen die beiden Aufrufe von `factory-stats`, die dieselben Zahlen liefern. Neu sind die **Durchlaufzeit bis Merge** und ihre Teile **wartet auf dich**, **Warteschlange** und **wartet auf CI** (je Median über die im Zeitraum gemergten Issues), außerdem die **Zeit je Bau-Schritt** (Architektur, Umsetzung, Tests; Median über die Bau-Läufe, aus den Schritt-Meldungen des Agents) und die **Wartezeit auf CI je Commit** (vom Push bis zum Ergebnis des CI-Gates, mit der Zahl roter und ergebnisloser Gates). Sie kommen aus `events.jsonl` und erscheinen erst für Zeiträume, die nach deren erster Zeile beginnen; davor steht „–“.
 
 **Gesundheit je Repo und Kapazität des Servers.** Jede Karte zeigt unter dem Deploy-Stand, soweit die Quelle eingerichtet ist (eingeklappte Karten nur, wenn etwas nicht stimmt):
 
@@ -392,8 +392,8 @@ Innerhalb einer Minute übernimmt die Factory. Den Fortschritt siehst du auf dem
 | **Wartet** | Geprüft, braucht aber Features, die an die Factory übergeben und noch nicht gemergt sind. Sobald sie gemergt sind, gleicht ein kurzer Prüflauf die Spec mit dem neuen Stand ab, dann wird gebaut. Wird eine Abhängigkeit ohne Merge geschlossen, kommt eine Rückfrage | – (du kannst also mehrere aufeinander aufbauende Features auf einmal übergeben) |
 | **Freigegeben** | Wartet auf einen freien Platz | – |
 | **In Arbeit** | Ein zweiter Agent entwickelt: Architektur, Umsetzung, Tests | – |
-| **Abnahme** | Ein dritter, unabhängiger Agent testet die Szenarien im Browser. Der Entwickler-Agent hat sie nie gesehen. Findet er Fehler, geht es zurück in die Arbeit (höchstens zweimal). Ist es danach immer noch nicht bestanden, landet der PR mit dem deutlichen Hinweis „Abnahme nicht bestanden“ bei dir | – |
-| **Review** | Pull Request mit Belegen (und Vorschau, wenn die App eine hat) ist fertig, der Branch auf dem aktuellen Stand. Wird inzwischen etwas anderes gemergt und der PR veraltet (die Pflicht-Checks verlangen einen aktuellen Branch) oder bekommt einen Konflikt, aktualisiert die Factory ihn selbst per Rebase, wartet die Checks ab und meldet wieder Review; das Issue steht so lange auf **In Arbeit** | Prüfen und mergen. Den Branch nicht selbst aktualisieren und nicht den Standard-Branch hineinmergen. Hat das doch jemand getan, prüft die Factory die fremden Commits erneut, statt den Lauf scheitern zu lassen |
+| **Abnahme** | Ein dritter, unabhängiger Agent testet die Szenarien im Browser. Der Entwickler-Agent hat sie nie gesehen. Findet er Fehler, geht es zurück in die Arbeit (höchstens zweimal). Ist es danach immer noch nicht bestanden, landet der PR mit dem deutlichen Hinweis „Abnahme nicht bestanden“ bei dir. Parallel dazu wartet der Runner auf die CI des PRs (Schritt „Wartet auf CI“): Review gibt es erst mit grünen Checks; rote Checks gehen mit ihrem Log zurück in die Arbeit (höchstens zweimal je Freigabe) | – |
+| **Review** | Pull Request mit Belegen (und Vorschau, wenn die App eine hat) ist fertig, der Branch auf dem aktuellen Stand, CI grün. Wird inzwischen etwas anderes gemergt und der PR veraltet (die Pflicht-Checks verlangen einen aktuellen Branch), lässt die Factory ihn von GitHub rebasen; der PR bleibt im Review (Schritt „Wartet auf CI“), ohne Kommentar, und nur rote Checks danach starten einen Agent-Lauf. Bei einem Konflikt (oder in Repos ohne Pflicht-Checks) rebased ein kurzer Agent-Lauf und meldet wieder Review, sobald CI grün ist; das Issue steht so lange auf **In Arbeit** | Prüfen und mergen. Den Branch nicht selbst aktualisieren und nicht den Standard-Branch hineinmergen. Hat das doch jemand getan, prüft die Factory die fremden Commits erneut, statt den Lauf scheitern zu lassen |
 | **Fertig** | Gemergt | – |
 | **Fehlgeschlagen** | Technisch hängen geblieben | Im Issue kommentieren, dann versucht die Factory es erneut |
 | **Pausiert** | Nutzungslimit von Claude Code erreicht. Bis zum Reset startet die Factory für kein Issue einen Lauf. Danach setzt sie den Lauf automatisch fort, mit derselben Session und demselben Arbeitsstand (höchstens fünfmal) | – |
@@ -426,9 +426,10 @@ Jeder Lauf wird mit Dauer, Schritten und Ergebnis gespeichert. Auswertung auf de
 factory-stats                          # alles
 factory-stats --tage 7                 # letzte Woche
 factory-stats --seit 2026-11-20        # ab einem Datum, z. B. seit einer Änderung
+factory-stats --modell build=sonnet    # nur Issues, deren Bau mit diesem Modell lief (siehe "Modell und Aufwand je Phase")
 ```
 
-Du siehst unter anderem die Laufzeit pro Aufgabe, wie oft die Prüfung zurückfragt und wie oft die Abnahme beim ersten Mal besteht.
+Du siehst unter anderem die Laufzeit pro Aufgabe, wie oft die Prüfung zurückfragt, wie oft die Abnahme beim ersten Mal besteht, die Zeit je Bau-Schritt und wie lange auf CI gewartet wurde.
 
 **Verbesserungs-Lauf:** Die Factory kann ihre eigenen Läufe auswerten und konkrete Änderungen an Playbook und Skills vorschlagen:
 
@@ -499,9 +500,11 @@ Die Konfiguration liegt in `/etc/software-factory/config.json`. Die wichtigsten 
 | Feld | Standard | Bedeutung |
 |---|---|---|
 | `maxParallel` | `2` | Wie viele Agent-Läufe gleichzeitig laufen (Prüfung, Entwicklung, Abnahme, Verbesserung), über alle Repos zusammen |
-| `model` | `opus` | Modell für alle Agents |
+| `model` | `opus` | Modell für alle Agents, soweit `models` für eine Phase nichts anderes sagt |
+| `models` | leer | Modell und Aufwand je Phase, siehe unten. Ohne Einträge ändert sich nichts |
 | `language` | `de` | Factory-Sprache: Spalten des gemeinsamen Boards und Hinweise auf dem Server (`de` oder `en`). Die Sprache der Ausgaben in einem Projekt (Issues, PRs, Dokumente) steht in dessen `.factory/setup.json` → `language`, siehe README |
 | `jobTimeoutMinutes` | `90` | Danach wird ein Lauf abgebrochen |
+| `ciWaitMinutes` | `60` | So lange wartet der Runner nach einem Push auf ein Ergebnis der CI-Checks des PRs; danach ist das Issue fehlgeschlagen (ein Kommentar startet einen neuen Versuch) |
 | `containerMemory` | `3g` | Arbeitsspeicher pro Agent-Container |
 | `preview.max` | `1` | Gleichzeitige Vorschauen |
 | `preview.domain` | leer | Subdomain für HTTPS-Vorschauen (Schritt 6b) |
@@ -513,6 +516,24 @@ Die Konfiguration liegt in `/etc/software-factory/config.json`. Die wichtigsten 
 | `incidents.enabled` | `false` | Alarme von healthchecks.io und Grafana als Issues mit Label `incident` (Schritt 6c) |
 | `incidents.projects` | – | Projektname → Repo, z. B. `{"meine-app": "dein-name/meine-app"}` |
 | `incidents.fallbackRepo` | leer | Repo für Alarme ohne zugeordnetes Projekt |
+
+**Modell und Aufwand je Phase (`models`).** Für jede Phase lassen sich das Modell (`model`, ein Alias wie `opus`, `sonnet`, `haiku` oder ein voller Modellname) und der Aufwand (`effort`, das Reasoning-Budget von Claude Code: `low`, `medium`, `high`, `xhigh`, `max`) festlegen:
+
+```json
+"model": "opus",
+"models": {
+  "check":  { "model": "opus", "effort": "high" },
+  "build":  { "effort": "high" },
+  "accept": { "model": "opus" },
+  "update": { "model": "sonnet" }
+}
+```
+
+- Phasen: `check` (Prüfung), `build` (Bau, auch Nacharbeit, Änderungswunsch, CI rot), `accept` (Abnahme) und `update` (die kurzen Läufe, die nur den Branch aktualisieren oder einen Konflikt lösen: Modus `update` und `reverify`).
+- Jeder Eintrag und jedes Feld ist optional. Was fehlt, kommt aus `model` bzw. dem Standard-Aufwand von Claude Code (dann wird kein `--effort` übergeben). `update` ohne Eintrag nimmt `model`, nicht den Eintrag von `build`.
+- Eine unbekannte Phase, ein unbekanntes Feld oder ein Aufwand, den Claude Code im Job-Image nicht annimmt (der Runner fragt `claude --help` im Image), ist ein Konfigurationsfehler: Der Runner startet nicht (Exit-Code 78), die Admin-Seite zeigt den Fehler. Ändert sich die Konfiguration im Betrieb auf einen ungültigen Wert, arbeitet der Runner mit der letzten gültigen weiter (`config:warning` im Log). Ein Aufwand, den ein Modell nicht kennt, senkt Claude Code selbst auf die nächste kleinere Stufe.
+- Jeder Lauf hält Modell und Aufwand fest, mit denen er tatsächlich lief: in `metrics.jsonl` (`model`, `effort`, `null` = Standard), in der Lauf-Zusammenfassung unter `runs/` und im Log (`job:started`, `job:finished`). Eine Fortsetzung nach dem Nutzungslimit läuft mit Modell und Aufwand des unterbrochenen Laufs, auch wenn sich die Konfiguration inzwischen geändert hat.
+- **Vergleichen:** Ändere das Modell einer Phase an einem bestimmten Tag und vergleiche dann den Zeitraum davor mit dem danach, z. B. `factory-stats --seit 2026-12-01 --bis 2026-12-15 --modell build=opus` gegen `factory-stats --seit 2026-12-15 --modell build=sonnet` (`--aufwand build=high` entsprechend; `default` steht für „ohne Angabe“). Gezählt werden alle Läufe der Issues, deren Läufe dieser Phase mit diesem Modell liefen, damit auch die Folgen in späteren Phasen sichtbar werden (z. B. mehr Rückgaben aus der Abnahme). Unter „Modelle je Phase“ zeigt `factory-stats`, welche Modelle im Zeitraum liefen. Die Factory empfiehlt kein anderes Modell; die Prüfung schreibt die Testszenarien, auf denen die Abnahme aufbaut, und ist die Phase, bei der ein kleineres Modell am vorsichtigsten zu erproben ist.
 | `releaseImage` | leer | Job-Image der Veröffentlichungen ohne Tag. Leer: `ghcr.io/<besitzer>/<repo>/job` aus dem Repo, aus dem der Server holt (`origin`). Nur nötig, wenn im Workflow `JOB_IMAGE` gesetzt ist (Abschnitt 11b) |
 
 Nach Änderungen: `systemctl restart software-factory`.

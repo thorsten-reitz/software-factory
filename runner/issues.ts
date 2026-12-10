@@ -30,7 +30,27 @@ export const setFactoryLogin = (login: string) => { FACTORY_LOGIN = login; };
 
 /** resume: Lauf wurde vom Nutzungslimit unterbrochen und wird ab `at` mit demselben Arbeitsstand fortgesetzt. */
 /** updatedFor: Stand des Standard-Branches (SHA), für den der PR im Review zuletzt aktualisiert wurde (keine Schleifen) */
-type IssueState = { lostRetries?: number; resume?: { at: string; phase: Phase; count: number }; updatedFor?: string };
+/** ci: CI-Gate für den Head-Commit `sha` (#59): seit wann gewartet wird und, sobald bekannt, das Ergebnis */
+/** platform: die Spec des Issues ist eine Plattform-Spec (Abnahme erst, wenn das Gate ein Ergebnis hat) */
+export type CiState = {
+  sha: string; since: string; result?: "green" | "red" | "none" | "timeout"; at?: string;
+  /** Der Commit ist der eigene Rebase des Runners (#60) */
+  rebase?: boolean;
+  failing?: { name: string; state: string; url: string | null; app?: string; id?: number; summary?: string }[]; pending?: string[];
+};
+/** rebased: PR im Review, den GitHub auf Bitte des Runners rebased (#60): alter Head, Stand des Standard-Branches,
+ *  Zeitpunkt; `sha` der neue Head, sobald er als eigener Rebase erkannt ist; `verified`: Pflicht-Checks darauf grün */
+/** noRebaseFor: Stand des Standard-Branches, für den der GitHub-Rebase nicht ging: dafür der Update-Lauf des Agents */
+export type RebaseState = { from: string; base: string; at: string; sha?: string; verified?: boolean };
+export type IssueState = {
+  lostRetries?: number; resume?: { at: string; phase: Phase; count: number; model?: string; effort?: string }; updatedFor?: string; ci?: CiState; platform?: boolean;
+  rebased?: RebaseState; noRebaseFor?: string;
+};
+/** Was nach einem beendeten Lauf vom Zustand bleibt: Update-Stand, CI-Gate, Art der Spec */
+export const keptState = (s: IssueState): IssueState => ({
+  ...(s.updatedFor ? { updatedFor: s.updatedFor } : {}), ...(s.noRebaseFor ? { noRebaseFor: s.noRebaseFor } : {}),
+  ...(s.ci ? { ci: s.ci } : {}), ...(typeof s.platform === "boolean" ? { platform: s.platform } : {}),
+});
 export const stateFile = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "state", `${repo.replace("/", "__")}__${n}.json`);
 export function getState(cfg: Config, repo: string, n: number): IssueState {
   try { return JSON.parse(readFileSync(stateFile(cfg, repo, n), "utf8")); } catch { return {}; }

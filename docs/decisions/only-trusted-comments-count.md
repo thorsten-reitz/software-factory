@@ -25,5 +25,5 @@ Factory repos can have commenters the owner does not control. A comment can rest
 
 ## Check
 
-- `git grep -nE "isTrusted|isFactoryComment" -- runner/ ':!runner/*.test.ts'` finds the two predicates and every place that reads comments for a decision (`lastFactoryMarker`, `reworksSinceApproval`, `humanCommentsSinceFactory`, `waitingFor`, `buildPrompt`, `launch`, `syncPreviews`).
+- `git grep -nE "isTrusted|isFactoryComment" -- runner/ ':!runner/*.test.ts'` finds the two predicates and every place that reads comments for a decision (`lastFactoryMarker`, `reworksSinceApproval`, `humanCommentsSinceFactory`, `waitingFor`, `buildPrompt`, `launch`, `syncPreviews`, and in `runner/ci.ts` `ciReturnsSinceApproval` and `specPath`).
 - `node --test runner/main.test.ts` passes, including the tests for hidden comments and for markers from other accounts ("Marker von fremden Accounts", "Gefälschte Marker").

@@ -6,9 +6,16 @@
   "language": "de",
   "maxParallel": 2,
   "model": "opus",
+  "models": {
+    "check": {},
+    "build": {},
+    "accept": {},
+    "update": {}
+  },
   "workflow": "starter-kit",
   "pollSeconds": 60,
   "jobTimeoutMinutes": 90,
+  "ciWaitMinutes": 60,
   "containerMemory": "3g",
   "allowedUsers": [],
   "preview": {

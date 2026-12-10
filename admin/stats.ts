@@ -5,7 +5,12 @@
 // Zeitabschnitte eines Issues (classify): Jede Zeit zwischen Übergabe und Ende gehört zu genau einer Art. Ein Lauf ist
 // Agent-Zeit; sonst entscheidet der Status: Rückfrage, abgelehnt, fehlgeschlagen, Review und Warten ohne Abhängigkeiten
 // warten auf dich; neu, freigegeben und die Arbeitsstatus ohne laufenden Container warten auf einen freien Platz
-// (Warteschlange); Warten mit Abhängigkeiten und pausiert (Nutzungslimit) sind anderes Warten. Die Teile ergeben die Summe.
+// (Warteschlange), außer der letzte Lauf hat bestanden (Abnahme oder Update) und der Runner wartet nur noch auf CI
+// (Zeilen "kind":"ci" in metrics.jsonl, #59): dann Warten auf CI;
+// Warten mit Abhängigkeiten und pausiert (Nutzungslimit) sind anderes Warten. Die Teile ergeben die Summe.
+//
+// metrics.jsonl hat zwei Arten von Zeilen: Läufe (ohne "kind", eine je Agent-Lauf, bei Bau-Läufen mit "steps": Sekunden je
+// Schritt) und Wartezeiten auf CI ("kind":"ci", eine je Commit und Ergebnis des Gates, "seconds" vom Push bis zum Ergebnis).
 
 import { readFileSync } from "node:fs";
 
@@ -13,7 +18,17 @@ export type Phase = "check" | "build" | "accept";
 export type MetricRun = {
   t: string; repo: string; issue: number; phase: Phase; mode?: string;
   status: string; seconds: number | null; turns: number | null; costUsd: number | null; model?: string;
+  /** Aufwand (claude --effort), null: Standard von Claude Code (#61) */
+  effort?: string | null;
+  /** Bau-Läufe: Sekunden je Schritt (architecture, implementing, verifying) */
+  steps?: Record<string, number>;
+  /** "ci": Wartezeit auf CI statt eines Laufs (dann result, sha, checks statt Phase und Ergebnis) */
+  kind?: string; result?: string; sha?: string; checks?: string;
 };
+/** Ein Agent-Lauf (keine Wartezeit auf CI) */
+export const isRun = (r: MetricRun) => !r.kind;
+/** Eine Wartezeit auf CI */
+export const isCiWait = (r: MetricRun) => r.kind === "ci";
 export type StatusEvent = { t: string; repo: string; issue: number; from: string | null; to: string; needs?: number[] };
 
 /** JSON-Zeilen einer Datei; kaputte Zeilen fallen weg. Fehlt die Datei: null. */
@@ -30,7 +45,7 @@ export function readJsonl<T>(path: string): T[] | null {
 
 // ---------- Zeitabschnitte eines Issues ----------
 
-export type Category = "agent" | "you" | "queued" | "dependencies" | "paused" | "other";
+export type Category = "agent" | "you" | "queued" | "ci" | "dependencies" | "paused" | "other";
 const YOU = new Set(["question", "rejected", "failed", "review"]);
 const QUEUED = new Set(["new", "approved", "checking", "working", "accepting"]);
 /** Lücken unter dieser Länge direkt vor oder nach einem Lauf gehören zum Lauf (Takt des Runners, kein echtes Warten) */
@@ -58,14 +73,17 @@ export type Segment = { start: number; end: number; category: Category; status: 
  * Teilt [from, to] lückenlos in Abschnitte: Lauf (Agent-Zeit) oder der Status zu der Zeit. Aufeinanderfolgende gleiche
  * Abschnitte werden zusammengelegt; kurze Lücken an einem Lauf zählen zum Lauf. Die Längen ergeben genau to − from.
  */
-export function classify(changes: Change[], runs: MetricRun[], from: number, to: number): Segment[] {
+export function classify(changes: Change[], lines: MetricRun[], from: number, to: number): Segment[] {
   if (!(to > from)) return [];
   const sorted = [...changes].sort((a, b) => a.at - b.at);
-  const spans = runs.map((run) => ({ ...runSpan(run), run })).filter((s) => s.end > s.start && s.end > from && s.start < to)
+  const spans = lines.filter(isRun).map((run) => ({ ...runSpan(run), run })).filter((s) => s.end > s.start && s.end > from && s.start < to)
     .sort((a, b) => a.start - b.start);
+  // Wartezeiten auf CI: nur nach einem bestandenen Lauf (Abnahme bestanden oder Update fertig), wo das Issue sonst als
+  // Warteschlange gälte. Ein Lauf geht vor, Review bleibt "du". Vor der Abnahme wartet das Issue auf einen Platz, nicht auf CI.
+  const ciSpans = lines.filter(isCiWait).map(runSpan).filter((s) => s.end > s.start && s.end > from && s.start < to);
   const cuts = new Set<number>([from, to]);
   for (const c of sorted) if (c.at > from && c.at < to) cuts.add(c.at);
-  for (const s of spans) for (const x of [s.start, s.end]) if (x > from && x < to) cuts.add(x);
+  for (const s of [...spans, ...ciSpans]) for (const x of [s.start, s.end]) if (x > from && x < to) cuts.add(x);
   const points = [...cuts].sort((a, b) => a - b);
   const pieces: Segment[] = [];
   for (let i = 0; i + 1 < points.length; i++) {
@@ -75,7 +93,10 @@ export function classify(changes: Change[], runs: MetricRun[], from: number, to:
     if (span) { pieces.push({ start, end, category: "agent", status: null, run: span.run }); continue; }
     const change = sorted.filter((c) => c.at <= mid).pop();
     const status = change?.to ?? null;
-    pieces.push({ start, end, category: categoryOf(status, change?.needs), status, ...(change?.needs?.length ? { needs: change.needs } : {}) });
+    let category = categoryOf(status, change?.needs);
+    const before = spans.filter((s) => s.end <= mid).pop();
+    if (category === "queued" && ciSpans.some((s) => s.start <= mid && mid < s.end) && ["review", "unresolved"].includes(before?.run.status ?? "")) category = "ci";
+    pieces.push({ start, end, category, status, ...(change?.needs?.length ? { needs: change.needs } : {}) });
   }
   // Kurze Lücken an einem Lauf: Takt des Runners (Start nach dem Label, Auswertung beim nächsten Durchlauf)
   for (let i = 0; i < pieces.length; i++) {
@@ -94,14 +115,14 @@ export function classify(changes: Change[], runs: MetricRun[], from: number, to:
   return merged;
 }
 
-export type Totals = { total: number; agent: number; you: number; queued: number; other: number };
-/** Summen in Millisekunden. other = Abhängigkeiten, pausiert und Unbekanntes. agent + you + queued + other = total. */
+export type Totals = { total: number; agent: number; you: number; queued: number; ci: number; other: number };
+/** Summen in Millisekunden. other = Abhängigkeiten, pausiert und Unbekanntes. agent + you + queued + ci + other = total. */
 export function totals(segments: Segment[]): Totals {
-  const t: Totals = { total: 0, agent: 0, you: 0, queued: 0, other: 0 };
+  const t: Totals = { total: 0, agent: 0, you: 0, queued: 0, ci: 0, other: 0 };
   for (const s of segments) {
     const d = s.end - s.start;
     t.total += d;
-    if (s.category === "agent" || s.category === "you" || s.category === "queued") t[s.category] += d;
+    if (s.category === "agent" || s.category === "you" || s.category === "queued" || s.category === "ci") t[s.category] += d;
     else t.other += d;
   }
   return t;
@@ -116,12 +137,38 @@ export const completeHistory = (evs: StatusEvent[]) => evs.length > 0 && evs[0].
 
 // ---------- Auswertung (factory-stats und Admin-Seite) ----------
 
-/** Zeitraum wie die Optionen von factory-stats: --tage, --repo, --seit, --bis */
-export type Filter = { days?: number; repo?: string; since?: string; until?: string };
+/**
+ * Zeitraum wie die Optionen von factory-stats: --tage, --repo, --seit, --bis; dazu --modell <phase>=<modell> und
+ * --aufwand <phase>=<aufwand> (#61): nur Issues, deren Läufe dieser Phase mit diesem Modell bzw. Aufwand liefen
+ * (Phase check, build, accept oder update; update = Bau-Läufe im Modus update oder reverify, wie in config.json → models).
+ */
+export type Filter = { days?: number; repo?: string; since?: string; until?: string; model?: string; effort?: string };
+
+/** Schlüssel in config.json → models für einen Lauf (wie modelPhaseOf im Runner) */
+export const modelPhase = (r: MetricRun) => (r.phase === "build" && (r.mode === "update" || r.mode === "reverify") ? "update" : r.phase);
+/** "build=sonnet" → { phase, value }; ungültig: null */
+export function phaseValue(spec: string | undefined): { phase: string; value: string } | null {
+  const m = String(spec ?? "").match(/^(check|build|accept|update)=(\S+)$/);
+  return m ? { phase: m[1], value: m[2] } : null;
+}
+/** Issues (repo#issue), deren Läufe der Phase zum Modell- bzw. Aufwand-Filter passen (beide: beides); null: kein solcher Filter */
+function modelTasks(runs: MetricRun[], f: Filter): Set<string> | null {
+  const matching = (spec: { phase: string; value: string }, field: (r: MetricRun) => string) =>
+    new Set(runs.filter((r) => isRun(r) && modelPhase(r) === spec.phase && field(r) === spec.value).map((r) => `${r.repo}#${r.issue}`));
+  const model = phaseValue(f.model), effort = phaseValue(f.effort);
+  const sets = [
+    ...(model ? [matching(model, (r) => r.model ?? "")] : []),
+    ...(effort ? [matching(effort, (r) => r.effort ?? "default")] : []),
+  ];
+  if (!sets.length) return null;
+  return new Set([...sets[0]].filter((t) => sets.every((x) => x.has(t))));
+}
 
 /** Die Läufe des Zeitraums, genau wie factory-stats sie immer gefiltert hat */
 export function filterRuns(runs: MetricRun[], f: Filter, now = Date.now()): MetricRun[] {
   let out = runs;
+  const tasks = modelTasks(runs, f);
+  if (tasks) out = out.filter((r) => tasks.has(`${r.repo}#${r.issue}`));
   if (f.days && f.days > 0) out = out.filter((r) => now - Date.parse(r.t) <= f.days! * 86400000);
   if (f.repo) out = out.filter((r) => String(r.repo).includes(f.repo!));
   if (f.since) out = out.filter((r) => r.t >= f.since!);
@@ -152,6 +199,8 @@ export type EventFigures = {
   /** Issues, die im Zeitraum fertig wurden (gemergt) und ganz erfasst sind */
   issues: number;
   durchlaufzeitMedianSek: number | null; wartetAufDichMedianSek: number | null; warteschlangeMedianSek: number | null;
+  /** Teil der Durchlaufzeit, in dem der Runner auf CI wartete (ohne laufenden Agent) */
+  wartetAufCiMedianSek: number | null;
   /** Beginn der Ereignis-Datei */
   seit: string;
 } | null;
@@ -162,12 +211,29 @@ export type Summary = {
   entwicklung: { laeufe: number; schnittSek: number; schnittSchritte: number; aenderungswuensche: number; rueckgabenAusAbnahme: number; aktualisierungen: number };
   abnahme: { laeufe: number; bestanden: number; zurueckgegeben: number; nichtBestandenMensch: number; beimErstenMalBestanden: number; mitAbnahme: number };
   fehlgeschlagen: number; kostenGegenwertUsd: number;
+  /** Läufe je Phase (Schlüssel von models) und Modell[/Aufwand], z. B. { build: { "opus/high": 3, "sonnet": 1 } } (#61) */
+  modelle: Record<string, Record<string, number>>;
+  /** Wartezeit auf CI je Commit (Push bis Ergebnis des Gates, #59) */
+  ci: { commits: number; medianSek: number | null; schnittSek: number | null; rot: number; ohneErgebnis: number };
+  /** Zeit je Schritt der Bau-Läufe (aus den Meldungen von factory-report), Median über die Läufe mit diesem Schritt */
+  schritte: Record<string, { laeufe: number; medianSek: number }>;
   ereignisse: EventFigures;
 };
 
+/** Reihenfolge der Bau-Schritte (Meldungen von factory-report) */
+export const BUILD_STEPS = ["architecture", "implementing", "verifying"];
+
 /** Die Kennzahlen eines Zeitraums. `allRuns` und `events` ungefiltert; gefiltert wird hier. */
 export function computeStats(allRuns: MetricRun[], events: StatusEvent[] | null, f: Filter, now = Date.now()): Summary {
-  const runs = filterRuns(allRuns, f, now);
+  const lines = filterRuns(allRuns, f, now);
+  const runs = lines.filter(isRun);
+  const waits = lines.filter(isCiWait).map((w) => w.seconds ?? 0);
+  const ciLines = lines.filter(isCiWait);
+  const schritte: Summary["schritte"] = {};
+  for (const step of BUILD_STEPS) {
+    const xs = runs.filter((r) => r.phase === "build" && typeof r.steps?.[step] === "number").map((r) => r.steps![step]);
+    if (xs.length) schritte[step] = { laeufe: xs.length, medianSek: median(xs) };
+  }
   const byPhase = (p: Phase) => runs.filter((r) => r.phase === p);
   const checks = byPhase("check"), builds = byPhase("build"), accepts = byPhase("accept");
   // Pro Aufgabe (Repo + Issue): reine Laufzeit aller Läufe, bis Review erreicht wurde (mit oder ohne bestandene Abnahme)
@@ -188,6 +254,17 @@ export function computeStats(allRuns: MetricRun[], events: StatusEvent[] | null,
     abnahme: { laeufe: accepts.length, bestanden: accepts.filter((r) => r.status === "review").length, zurueckgegeben: accepts.filter((r) => r.status === "working").length, nichtBestandenMensch: accepts.filter((r) => r.status === "unresolved").length, beimErstenMalBestanden: firstPass, mitAbnahme: firstAccept.length },
     fehlgeschlagen: runs.filter((r) => r.status === "failed").length,
     kostenGegenwertUsd: sum(runs.map((r) => r.costUsd ?? 0)),
+    modelle: runs.reduce((m, r) => {
+      const key = `${r.model ?? "?"}${r.effort ? `/${r.effort}` : ""}`;
+      const p = (m[modelPhase(r)] ??= {});
+      p[key] = (p[key] ?? 0) + 1;
+      return m;
+    }, {} as Record<string, Record<string, number>>),
+    ci: {
+      commits: waits.length, medianSek: waits.length ? median(waits) : null, schnittSek: waits.length ? avg(waits) : null,
+      rot: ciLines.filter((w) => w.result === "red").length, ohneErgebnis: ciLines.filter((w) => w.result === "timeout").length,
+    },
+    schritte,
     ereignisse: eventFigures(allRuns, events, f, now),
   };
 }
@@ -202,8 +279,9 @@ export function eventFigures(allRuns: MetricRun[], events: StatusEvent[] | null,
   const first = events.reduce((m, e) => { const t = Date.parse(e.t); return Number.isFinite(t) && t < m ? t : m; }, Infinity);
   const { from, to } = window(f, now);
   if (!(from >= first)) return null;
-  const lead: number[] = [], you: number[] = [], queued: number[] = [];
-  const done = events.filter((e) => e.to === "done" && (!f.repo || String(e.repo).includes(f.repo)));
+  const lead: number[] = [], you: number[] = [], queued: number[] = [], ci: number[] = [];
+  const tasks = modelTasks(allRuns, f);
+  const done = events.filter((e) => e.to === "done" && (!f.repo || String(e.repo).includes(f.repo)) && (!tasks || tasks.has(`${e.repo}#${e.issue}`)));
   const seen = new Set<string>();
   for (const d of done) {
     const at = Date.parse(d.t);
@@ -215,13 +293,14 @@ export function eventFigures(allRuns: MetricRun[], events: StatusEvent[] | null,
     const start = Date.parse(evs[0].t);
     const runs = allRuns.filter((r) => r.repo === d.repo && r.issue === d.issue);
     const t = totals(classify(evs.map((e) => ({ at: Date.parse(e.t), to: e.to, needs: e.needs })), runs, start, at));
-    lead.push(t.total / 1000); you.push(t.you / 1000); queued.push(t.queued / 1000);
+    lead.push(t.total / 1000); you.push(t.you / 1000); queued.push(t.queued / 1000); ci.push(t.ci / 1000);
   }
   return {
     issues: lead.length,
     durchlaufzeitMedianSek: lead.length ? median(lead) : null,
     wartetAufDichMedianSek: lead.length ? median(you) : null,
     warteschlangeMedianSek: lead.length ? median(queued) : null,
+    wartetAufCiMedianSek: lead.length ? median(ci) : null,
     seit: new Date(first).toISOString(),
   };
 }
@@ -244,7 +323,8 @@ export function comparePeriods(days: number, split: string | null, now = Date.no
 /** Der Aufruf von factory-stats, der dieselben Zahlen liefert */
 export function statsCommand(f: Filter): string {
   return ["factory-stats", ...(f.days ? ["--tage", String(f.days)] : []), ...(f.repo ? ["--repo", f.repo] : []),
-    ...(f.since ? ["--seit", f.since] : []), ...(f.until ? ["--bis", f.until] : [])].join(" ");
+    ...(f.since ? ["--seit", f.since] : []), ...(f.until ? ["--bis", f.until] : []),
+    ...(f.model ? ["--modell", f.model] : []), ...(f.effort ? ["--aufwand", f.effort] : [])].join(" ");
 }
 
 // ---------- Darstellung (gleich in factory-stats und auf der Seite) ----------
@@ -278,6 +358,7 @@ export function statRows(s: Summary, lang: Lang = "de"): StatRow[] {
     row("leadMedian", e?.durchlaufzeitMedianSek ?? null, fmtDuration(e?.durchlaufzeitMedianSek ?? null)),
     row("youMedian", e?.wartetAufDichMedianSek ?? null, fmtDuration(e?.wartetAufDichMedianSek ?? null), true),
     row("queuedMedian", e?.warteschlangeMedianSek ?? null, fmtDuration(e?.warteschlangeMedianSek ?? null), true),
+    row("ciPartMedian", e?.wartetAufCiMedianSek ?? null, fmtDuration(e?.wartetAufCiMedianSek ?? null), true),
     row("leadIssues", e ? e.issues : null, e ? String(e.issues) : "–", true),
     count("checks", s.pruefung.laeufe),
     row("questionsPct", s.pruefung.laeufe ? s.pruefung.rueckfrage / s.pruefung.laeufe : null, `${s.pruefung.rueckfrage} (${fmtPct(s.pruefung.rueckfrage, s.pruefung.laeufe)})`, true),
@@ -287,6 +368,11 @@ export function statRows(s: Summary, lang: Lang = "de"): StatRow[] {
     count("changeRequests", s.entwicklung.aenderungswuensche, true),
     count("reworks", s.entwicklung.rueckgabenAusAbnahme, true),
     count("updates", s.entwicklung.aktualisierungen, true),
+    ...BUILD_STEPS.map((step) => row(`step_${step}`, s.schritte[step]?.medianSek ?? null,
+      s.schritte[step] ? `${fmtMinutes(s.schritte[step].medianSek, lang)} (${s.schritte[step].laeufe})` : "–", true)),
+    row("ciWaitMedian", s.ci.medianSek, s.ci.medianSek === null ? "–" : `${fmtDuration(s.ci.medianSek)} (${s.ci.commits})`),
+    count("ciRed", s.ci.rot, true),
+    count("ciTimeout", s.ci.ohneErgebnis, true),
     count("accepts", s.abnahme.laeufe),
     row("firstPass", s.abnahme.mitAbnahme ? s.abnahme.beimErstenMalBestanden / s.abnahme.mitAbnahme : null,
       `${s.abnahme.beimErstenMalBestanden} / ${s.abnahme.mitAbnahme} (${fmtPct(s.abnahme.beimErstenMalBestanden, s.abnahme.mitAbnahme)})`, true),

@@ -2,12 +2,13 @@
 
 import { appendFileSync, mkdirSync, rmSync, writeFileSync, chownSync } from "node:fs";
 import { join } from "node:path";
-import type { Config, Issue, Container, Phase, Mode } from "./config.ts";
+import { type Config, type Issue, type Container, type Phase, type Mode, runModel } from "./config.ts";
 import { log, gh, docker } from "./shell.ts";
 import { CONTAINER_UID, readJobFile, writeJobFile, readJobJson, redact } from "./jobfiles.ts";
 import { MAX_RESUMES, limitResumeAt, setLimitUntil } from "./limit.ts";
 import { texts, projectLanguage } from "./language.ts";
-import { MARK, getState, setState, setStage, comment, isFactoryComment } from "./issues.ts";
+import { MARK, getState, setState, setStage, comment, isFactoryComment, keptState } from "./issues.ts";
+import { startGate } from "./ci.ts";
 import { syncBoard } from "./board.ts";
 import { type BranchCommit, checkBuild } from "./build-check.ts";
 import { buildPrompt } from "./prompt.ts";
@@ -17,7 +18,20 @@ import { buildPrompt } from "./prompt.ts";
 const containerName = (repo: string, n: number) => `sf-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}-${n}`;
 export const jobDir = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "jobs", `${repo.replace("/", "__")}__${n}`);
 /** Dateien, die ein Lauf im Job-Ordner hinterlässt und die der Runner auswertet. Der Klon (repo/) bleibt. */
-export const JOB_OUTPUTS = ["status.json", "verify.json", "verify.md", "claude.jsonl", "claude.err", "setup.log"];
+export const JOB_OUTPUTS = ["status.json", "verify.json", "verify.md", "claude.jsonl", "claude.err", "setup.log", "steps.jsonl", "ci-failed.log"];
+/** Prüfergebnis des letzten bestandenen Baus (Kopie von verify.json und verify.md): Die Abnahme übernimmt es für genau
+ *  diesen Commit, statt factory-verify noch einmal laufen zu lassen (#60). Bleibt beim Aufräumen der Ausgaben erhalten. */
+export const BUILD_VERIFY = { json: "build-verify.json", md: "build-verify.md" };
+/** Die Dateien für die Abnahme, wenn der Bau genau `head` geprüft hat; sonst null */
+export function reusableVerify(cfg: Config, repo: string, n: number, head: string | undefined): Record<string, string> | null {
+  if (!head) return null;
+  const dir = jobDir(cfg, repo, n);
+  const json = readJobFile(join(dir, BUILD_VERIFY.json), 200_000);
+  let v: any = null;
+  try { v = JSON.parse(json ?? ""); } catch {}
+  if (!v || v.ok !== true || v.sha !== head) return null;
+  return { "verify.json": json!, "verify.md": readJobFile(join(dir, BUILD_VERIFY.md), 200_000) ?? "" };
+}
 export const scenarioDir = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "scenarios", `${repo.replace("/", "__")}__${n}`);
 export const agentLimits = (cfg: Config) => ["--memory", cfg.containerMemory, "--memory-swap", cfg.containerMemory, "--pids-limit", "4096", "--shm-size", "1g"];
 
@@ -30,6 +44,8 @@ export async function listContainers(): Promise<Container[]> {
       name, repo: info.Config.Labels["sf.repo"], issue: Number(info.Config.Labels["sf.issue"]),
       phase: (info.Config.Labels["sf.phase"] ?? "build") as Phase,
       mode: info.Config.Labels["sf.mode"] ?? "new",
+      ...(info.Config.Labels["sf.model"] ? { model: info.Config.Labels["sf.model"] } : {}),
+      ...(info.Config.Labels["sf.effort"] ? { effort: info.Config.Labels["sf.effort"] } : {}),
       finishedAt: info.State.FinishedAt,
       running: info.State.Running, startedAt: info.State.StartedAt, exitCode: info.State.ExitCode,
     });
@@ -55,7 +71,23 @@ export async function imageFor(cfg: Config, repo: string): Promise<string> {
   return tag;
 }
 
-export async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string) {
+/** Sekunden je Schritt eines Bau-Laufs aus steps.jsonl (eine Zeile je `factory-report architecture|implementing|verifying`).
+ *  Ein Schritt dauert bis zum nächsten bzw. bis `end` (Endmeldung oder Ende des Containers); wiederholte Schritte addieren sich. */
+export function stepSeconds(text: string | null, end: number): Record<string, number> | null {
+  const steps = (text ?? "").split("\n").map((l) => { try { return JSON.parse(l); } catch { return null; } })
+    .filter((x) => x && typeof x.step === "string" && x.step && Number.isFinite(Date.parse(x.at)))
+    .map((x) => ({ step: String(x.step), at: Date.parse(x.at) }));
+  if (!steps.length) return null;
+  const out: Record<string, number> = {};
+  steps.forEach((s, i) => {
+    const until = i + 1 < steps.length ? steps[i + 1].at : end;
+    if (Number.isFinite(until) && until >= s.at) out[s.step] = (out[s.step] ?? 0) + Math.round((until - s.at) / 1000);
+  });
+  return out;
+}
+
+/** Startet einen Lauf. `files`: zusätzliche Dateien für /work (z. B. ci-failed.log), geschrieben nach dem Aufräumen. */
+export async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string, files: Record<string, string> = {}) {
   const name = containerName(repo, issue.number);
   const dir = jobDir(cfg, repo, issue.number);
   mkdirSync(dir, { recursive: true });
@@ -64,6 +96,7 @@ export async function launch(cfg: Config, repo: string, issue: Issue, phase: Pha
   for (const f of JOB_OUTPUTS) rmSync(join(dir, f), { force: true });
   const language = await projectLanguage(repo);
   writeJobFile(join(dir, "prompt.md"), buildPrompt(cfg, repo, issue, phase, mode, prUrl, extra, language));
+  for (const [f, content] of Object.entries(files)) writeJobFile(join(dir, f), content);
 
   if (phase === "check" && !issue.comments.some((c) => isFactoryComment(c) && c.body.includes(`${MARK}claimed`))) {
     await comment(repo, issue.number, "claimed", texts(language).claimed);
@@ -77,27 +110,37 @@ export async function launch(cfg: Config, repo: string, issue: Issue, phase: Pha
   await setStage(cfg, repo, issue, status);
   await syncBoard(cfg, issue.url, status);
 
+  // Modell und Aufwand je Phase (#61); eine Fortsetzung nach dem Nutzungslimit nimmt die des unterbrochenen Laufs
+  const paused = mode === "resume" ? getState(cfg, repo, issue.number).resume : undefined;
+  const run = paused?.model ? { model: paused.model, ...(paused.effort ? { effort: paused.effort } : {}) } : runModel(cfg, phase, mode);
+
   const ghToken = (await gh(["auth", "token"])).trim();
   const authVar = process.env.CLAUDE_CODE_OAUTH_TOKEN ? "CLAUDE_CODE_OAUTH_TOKEN" : "ANTHROPIC_API_KEY";
   await docker(["rm", "-f", name]).catch(() => {});
   await docker([
     "run", "-d", "--name", name,
     "--label", "software-factory=1", "--label", `sf.repo=${repo}`, "--label", `sf.issue=${issue.number}`, "--label", `sf.phase=${phase}`, "--label", `sf.mode=${mode}`,
+    "--label", `sf.model=${run.model}`, ...(run.effort ? ["--label", `sf.effort=${run.effort}`] : []),
     ...agentLimits(cfg),
     "-e", `REPO=${repo}`, "-e", `ISSUE=${issue.number}`, "-e", `BRANCH=factory/${issue.number}`,
-    "-e", `MODEL=${cfg.model}`, "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`, "-e", `FACTORY_LANGUAGE=${language}`,
+    "-e", `MODEL=${run.model}`, ...(run.effort ? ["-e", `EFFORT=${run.effort}`] : []),
+    "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`, "-e", `FACTORY_LANGUAGE=${language}`,
     ...(mode === "resume" ? ["-e", "RESUME=1"] : []),
     "-e", "GH_TOKEN", "-e", authVar, // Werte kommen aus der Umgebung, nicht aus der Kommandozeile
     "-v", `${dir}:/work`, ...scenarioMount,
     await imageFor(cfg, repo),
   ], { GH_TOKEN: ghToken });
-  log("job:started", { repo, issue: issue.number, phase, mode, container: name });
+  log("job:started", { repo, issue: issue.number, phase, mode, container: name, model: run.model, effort: run.effort ?? null });
 }
 
-/** Wertet einen beendeten Container aus und räumt ihn weg. `reason` = Grund, warum der Runner ihn beendet hat. */
-export async function finish(cfg: Config, c: Container, reason?: string) {
+/**
+ * Wertet einen beendeten Container aus und räumt ihn weg. `reason` = Grund, warum der Runner ihn beendet hat.
+ * `stopped`: Der Runner hat den Lauf abgebrochen, weil er überholt ist (z. B. Abnahme bei rotem CI-Gate): nur
+ * festhalten (runs/, metrics.jsonl mit Ergebnis "stopped"), Status und Kommentare setzt der Aufrufer.
+ */
+export async function finish(cfg: Config, c: Container, reason?: string, opts: { stopped?: boolean } = {}) {
   const dir = jobDir(cfg, c.repo, c.issue);
-  const status: { status?: string; step?: string; pr?: string; unresolved?: boolean; update?: boolean } = readJobJson(join(dir, "status.json")) ?? {};
+  const status: { status?: string; step?: string; pr?: string; unresolved?: boolean; update?: boolean; at?: string } = readJobJson(join(dir, "status.json")) ?? {};
   let result: any = {};
   const tail = readJobFile(join(dir, "claude.jsonl"), 500_000) ?? "";
   try { result = JSON.parse(tail.trim().split("\n").pop() ?? ""); } catch {}
@@ -121,35 +164,42 @@ export async function finish(cfg: Config, c: Container, reason?: string) {
     if (check && typeof check === "object") reverify = check.reverify;
     else problem = check;
   }
-  const ended = !problem;
+  const ended = !problem && !opts.stopped;
   const errTail = redact(readJobFile(join(dir, "claude.err"), 1500) ?? "");
   // Vom Nutzungslimit unterbrochen (nicht vom Runner beendet): später mit demselben Arbeitsstand fortsetzen
   const state = getState(cfg, c.repo, c.issue);
-  const resumeAt = !ended && !reason ? limitResumeAt(`${typeof result.result === "string" ? result.result : ""}\n${errTail}`) : null;
+  const resumeAt = !ended && !reason && !opts.stopped ? limitResumeAt(`${typeof result.result === "string" ? result.result : ""}\n${errTail}`) : null;
   const resumeCount = (state.resume?.count ?? 0) + 1;
   const pause = resumeAt && resumeCount <= MAX_RESUMES;
   if (resumeAt && !pause) problem = t.limitExhausted(MAX_RESUMES);
   // Abnahme bestanden, aber erst noch ein Update des Branches (Status working): zählt als bestanden, nicht als Rückgabe
-  const metricStatus = ended
+  const metricStatus = opts.stopped ? "stopped" : ended
     ? (reverify ? "reverify" : status.status === "review" && status.unresolved ? "unresolved" : c.phase === "accept" && status.update ? "review" : status.status)
     : pause ? "paused" : "failed";
 
+  // Tatsächlich genutzt (Labels des Containers); Läufe von vor #61 haben keine, dann das Modell der Config
+  const model = c.model ?? cfg.model;
+  const effort = c.effort ?? null;
   log("job:finished", {
-    repo: c.repo, issue: c.issue, phase: c.phase, exitCode: c.exitCode, status: metricStatus, problem,
+    repo: c.repo, issue: c.issue, phase: c.phase, exitCode: c.exitCode, status: metricStatus, problem, model, effort,
     minutes: result.duration_ms ? Math.round(result.duration_ms / 60000) : null,
     turns: result.num_turns ?? null, costUsd: result.total_cost_usd ?? null,
   });
   // Bricht der Job vor Claude ab (Klonen, Checkout …), steht der Grund nur im Log des Containers
   const containerLog = redact((await docker(["logs", "--tail", "40", c.name]).catch(() => "")).slice(-1500));
+  // Zeit je Schritt eines Bau-Laufs (#59): bis zur Endmeldung, sonst bis zum Ende des Containers
+  const steps = c.phase === "build"
+    ? stepSeconds(readJobFile(join(dir, "steps.jsonl"), 100_000), Number.isFinite(Date.parse(status.at ?? "")) ? Date.parse(status.at!) : Date.parse(c.finishedAt))
+    : null;
   // Kurze Zusammenfassung des Laufs dauerhaft festhalten: Grundlage für den Verbesserungs-Lauf
   try {
     const runsDir = join(cfg.dataDir, "runs");
     mkdirSync(runsDir, { recursive: true });
     writeFileSync(join(runsDir, `${new Date().toISOString().replace(/[:.]/g, "-")}__${c.repo.replace("/", "__")}__${c.issue}__${c.phase}.json`), JSON.stringify({
-      repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode, exitCode: c.exitCode,
+      repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode, model, effort, exitCode: c.exitCode,
       status: metricStatus, problem, reported: status,
       result: typeof result.result === "string" ? redact(result.result.slice(0, 4000)) : null,
-      turns: result.num_turns ?? null, costUsd: result.total_cost_usd ?? null, errTail, containerLog,
+      turns: result.num_turns ?? null, costUsd: result.total_cost_usd ?? null, ...(steps ? { steps } : {}), errTail, containerLog,
     }, null, 2));
   } catch (e) { log("runs:error", { error: String(e) }); }
   // Dauerhaft festhalten, auch nach dem Aufräumen: Grundlage für factory-stats
@@ -157,12 +207,26 @@ export async function finish(cfg: Config, c: Container, reason?: string) {
   appendFileSync(join(cfg.dataDir, "metrics.jsonl"), JSON.stringify({
     t: new Date().toISOString(), repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode,
     status: metricStatus, exitCode: c.exitCode, seconds: Number.isFinite(seconds) ? seconds : null,
-    turns: result.num_turns ?? null, costUsd: result.total_cost_usd ?? null, model: cfg.model,
+    turns: result.num_turns ?? null, costUsd: result.total_cost_usd ?? null, model, effort, ...(steps ? { steps } : {}),
   }) + "\n");
 
-  if (ended) {
-    // Für welchen Stand des Standard-Branches der PR schon aktualisiert wurde, bleibt: sonst entstünde eine Schleife
-    setState(cfg, c.repo, c.issue, state.updatedFor ? { updatedFor: state.updatedFor } : {});
+  if (opts.stopped) {
+    // Überholt: Status und Kommentar setzt der Aufrufer
+  } else if (ended) {
+    // Für welchen Stand des Standard-Branches der PR schon aktualisiert wurde, bleibt (sonst entstünde eine Schleife),
+    // ebenso das CI-Gate des Head-Commits und die Art der Spec
+    setState(cfg, c.repo, c.issue, keptState(state));
+    // Gebaut und geprüft: ab jetzt wartet der Runner auf die Checks genau dieses Commits (#59)
+    const verified = c.phase === "build" && !reverify && (status.status === "accepting" || status.status === "review")
+      ? readJobJson(join(dir, "verify.json")) : null;
+    if (verified?.sha) {
+      startGate(cfg, c.repo, c.issue, String(verified.sha), Number.isFinite(Date.parse(verified.at)) ? verified.at : undefined);
+      // Für die Abnahme desselben Commits aufheben (#60)
+      try {
+        writeJobFile(join(dir, BUILD_VERIFY.json), readJobFile(join(dir, "verify.json"), 200_000) ?? "");
+        writeJobFile(join(dir, BUILD_VERIFY.md), readJobFile(join(dir, "verify.md"), 200_000) ?? "");
+      } catch (e) { log("verify:copy-error", { repo: c.repo, issue: c.issue, error: String(e) }); }
+    }
     if (reverify) {
       // Statt Abnahme: erst ein Lauf, der rebased und erneut prüft (Modus reverify, über den Marker beim nächsten Durchlauf)
       const issue = JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo, "--json", "number,title,body,url,labels,comments"]));
@@ -173,7 +237,9 @@ export async function finish(cfg: Config, c: Container, reason?: string) {
     }
   } else if (pause && resumeAt) {
     setLimitUntil(cfg, resumeAt);
-    setState(cfg, c.repo, c.issue, { ...state, resume: { at: resumeAt.toISOString(), phase: c.phase, count: resumeCount } });
+    // Modell und Aufwand merken: Die Fortsetzung läuft mit denselben, auch wenn sich die Config inzwischen ändert
+    setState(cfg, c.repo, c.issue, { ...state, resume: { at: resumeAt.toISOString(), phase: c.phase, count: resumeCount,
+      model, ...(effort ? { effort } : {}) } });
     const issue = JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo, "--json", "number,title,body,url,labels,comments"]));
     await setStage(cfg, c.repo, issue, "paused");
     await syncBoard(cfg, issue.url, "paused");

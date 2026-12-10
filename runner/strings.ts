@@ -48,7 +48,7 @@ export const BOARD: Record<Lang, BoardText> = {
       failed: { name: "Fehlgeschlagen", description: "Technisch hängen geblieben, Kommentar startet neuen Versuch" },
       paused: { name: "Pausiert", description: "Nutzungslimit erreicht, setzt nach dem Reset automatisch fort" },
     },
-    steps: { architecture: "Architektur", implementing: "Umsetzung", verifying: "Tests" },
+    steps: { architecture: "Architektur", implementing: "Umsetzung", verifying: "Tests", ci: "Wartet auf CI" },
     stepField: "Schritt",
     domainNotice: "Software Factory: Vorschauen laufen auf eigenen Ports.",
   },
@@ -67,7 +67,7 @@ export const BOARD: Record<Lang, BoardText> = {
       failed: { name: "Failed", description: "Technically stuck, a comment starts a new attempt" },
       paused: { name: "Paused", description: "Usage limit reached, resumes automatically after the reset" },
     },
-    steps: { architecture: "Architecture", implementing: "Implementation", verifying: "Tests" },
+    steps: { architecture: "Architecture", implementing: "Implementation", verifying: "Tests", ci: "Waiting for CI" },
     stepField: "Step",
     domainNotice: "Software Factory: previews run on their own ports.",
   },
@@ -120,6 +120,16 @@ type ProjectText = {
   updating: (why: "conflict" | "behind", base: string) => string;
   /** Andere haben nach der Prüfung auf den Branch gepusht: erneut prüfen statt Abnahme. `commits`: eine Zeile je Commit */
   reverifying: (commits: string[]) => string;
+  /** CI-Gate rot: zurück in die Entwicklung. `checks`: eine Zeile je rotem Check (Markdown-Link) */
+  ciRed: (checks: string[], n: number, max: number) => string;
+  /** CI-Gate rot, Rückgaben aufgebraucht: Kommentar zum Fehlschlag */
+  ciRedFinal: (checks: string[], max: number) => string;
+  /** CI-Gate ohne Ergebnis nach `minutes`: Kommentar zum Fehlschlag. `pending`: Namen der offenen Checks */
+  ciTimeout: (minutes: number, pending: string[]) => string;
+  /** Der Stand nach dem Rebase durch GitHub verletzt eine Regel der Factory (#60) */
+  rebaseRejected: (reason: string) => string;
+  /** Abnahme bestanden bzw. Update fertig und CI grün (oder keine Checks): jetzt Review */
+  ciGreen: (pr: string, noChecks: boolean) => string;
   /** Commit, der den Status gemergter Features in features/INDEX.md auf Done setzt */
   indexCommit: (features: IndexFeature[]) => string;
   /** Docs-PR dafür, wenn der Standard-Branch keine direkten Commits erlaubt */
@@ -184,6 +194,22 @@ export const TEXT: Record<Lang, ProjectText> = {
       `Die Factory rebased den Branch auf den neuen Stand (Merge-Commits fallen dabei weg, die übrigen Änderungen bleiben), ` +
       `prüft erneut und gibt ihn dann in die Abnahme.\n\n` +
       `_Den Standard-Branch musst du nicht in Factory-Branches mergen: Das macht die Factory selbst, per Rebase._`,
+    ciRed: (checks, n, max) =>
+      `### 🔴 CI ist rot, zurück in die Entwicklung\n\nDiese Checks des Pull Requests sind fehlgeschlagen:\n\n${checks.map((c) => `- ${c}`).join("\n")}\n\n` +
+      `Die Factory behebt das mit dem Log der Checks und lässt danach die Abnahme erneut laufen (Rückgabe ${n} von ${max}).\n\n_Du musst nichts tun._`,
+    ciRedFinal: (checks, max) =>
+      `### ⚠️ CI ist wieder rot, du entscheidest\n\nDie Factory hat rote Checks schon ${max}-mal behoben. Fehlgeschlagene Checks:\n\n` +
+      `${checks.map((c) => `- ${c}`).join("\n")}\n\n_Schreib einen Kommentar mit einem Hinweis, dann versucht sie es erneut._`,
+    ciTimeout: (minutes, pending) =>
+      `### ⚠️ CI ohne Ergebnis\n\nDie Checks des Pull Requests haben nach ${minutes} Minuten kein Ergebnis` +
+      (pending.length ? ` (noch offen: ${pending.map((p) => `\`${p}\``).join(", ")})` : "") +
+      `.\n\n_Hängt CI oder läuft es nicht an, schreib einen Kommentar: Dann versucht die Factory es erneut._`,
+    rebaseRejected: (reason) =>
+      `### ⚠️ Der Branch nach dem Rebase durch GitHub verletzt eine Regel der Factory\n\n**Grund:** ${reason}\n\n` +
+      `_Schreib einen Kommentar mit einem Hinweis, dann versucht die Factory es erneut._`,
+    ciGreen: (pr, noChecks) =>
+      `### 👀 ${noChecks ? "Keine CI-Checks am Pull Request" : "CI ist grün"}, bereit zum Review: ${pr}\n\n` +
+      `_Review und Merge machst du. Änderungswünsche einfach hier ins Issue schreiben. Den Branch hält die Factory selbst aktuell (per Rebase); bitte nicht den Standard-Branch hineinmergen._`,
     indexCommit: (features) =>
       `docs(features): Status Done für ${featureIds(features, (n) => `${n} Features`)} nach dem Merge\n\n${featureList(features)}`,
     indexPr: (features) => ({
@@ -256,6 +282,22 @@ export const TEXT: Record<Lang, ProjectText> = {
       `The factory rebases the branch onto the current state (merge commits drop out, the other changes stay), ` +
       `verifies again and then hands it to the acceptance.\n\n` +
       `_You do not need to merge the default branch into factory branches: the factory does that itself, by rebasing._`,
+    ciRed: (checks, n, max) =>
+      `### 🔴 CI is red, back to development\n\nThese checks of the pull request failed:\n\n${checks.map((c) => `- ${c}`).join("\n")}\n\n` +
+      `The factory fixes this with the checks' log and then runs the acceptance again (return ${n} of ${max}).\n\n_Nothing to do for you._`,
+    ciRedFinal: (checks, max) =>
+      `### ⚠️ CI is red again, your decision\n\nThe factory has already fixed red checks ${max} times. Failing checks:\n\n` +
+      `${checks.map((c) => `- ${c}`).join("\n")}\n\n_Write a comment with a hint and it will try again._`,
+    ciTimeout: (minutes, pending) =>
+      `### ⚠️ CI without a result\n\nThe checks of the pull request have no result after ${minutes} minutes` +
+      (pending.length ? ` (still open: ${pending.map((p) => `\`${p}\``).join(", ")})` : "") +
+      `.\n\n_If CI is stuck or does not start, write a comment and the factory will try again._`,
+    rebaseRejected: (reason) =>
+      `### ⚠️ The branch breaks a factory rule after GitHub's rebase\n\n**Reason:** ${reason}\n\n` +
+      `_Write a comment with a hint and the factory will try again._`,
+    ciGreen: (pr, noChecks) =>
+      `### 👀 ${noChecks ? "No CI checks on the pull request" : "CI is green"}, ready for review: ${pr}\n\n` +
+      `_Review and merge are yours. Just write change requests here in the issue. The factory keeps the branch up to date itself (by rebasing); please do not merge the default branch into it._`,
     indexCommit: (features) =>
       `docs(features): status Done for ${featureIds(features, (n) => `${n} features`)} after merge\n\n${featureList(features)}`,
     indexPr: (features) => ({

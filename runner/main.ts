@@ -5,7 +5,7 @@
 
 import { rmSync } from "node:fs";
 import { join } from "node:path";
-import { type Config, type Issue, type Container, type Phase, type Mode, CONFIG_PATH, FACTORY_DIR, loadConfig } from "./config.ts";
+import { type Config, type Issue, type Container, type Phase, type Mode, CONFIG_PATH, EFFORTS, FACTORY_DIR, loadConfig, modelConfigErrors } from "./config.ts";
 import { log, run, gh, docker } from "./shell.ts";
 import { CONTAINER_UID, setContainerUid, readJobJson } from "./jobfiles.ts";
 import { limitUntil } from "./limit.ts";
@@ -20,8 +20,12 @@ import { incidentIntake, heartbeat } from "./incidents.ts";
 import { initBoard, syncBoard } from "./board.ts";
 import { waitingFor, type DependencyState, dependencyStates } from "./dependencies.ts";
 import { syncIndex } from "./feature-index.ts";
-import { reviewUpdateReason } from "./build-check.ts";
-import { jobDir, scenarioDir, listContainers, launch, finish } from "./jobs.ts";
+import { branchRules, isOwnRebase, reviewUpdateReason } from "./build-check.ts";
+import { jobDir, scenarioDir, listContainers, launch, finish, reusableVerify } from "./jobs.ts";
+import {
+  type CiCheck, REBASE_WAIT_MS, ciGate, failingLog, gateRed, gateTimeout, gateToReview, isPlatformSpec, requestRebase, requiredChecks, startGate,
+} from "./ci.ts";
+import type { RebaseState } from "./issues.ts";
 import { previewLink, syncPreviews } from "./previews.ts";
 import { improveRunning, maybeImprove } from "./improve.ts";
 
@@ -39,6 +43,74 @@ async function lostJob(cfg: Config, repo: string, issue: Issue): Promise<boolean
   await comment(repo, issue.number, `failed:${lastFactoryMarker(issue)?.phase ?? "build"}`, texts(await projectLanguage(repo)).lost);
   setState(cfg, repo, issue.number, {});
   return false;
+}
+
+/** Offener PR des Factory-Branches mit Head-Commit (für das CI-Gate) und Zustand gegenüber dem Standard-Branch */
+type OpenPr = { id: string; url: string; number: number; headRefOid: string; baseRefName: string; mergeable?: string; mergeStateStatus?: string };
+async function openPr(repo: string, n: number): Promise<OpenPr | undefined> {
+  const pr = JSON.parse(await gh(["pr", "list", "-R", repo, "--head", `factory/${n}`, "--state", "open",
+    "--json", "id,url,number,headRefOid,baseRefName,mergeable,mergeStateStatus"]) || "[]")[0];
+  return pr?.url ? pr : undefined;
+}
+
+/**
+ * PR im Review, den GitHub auf Bitte des Runners rebased hat (#60). Der neue Head zählt als eigener Stand, wenn auf dem
+ * Branch nur Commits der Factory liegen; er muss dieselben Regeln erfüllen wie ein Bau (Spec, Merge-Commits, Ausnahmen vom
+ * Secret-Scan), und grüne Pflicht-Checks ersetzen für ihn factory-verify. Kein Kommentar, solange alles grün ist.
+ * Rückgabe true: Das Issue ist für diesen Durchlauf erledigt.
+ */
+async function followRebase(cfg: Config, repo: string, issue: Issue, pr: OpenPr, r: RebaseState): Promise<boolean> {
+  const n = issue.number;
+  const drop = (extra = {}) => setState(cfg, repo, n, { ...getState(cfg, repo, n), rebased: undefined, ...extra });
+  if (!r.sha) {
+    if (pr.headRefOid === r.from) {
+      if (Date.now() - Date.parse(r.at) < REBASE_WAIT_MS) { await syncBoard(cfg, issue.url, "review", "ci"); return true; }
+      // GitHub hat (noch) nicht rebased: für diesen Stand des Standard-Branches übernimmt der Update-Lauf des Agents
+      drop({ updatedFor: undefined, noRebaseFor: r.base });
+      log("review:rebase-missing", { repo, issue: n, base: r.base.slice(0, 7) });
+      return false;
+    }
+    if (!(await isOwnRebase(repo, pr.baseRefName, pr.headRefOid))) {
+      drop();
+      log("review:rebase-foreign", { repo, issue: n, head: pr.headRefOid.slice(0, 7) });
+      return false;
+    }
+    r = { ...r, sha: pr.headRefOid };
+    setState(cfg, repo, n, { ...getState(cfg, repo, n), rebased: r });
+    startGate(cfg, repo, n, r.sha!, r.at, { rebase: true });
+    // Eine Zeile je Rebase im Log; im Issue kein Kommentar
+    log("review:rebased", { repo, issue: n, from: r.from.slice(0, 7), to: r.sha!.slice(0, 7), base: r.base.slice(0, 7) });
+    const t = texts(await projectLanguage(repo));
+    const rules = await branchRules(repo, n, t, pr.url);
+    if (typeof rules === "string") {
+      await setStage(cfg, repo, issue, "failed");
+      await syncBoard(cfg, issue.url, "failed");
+      await comment(repo, n, "failed:build", t.rebaseRejected(rules));
+      return true;
+    }
+    if (rules) {
+      await setStage(cfg, repo, issue, "working");
+      await syncBoard(cfg, issue.url, "working");
+      await comment(repo, n, "reverify:build", t.reverifying(rules.reverify.map((x) => `\`${x.sha}\` ${x.subject} (${x.author})`)));
+      return true;
+    }
+  }
+  if (pr.headRefOid !== r.sha) { drop(); return false; }                                          // seitdem neu gepusht
+  const gate = await ciGate(cfg, repo, n, pr);
+  if (gate.result === "red") { await gateRed(cfg, repo, issue, gate.ci); return true; }
+  if (gate.result === "timeout") { await gateTimeout(cfg, repo, issue, gate.ci); return true; }
+  if (gate.result === "pending") { await syncBoard(cfg, issue.url, "review", "ci"); return true; }
+  // Grüne Pflicht-Checks: der Rebase gilt als geprüft, der PR bleibt im Review
+  setState(cfg, repo, n, { ...getState(cfg, repo, n), rebased: { ...r, verified: gate.result === "green" } });
+  log("review:rebase-verified", { repo, issue: n, sha: r.sha!.slice(0, 7), result: gate.result });
+  return false;
+}
+
+/** Bricht einen überholten Lauf ab (z. B. Abnahme bei rotem CI-Gate) und hält ihn als "stopped" fest, ohne Fehlschlag */
+async function stopRun(cfg: Config, c: Container, why: string) {
+  log("job:stopped", { repo: c.repo, issue: c.issue, reason: why });
+  await docker(["kill", c.name]).catch(() => {});
+  await finish(cfg, { ...c, running: false, exitCode: 137, finishedAt: new Date().toISOString() }, why, { stopped: true });
 }
 
 async function tickRepo(cfg: Config, repo: string, containers: Container[], slots: { free: number }) {
@@ -90,10 +162,50 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       // Genauen Schritt aus dem laufenden Job aufs Board bringen
       const step = readJobJson(join(jobDir(cfg, repo, issue.number), "status.json"), 10_000)?.step || undefined;
       if (status) await syncBoard(cfg, issue.url, status, step);
+      // CI rot während der Abnahme: Ihr Commit wird sich ändern, also anhalten und zurück in die Entwicklung (#59)
+      if (running.phase === "accept" && status === "accepting") {
+        const pr = await openPr(repo, issue.number);
+        const gate = pr ? await ciGate(cfg, repo, issue.number, pr) : null;
+        if (gate?.result === "red") {
+          await stopRun(cfg, running, "CI red");
+          slots.free++;
+          await gateRed(cfg, repo, issue, gate.ci);
+        }
+      }
       continue;
     }
     if (!status) { await setStage(cfg, repo, issue, "new"); }
     const current = stageOf(issue)!;
+    const marker = lastFactoryMarker(issue);
+    const answered = humanCommentsSinceFactory(cfg, issue).length > 0;
+
+    // CI-Gate (#59): Review erst, wenn die Abnahme bestanden hat (bzw. das Update fertig ist) und die Checks des
+    // Head-Commits grün sind. Rot: zurück in die Entwicklung. Plattform-Specs: Abnahme erst mit einem Ergebnis.
+    let gatePr: OpenPr | undefined;
+    if (current === "accepting" || (current === "working" && marker?.status === "updated")) {
+      gatePr = await openPr(repo, issue.number);
+      if (gatePr) {
+        const done = current === "working" || marker?.status === "passed" || marker?.status === "unresolved";
+        const gate = await ciGate(cfg, repo, issue.number, gatePr);
+        if (gate.result === "red") { await gateRed(cfg, repo, issue, gate.ci); continue; }
+        if (gate.result === "timeout") { await gateTimeout(cfg, repo, issue, gate.ci); continue; }
+        const result = gate.result;
+        if (done && (result === "green" || result === "none")) {
+          await gateToReview(cfg, repo, issue, gatePr.url, current === "working" ? "build" : "accept", gate.ci);
+          continue;
+        }
+        if (done || (result === "pending" && await isPlatformSpec(cfg, repo, issue))) {
+          await syncBoard(cfg, issue.url, current, "ci");                                     // "Wartet auf CI"
+          continue;
+        }
+      }
+    }
+    // Eigener Rebase im Review (#60), solange kein Änderungswunsch vorgeht
+    const rebased = current === "review" && !answered ? getState(cfg, repo, issue.number).rebased : undefined;
+    if (rebased && !rebased.verified) {
+      const pr = await openPr(repo, issue.number);
+      if (pr && await followRebase(cfg, repo, issue, pr, rebased)) continue;
+    }
     await syncBoard(cfg, issue.url, current);
     if (current === "done") continue;
 
@@ -104,19 +216,18 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     let lost = false;
     let released: number[] | null = null;                                                       // Abhängigkeiten gemergt
     let reviewUpdate: { why: "conflict" | "behind"; base: string; sha: string } | null = null;  // PR im Review veraltet
-    const marker = lastFactoryMarker(issue);
-    const answered = humanCommentsSinceFactory(cfg, issue).length > 0;
     if (current === "new") phase = "check";
     else if (current === "checking") { phase = "check"; mode = "retry"; lost = true; }          // Prüf-Job verloren
     else if (current === "approved") phase = "build";
     else if (current === "working") {
       phase = "build";
-      // Rückgabe aus der Abnahme, Update vor dem Review (Abnahme bestanden, Standard-Branch weiter) oder Job verloren
-      mode = marker?.status === "rework" ? "rework" : marker?.status === "update" ? "update" : marker?.status === "reverify" ? "reverify" : "retry";
+      // Rückgabe aus der Abnahme, Update vor dem Review (Abnahme bestanden, Standard-Branch weiter), CI rot oder Job verloren
+      mode = marker?.status === "rework" ? "rework" : marker?.status === "update" ? "update" : marker?.status === "reverify" ? "reverify"
+        : marker?.status === "cifailed" ? "ci-failed" : "retry";
       lost = mode === "retry";
       if (mode !== "retry") prUrl = (await findPr(repo, issue.number, "open"))?.url;
     }
-    else if (current === "accepting") { phase = "accept"; prUrl = (await findPr(repo, issue.number, "open"))?.url; }
+    else if (current === "accepting") { phase = "accept"; prUrl = gatePr?.url ?? (await findPr(repo, issue.number, "open"))?.url; }
     else if (answered && current === "question") { phase = (marker?.phase as Phase) ?? "check"; mode = "answer"; }
     else if (answered && current === "rejected") { phase = "check"; mode = "answer"; }
     else if (current === "waiting") {
@@ -154,12 +265,30 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     else if (current === "review") {
       // Im Review veraltet (die Pflicht-Checks verlangen einen aktuellen Branch) oder im Konflikt: die Factory aktualisiert
       // selbst, höchstens einmal je Stand des Standard-Branches. Nur PRs der Factory (Branch factory/<nr>).
-      const pr = JSON.parse(await gh(["pr", "list", "-R", repo, "--head", `factory/${issue.number}`, "--state", "open",
-        "--json", "url,mergeable,mergeStateStatus,baseRefName"]) || "[]")[0];
+      const pr = await openPr(repo, issue.number);
       const why = pr ? reviewUpdateReason(pr) : null;
-      if (!why) continue;
+      if (!pr || !why) continue;
       const sha = (await gh(["api", `repos/${repo}/git/ref/heads/${pr.baseRefName}`, "--jq", ".object.sha"])).trim();
-      if (!sha || getState(cfg, repo, issue.number).updatedFor === sha) continue;
+      const st = getState(cfg, repo, issue.number);
+      if (!sha || st.updatedFor === sha) continue;
+      // Nur veraltet, ohne Konflikt, und Pflicht-Checks prüfen den neuen Stand: GitHub rebased, ohne Agent und ohne Platz (#60).
+      // Ohne Pflicht-Checks würde nichts den neuen Commit prüfen: dann wie bisher der Update-Lauf.
+      if (why === "behind" && st.noRebaseFor !== sha) {
+        let required: string[] | null = null;
+        try { required = await requiredChecks(repo, pr.baseRefName); }
+        catch (e) { log("review:required-error", { repo, issue: issue.number, error: String(e).slice(0, 300) }); continue; }
+        if (required.length) {
+          try {
+            await requestRebase(pr);
+            setState(cfg, repo, issue.number, { ...getState(cfg, repo, issue.number), updatedFor: sha,
+              rebased: { from: pr.headRefOid, base: sha, at: new Date().toISOString() } });
+            continue;
+          } catch (e) {
+            // z. B. Konflikt, den GitHub erst jetzt sieht, oder fehlende Rechte: dann der Update-Lauf des Agents
+            log("review:rebase-error", { repo, issue: issue.number, error: String(e).slice(0, 300) });
+          }
+        }
+      }
       phase = "build"; mode = "update"; prUrl = pr.url; reviewUpdate = { why, base: pr.baseRefName, sha };
     }
     if (!phase) continue;
@@ -171,8 +300,13 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       if (!prUrl) prUrl = (await findPr(repo, issue.number, "open"))?.url;
       const reworks = reworksSinceApproval(issue);
       const last = reworks >= cfg.maxReworks;
+      // Hat der Bau genau den Head des PRs geprüft, übernimmt die Abnahme dieses Ergebnis (#60)
+      const reuse = reusableVerify(cfg, repo, issue.number, gatePr?.headRefOid);
       await launch(cfg, repo, issue, "accept", mode, prUrl,
-        `Acceptance round: ${reworks + 1}${last ? " (last round: no more returns. Passed → accepted, otherwise unresolved)" : ""}`);
+        `Acceptance round: ${reworks + 1}${last ? " (last round: no more returns. Passed → accepted, otherwise unresolved)" : ""}` +
+        (reuse ? `\n- Verification: factory-verify was green on exactly this commit (${gatePr!.headRefOid.slice(0, 7)}) in the build run. ` +
+          `Its result is in /work/verify.json and /work/verify.md. Do not run factory-verify again; say in your report that you reused it.` : ""),
+        reuse ?? {});
     } else if (reviewUpdate) {
       setState(cfg, repo, issue.number, { ...getState(cfg, repo, issue.number), updatedFor: reviewUpdate.sha });
       await comment(repo, issue.number, "update:review", texts(await projectLanguage(repo)).updating(reviewUpdate.why, reviewUpdate.base));
@@ -180,6 +314,10 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       await launch(cfg, repo, issue, phase, mode, prUrl, reviewUpdate.why === "conflict"
         ? "Reason: the PR conflicts with the default branch."
         : "Reason: the default branch has new commits, and the required checks need an up-to-date branch.");
+    } else if (mode === "ci-failed") {
+      // Der Lauf bekommt die roten Checks mit dem Ende ihrer Logs (/work/ci-failed.log)
+      const failing = (getState(cfg, repo, issue.number).ci?.failing ?? []) as CiCheck[];
+      await launch(cfg, repo, issue, phase, mode, prUrl, undefined, { "ci-failed.log": await failingLog(repo, failing) });
     } else if (released) {
       await comment(repo, issue.number, "released:check", texts(await projectLanguage(repo)).released(released));
       log("waiting:released", { repo, issue: issue.number, needs: released });
@@ -279,6 +417,41 @@ export async function inspectJobImage(cfg: Config): Promise<{ uid: number; creat
   return { uid, created };
 }
 
+/**
+ * Aufwand-Werte, die Claude Code im Job-Image annimmt, aus `claude --help` ("--effort <level> … (low, medium, …)").
+ * [] : Die CLI kennt --effort nicht. null: nicht feststellbar (dann gilt die Liste aus der Doku, EFFORTS).
+ */
+export async function imageEfforts(image: string): Promise<string[] | null> {
+  let help = "";
+  try { help = await docker(["run", "--rm", "--entrypoint", "claude", image, "--help"], undefined, 120_000); }
+  catch (e) { log("config:warning", { warning: `claude --help im Job-Image nicht lesbar: ${String(e).slice(0, 300)}` }); return null; }
+  if (!/--effort\b/.test(help)) return help.includes("--model") ? [] : null;
+  const m = help.match(/--effort\b[\s\S]{0,400}?\(([a-z,\s]+)\)/);
+  return m ? m[1].split(/[,\s]+/).filter(Boolean) : null;
+}
+
+/**
+ * Modell und Aufwand je Phase (#61): unbekannte Phase, ungültiges Modell oder ein Aufwand, den Claude Code im Job-Image
+ * nicht annimmt, ist ein Konfigurationsfehler beim Start (Exit-Code 78), damit nicht erst die Läufe scheitern.
+ * Rückgabe: die Aufwand-Werte, gegen die später neu gelesene Konfigurationen geprüft werden.
+ */
+export async function checkModelConfig(cfg: Config): Promise<string[]> {
+  const fix = `models in ${CONFIG_PATH}: Phasen check, build, accept, update; Felder model, effort (${EFFORTS.join(", ")})`;
+  const errors = modelConfigErrors(cfg);
+  if (errors.length) throw new ConfigError(`Konfiguration: ${errors.join("; ")}`, fix);
+  const wanted = Object.values(cfg.models ?? {}).map((e) => e?.effort).filter((x): x is string => !!x);
+  if (!wanted.length) return EFFORTS;
+  const known = await imageEfforts(cfg.image);
+  if (known && !known.length) {
+    throw new ConfigError(`Claude Code im Job-Image ${cfg.image} kennt --effort nicht, models setzt aber einen Aufwand`,
+      "Job-Image aktualisieren (factory-rollout) oder effort aus models entfernen");
+  }
+  const efforts = known ?? EFFORTS;
+  const unsupported = modelConfigErrors(cfg, efforts);
+  if (unsupported.length) throw new ConfigError(`Konfiguration: ${unsupported.join("; ")}`, fix);
+  return efforts;
+}
+
 /** Commit der laufenden Factory (kurz). null, wenn der Ordner kein Git-Repo ist. */
 export async function factoryVersion(dir = FACTORY_DIR): Promise<string | null> {
   try { return (await run(["git", "-C", dir, "rev-parse", "--short", "HEAD"])).trim() || null; } catch { return null; }
@@ -318,6 +491,7 @@ async function main() {
   }
   const image = await inspectJobImage(cfg);
   setContainerUid(image.uid);
+  const efforts = await checkModelConfig(cfg);
   setFactoryLogin((await gh(["api", "user", "--jq", ".login"])).trim());
   await initBoard(cfg);
   const version = await factoryVersion();
@@ -326,7 +500,7 @@ async function main() {
     version, image: { name: cfg.image, created: image.created },
     login: FACTORY_LOGIN, allowedUsers: cfg.allowedUsers ?? [],
     preview: cfg.preview ? previewLink(cfg, 1).replace(/:4001$/, ":4001…") : "aus",
-    containerUid: CONTAINER_UID, repos: cfg.repos, maxParallel: cfg.maxParallel, model: cfg.model, workflow: cfg.workflow,
+    containerUid: CONTAINER_UID, repos: cfg.repos, maxParallel: cfg.maxParallel, model: cfg.model, models: cfg.models ?? {}, workflow: cfg.workflow,
     heartbeat: cfg.heartbeatUrl ? "an" : "aus",
     incidents: cfg.incidents?.enabled
       ? { healthchecks: !!process.env.HEALTHCHECKS_API_KEY, grafana: !!process.env.GRAFANA_TOKEN, projects: Object.keys(cfg.incidents.projects ?? {}) }
@@ -335,7 +509,11 @@ async function main() {
   let versionCheckedAt = 0;
   while (true) {
     try {
-      cfg = loadConfig();
+      // Neu gelesen bei jedem Durchlauf; ungültige Modelle oder Aufwände werden nicht übernommen (gilt die letzte gültige)
+      const next = loadConfig();
+      const errors = modelConfigErrors(next, efforts);
+      if (errors.length) log("config:warning", { warning: "models ungültig, die Factory arbeitet mit der letzten gültigen Konfiguration", errors });
+      else cfg = next;
       await tick(cfg);
     } catch (e) {
       log("tick:error", { error: String(e) });

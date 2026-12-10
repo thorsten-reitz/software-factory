@@ -51,7 +51,7 @@ Baut ein Projekt auf einer Bibliothek auf, die es mit anderen Projekten teilt (z
 
 - **Prüfung:** Der Abschnitt „Voraussetzungen (Mensch)“ muss abgehakt sein (z. B. Infisical-Projekt, DNS, Server), sonst fragt die Factory nach.
 - **Bau:** Vorlagen aus [factory-pipelines](https://github.com/thorsten-reitz/factory-pipelines) statt eigener Pipelines. Änderungen an `.github/`, `.factory/delivery.json` und `deploy/` stehen eigens im PR-Text.
-- **Abnahme:** statt Browser-Test der CI-Lauf des PRs und die statischen Checks. Was erst nach dem Merge sichtbar ist (Deploy, Backup), steht im PR unter „Wird nach dem Merge geprüft“; das Ergebnis des Deploys kommentiert die Pipeline.
+- **Abnahme:** statt Browser-Test der CI-Lauf des PRs und die statischen Checks. Deshalb startet sie erst, wenn die Checks des PRs ein Ergebnis haben (bei anderen Specs startet die Abnahme sofort, parallel zur CI). Was erst nach dem Merge sichtbar ist (Deploy, Backup), steht im PR unter „Wird nach dem Merge geprüft“; das Ergebnis des Deploys kommentiert die Pipeline.
 
 Details: [conventions/README.md](../../conventions/README.md).
 
@@ -66,14 +66,15 @@ Details: [conventions/README.md](../../conventions/README.md).
   - Schritt **Architektur** → Skill `architecture` → `design.md` (Bug: reproduzieren, roter Test)
   - Schritt **Umsetzung** → Skill `build`, einschließlich `docs/architecture.md` und neuer Entscheidungen, wenn es das Dokument gibt (Bug: Fix)
   - Schritt **Tests** → Skill `qa` → `qa-report.md`
-  - Ergebnis: Pull Request → **Abnahme**
+  - Ergebnis: Pull Request → **Abnahme**, sobald `factory-verify` auf dem gepushten Commit grün ist. Der Bau wartet nicht auf CI.
 - **Abnahme** (eigener Lauf, neuer Agent, entwickelt nichts)
-  - Kennt nur Spec, Testszenarien und den PR-Branch. Startet die App und testet jedes Szenario im Browser.
-  - Bestanden → **Review**. Ist der Standard-Branch seit dem Bau weiter, bringt ein kurzer Lauf den Branch vorher per Rebase auf den neuen Stand und wartet die Pflicht-Checks ab; so ist der PR beim Review mergebar, ohne dass du aktualisieren und CI erneut abwarten musst. Veraltet der PR im Review (weil etwas anderes gemergt wurde) oder bekommt er einen Konflikt, aktualisiert die Factory ihn ebenso selbst, höchstens einmal je Stand des Standard-Branches. Nicht bestanden → Befunde zurück in die Entwicklung (max. 2 Runden, danach Review mit „Bitte genau prüfen")
+  - Kennt nur Spec, Testszenarien und den PR-Branch. Startet die App und testet jedes Szenario im Browser. Startet sofort nach dem Bau, während die CI des PRs noch läuft; sie wartet nicht auf CI und bewertet sie nicht.
+  - **CI-Gate (Runner):** Der Runner beobachtet die Checks des Head-Commits (Pflicht-Checks, ohne solche alle Checks; keine Checks: bestanden). Rot → laufende Abnahme anhalten, Kommentar mit den roten Checks, Bau-Lauf „CI rot“ mit dem Log, danach erneut Abnahme (höchstens 2-mal je Freigabe, dann entscheidest du). Kein Ergebnis nach `ciWaitMinutes` (60 Minuten) → fehlgeschlagen.
+  - Bestanden → **Review**, sobald das CI-Gate grün ist (bis dahin Schritt „Wartet auf CI“). Ist der Standard-Branch seit dem Bau weiter, bringt ein kurzer Lauf den Branch vorher per Rebase auf den neuen Stand; Review folgt, wenn CI auf dem neuen Stand grün ist. So ist der PR beim Review mergebar, ohne dass du aktualisieren und CI erneut abwarten musst. Veraltet der PR im Review (weil etwas anderes gemergt wurde), bittet der Runner GitHub, den Branch zu rebasen, höchstens einmal je Stand des Standard-Branches: kein Agent, kein Platz, kein Kommentar. Für diesen Stand gelten grüne Pflicht-Checks als Prüfung (statt `factory-verify`), die Regeln zu Spec, Merge-Commits und Secret-Scan-Ausnahmen gelten unverändert; rot → Agent-Lauf mit dem Log. Bei einem Konflikt, wenn GitHub den Rebase ablehnt oder in Repos ohne Pflicht-Checks aktualisiert wie bisher ein kurzer Agent-Lauf. Die Abnahme übernimmt das Ergebnis von `factory-verify` aus dem Bau, wenn es für genau den Commit gilt, den sie testet. Nicht bestanden → Befunde zurück in die Entwicklung (max. 2 Runden, danach Review mit „Bitte genau prüfen")
 
 ## Status auf dem Board
 
-Neu → In Prüfung → (Rückfrage | Abgelehnt | Wartet) → Freigegeben → In Arbeit (Schritt: Architektur · Umsetzung · Tests) → Abnahme → Review → Fertig. Technische Fehler: Fehlgeschlagen (ein Kommentar startet einen neuen Versuch).
+Neu → In Prüfung → (Rückfrage | Abgelehnt | Wartet) → Freigegeben → In Arbeit (Schritt: Architektur · Umsetzung · Tests) → Abnahme (Schritt „Wartet auf CI“, solange die Abnahme bestanden hat, CI aber noch läuft) → Review → Fertig. Technische Fehler: Fehlgeschlagen (ein Kommentar startet einen neuen Versuch).
 
 ## Status in `features/INDEX.md`
 

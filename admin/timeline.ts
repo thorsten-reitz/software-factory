@@ -67,6 +67,8 @@ export type Entry =
   | { kind: "run"; at: string; ms: number; phase: string; mode: string; result: string; turns: number | null; summary?: string; question?: string; problem?: string; detail?: string }
   | { kind: "gap"; at: string; ms: number; category: Category; status: string | null; needs?: number[] }
   | { kind: "comment"; at: string; login: string; url: string | null }
+  /** Ergebnis des CI-Gates für einen Commit (#59); rebase: der Commit ist der Rebase, um den der Runner GitHub gebeten hat (#60) */
+  | { kind: "ci"; at: string; result: string; sha: string; rebase?: boolean }
   | { kind: "end"; at: string };
 
 export type Timeline = {
@@ -163,8 +165,13 @@ export function buildTimeline(input: {
     if (c.marked || start === null || at < start || at > end) continue;
     entries.push({ kind: "comment", at: c.at, login: short(c.login, 60), url: httpsUrl(c.url) });
   }
+  for (const w of runs.filter((r) => r.kind === "ci")) {
+    const at = Date.parse(w.t);
+    if (start === null || !(at >= start && at <= end)) continue;
+    entries.push({ kind: "ci", at: w.t, result: short(w.result, 20), sha: short(w.sha, 12), ...((w as any).rebase ? { rebase: true } : {}) });
+  }
   if (!open) entries.push({ kind: "end", at: iso(end) });
-  const order = { start: 0, comment: 1, gap: 2, run: 2, end: 3 } as const;
+  const order = { start: 0, comment: 1, ci: 1, gap: 2, run: 2, end: 3 } as const;
   entries.sort((a, b) => Date.parse(a.at) - Date.parse(b.at) || order[a.kind] - order[b.kind]);
   const pr = graph?.prs.find((p) => p.state === "OPEN") ?? graph?.prs.find((p) => p.mergedAt) ?? graph?.prs[0];
   return {
@@ -240,6 +247,17 @@ export async function issueTimeline(cfg: Config, repo: string, issue: number, pr
 export function currentStep(cfg: Config, repo: string, issue: number): string | null {
   const text = readJobFile(join(cfg.dataDir, "jobs", `${repo.replace("/", "__")}__${issue}`, "status.json"), 10_000);
   try { const s = JSON.parse(text ?? ""); return typeof s?.step === "string" && s.step.trim() ? short(s.step, 80) : null; } catch { return null; }
+}
+
+/**
+ * Wartet der Runner auf CI (#59)? Aus dem Zustand des Runners je Issue (state/<repo>__<n>.json): ein CI-Gate ohne Ergebnis,
+ * oder grün, während die bestandene Abnahme bzw. das Update noch auf den nächsten Durchlauf wartet.
+ */
+export function ciWaiting(cfg: Config, repo: string, issue: number): boolean {
+  try {
+    const s = JSON.parse(readFileSync(join(cfg.dataDir, "state", `${repo.replace("/", "__")}__${issue}.json`), "utf8"));
+    return !!s?.ci?.sha && !s.ci.result;
+  } catch { return false; }
 }
 
 /** Abhängigkeiten eines wartenden Issues aus der letzten Zeile "waiting" in events.jsonl */
