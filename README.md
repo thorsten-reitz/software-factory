@@ -62,7 +62,7 @@ factory-stats            # alles
 factory-stats --tage 7   # letzte Woche
 ```
 
-Weil jede Aufgabe denselben Ablauf durchläuft, siehst du so, ob eine Änderung am Playbook, an den Skills oder am Modell etwas bringt: Laufzeit pro Aufgabe, Anteil Rückfragen, wie oft die Abnahme beim ersten Mal besteht, Zeit je Bau-Schritt und wie lange auf CI gewartet wird.
+Weil jede Aufgabe denselben Ablauf durchläuft, siehst du so, ob eine Änderung am Playbook, an den Skills oder am Modell etwas bringt: Laufzeit pro Aufgabe, Anteil Rückfragen, wie oft die Abnahme beim ersten Mal besteht, Zeit je Bau-Schritt und wie lange auf CI gewartet wird. Modell und Aufwand lassen sich je Phase einstellen (`models` in der Config) und mit `factory-stats --modell <phase>=<modell>` vergleichen: [Server-Anleitung, Einstellungen](docs/hostinger-vps-setup.md#12-einstellungen).
 
 ## Versionen und Rollout
 

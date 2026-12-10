@@ -704,7 +704,7 @@ test("Texte der Seite: gleiche Schlüssel auf Deutsch und Englisch, alle Zustän
 
 // ---------- Verlauf und Statistik (#50) ----------
 
-const { classify, comparePeriods, computeStats, statRows, totals } = await import("./stats.ts");
+const { classify, comparePeriods, computeStats, statRows, statsCommand, totals } = await import("./stats.ts");
 const { buildTimeline, issueTimeline, parseIssueGraph, resetTimelineCache } = await import("./timeline.ts");
 const { issueLists } = await import("./board.ts");
 const { spawnSync } = await import("node:child_process");
@@ -1468,4 +1468,35 @@ test("Warten auf CI: eigene Art in der Zeitleiste (statt Warteschlange), Zahlen 
   assert.ok(text.includes("Läufe insgesamt              2"), text);
   assert.ok(text.includes("Wartezeit auf CI             Median 36 min · Schnitt 36 min (1 Commits)"), text);
   assert.ok(text.includes("Schritt Umsetzung          Median 15,0 Min. (1 Läufe)"), text);
+});
+
+// ---------- Filter nach Modell und Aufwand einer Phase (#61) ----------
+
+test("factory-stats filtert nach dem Modell bzw. Aufwand einer Phase; Seite und Kommandozeile rechnen gleich", () => {
+  const t = (h: number) => new Date(at("2026-12-01T10:00:00Z") + h * 3600_000).toISOString();
+  const run = (h: number, issue: number, phase: string, mode: string, status: string, model: string, effort: string | null = null) =>
+    ({ t: t(h), repo: "a/b", issue, phase, mode, status, seconds: 600, turns: 3, costUsd: 1, model, effort });
+  const lines = [
+    run(0, 1, "check", "new", "approved", "opus"), run(1, 1, "build", "new", "accepting", "opus", "high"), run(2, 1, "accept", "new", "review", "opus"),
+    run(3, 2, "check", "new", "approved", "opus"), run(4, 2, "build", "new", "accepting", "sonnet"), run(5, 2, "accept", "new", "working", "opus"),
+    run(6, 2, "build", "rework", "accepting", "sonnet"), run(7, 2, "accept", "new", "review", "opus"),
+    run(8, 2, "build", "update", "review", "haiku"),
+    { t: t(9), kind: "ci", repo: "a/b", issue: 2, sha: "abc1234", result: "green", seconds: 300, checks: "required" },
+  ];
+  const sonnet = computeStats(lines as any, null, { model: "build=sonnet" });
+  assert.equal(sonnet.laeufe, 6, "nur Issue 2, alle seine Läufe");
+  assert.equal(sonnet.abnahme.zurueckgegeben, 1);
+  assert.equal(sonnet.ci.commits, 1);
+  assert.deepEqual(sonnet.modelle, { check: { opus: 1 }, build: { sonnet: 2 }, accept: { opus: 2 }, update: { haiku: 1 } });
+  assert.equal(computeStats(lines as any, null, { model: "update=haiku" }).laeufe, 6, "update = Bau im Modus update");
+  assert.equal(computeStats(lines as any, null, { effort: "build=high" }).laeufe, 3);
+  assert.equal(computeStats(lines as any, null, { effort: "build=default" }).laeufe, 6, "ohne Aufwand: default");
+  assert.equal(computeStats(lines as any, null, { model: "build=opus", effort: "build=high" }).laeufe, 3);
+  assert.equal(computeStats(lines as any, null, { model: "accept=sonnet" }).laeufe, 0);
+  const dir = mkdtempSync(join(tmpdir(), "sf-models-"));
+  writeFileSync(join(dir, "metrics.jsonl"), lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+  assert.deepEqual(JSON.parse(cli(dir, ["--modell", "build=sonnet", "--json"])), JSON.parse(JSON.stringify(sonnet)));
+  const text = cli(dir, ["--modell", "build=sonnet"]);
+  assert.ok(text.includes("Modell build=sonnet") && text.includes("build                      sonnet 2"), text);
+  assert.equal(statsCommand({ days: 14, model: "build=sonnet", effort: "build=high" }), "factory-stats --tage 14 --modell build=sonnet --aufwand build=high");
 });

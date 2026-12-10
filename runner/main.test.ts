@@ -313,6 +313,8 @@ const openPrs: Record<string, any> = {};
 /** CI des Head-Commits (#59): Pflicht-Checks aus Rulesets und Branch-Schutz, Check-Runs, Commit-Status, Job-Logs */
 const ci: { rules: string[]; classic: string[]; runs: any[]; statuses: any[]; logs: Record<string, string> } = { rules: [], classic: [], runs: [], statuses: [], logs: {} };
 const resetCi = () => { ci.rules = []; ci.classic = []; ci.runs = []; ci.statuses = []; ci.logs = {}; };
+/** Ausgabe von claude --help im Job-Image (Aufwand-Werte, #61) */
+let claudeHelp = "  --effort <level>                      Effort level for the current session\n                                        (low, medium, high, xhigh, max)\n  --model <model>   Model for the current session\n";
 /** Antwort von GitHub auf den erbetenen Rebase (Head laut Antwort; GitHub kann ihn auch später ausführen) */
 let rebaseReplyHead = "";
 /** Inhalt von Dateien auf dem Standard-Branch (gh api -H Accept: raw repos/a/b/contents/<pfad>) */
@@ -352,6 +354,7 @@ const ALL_STATUS_LABELS =["new", "checking", "question", "rejected", "waiting", 
     }
     if (cmd[0] === "docker" && cmd[1] === "image" && cmd[2] === "inspect") out = "2026-11-20T08:00:00Z\n";
     if (cmd[0] === "docker" && cmd[1] === "run" && cmd.includes("id")) out = "1001\n";
+    if (cmd[0] === "docker" && cmd[1] === "run" && cmd.includes("claude") && cmd.includes("--help")) out = claudeHelp;
     const setupRepo = cmd[0] === "gh" && cmd[1] === "api" && String(cmd[2]).match(/^repos\/(.+)\/contents\/\.factory\/setup\.json$/)?.[1];
     if (setupRepo && setupFiles[setupRepo]) out = JSON.stringify({ content: Buffer.from(setupFiles[setupRepo]).toString("base64") });
     if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "view") out = JSON.stringify(issueViews[viewed] ?? issue([]));
@@ -2083,4 +2086,107 @@ test("Abnahme übernimmt die Prüfung des Baus für denselben Commit, für einen
     const r = await finishBuild();
     assert.equal(JSON.parse(readFileSync(join(r.dir, "build-verify.json"), "utf8")).sha, headSha);
   } finally { resetCi(); }
+});
+
+// ---------- Modell und Aufwand je Phase (#61) ----------
+
+import { modelConfigErrors, runModel } from "./config.ts";
+import { checkModelConfig, imageEfforts } from "./main.ts";
+
+test("Modell je Phase: ohne models wie bisher; fehlende Einträge und Felder fallen auf model und den Standard-Aufwand zurück", () => {
+  assert.deepEqual(runModel({ model: "opus" }, "build", "new"), { model: "opus" });
+  const models = { check: { model: "opus", effort: "max" }, build: { effort: "high" }, update: { model: "sonnet" } };
+  assert.deepEqual(runModel({ model: "opus", models }, "check", "new"), { model: "opus", effort: "max" });
+  assert.deepEqual(runModel({ model: "opus", models }, "build", "rework"), { model: "opus", effort: "high" });
+  assert.deepEqual(runModel({ model: "opus", models }, "build", "ci-failed"), { model: "opus", effort: "high" });
+  assert.deepEqual(runModel({ model: "opus", models }, "build", "update"), { model: "sonnet" }, "Update-Lauf: eigener Eintrag");
+  assert.deepEqual(runModel({ model: "opus", models }, "build", "reverify"), { model: "sonnet" });
+  assert.deepEqual(runModel({ model: "opus", models }, "accept", "new"), { model: "opus" }, "Phase ohne Eintrag: model");
+  assert.deepEqual(runModel({ model: "opus", models: { build: { model: "sonnet" } } }, "build", "update"), { model: "opus" }, "update ohne Eintrag erbt nicht vom Bau");
+});
+
+test("Modell je Phase: unbekannte Phase, ungültiger Aufwand oder unbekanntes Feld sind Konfigurationsfehler (Exit-Code 78)", async () => {
+  assert.deepEqual(modelConfigErrors({ model: "opus" }), []);
+  assert.deepEqual(modelConfigErrors({ model: "opus", models: { check: {}, build: {}, accept: {}, update: {} } }), []);
+  assert.deepEqual(modelConfigErrors({ model: "opus", models: { build: { model: "claude-sonnet-5-5", effort: "xhigh" } } }), []);
+  const bad = modelConfigErrors({ model: "opus", models: { review: { model: "opus" }, build: { effort: "turbo" }, accept: { efort: "high" }, update: "sonnet" } as any });
+  assert.equal(bad.length, 4, bad.join("\n"));
+  assert.ok(bad.some((e) => e.includes("models.review: unbekannte Phase")));
+  assert.ok(bad.some((e) => e.includes("models.build.effort: \"turbo\"")));
+  assert.ok(bad.some((e) => e.includes("models.accept.efort: unbekanntes Feld")));
+  assert.ok(modelConfigErrors({ model: "opus", models: { build: { model: "opus; rm -rf /" } } }).length === 1);
+  // Beim Start: eine Zeile config:error, Exit-Code 78
+  let error: unknown;
+  await checkModelConfig(cfg({ models: { build: { effort: "turbo" } } })).catch((e) => { error = e; });
+  assert.ok(error instanceof ConfigError);
+  const exits: number[] = [];
+  const lines = await captureLog(() => startupFailed(error, (code) => { exits.push(code); }));
+  assert.deepEqual(exits, [EXIT_CONFIG]);
+  assert.equal(lines[0].event, "config:error");
+  assert.match(lines[0].error, /models\.build\.effort/);
+});
+
+test("Aufwand: nur Werte, die Claude Code im Job-Image kennt; ohne --effort im Image ist ein Aufwand ein Konfigurationsfehler", async () => {
+  assert.deepEqual(await imageEfforts("img"), ["low", "medium", "high", "xhigh", "max"]);
+  assert.deepEqual(await checkModelConfig(cfg({ models: { build: { effort: "max" } } })), ["low", "medium", "high", "xhigh", "max"]);
+  const saved = claudeHelp;
+  try {
+    claudeHelp = "  --effort <level>   Effort level (low, medium, high)\n  --model <model>  Model\n";
+    let error: unknown;
+    await checkModelConfig(cfg({ models: { build: { effort: "max" } } })).catch((e) => { error = e; });
+    assert.ok(error instanceof ConfigError && /effort: "max" wird nicht unterstützt/.test(error.message), String(error));
+    claudeHelp = "  --model <model>  Model for the current session\n";
+    error = undefined;
+    await checkModelConfig(cfg({ models: { check: { effort: "low" } } })).catch((e) => { error = e; });
+    assert.ok(error instanceof ConfigError && /kennt --effort nicht/.test(error.message), String(error));
+    // Ohne Aufwand in models fragt der Runner das Image gar nicht
+    calls.length = 0;
+    await checkModelConfig(cfg({ models: { build: { model: "sonnet" } } }));
+    assert.ok(!calls.some((x) => x.cmd.includes("--help")));
+  } finally { claudeHelp = saved; }
+});
+
+test("Lauf startet mit Modell und Aufwand seiner Phase; metrics.jsonl und Zusammenfassung nennen sie; Fortsetzung mit demselben Modell", async () => {
+  const models = { accept: { model: "sonnet", effort: "medium" } };
+  calls.length = 0;
+  await launch(cfg({ models }), "a/b", issue([]) as any, "accept", "new", "https://x/pull/1");
+  let run = calls.find((x) => x.cmd[0] === "docker" && x.cmd[1] === "run")!.cmd;
+  assert.ok(run.includes("MODEL=sonnet") && run.includes("EFFORT=medium") && run.includes("sf.model=sonnet") && run.includes("sf.effort=medium"), run.join(" "));
+  calls.length = 0;
+  await launch(cfg({ models }), "a/b", issue([]) as any, "build", "new");
+  run = calls.find((x) => x.cmd[0] === "docker" && x.cmd[1] === "run")!.cmd;
+  assert.ok(run.includes("MODEL=opus") && !run.some((x) => x.startsWith("EFFORT=")) && !run.some((x) => x.startsWith("sf.effort=")), run.join(" "));
+  // Ausgewertet wird, womit der Container lief (Labels), nicht die Config von jetzt
+  const config = cfg({ models: { build: { model: "haiku" } } });
+  const dir = join(config.dataDir, "jobs", "a__b__7");
+  mkdirSync(dir, { recursive: true });
+  writeFileSync(join(dir, "status.json"), '{"status":"question"}');
+  writeFileSync(join(dir, "claude.jsonl"), result());
+  await finish(config, { name: "sf-a-b-7", repo: "a/b", issue: 7, phase: "build", mode: "new", running: false, model: "sonnet", effort: "high",
+    startedAt: "2026-11-11T10:00:00Z", finishedAt: "2026-11-11T10:05:00Z", exitCode: 0 });
+  const metric = JSON.parse(readFileSync(join(config.dataDir, "metrics.jsonl"), "utf8").trim());
+  assert.equal(metric.model, "sonnet");
+  assert.equal(metric.effort, "high");
+  const { readdirSync } = await import("node:fs");
+  const summary = JSON.parse(readFileSync(join(config.dataDir, "runs", readdirSync(join(config.dataDir, "runs"))[0]), "utf8"));
+  assert.equal(summary.model, "sonnet");
+  assert.equal(summary.effort, "high");
+  // Vom Nutzungslimit unterbrochen: Fortsetzung mit Modell und Aufwand des unterbrochenen Laufs
+  writeFileSync(join(dir, "claude.jsonl"), result({ result: "You've hit your 5-hour limit · resets 1:40am (UTC)", is_error: true }));
+  rmSync(join(dir, "status.json"), { force: true });
+  await finish(config, { name: "sf-a-b-7", repo: "a/b", issue: 7, phase: "build", mode: "update", running: false, model: "sonnet", effort: "high",
+    startedAt: "2026-11-11T10:00:00Z", finishedAt: "2026-11-11T10:05:00Z", exitCode: 1 });
+  const state = JSON.parse(readFileSync(join(config.dataDir, "state", "a__b__7.json"), "utf8"));
+  assert.equal(state.resume.model, "sonnet");
+  calls.length = 0;
+  await launch(config, "a/b", issue([]) as any, "build", "resume");
+  run = calls.find((x) => x.cmd[0] === "docker" && x.cmd[1] === "run")!.cmd;
+  assert.ok(run.includes("MODEL=sonnet") && run.includes("EFFORT=high") && run.includes("RESUME=1"), run.join(" "));
+});
+
+test("Job-Start: --effort nur mit Wert, gültige Werte, CLAUDE_CODE_EFFORT_LEVEL kann es nicht überstimmen", () => {
+  const sh = readFileSync(join(import.meta.dirname, "..", "image", "entrypoint.sh"), "utf8");
+  assert.match(sh, /--model "\$MODEL" "\$\{EFFORT_ARGS\[@\]\}"/);
+  assert.match(sh, /case "\$EFFORT" in ""\|low\|medium\|high\|xhigh\|max\)/);
+  assert.match(sh, /unset CLAUDE_CODE_EFFORT_LEVEL/);
 });

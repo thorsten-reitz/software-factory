@@ -6,6 +6,9 @@
 //   factory-stats --tage 7        nur die letzten 7 Tage
 //   factory-stats --repo name     nur ein Repo (Teil des Namens reicht)
 //   factory-stats --seit 2026-11-12 [--bis 2026-11-19]   Zeitraum, z. B. vor/nach einer Playbook-Änderung
+//   factory-stats --modell build=sonnet   nur Issues, deren Bau-Läufe mit diesem Modell liefen (Phasen wie in
+//                                 config.json → models: check, build, accept, update), z. B. mit --seit/--bis zum Vergleich
+//   factory-stats --aufwand build=high    ebenso für den Aufwand (default = ohne Angabe, Standard von Claude Code)
 //   factory-stats --json          Rohdaten zusammengefasst als JSON
 //
 // metrics.jsonl hat außer den Läufen auch Wartezeiten auf CI ("kind":"ci", #59); Läufe zählen nur die Läufe.
@@ -14,7 +17,7 @@
 
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { BUILD_STEPS, computeStats, fmtDuration, fmtMinutes, fmtPct, fmtUsd, readJsonl, type MetricRun, type StatusEvent } from "../admin/stats.ts";
+import { BUILD_STEPS, computeStats, fmtDuration, fmtMinutes, fmtPct, fmtUsd, phaseValue, readJsonl, type MetricRun, type StatusEvent } from "../admin/stats.ts";
 
 const file = process.env.FACTORY_METRICS ?? "/var/lib/software-factory/metrics.jsonl";
 const eventsPath = process.env.FACTORY_EVENTS ?? join(dirname(file), "events.jsonl");
@@ -22,11 +25,15 @@ const arg = (name: string) => { const i = process.argv.indexOf(name); return i >
 const days = Number(arg("--tage") ?? 0);
 const repoFilter = arg("--repo");
 const since = arg("--seit"), until = arg("--bis");
+const model = arg("--modell"), effort = arg("--aufwand");
+for (const [name, value] of [["--modell", model], ["--aufwand", effort]] as const) {
+  if (value !== undefined && !phaseValue(value)) { console.error(`${name} erwartet <phase>=<wert>, Phase check, build, accept oder update (z. B. build=sonnet)`); process.exit(2); }
+}
 
 if (!existsSync(file)) { console.log(`Noch keine Daten (${file} fehlt).`); process.exit(0); }
 const allRuns = readJsonl<MetricRun>(file) ?? [];
 const events = readJsonl<StatusEvent>(eventsPath);
-const summary = computeStats(allRuns, events, { days, repo: repoFilter, since, until });
+const summary = computeStats(allRuns, events, { days, repo: repoFilter, since, until, model, effort });
 if (summary.laeufe === 0) { console.log("Keine Läufe im gewählten Zeitraum."); process.exit(0); }
 
 if (process.argv.includes("--json")) { console.log(JSON.stringify(summary, null, 2)); process.exit(0); }
@@ -36,7 +43,7 @@ const pct = fmtPct;
 const usd = (x: number) => fmtUsd(x);
 const e = summary.ereignisse;
 const zeitraum = since || until ? `${since ?? "Anfang"} bis ${until ?? "heute"}` : days > 0 ? `letzte ${days} Tage` : "gesamt";
-console.log(`\nSoftware Factory · Auswertung (${zeitraum}${repoFilter ? `, Repo: ${repoFilter}` : ""})\n`);
+console.log(`\nSoftware Factory · Auswertung (${zeitraum}${repoFilter ? `, Repo: ${repoFilter}` : ""}${model ? `, Modell ${model}` : ""}${effort ? `, Aufwand ${effort}` : ""})\n`);
 console.log(`Läufe insgesamt              ${summary.laeufe}`);
 console.log(`Aufgaben bis Review          ${summary.aufgabenBisReview}`);
 console.log(`Laufzeit pro Aufgabe         Median ${min(summary.laufzeitProAufgabeMedianSek)} · Schnitt ${min(summary.laufzeitProAufgabeSchnittSek)}`);
@@ -65,5 +72,10 @@ console.log(`\nAbnahme                      ${summary.abnahme.laeufe} Läufe`);
 console.log(`  beim ersten Mal bestanden  ${summary.abnahme.beimErstenMalBestanden} von ${summary.abnahme.mitAbnahme} (${pct(summary.abnahme.beimErstenMalBestanden, summary.abnahme.mitAbnahme)})`);
 console.log(`  zurückgegeben              ${summary.abnahme.zurueckgegeben}`);
 console.log(`  nicht bestanden (du entsch.) ${summary.abnahme.nichtBestandenMensch}`);
+console.log(`\nModelle je Phase (Läufe)`);
+for (const phase of ["check", "build", "accept", "update"]) {
+  const m = summary.modelle[phase];
+  if (m) console.log(`  ${phase.padEnd(27)}${Object.entries(m).map(([k, n]) => `${k} ${n}`).join(" · ")}`);
+}
 console.log(`\nFehlgeschlagen               ${summary.fehlgeschlagen}`);
 console.log(`Kosten-Gegenwert (API-Preis) ${usd(summary.kostenGegenwertUsd)}  · läuft über dein Abo, zählt gegen dessen Limits\n`);

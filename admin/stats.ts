@@ -18,6 +18,8 @@ export type Phase = "check" | "build" | "accept";
 export type MetricRun = {
   t: string; repo: string; issue: number; phase: Phase; mode?: string;
   status: string; seconds: number | null; turns: number | null; costUsd: number | null; model?: string;
+  /** Aufwand (claude --effort), null: Standard von Claude Code (#61) */
+  effort?: string | null;
   /** Bau-Läufe: Sekunden je Schritt (architecture, implementing, verifying) */
   steps?: Record<string, number>;
   /** "ci": Wartezeit auf CI statt eines Laufs (dann result, sha, checks statt Phase und Ergebnis) */
@@ -135,12 +137,38 @@ export const completeHistory = (evs: StatusEvent[]) => evs.length > 0 && evs[0].
 
 // ---------- Auswertung (factory-stats und Admin-Seite) ----------
 
-/** Zeitraum wie die Optionen von factory-stats: --tage, --repo, --seit, --bis */
-export type Filter = { days?: number; repo?: string; since?: string; until?: string };
+/**
+ * Zeitraum wie die Optionen von factory-stats: --tage, --repo, --seit, --bis; dazu --modell <phase>=<modell> und
+ * --aufwand <phase>=<aufwand> (#61): nur Issues, deren Läufe dieser Phase mit diesem Modell bzw. Aufwand liefen
+ * (Phase check, build, accept oder update; update = Bau-Läufe im Modus update oder reverify, wie in config.json → models).
+ */
+export type Filter = { days?: number; repo?: string; since?: string; until?: string; model?: string; effort?: string };
+
+/** Schlüssel in config.json → models für einen Lauf (wie modelPhaseOf im Runner) */
+export const modelPhase = (r: MetricRun) => (r.phase === "build" && (r.mode === "update" || r.mode === "reverify") ? "update" : r.phase);
+/** "build=sonnet" → { phase, value }; ungültig: null */
+export function phaseValue(spec: string | undefined): { phase: string; value: string } | null {
+  const m = String(spec ?? "").match(/^(check|build|accept|update)=(\S+)$/);
+  return m ? { phase: m[1], value: m[2] } : null;
+}
+/** Issues (repo#issue), deren Läufe der Phase zum Modell- bzw. Aufwand-Filter passen (beide: beides); null: kein solcher Filter */
+function modelTasks(runs: MetricRun[], f: Filter): Set<string> | null {
+  const matching = (spec: { phase: string; value: string }, field: (r: MetricRun) => string) =>
+    new Set(runs.filter((r) => isRun(r) && modelPhase(r) === spec.phase && field(r) === spec.value).map((r) => `${r.repo}#${r.issue}`));
+  const model = phaseValue(f.model), effort = phaseValue(f.effort);
+  const sets = [
+    ...(model ? [matching(model, (r) => r.model ?? "")] : []),
+    ...(effort ? [matching(effort, (r) => r.effort ?? "default")] : []),
+  ];
+  if (!sets.length) return null;
+  return new Set([...sets[0]].filter((t) => sets.every((x) => x.has(t))));
+}
 
 /** Die Läufe des Zeitraums, genau wie factory-stats sie immer gefiltert hat */
 export function filterRuns(runs: MetricRun[], f: Filter, now = Date.now()): MetricRun[] {
   let out = runs;
+  const tasks = modelTasks(runs, f);
+  if (tasks) out = out.filter((r) => tasks.has(`${r.repo}#${r.issue}`));
   if (f.days && f.days > 0) out = out.filter((r) => now - Date.parse(r.t) <= f.days! * 86400000);
   if (f.repo) out = out.filter((r) => String(r.repo).includes(f.repo!));
   if (f.since) out = out.filter((r) => r.t >= f.since!);
@@ -183,6 +211,8 @@ export type Summary = {
   entwicklung: { laeufe: number; schnittSek: number; schnittSchritte: number; aenderungswuensche: number; rueckgabenAusAbnahme: number; aktualisierungen: number };
   abnahme: { laeufe: number; bestanden: number; zurueckgegeben: number; nichtBestandenMensch: number; beimErstenMalBestanden: number; mitAbnahme: number };
   fehlgeschlagen: number; kostenGegenwertUsd: number;
+  /** Läufe je Phase (Schlüssel von models) und Modell[/Aufwand], z. B. { build: { "opus/high": 3, "sonnet": 1 } } (#61) */
+  modelle: Record<string, Record<string, number>>;
   /** Wartezeit auf CI je Commit (Push bis Ergebnis des Gates, #59) */
   ci: { commits: number; medianSek: number | null; schnittSek: number | null; rot: number; ohneErgebnis: number };
   /** Zeit je Schritt der Bau-Läufe (aus den Meldungen von factory-report), Median über die Läufe mit diesem Schritt */
@@ -224,6 +254,12 @@ export function computeStats(allRuns: MetricRun[], events: StatusEvent[] | null,
     abnahme: { laeufe: accepts.length, bestanden: accepts.filter((r) => r.status === "review").length, zurueckgegeben: accepts.filter((r) => r.status === "working").length, nichtBestandenMensch: accepts.filter((r) => r.status === "unresolved").length, beimErstenMalBestanden: firstPass, mitAbnahme: firstAccept.length },
     fehlgeschlagen: runs.filter((r) => r.status === "failed").length,
     kostenGegenwertUsd: sum(runs.map((r) => r.costUsd ?? 0)),
+    modelle: runs.reduce((m, r) => {
+      const key = `${r.model ?? "?"}${r.effort ? `/${r.effort}` : ""}`;
+      const p = (m[modelPhase(r)] ??= {});
+      p[key] = (p[key] ?? 0) + 1;
+      return m;
+    }, {} as Record<string, Record<string, number>>),
     ci: {
       commits: waits.length, medianSek: waits.length ? median(waits) : null, schnittSek: waits.length ? avg(waits) : null,
       rot: ciLines.filter((w) => w.result === "red").length, ohneErgebnis: ciLines.filter((w) => w.result === "timeout").length,
@@ -244,7 +280,8 @@ export function eventFigures(allRuns: MetricRun[], events: StatusEvent[] | null,
   const { from, to } = window(f, now);
   if (!(from >= first)) return null;
   const lead: number[] = [], you: number[] = [], queued: number[] = [], ci: number[] = [];
-  const done = events.filter((e) => e.to === "done" && (!f.repo || String(e.repo).includes(f.repo)));
+  const tasks = modelTasks(allRuns, f);
+  const done = events.filter((e) => e.to === "done" && (!f.repo || String(e.repo).includes(f.repo)) && (!tasks || tasks.has(`${e.repo}#${e.issue}`)));
   const seen = new Set<string>();
   for (const d of done) {
     const at = Date.parse(d.t);
@@ -286,7 +323,8 @@ export function comparePeriods(days: number, split: string | null, now = Date.no
 /** Der Aufruf von factory-stats, der dieselben Zahlen liefert */
 export function statsCommand(f: Filter): string {
   return ["factory-stats", ...(f.days ? ["--tage", String(f.days)] : []), ...(f.repo ? ["--repo", f.repo] : []),
-    ...(f.since ? ["--seit", f.since] : []), ...(f.until ? ["--bis", f.until] : [])].join(" ");
+    ...(f.since ? ["--seit", f.since] : []), ...(f.until ? ["--bis", f.until] : []),
+    ...(f.model ? ["--modell", f.model] : []), ...(f.effort ? ["--aufwand", f.effort] : [])].join(" ");
 }
 
 // ---------- Darstellung (gleich in factory-stats und auf der Seite) ----------

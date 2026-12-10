@@ -43,7 +43,7 @@ export type CiState = {
 /** noRebaseFor: Stand des Standard-Branches, für den der GitHub-Rebase nicht ging: dafür der Update-Lauf des Agents */
 export type RebaseState = { from: string; base: string; at: string; sha?: string; verified?: boolean };
 export type IssueState = {
-  lostRetries?: number; resume?: { at: string; phase: Phase; count: number }; updatedFor?: string; ci?: CiState; platform?: boolean;
+  lostRetries?: number; resume?: { at: string; phase: Phase; count: number; model?: string; effort?: string }; updatedFor?: string; ci?: CiState; platform?: boolean;
   rebased?: RebaseState; noRebaseFor?: string;
 };
 /** Was nach einem beendeten Lauf vom Zustand bleibt: Update-Stand, CI-Gate, Art der Spec */

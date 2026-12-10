@@ -12,7 +12,14 @@ export type Config = {
   language?: string;
   /** Wie viele Agent-Läufe gleichzeitig, über alle Phasen und Repos (Prüfung, Bau, Abnahme, Verbesserung) */
   maxParallel: number;
+  /** Modell aller Läufe, soweit `models` für die Phase nichts anderes sagt */
   model: string;
+  /**
+   * Modell und Aufwand (reasoning effort) je Phase (#61). Jeder Eintrag und jedes Feld ist optional; was fehlt, kommt aus
+   * `model` und dem Standard-Aufwand von Claude Code. `update`: kurze Läufe, die nur den Branch aktualisieren (Modus
+   * update und reverify). Unbekannte Phase oder ungültiger Aufwand: Konfigurationsfehler beim Start (Exit-Code 78).
+   */
+  models?: Partial<Record<ModelPhase, { model?: string; effort?: string }>>;
   workflow: string;
   pollSeconds: number;
   jobTimeoutMinutes: number;
@@ -62,8 +69,44 @@ export type Config = {
 
 export type Comment = { author: { login: string } | null; body: string; createdAt: string };
 export type Issue = { number: number; title: string; body: string; url: string; labels: { name: string }[]; comments: Comment[] };
-export type Container = { name: string; repo: string; issue: number; phase: Phase; mode: string; running: boolean; startedAt: string; finishedAt: string; exitCode: number };
+export type Container = {
+  name: string; repo: string; issue: number; phase: Phase; mode: string; running: boolean; startedAt: string; finishedAt: string; exitCode: number;
+  /** Modell und Aufwand, mit denen der Lauf gestartet wurde (Labels sf.model, sf.effort; fehlen bei Läufen von vor #61) */
+  model?: string; effort?: string;
+};
 export type Phase = "check" | "build" | "accept";
+/** Schlüssel in `models`: die drei Phasen und die kurzen Update-Läufe */
+export type ModelPhase = Phase | "update";
+export const MODEL_PHASES: ModelPhase[] = ["check", "build", "accept", "update"];
+/** Werte von `claude --effort` (Claude Code CLI-Referenz: low, medium, high, xhigh, max) */
+export const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
+const MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,99}$/;
+
+/** Prüft `models` und `model`. Rückgabe: Liste der Fehler (leer: in Ordnung). `efforts`: Werte, die das Job-Image kennt. */
+export function modelConfigErrors(cfg: Pick<Config, "model" | "models">, efforts: string[] = EFFORTS): string[] {
+  const errors: string[] = [];
+  if (typeof cfg.model !== "string" || !MODEL_NAME.test(cfg.model)) errors.push(`model: ungültiger Modellname ${JSON.stringify(cfg.model)}`);
+  if (cfg.models === undefined) return errors;
+  if (!cfg.models || typeof cfg.models !== "object" || Array.isArray(cfg.models)) return [...errors, "models: muss ein Objekt sein"];
+  for (const [phase, entry] of Object.entries(cfg.models)) {
+    if (!MODEL_PHASES.includes(phase as ModelPhase)) { errors.push(`models.${phase}: unbekannte Phase (erlaubt: ${MODEL_PHASES.join(", ")})`); continue; }
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) { errors.push(`models.${phase}: muss ein Objekt sein`); continue; }
+    for (const [key, value] of Object.entries(entry)) {
+      if (key === "model") { if (typeof value !== "string" || !MODEL_NAME.test(value)) errors.push(`models.${phase}.model: ungültiger Modellname ${JSON.stringify(value)}`); }
+      else if (key === "effort") { if (typeof value !== "string" || !efforts.includes(value)) errors.push(`models.${phase}.effort: ${JSON.stringify(value)} wird nicht unterstützt (erlaubt: ${efforts.join(", ")})`); }
+      else errors.push(`models.${phase}.${key}: unbekanntes Feld (erlaubt: model, effort)`);
+    }
+  }
+  return errors;
+}
+
+/** Welcher Eintrag von `models` für einen Lauf gilt: Update-Läufe (update, reverify) haben einen eigenen */
+export const modelPhaseOf = (phase: Phase, mode: string): ModelPhase => (phase === "build" && (mode === "update" || mode === "reverify") ? "update" : phase);
+/** Modell und Aufwand eines Laufs. Ohne Eintrag: `model` und kein Aufwand (Standard von Claude Code). */
+export function runModel(cfg: Pick<Config, "model" | "models">, phase: Phase, mode: string): { model: string; effort?: string } {
+  const entry = cfg.models?.[modelPhaseOf(phase, mode)];
+  return { model: entry?.model || cfg.model, ...(entry?.effort ? { effort: entry.effort } : {}) };
+}
 export type Mode = "new" | "answer" | "change-request" | "retry" | "rework" | "resume" | "dependencies-merged" | "update" | "reverify" | "ci-failed";
 
 export const CONFIG_PATH = process.env.FACTORY_CONFIG ?? "/etc/software-factory/config.json";

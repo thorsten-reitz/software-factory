@@ -2,7 +2,7 @@
 
 import { appendFileSync, mkdirSync, rmSync, writeFileSync, chownSync } from "node:fs";
 import { join } from "node:path";
-import type { Config, Issue, Container, Phase, Mode } from "./config.ts";
+import { type Config, type Issue, type Container, type Phase, type Mode, runModel } from "./config.ts";
 import { log, gh, docker } from "./shell.ts";
 import { CONTAINER_UID, readJobFile, writeJobFile, readJobJson, redact } from "./jobfiles.ts";
 import { MAX_RESUMES, limitResumeAt, setLimitUntil } from "./limit.ts";
@@ -44,6 +44,8 @@ export async function listContainers(): Promise<Container[]> {
       name, repo: info.Config.Labels["sf.repo"], issue: Number(info.Config.Labels["sf.issue"]),
       phase: (info.Config.Labels["sf.phase"] ?? "build") as Phase,
       mode: info.Config.Labels["sf.mode"] ?? "new",
+      ...(info.Config.Labels["sf.model"] ? { model: info.Config.Labels["sf.model"] } : {}),
+      ...(info.Config.Labels["sf.effort"] ? { effort: info.Config.Labels["sf.effort"] } : {}),
       finishedAt: info.State.FinishedAt,
       running: info.State.Running, startedAt: info.State.StartedAt, exitCode: info.State.ExitCode,
     });
@@ -108,21 +110,27 @@ export async function launch(cfg: Config, repo: string, issue: Issue, phase: Pha
   await setStage(cfg, repo, issue, status);
   await syncBoard(cfg, issue.url, status);
 
+  // Modell und Aufwand je Phase (#61); eine Fortsetzung nach dem Nutzungslimit nimmt die des unterbrochenen Laufs
+  const paused = mode === "resume" ? getState(cfg, repo, issue.number).resume : undefined;
+  const run = paused?.model ? { model: paused.model, ...(paused.effort ? { effort: paused.effort } : {}) } : runModel(cfg, phase, mode);
+
   const ghToken = (await gh(["auth", "token"])).trim();
   const authVar = process.env.CLAUDE_CODE_OAUTH_TOKEN ? "CLAUDE_CODE_OAUTH_TOKEN" : "ANTHROPIC_API_KEY";
   await docker(["rm", "-f", name]).catch(() => {});
   await docker([
     "run", "-d", "--name", name,
     "--label", "software-factory=1", "--label", `sf.repo=${repo}`, "--label", `sf.issue=${issue.number}`, "--label", `sf.phase=${phase}`, "--label", `sf.mode=${mode}`,
+    "--label", `sf.model=${run.model}`, ...(run.effort ? ["--label", `sf.effort=${run.effort}`] : []),
     ...agentLimits(cfg),
     "-e", `REPO=${repo}`, "-e", `ISSUE=${issue.number}`, "-e", `BRANCH=factory/${issue.number}`,
-    "-e", `MODEL=${cfg.model}`, "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`, "-e", `FACTORY_LANGUAGE=${language}`,
+    "-e", `MODEL=${run.model}`, ...(run.effort ? ["-e", `EFFORT=${run.effort}`] : []),
+    "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`, "-e", `FACTORY_LANGUAGE=${language}`,
     ...(mode === "resume" ? ["-e", "RESUME=1"] : []),
     "-e", "GH_TOKEN", "-e", authVar, // Werte kommen aus der Umgebung, nicht aus der Kommandozeile
     "-v", `${dir}:/work`, ...scenarioMount,
     await imageFor(cfg, repo),
   ], { GH_TOKEN: ghToken });
-  log("job:started", { repo, issue: issue.number, phase, mode, container: name });
+  log("job:started", { repo, issue: issue.number, phase, mode, container: name, model: run.model, effort: run.effort ?? null });
 }
 
 /**
@@ -169,8 +177,11 @@ export async function finish(cfg: Config, c: Container, reason?: string, opts: {
     ? (reverify ? "reverify" : status.status === "review" && status.unresolved ? "unresolved" : c.phase === "accept" && status.update ? "review" : status.status)
     : pause ? "paused" : "failed";
 
+  // Tatsächlich genutzt (Labels des Containers); Läufe von vor #61 haben keine, dann das Modell der Config
+  const model = c.model ?? cfg.model;
+  const effort = c.effort ?? null;
   log("job:finished", {
-    repo: c.repo, issue: c.issue, phase: c.phase, exitCode: c.exitCode, status: metricStatus, problem,
+    repo: c.repo, issue: c.issue, phase: c.phase, exitCode: c.exitCode, status: metricStatus, problem, model, effort,
     minutes: result.duration_ms ? Math.round(result.duration_ms / 60000) : null,
     turns: result.num_turns ?? null, costUsd: result.total_cost_usd ?? null,
   });
@@ -185,7 +196,7 @@ export async function finish(cfg: Config, c: Container, reason?: string, opts: {
     const runsDir = join(cfg.dataDir, "runs");
     mkdirSync(runsDir, { recursive: true });
     writeFileSync(join(runsDir, `${new Date().toISOString().replace(/[:.]/g, "-")}__${c.repo.replace("/", "__")}__${c.issue}__${c.phase}.json`), JSON.stringify({
-      repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode, exitCode: c.exitCode,
+      repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode, model, effort, exitCode: c.exitCode,
       status: metricStatus, problem, reported: status,
       result: typeof result.result === "string" ? redact(result.result.slice(0, 4000)) : null,
       turns: result.num_turns ?? null, costUsd: result.total_cost_usd ?? null, ...(steps ? { steps } : {}), errTail, containerLog,
@@ -196,7 +207,7 @@ export async function finish(cfg: Config, c: Container, reason?: string, opts: {
   appendFileSync(join(cfg.dataDir, "metrics.jsonl"), JSON.stringify({
     t: new Date().toISOString(), repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode,
     status: metricStatus, exitCode: c.exitCode, seconds: Number.isFinite(seconds) ? seconds : null,
-    turns: result.num_turns ?? null, costUsd: result.total_cost_usd ?? null, model: cfg.model, ...(steps ? { steps } : {}),
+    turns: result.num_turns ?? null, costUsd: result.total_cost_usd ?? null, model, effort, ...(steps ? { steps } : {}),
   }) + "\n");
 
   if (opts.stopped) {
@@ -226,7 +237,9 @@ export async function finish(cfg: Config, c: Container, reason?: string, opts: {
     }
   } else if (pause && resumeAt) {
     setLimitUntil(cfg, resumeAt);
-    setState(cfg, c.repo, c.issue, { ...state, resume: { at: resumeAt.toISOString(), phase: c.phase, count: resumeCount } });
+    // Modell und Aufwand merken: Die Fortsetzung läuft mit denselben, auch wenn sich die Config inzwischen ändert
+    setState(cfg, c.repo, c.issue, { ...state, resume: { at: resumeAt.toISOString(), phase: c.phase, count: resumeCount,
+      model, ...(effort ? { effort } : {}) } });
     const issue = JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo, "--json", "number,title,body,url,labels,comments"]));
     await setStage(cfg, c.repo, issue, "paused");
     await syncBoard(cfg, issue.url, "paused");

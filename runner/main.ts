@@ -5,7 +5,7 @@
 
 import { rmSync } from "node:fs";
 import { join } from "node:path";
-import { type Config, type Issue, type Container, type Phase, type Mode, CONFIG_PATH, FACTORY_DIR, loadConfig } from "./config.ts";
+import { type Config, type Issue, type Container, type Phase, type Mode, CONFIG_PATH, EFFORTS, FACTORY_DIR, loadConfig, modelConfigErrors } from "./config.ts";
 import { log, run, gh, docker } from "./shell.ts";
 import { CONTAINER_UID, setContainerUid, readJobJson } from "./jobfiles.ts";
 import { limitUntil } from "./limit.ts";
@@ -417,6 +417,41 @@ export async function inspectJobImage(cfg: Config): Promise<{ uid: number; creat
   return { uid, created };
 }
 
+/**
+ * Aufwand-Werte, die Claude Code im Job-Image annimmt, aus `claude --help` ("--effort <level> … (low, medium, …)").
+ * [] : Die CLI kennt --effort nicht. null: nicht feststellbar (dann gilt die Liste aus der Doku, EFFORTS).
+ */
+export async function imageEfforts(image: string): Promise<string[] | null> {
+  let help = "";
+  try { help = await docker(["run", "--rm", "--entrypoint", "claude", image, "--help"], undefined, 120_000); }
+  catch (e) { log("config:warning", { warning: `claude --help im Job-Image nicht lesbar: ${String(e).slice(0, 300)}` }); return null; }
+  if (!/--effort\b/.test(help)) return help.includes("--model") ? [] : null;
+  const m = help.match(/--effort\b[\s\S]{0,400}?\(([a-z,\s]+)\)/);
+  return m ? m[1].split(/[,\s]+/).filter(Boolean) : null;
+}
+
+/**
+ * Modell und Aufwand je Phase (#61): unbekannte Phase, ungültiges Modell oder ein Aufwand, den Claude Code im Job-Image
+ * nicht annimmt, ist ein Konfigurationsfehler beim Start (Exit-Code 78), damit nicht erst die Läufe scheitern.
+ * Rückgabe: die Aufwand-Werte, gegen die später neu gelesene Konfigurationen geprüft werden.
+ */
+export async function checkModelConfig(cfg: Config): Promise<string[]> {
+  const fix = `models in ${CONFIG_PATH}: Phasen check, build, accept, update; Felder model, effort (${EFFORTS.join(", ")})`;
+  const errors = modelConfigErrors(cfg);
+  if (errors.length) throw new ConfigError(`Konfiguration: ${errors.join("; ")}`, fix);
+  const wanted = Object.values(cfg.models ?? {}).map((e) => e?.effort).filter((x): x is string => !!x);
+  if (!wanted.length) return EFFORTS;
+  const known = await imageEfforts(cfg.image);
+  if (known && !known.length) {
+    throw new ConfigError(`Claude Code im Job-Image ${cfg.image} kennt --effort nicht, models setzt aber einen Aufwand`,
+      "Job-Image aktualisieren (factory-rollout) oder effort aus models entfernen");
+  }
+  const efforts = known ?? EFFORTS;
+  const unsupported = modelConfigErrors(cfg, efforts);
+  if (unsupported.length) throw new ConfigError(`Konfiguration: ${unsupported.join("; ")}`, fix);
+  return efforts;
+}
+
 /** Commit der laufenden Factory (kurz). null, wenn der Ordner kein Git-Repo ist. */
 export async function factoryVersion(dir = FACTORY_DIR): Promise<string | null> {
   try { return (await run(["git", "-C", dir, "rev-parse", "--short", "HEAD"])).trim() || null; } catch { return null; }
@@ -456,6 +491,7 @@ async function main() {
   }
   const image = await inspectJobImage(cfg);
   setContainerUid(image.uid);
+  const efforts = await checkModelConfig(cfg);
   setFactoryLogin((await gh(["api", "user", "--jq", ".login"])).trim());
   await initBoard(cfg);
   const version = await factoryVersion();
@@ -464,7 +500,7 @@ async function main() {
     version, image: { name: cfg.image, created: image.created },
     login: FACTORY_LOGIN, allowedUsers: cfg.allowedUsers ?? [],
     preview: cfg.preview ? previewLink(cfg, 1).replace(/:4001$/, ":4001…") : "aus",
-    containerUid: CONTAINER_UID, repos: cfg.repos, maxParallel: cfg.maxParallel, model: cfg.model, workflow: cfg.workflow,
+    containerUid: CONTAINER_UID, repos: cfg.repos, maxParallel: cfg.maxParallel, model: cfg.model, models: cfg.models ?? {}, workflow: cfg.workflow,
     heartbeat: cfg.heartbeatUrl ? "an" : "aus",
     incidents: cfg.incidents?.enabled
       ? { healthchecks: !!process.env.HEALTHCHECKS_API_KEY, grafana: !!process.env.GRAFANA_TOKEN, projects: Object.keys(cfg.incidents.projects ?? {}) }
@@ -473,7 +509,11 @@ async function main() {
   let versionCheckedAt = 0;
   while (true) {
     try {
-      cfg = loadConfig();
+      // Neu gelesen bei jedem Durchlauf; ungültige Modelle oder Aufwände werden nicht übernommen (gilt die letzte gültige)
+      const next = loadConfig();
+      const errors = modelConfigErrors(next, efforts);
+      if (errors.length) log("config:warning", { warning: "models ungültig, die Factory arbeitet mit der letzten gültigen Konfiguration", errors });
+      else cfg = next;
       await tick(cfg);
     } catch (e) {
       log("tick:error", { error: String(e) });
