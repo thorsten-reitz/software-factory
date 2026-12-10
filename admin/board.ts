@@ -63,6 +63,8 @@ export type IssueRow = {
   number: number; title: string; url: string; status: string; since: string | null;
   // Live-Angaben, ergänzt in main.ts (nicht im Cache): laufender Lauf, Schritt, Abhängigkeiten
   run?: { n: number; startedAt: string; phase: string }; step?: string; needs?: number[];
+  /** Der Runner wartet auf CI (CI-Gate offen, #59) */
+  ci?: boolean;
 };
 export type RepoCard = {
   repo: string; url: string; error: string | null; deploys: Deploy[]; items: BoardItem[];

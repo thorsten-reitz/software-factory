@@ -310,6 +310,11 @@ let mergeShas = "";
 let sinceCompare = "";
 /** Offene Factory-PRs: "<repo>:<branch>" → Antwort von gh pr list (url, mergeable, mergeStateStatus, baseRefName) */
 const openPrs: Record<string, any> = {};
+/** CI des Head-Commits (#59): Pflicht-Checks aus Rulesets und Branch-Schutz, Check-Runs, Commit-Status, Job-Logs */
+const ci: { rules: string[]; classic: string[]; runs: any[]; statuses: any[]; logs: Record<string, string> } = { rules: [], classic: [], runs: [], statuses: [], logs: {} };
+const resetCi = () => { ci.rules = []; ci.classic = []; ci.runs = []; ci.statuses = []; ci.logs = {}; };
+/** Inhalt von Dateien auf dem Standard-Branch (gh api -H Accept: raw repos/a/b/contents/<pfad>) */
+const rawFiles: Record<string, string> = {};
 /** Laufende Factory-Container (docker ps/inspect): Name → [repo, issue, phase] */
 let runningContainers: Record<string, [string, number, string]> = {};
 /** Einzelne Issues für gh issue view (Abhängigkeiten wartender Issues): Nummer → Antwort. Fehlt: wie Issue 7 ohne Kommentare */
@@ -365,6 +370,19 @@ const ALL_STATUS_LABELS =["new", "checking", "question", "rejected", "waiting", 
       out = (String(cmd[2]) === "repos/a/b/compare/main...factory/7" ? mergeShas : sinceCompare) + "\n";
     }
     if (cmd[0] === "docker" && cmd[1] === "logs") out = containerLog;
+    if (cmd[0] === "gh" && cmd[1] === "api") {
+      const path = String(cmd.find((x) => x.startsWith("repos/")) ?? "");
+      if (/\/rules\/branches\//.test(path)) out = ci.rules.join("\n");
+      else if (/^repos\/[^/]+\/[^/]+\/branches\//.test(path)) out = ci.classic.join("\n");
+      else if (/\/check-runs/.test(path)) out = ci.runs.map((r) => JSON.stringify(r)).join("\n");
+      else if (/\/commits\/[^/]+\/status$/.test(path)) out = ci.statuses.map((r) => JSON.stringify(r)).join("\n");
+      else if (/\/actions\/jobs\/(\d+)\/logs$/.test(path)) out = ci.logs[path.match(/jobs\/(\d+)/)![1]] ?? "";
+      else if (cmd.includes("Accept: application/vnd.github.raw")) {
+        const file = rawFiles[path.replace(/^repos\/[^/]+\/[^/]+\/contents\//, "")];
+        if (file === undefined) return { stdout: new Blob([""]).stream(), stderr: new Blob(["HTTP 404: Not Found"]).stream(), kill() {}, exited: Promise.resolve(1) };
+        out = file;
+      }
+    }
     if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "list") {
       out = cmd.includes("factory:review") ? "[]" : cmd.includes("factory:done") ? JSON.stringify(doneIssues[cmd[cmd.indexOf("-R") + 1]] ?? [])
         : cmd.includes("incident") ? JSON.stringify(incidentIssues[cmd[cmd.indexOf("-R") + 1]] ?? []) : listIssues;
@@ -1451,15 +1469,21 @@ test("factory-report accepted: ist der Standard-Branch weiter, erst ein Update s
   assert.ok(behind.comment.startsWith("<!-- software-factory:update:accept -->\n### ✅ Abnahme bestanden, die Factory bringt den Branch noch auf den neuen Stand"), behind.comment);
   assert.ok(behind.comment.includes("2 neue(n) Commit(s)") && behind.comment.includes("S-1 ✅"), behind.comment);
   assert.ok(/issue edit 7 .*--add-label factory:working/.test(behind.gh), behind.gh);
+  // Aktuell: bestanden, aber Review erst mit grünem CI-Gate (#59): Status bleibt accepting, Marker passed
   const fresh = reportWithRepo(["accepted", "Alles bestanden", "--pr", "https://x/pull/1", "--body-file", "report.md"], 0);
-  assert.ok(fresh.comment.startsWith("<!-- software-factory:review:accept -->\n### 👀 Abnahme bestanden, bereit zum Review"), fresh.comment);
-  assert.ok(/--add-label factory:review/.test(fresh.gh), fresh.gh);
+  assert.ok(fresh.comment.startsWith("<!-- software-factory:passed:accept -->\n### ✅ Abnahme bestanden: https://x/pull/1"), fresh.comment);
+  assert.ok(fresh.comment.includes("Sobald die CI-Checks des Pull Requests grün sind"), fresh.comment);
+  assert.ok(/--add-label factory:accepting/.test(fresh.gh) && !/factory:review/.test(fresh.gh), fresh.gh);
+  const unresolved = reportWithRepo(["unresolved", "S-2 rot", "--pr", "https://x/pull/1", "--body-file", "report.md"], 0);
+  assert.ok(unresolved.comment.startsWith("<!-- software-factory:unresolved:accept -->"), unresolved.comment);
+  assert.ok(/--add-label factory:accepting/.test(unresolved.gh) && !/factory:review/.test(unresolved.gh), unresolved.gh);
 });
 
-test("factory-report updated: nur im Bau, mit PR, meldet Review", () => {
-  const ok = reportWithRepo(["updated", "Auf main rebased, Checks grün", "--pr", "https://x/pull/1"], 0, "build");
+test("factory-report updated: nur im Bau, mit PR; Review erst nach dem CI-Gate", () => {
+  const ok = reportWithRepo(["updated", "Auf main rebased, geprüft", "--pr", "https://x/pull/1"], 0, "build");
   assert.equal(ok.code, 0, ok.stderr);
-  assert.ok(ok.comment.startsWith("<!-- software-factory:review:build -->\n### 👀 Branch auf dem neuen Stand, bereit zum Review: https://x/pull/1"), ok.comment);
+  assert.ok(ok.comment.startsWith("<!-- software-factory:updated:build -->\n### ✅ Branch auf dem neuen Stand: https://x/pull/1"), ok.comment);
+  assert.ok(/--add-label factory:working/.test(ok.gh) && !/factory:review/.test(ok.gh), ok.gh);
   assert.equal(reportWithRepo(["updated", "x", "--pr", "https://x/pull/1"], 0, "accept").code, 2);
   assert.equal(reportWithRepo(["updated", "x"], 0, "build").code, 2);
 });
@@ -1695,4 +1719,220 @@ test("Intake schreibt alle Checks ohne Ping-URL in den Runner-Zustand; ohne Schl
   try { await fetchHealthchecks(config); } finally { process.env.HEALTHCHECKS_API_KEY = key; }
   assert.equal(readRunnerState(config).healthchecks, undefined);
   hcResponse = { checks: [] };
+});
+
+// ---------- CI-Gate: der Runner wartet auf CI, nicht der Agent (#59) ----------
+
+import { evaluateGate, NO_CHECKS_GRACE_MS, type CiCheck } from "./ci.ts";
+import { stepSeconds } from "./jobs.ts";
+
+const HEAD = "head000000000000000000000000000000000001";
+const check = (name: string, state: CiCheck["state"], extra: Partial<CiCheck> = {}): CiCheck => ({ name, state, url: `https://x/${name}`, ...extra });
+
+test("CI-Gate: Pflicht-Checks entscheiden; fehlt einer noch, läuft er; ein roter genügt für rot", () => {
+  const now = Date.parse("2026-12-10T12:00:00Z");
+  const since = now - 60_000;
+  assert.equal(evaluateGate(["test"], [check("test", "success"), check("lint", "failure")], since, now).result, "green"); // nur Pflicht zählt
+  assert.equal(evaluateGate(["test", "delivery"], [check("test", "success")], since, now).result, "pending");           // delivery fehlt noch
+  const red = evaluateGate(["test", "delivery"], [check("test", "failure"), check("delivery", "pending")], since, now);
+  assert.equal(red.result, "red");
+  assert.deepEqual(red.failing.map((c) => c.name), ["test"]);
+  // Gleicher Name erneut gestartet: der neueste zählt
+  assert.equal(evaluateGate(["test"], [check("test", "failure", { startedAt: "2026-12-10T11:00:00Z" }), check("test", "success", { startedAt: "2026-12-10T11:30:00Z" })], since, now).result, "green");
+});
+
+test("CI-Gate: ohne Pflicht-Checks zählen alle Checks; ganz ohne Checks besteht es (nach der Schonfrist)", () => {
+  const now = Date.parse("2026-12-10T12:00:00Z");
+  assert.equal(evaluateGate([], [check("lint", "success"), check("e2e", "pending")], now, now).result, "pending");
+  assert.equal(evaluateGate([], [check("lint", "success"), check("e2e", "failure")], now, now).result, "red");
+  assert.equal(evaluateGate([], [check("lint", "success")], now, now).result, "green");
+  assert.equal(evaluateGate([], [], now - 60_000, now).result, "pending");                 // CI hat den Push evtl. noch nicht gesehen
+  assert.equal(evaluateGate([], [], now - NO_CHECKS_GRACE_MS, now).result, "none");        // keine Checks: besteht
+});
+
+/** Ein Durchlauf mit Issue 7, offenem PR #8 (Head HEAD) und dem CI-Stand aus `ci` */
+async function tickGate(o: { labels: string[]; comments?: any[]; dataDir?: string; running?: string; extra?: Partial<Config>; body?: string }) {
+  const dataDir = o.dataDir ?? tmp();
+  listIssues = JSON.stringify([{ ...issue(o.comments ?? []), body: o.body ?? "Spec: features/PROJ-2-ci/spec.md", labels: o.labels.map((name) => ({ name })) }]);
+  openPrs["a/b:factory/7"] = { url: "https://x/pull/8", number: 8, headRefOid: HEAD, baseRefName: "main", mergeable: "MERGEABLE", mergeStateStatus: "CLEAN" };
+  if (o.running) runningContainers = { "sf-a-b-7": ["a/b", 7, o.running] };
+  calls.length = 0;
+  const config = cfg({ dataDir, repos: ["a/b"], maxParallel: 2, ...(o.extra ?? {}) });
+  try { await tick(config); }
+  finally { listIssues = "[]"; delete openPrs["a/b:factory/7"]; runningContainers = {}; }
+  const state = (() => { try { return JSON.parse(readFileSync(join(dataDir, "state", "a__b__7.json"), "utf8")); } catch { return {}; } })();
+  const metrics = existsSync(join(dataDir, "metrics.jsonl")) ? readFileSync(join(dataDir, "metrics.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l)) : [];
+  return {
+    dataDir, state, metrics,
+    run: calls.find((x) => x.cmd[0] === "docker" && x.cmd[1] === "run"),
+    killed: calls.some((x) => x.cmd[0] === "docker" && x.cmd[1] === "kill"),
+    labels: calls.filter((x) => x.cmd[1] === "issue" && x.cmd[2] === "edit").map((x) => x.cmd.join(" ")),
+    posted: calls.filter((x) => x.cmd[1] === "issue" && x.cmd[2] === "comment").map((x) => x.stdin),
+  };
+}
+const passed = [c("alex", "<!-- software-factory:approved:check -->\nok"), c("alex", "<!-- software-factory:accepting:build -->\ngebaut"),
+  c("alex", "<!-- software-factory:passed:accept -->\n### ✅ Abnahme bestanden")];
+const built = [c("alex", "<!-- software-factory:approved:check -->\nok"), c("alex", "<!-- software-factory:accepting:build -->\ngebaut")];
+const ACCEPTING = ["factory", "factory:accepting"];
+
+test("CI-Gate: bestandene Abnahme und grüne Pflicht-Checks → Review; laufend oder rot nie", async () => {
+  resetCi();
+  ci.rules = ["test"]; ci.runs = [{ name: "test", status: "completed", conclusion: "success", id: 11, url: "https://x/job/11", startedAt: "2026-12-10T10:00:00Z" }];
+  try {
+    const green = await tickGate({ labels: ACCEPTING, comments: passed });
+    assert.ok(green.labels.some((l) => l.includes("--add-label factory:review")), green.labels.join("\n"));
+    assert.ok(green.posted.some((t) => t.startsWith("<!-- software-factory:review:accept -->\n### 👀 CI ist grün, bereit zum Review: https://x/pull/8")), green.posted.join("\n"));
+    assert.equal(green.run, undefined);
+    assert.equal(green.state.ci.result, "green");
+    const wait = green.metrics.find((m) => m.kind === "ci");
+    assert.ok(wait && wait.result === "green" && wait.sha === HEAD.slice(0, 7) && wait.checks === "required" && wait.seconds > 0, JSON.stringify(wait));
+    // Pflicht-Check läuft noch: kein Review, kein Lauf, kein Kommentar ("Wartet auf CI")
+    ci.runs = [{ name: "test", status: "in_progress", conclusion: null, id: 11 }];
+    const pending = await tickGate({ labels: ACCEPTING, comments: passed });
+    assert.deepEqual(pending.posted, []);
+    assert.ok(!pending.labels.some((l) => l.includes("factory:review")));
+    assert.equal(pending.run, undefined);
+    assert.ok(pending.state.ci && !pending.state.ci.result, JSON.stringify(pending.state));
+    // Pflicht-Check fehlt noch ganz: ebenso warten
+    ci.runs = [];
+    assert.ok(!(await tickGate({ labels: ACCEPTING, comments: passed })).labels.some((l) => l.includes("factory:review")));
+  } finally { resetCi(); }
+});
+
+test("CI-Gate: Abnahme startet, bevor CI fertig ist; kein Platz für das Warten auf CI", async () => {
+  resetCi();
+  ci.rules = ["test"]; ci.runs = [{ name: "test", status: "queued", conclusion: null, id: 11 }];
+  try {
+    const r = await tickGate({ labels: ACCEPTING, comments: built, extra: { maxParallel: 1 } });
+    assert.ok(r.run?.cmd.includes("PHASE=accept"), r.run?.cmd.join(" "));
+    const prompt = readFileSync(join(r.dataDir, "jobs", "a__b__7", "prompt.md"), "utf8");
+    assert.ok(prompt.includes("Do not wait for or judge the CI checks"), prompt);
+    // Bestanden, CI läuft noch: kein Container, also kein Platz belegt
+    const waiting = await tickGate({ labels: ACCEPTING, comments: passed, extra: { maxParallel: 1 } });
+    assert.equal(waiting.run, undefined);
+  } finally { resetCi(); }
+});
+
+test("CI-Gate: Plattform-Spec: Abnahme erst, wenn das Gate ein Ergebnis hat", async () => {
+  resetCi();
+  rawFiles["features/PROJ-2-ci/spec.md"] = "# PROJ-2: CI\n\n**Type:** Platform\n**Status:** Planned\n";
+  ci.rules = ["delivery"]; ci.runs = [{ name: "delivery", status: "in_progress", conclusion: null, id: 21 }];
+  try {
+    const wait = await tickGate({ labels: ACCEPTING, comments: built });
+    assert.equal(wait.run, undefined);
+    assert.equal(wait.state.platform, true);
+    ci.runs = [{ name: "delivery", status: "completed", conclusion: "success", id: 21 }];
+    const go = await tickGate({ labels: ACCEPTING, comments: built, dataDir: wait.dataDir });
+    assert.ok(go.run?.cmd.includes("PHASE=accept"), go.run?.cmd.join(" "));
+  } finally { resetCi(); delete rawFiles["features/PROJ-2-ci/spec.md"]; }
+});
+
+test("CI-Gate: rot → zurück in den Bau mit dem Log; laufende Abnahme wird angehalten; das dritte Rot geht an den Menschen", async () => {
+  resetCi();
+  ci.rules = ["test"];
+  ci.runs = [{ name: "test", status: "completed", conclusion: "failure", id: 31, url: "https://github.com/a/b/actions/runs/5/job/31", app: "github-actions" }];
+  ci.logs["31"] = "2026-12-10T10:00:00Z Running tests\n2026-12-10T10:01:00Z FAIL LoginTest GH_TOKEN=geheim";
+  try {
+    // Abnahme läuft: anhalten, als "stopped" erfassen, zurück in den Bau
+    const stopped = await tickGate({ labels: ACCEPTING, comments: built, running: "accept" });
+    assert.ok(stopped.killed);
+    assert.ok(stopped.metrics.some((m) => m.phase === "accept" && m.status === "stopped"), JSON.stringify(stopped.metrics));
+    assert.ok(stopped.labels.some((l) => l.includes("--add-label factory:working")), stopped.labels.join("\n"));
+    const note = stopped.posted.find((t) => t.startsWith("<!-- software-factory:cifailed:build -->")) ?? "";
+    assert.ok(note.includes("[test](https://github.com/a/b/actions/runs/5/job/31)") && note.includes("Rückgabe 1 von 2"), note);
+    assert.ok(!stopped.labels.some((l) => l.includes("factory:review")));
+    // Nächster Durchlauf: Bau im Modus ci-failed mit dem Log (ohne Zugangsdaten)
+    const fix = await tickGate({ labels: ["factory", "factory:working"], comments: [...built, c("alex", note)], dataDir: stopped.dataDir });
+    assert.ok(fix.run?.cmd.includes("sf.mode=ci-failed") && fix.run.cmd.includes("PHASE=build"), fix.run?.cmd.join(" "));
+    const log = readFileSync(join(stopped.dataDir, "jobs", "a__b__7", "ci-failed.log"), "utf8");
+    assert.ok(log.includes("FAIL LoginTest") && log.includes("=== test") && !log.includes("geheim"), log);
+    const prompt = readFileSync(join(stopped.dataDir, "jobs", "a__b__7", "prompt.md"), "utf8");
+    assert.ok(prompt.includes("CI failed") && prompt.includes("/work/ci-failed.log"), prompt);
+    // Zwei Rückgaben seit der Freigabe: das dritte Rot geht an den Menschen
+    const twice = [...built, c("alex", "<!-- software-factory:cifailed:build -->\nrot"), c("alex", "<!-- software-factory:cifailed:build -->\nrot"),
+      c("alex", "<!-- software-factory:accepting:build -->\ngebaut")];
+    const third = await tickGate({ labels: ACCEPTING, comments: twice });
+    assert.ok(third.labels.some((l) => l.includes("--add-label factory:failed")), third.labels.join("\n"));
+    assert.ok(third.posted.some((t) => t.startsWith("<!-- software-factory:failed:build -->\n### ⚠️ CI ist wieder rot, du entscheidest")), third.posted.join("\n"));
+    assert.equal(third.run, undefined);
+    // Neue Freigabe setzt den Zähler zurück
+    const fresh = await tickGate({ labels: ACCEPTING, comments: [...twice, c("alex", "<!-- software-factory:approved:check -->\nneu")] });
+    assert.ok(fresh.posted.some((t) => t.startsWith("<!-- software-factory:cifailed:build -->")), fresh.posted.join("\n"));
+  } finally { resetCi(); }
+});
+
+test("CI-Gate: kein Ergebnis nach ciWaitMinutes → fehlgeschlagen mit Grund", async () => {
+  resetCi();
+  ci.rules = ["delivery"]; ci.runs = [{ name: "delivery", status: "queued", conclusion: null, id: 41 }];
+  const dataDir = tmp();
+  mkdirSync(join(dataDir, "state"), { recursive: true });
+  writeFileSync(join(dataDir, "state", "a__b__7.json"), JSON.stringify({ ci: { sha: HEAD, since: new Date(Date.now() - 61 * 60_000).toISOString() } }));
+  try {
+    const r = await tickGate({ labels: ACCEPTING, comments: passed, dataDir });
+    assert.ok(r.labels.some((l) => l.includes("--add-label factory:failed")), r.labels.join("\n"));
+    const note = r.posted.find((t) => t.startsWith("<!-- software-factory:failed:build -->")) ?? "";
+    assert.ok(note.includes("nach 60 Minuten") && note.includes("`delivery`"), note);
+    assert.equal(r.metrics.find((m) => m.kind === "ci")?.result, "timeout");
+    // Mit kürzerer Wartezeit aus der Config: schon nach 30 Minuten
+    const d2 = tmp();
+    mkdirSync(join(d2, "state"), { recursive: true });
+    writeFileSync(join(d2, "state", "a__b__7.json"), JSON.stringify({ ci: { sha: HEAD, since: new Date(Date.now() - 31 * 60_000).toISOString() } }));
+    const short = await tickGate({ labels: ACCEPTING, comments: passed, dataDir: d2, extra: { ciWaitMinutes: 30 } });
+    assert.ok(short.posted.some((t) => t.includes("nach 30 Minuten")), short.posted.join("\n"));
+  } finally { resetCi(); }
+});
+
+test("CI-Gate: Repo ohne Pflicht-Checks: alle Checks des PRs; ganz ohne Checks besteht es", async () => {
+  resetCi();
+  ci.runs = [{ name: "lint", status: "completed", conclusion: "success", id: 51 }];
+  ci.statuses = [{ name: "ci/legacy", state: "failure", url: "https://ci.example/1" }];
+  try {
+    const red = await tickGate({ labels: ACCEPTING, comments: passed });
+    assert.ok(red.posted.some((t) => t.startsWith("<!-- software-factory:cifailed:build -->") && t.includes("ci/legacy")), red.posted.join("\n"));
+    assert.equal(red.metrics.find((m) => m.kind === "ci")?.checks, "all");
+    resetCi();
+    const dataDir = tmp();
+    mkdirSync(join(dataDir, "state"), { recursive: true });
+    writeFileSync(join(dataDir, "state", "a__b__7.json"), JSON.stringify({ ci: { sha: HEAD, since: new Date(Date.now() - NO_CHECKS_GRACE_MS - 1000).toISOString() } }));
+    const none = await tickGate({ labels: ACCEPTING, comments: passed, dataDir });
+    assert.ok(none.posted.some((t) => t.includes("Keine CI-Checks am Pull Request, bereit zum Review")), none.posted.join("\n"));
+  } finally { resetCi(); }
+});
+
+test("CI-Gate: fertiges Update wartet auf CI und geht dann ins Review", async () => {
+  resetCi();
+  ci.rules = ["test"]; ci.runs = [{ name: "test", status: "completed", conclusion: "success", id: 61 }];
+  try {
+    const r = await tickGate({ labels: ["factory", "factory:working"], comments: [...passed, c("alex", "<!-- software-factory:updated:build -->\n### ✅ Branch auf dem neuen Stand")] });
+    assert.equal(r.run, undefined); // kein Bau-Versuch, obwohl working ohne Container
+    assert.ok(r.posted.some((t) => t.startsWith("<!-- software-factory:review:build -->")), r.posted.join("\n"));
+  } finally { resetCi(); }
+});
+
+test("Nach dem Bau beginnt das Warten auf CI mit dem geprüften Commit; Zeit je Schritt in metrics.jsonl", async () => {
+  const steps = [
+    { step: "architecture", at: "2026-11-11T10:00:00Z" }, { step: "implementing", at: "2026-11-11T10:01:00Z" },
+    { step: "verifying", at: "2026-11-11T10:03:00Z" }, { step: "implementing", at: "2026-11-11T10:03:30Z" },
+  ].map((x) => JSON.stringify(x)).join("\n");
+  const r = await finishRun("build", {
+    "status.json": '{"status":"accepting","pr":"https://x/pull/1","at":"2026-11-11T10:04:00Z"}', "verify.json": JSON.stringify({ ...JSON.parse(greenVerify()), at: "2026-11-11T10:03:50Z" }),
+    "claude.jsonl": result(), "steps.jsonl": steps,
+  });
+  assert.equal(r.metric.status, "accepting");
+  assert.deepEqual(r.metric.steps, { architecture: 60, implementing: 150, verifying: 30 });
+  const state = JSON.parse(readFileSync(join(r.dir, "..", "..", "state", "a__b__7.json"), "utf8"));
+  assert.deepEqual(state.ci, { sha: headSha, since: "2026-11-11T10:03:50Z" });
+  assert.equal(stepSeconds(null, 0), null);
+});
+
+test("Kein Lauf wartet auf CI: Playbook und Prompts verlangen kein Warten auf Checks", () => {
+  const playbook = readFileSync(join(import.meta.dirname, "..", "playbooks", "factory.md"), "utf8");
+  assert.ok(!/--watch/.test(playbook), "gh pr checks --watch im Playbook");
+  assert.ok(!/wait for the required checks/i.test(playbook));
+  for (const mode of ["new", "update", "reverify", "rework", "change-request", "ci-failed", "retry"] as const) {
+    for (const phase of ["build", "accept"] as const) {
+      const prompt = buildPrompt(cfg(), "a/b", issue([]) as any, phase, mode, "https://x/pull/1");
+      assert.ok(!/wait for the required checks|--watch/i.test(prompt), `${phase}/${mode}`);
+    }
+  }
 });

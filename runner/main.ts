@@ -22,6 +22,7 @@ import { waitingFor, type DependencyState, dependencyStates } from "./dependenci
 import { syncIndex } from "./feature-index.ts";
 import { reviewUpdateReason } from "./build-check.ts";
 import { jobDir, scenarioDir, listContainers, launch, finish } from "./jobs.ts";
+import { type CiCheck, ciGate, failingLog, gateRed, gateTimeout, gateToReview, isPlatformSpec } from "./ci.ts";
 import { previewLink, syncPreviews } from "./previews.ts";
 import { improveRunning, maybeImprove } from "./improve.ts";
 
@@ -39,6 +40,21 @@ async function lostJob(cfg: Config, repo: string, issue: Issue): Promise<boolean
   await comment(repo, issue.number, `failed:${lastFactoryMarker(issue)?.phase ?? "build"}`, texts(await projectLanguage(repo)).lost);
   setState(cfg, repo, issue.number, {});
   return false;
+}
+
+/** Offener PR des Factory-Branches mit Head-Commit (für das CI-Gate) und Zustand gegenüber dem Standard-Branch */
+type OpenPr = { url: string; number: number; headRefOid: string; baseRefName: string; mergeable?: string; mergeStateStatus?: string };
+async function openPr(repo: string, n: number): Promise<OpenPr | undefined> {
+  const pr = JSON.parse(await gh(["pr", "list", "-R", repo, "--head", `factory/${n}`, "--state", "open",
+    "--json", "url,number,headRefOid,baseRefName,mergeable,mergeStateStatus"]) || "[]")[0];
+  return pr?.url ? pr : undefined;
+}
+
+/** Bricht einen überholten Lauf ab (z. B. Abnahme bei rotem CI-Gate) und hält ihn als "stopped" fest, ohne Fehlschlag */
+async function stopRun(cfg: Config, c: Container, why: string) {
+  log("job:stopped", { repo: c.repo, issue: c.issue, reason: why });
+  await docker(["kill", c.name]).catch(() => {});
+  await finish(cfg, { ...c, running: false, exitCode: 137, finishedAt: new Date().toISOString() }, why, { stopped: true });
 }
 
 async function tickRepo(cfg: Config, repo: string, containers: Container[], slots: { free: number }) {
@@ -90,10 +106,43 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       // Genauen Schritt aus dem laufenden Job aufs Board bringen
       const step = readJobJson(join(jobDir(cfg, repo, issue.number), "status.json"), 10_000)?.step || undefined;
       if (status) await syncBoard(cfg, issue.url, status, step);
+      // CI rot während der Abnahme: Ihr Commit wird sich ändern, also anhalten und zurück in die Entwicklung (#59)
+      if (running.phase === "accept" && status === "accepting") {
+        const pr = await openPr(repo, issue.number);
+        const gate = pr ? await ciGate(cfg, repo, issue.number, pr) : null;
+        if (gate?.result === "red") {
+          await stopRun(cfg, running, "CI red");
+          slots.free++;
+          await gateRed(cfg, repo, issue, gate.ci);
+        }
+      }
       continue;
     }
     if (!status) { await setStage(cfg, repo, issue, "new"); }
     const current = stageOf(issue)!;
+    const marker = lastFactoryMarker(issue);
+
+    // CI-Gate (#59): Review erst, wenn die Abnahme bestanden hat (bzw. das Update fertig ist) und die Checks des
+    // Head-Commits grün sind. Rot: zurück in die Entwicklung. Plattform-Specs: Abnahme erst mit einem Ergebnis.
+    let gatePr: OpenPr | undefined;
+    if (current === "accepting" || (current === "working" && marker?.status === "updated")) {
+      gatePr = await openPr(repo, issue.number);
+      if (gatePr) {
+        const done = current === "working" || marker?.status === "passed" || marker?.status === "unresolved";
+        const gate = await ciGate(cfg, repo, issue.number, gatePr);
+        if (gate.result === "red") { await gateRed(cfg, repo, issue, gate.ci); continue; }
+        if (gate.result === "timeout") { await gateTimeout(cfg, repo, issue, gate.ci); continue; }
+        const result = gate.result;
+        if (done && (result === "green" || result === "none")) {
+          await gateToReview(cfg, repo, issue, gatePr.url, current === "working" ? "build" : "accept", gate.ci);
+          continue;
+        }
+        if (done || (result === "pending" && await isPlatformSpec(cfg, repo, issue))) {
+          await syncBoard(cfg, issue.url, current, "ci");                                     // "Wartet auf CI"
+          continue;
+        }
+      }
+    }
     await syncBoard(cfg, issue.url, current);
     if (current === "done") continue;
 
@@ -104,19 +153,19 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     let lost = false;
     let released: number[] | null = null;                                                       // Abhängigkeiten gemergt
     let reviewUpdate: { why: "conflict" | "behind"; base: string; sha: string } | null = null;  // PR im Review veraltet
-    const marker = lastFactoryMarker(issue);
     const answered = humanCommentsSinceFactory(cfg, issue).length > 0;
     if (current === "new") phase = "check";
     else if (current === "checking") { phase = "check"; mode = "retry"; lost = true; }          // Prüf-Job verloren
     else if (current === "approved") phase = "build";
     else if (current === "working") {
       phase = "build";
-      // Rückgabe aus der Abnahme, Update vor dem Review (Abnahme bestanden, Standard-Branch weiter) oder Job verloren
-      mode = marker?.status === "rework" ? "rework" : marker?.status === "update" ? "update" : marker?.status === "reverify" ? "reverify" : "retry";
+      // Rückgabe aus der Abnahme, Update vor dem Review (Abnahme bestanden, Standard-Branch weiter), CI rot oder Job verloren
+      mode = marker?.status === "rework" ? "rework" : marker?.status === "update" ? "update" : marker?.status === "reverify" ? "reverify"
+        : marker?.status === "cifailed" ? "ci-failed" : "retry";
       lost = mode === "retry";
       if (mode !== "retry") prUrl = (await findPr(repo, issue.number, "open"))?.url;
     }
-    else if (current === "accepting") { phase = "accept"; prUrl = (await findPr(repo, issue.number, "open"))?.url; }
+    else if (current === "accepting") { phase = "accept"; prUrl = gatePr?.url ?? (await findPr(repo, issue.number, "open"))?.url; }
     else if (answered && current === "question") { phase = (marker?.phase as Phase) ?? "check"; mode = "answer"; }
     else if (answered && current === "rejected") { phase = "check"; mode = "answer"; }
     else if (current === "waiting") {
@@ -180,6 +229,10 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       await launch(cfg, repo, issue, phase, mode, prUrl, reviewUpdate.why === "conflict"
         ? "Reason: the PR conflicts with the default branch."
         : "Reason: the default branch has new commits, and the required checks need an up-to-date branch.");
+    } else if (mode === "ci-failed") {
+      // Der Lauf bekommt die roten Checks mit dem Ende ihrer Logs (/work/ci-failed.log)
+      const failing = (getState(cfg, repo, issue.number).ci?.failing ?? []) as CiCheck[];
+      await launch(cfg, repo, issue, phase, mode, prUrl, undefined, { "ci-failed.log": await failingLog(repo, failing) });
     } else if (released) {
       await comment(repo, issue.number, "released:check", texts(await projectLanguage(repo)).released(released));
       log("waiting:released", { repo, issue: issue.number, needs: released });

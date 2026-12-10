@@ -242,6 +242,17 @@ export function currentStep(cfg: Config, repo: string, issue: number): string | 
   try { const s = JSON.parse(text ?? ""); return typeof s?.step === "string" && s.step.trim() ? short(s.step, 80) : null; } catch { return null; }
 }
 
+/**
+ * Wartet der Runner auf CI (#59)? Aus dem Zustand des Runners je Issue (state/<repo>__<n>.json): ein CI-Gate ohne Ergebnis,
+ * oder grün, während die bestandene Abnahme bzw. das Update noch auf den nächsten Durchlauf wartet.
+ */
+export function ciWaiting(cfg: Config, repo: string, issue: number): boolean {
+  try {
+    const s = JSON.parse(readFileSync(join(cfg.dataDir, "state", `${repo.replace("/", "__")}__${issue}.json`), "utf8"));
+    return !!s?.ci?.sha && !s.ci.result;
+  } catch { return false; }
+}
+
 /** Abhängigkeiten eines wartenden Issues aus der letzten Zeile "waiting" in events.jsonl */
 export function needsOf(events: StatusEvent[], repo: string, issue: number): number[] {
   const last = eventsOf(events, repo, issue).filter((e) => e.to === "waiting").pop();

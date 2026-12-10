@@ -21,6 +21,8 @@ export type Config = {
   containerMemory: string;
   /** Wie oft die Abnahme zurück in die Entwicklung geben darf. Danach entscheidet der Mensch. */
   maxReworks: number;
+  /** So lange wartet der Runner nach einem Push auf ein Ergebnis der Checks (CI-Gate), danach: fehlgeschlagen. Standard: 60 */
+  ciWaitMinutes: number;
   /** GitHub-Nutzer, deren Kommentare die Factory als Antwort oder Änderungswunsch annimmt (zusätzlich zum eigenen Login) */
   allowedUsers?: string[];
   project?: { owner: string; number: number };
@@ -62,7 +64,7 @@ export type Comment = { author: { login: string } | null; body: string; createdA
 export type Issue = { number: number; title: string; body: string; url: string; labels: { name: string }[]; comments: Comment[] };
 export type Container = { name: string; repo: string; issue: number; phase: Phase; mode: string; running: boolean; startedAt: string; finishedAt: string; exitCode: number };
 export type Phase = "check" | "build" | "accept";
-export type Mode = "new" | "answer" | "change-request" | "retry" | "rework" | "resume" | "dependencies-merged" | "update" | "reverify";
+export type Mode = "new" | "answer" | "change-request" | "retry" | "rework" | "resume" | "dependencies-merged" | "update" | "reverify" | "ci-failed";
 
 export const CONFIG_PATH = process.env.FACTORY_CONFIG ?? "/etc/software-factory/config.json";
 /** Ordner des Factory-Repos auf dem Server (z. B. /opt/software-factory) */
@@ -73,6 +75,6 @@ export function loadConfig(path = CONFIG_PATH): Config {
   return {
     label: "factory", maxParallel: 2, model: "opus", workflow: "starter-kit", pollSeconds: 60,
     jobTimeoutMinutes: 90, image: "software-factory-job:latest", dataDir: "/var/lib/software-factory",
-    containerMemory: "3g", maxReworks: 2, ...c,
+    containerMemory: "3g", maxReworks: 2, ciWaitMinutes: 60, ...c,
   };
 }

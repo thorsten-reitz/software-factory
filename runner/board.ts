@@ -12,7 +12,8 @@ const STATUS_COLORS: Record<string, string> = {
 };
 
 // ---------- Board (GitHub Projects, optional) ----------
-// Spalten = Standardfeld "Status" des Boards. Zusatzfeld "Schritt" zeigt bei "In Arbeit" den genauen Schritt.
+// Spalten = Standardfeld "Status" des Boards. Zusatzfeld "Schritt" zeigt bei "In Arbeit" den genauen Schritt und bei
+// jedem Status "Wartet auf CI", solange das CI-Gate offen ist (#59).
 
 type BoardField = { id: string; options: Record<string, string> };
 let board: { id: string; status: BoardField; step: BoardField } | null = null;
@@ -109,7 +110,8 @@ export async function syncBoard(cfg: Config, url: string, status: string, step?:
       boardItems.set(url, entry);
     }
     await gh(["project", "item-edit", "--id", entry.itemId, "--project-id", board.id, "--field-id", board.status.id, "--single-select-option-id", optionId]);
-    const stepId = status === "working" && step ? board.step.options[text.steps[step]] : undefined;
+    // Schritt des Bau-Laufs bei "In Arbeit"; "Wartet auf CI" (Schritt ci) bei jedem Status, an dem das CI-Gate hängt
+    const stepId = step && (status === "working" || step === "ci") ? board.step.options[text.steps[step]] : undefined;
     if (stepId) await gh(["project", "item-edit", "--id", entry.itemId, "--project-id", board.id, "--field-id", board.step.id, "--single-select-option-id", stepId]);
     else await gh(["project", "item-edit", "--id", entry.itemId, "--project-id", board.id, "--field-id", board.step.id, "--clear"]);
     entry.key = key;

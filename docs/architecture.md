@@ -78,6 +78,7 @@ An arrow means "may depend on". A dependency that is not drawn is not allowed.
 | `prompt.ts` | The assignment to the agent (`prompt.md`) and the language rule |
 | `jobs.ts` | Job containers: project image, `launch`, `finish` (evaluation, `runs/`, `metrics.jsonl`, end status) |
 | `build-check.ts` | Check after a build: `verify.json`, protected paths, merge commits, commits of others; review update reason |
+| `ci.ts` | CI gate: required checks and checks of a PR's head commit, the gate result per commit, review / return to the build / failure at the gate, CI-wait metrics, platform-spec detection |
 | `previews.ts` | Previews per PR and the Caddy configuration |
 | `improve.ts` | Improvement run |
 | `incidents.ts` | Incident intake (healthchecks.io, Grafana) and heartbeat |
@@ -111,9 +112,9 @@ stateDiagram-v2
   waiting --> question : runner, a need closed or missing
   working --> accepting : agent built, runner checks it
   working --> question : agent question
-  working --> review : agent updated, update run
-  accepting --> working : agent rework or accepted while behind, runner reverify
-  accepting --> review : agent accepted or unresolved
+  working --> review : runner, CI gate green after agent updated
+  accepting --> working : agent rework or accepted while behind, runner reverify or CI red
+  accepting --> review : runner, CI gate green after agent accepted or unresolved
   accepting --> question : agent question
   review --> working : runner, change request, PR behind or in conflict
   review --> done : runner, PR merged
@@ -134,7 +135,7 @@ stateDiagram-v2
   done --> [*]
 ```
 
-**Legend.** "agent" means `factory-report` inside the job container; "runner" means the modules in `runner/` (loop in `runner/main.ts`). A human comment counts only from the factory's own login or `allowedUsers` (section 6). The runner also sets `failed` when a run ends without a valid end status, the CLI fails, the job times out (`jobTimeoutMinutes`), the admin page stops it, a run is lost twice, the usage limit hit five times, or the build check fails (`verify.json` not green on the pushed commit, spec or scanner exception changed). Rejected and waiting always return to the check phase; question, failed and paused to the phase in the last marker.
+**Legend.** "agent" means `factory-report` inside the job container; "runner" means the modules in `runner/` (loop in `runner/main.ts`). A human comment counts only from the factory's own login or `allowedUsers` (section 6). The runner also sets `failed` when a run ends without a valid end status, the CLI fails, the job times out (`jobTimeoutMinutes`), the admin page stops it, a run is lost twice, the usage limit hit five times, the build check fails (`verify.json` not green on the pushed commit, spec or scanner exception changed), the CI gate is red a third time since the approval, or it has no result after `ciWaitMinutes`. **CI gate:** no agent waits for CI; `review` is set only by the runner, when the acceptance has passed (or an update run is done) and the checks of the PR's head commit are green; until then the issue keeps its status and the board field `Step` shows "waiting for CI" ([issue-lifecycle.md, CI gate](issue-lifecycle.md#ci-gate)). Rejected and waiting always return to the check phase; question, failed and paused to the phase in the last marker.
 
 | Status label | Board column | Meaning |
 |---|---|---|
@@ -144,8 +145,8 @@ stateDiagram-v2
 | `factory:rejected` | Rejected | not buildable like this, spec needs revising |
 | `factory:waiting` | Waiting | checked, waits for handed-over issues to be merged |
 | `factory:approved` | Approved | check passed, waits for a free slot |
-| `factory:working` | In progress | build run active; field `Step`: Architecture, Implementation, Tests |
-| `factory:accepting` | Acceptance | acceptance run active |
+| `factory:working` | In progress | build run active or queued; field `Step`: Architecture, Implementation, Tests, or Waiting for CI after an update run |
+| `factory:accepting` | Acceptance | acceptance run active or queued, or passed and waiting for CI (field `Step`: Waiting for CI) |
 | `factory:review` | Review | PR ready for the human |
 | `factory:done` | Done | PR merged |
 | `factory:failed` | Failed | technically stuck |
@@ -160,9 +161,12 @@ Other labels: `factory` (hand-over, set by the human or `/to-factory`), `inciden
 | `claimed` | runner, first check run | none (once per issue) |
 | `approved:check`, `rejected:check`, `question:<phase>`, `failed:<phase>` | agent | an answer restarts the phase in the marker |
 | `waiting:check` plus `<!-- software-factory-needs: 12 15 -->` | agent | runner watches the issues listed |
-| `accepting:build` | agent (`built`) | none |
+| `accepting:build` | agent (`built`) | acceptance follows (platform spec: once the CI gate has a result) |
+| `passed:accept`, `unresolved:accept` | agent (`accepted`, `unresolved`) | waits for the CI gate, then review |
+| `updated:build` | agent (`updated`) | waits for the CI gate, then review |
+| `cifailed:build` | runner (CI gate red) | build run in mode `ci-failed`; at most 2 since the last `approved`, then `failed:build` |
 | `rework:accept` | agent | build run in mode `rework`; counts acceptance rounds (`maxReworks`, default 2) |
-| `review:accept`, `review:build` | agent (`accepted`, `unresolved`, `updated`) | resets the round count |
+| `review:accept`, `review:build` | runner (CI gate green after a passed acceptance or an update; before #59 the agent) | resets the round count |
 | `update:accept` | agent (`accepted` while the default branch moved) | build run in mode `update` |
 | `update:review` | runner (PR in review conflicts or is behind) | build run in mode `update`, once per default-branch SHA |
 | `reverify:build` | runner (others pushed to the branch after verification) | build run in mode `reverify` |
@@ -192,6 +196,7 @@ sequenceDiagram
   r->>d: read outputs on the next tick, write runs/ and metrics.jsonl
   r->>g: after a build check verify SHA, merges, spec diff
   r->>g: failed, paused or reverify comment if needed
+  r->>g: every tick while accepting: checks of the PR head (CI gate), review when passed and green
 ```
 
 ### 3.3 From spec to merge
@@ -245,11 +250,11 @@ The data folder is `config.json` → `dataDir`, default `/var/lib/software-facto
 | Stop request `{login, at}` | `stop/<container>.json` | admin page | runner: kills the run, comments "stopped by", deletes the file | no stop |
 | Runner state `{pid, version, startedAt, tickAt, heartbeat}` | `runner.json` | runner, at start, every tick, every heartbeat | admin page | page shows no version, tick or heartbeat |
 | Installed version `{mode, version, previous, commit, at}` | `release.json` | `factory-rollout` (`ops/rollout.sh`), `setup.sh` | admin page (Version section, target of the way back) | page shows the running commit only and offers no way back |
-| Issue state `{lostRetries, resume, updatedFor}` | `state/<repo>__<n>.json` | runner; deleted at done | runner | a lost run gets another automatic restart; a paused issue resumes at once; a PR in review may get one more update run |
-| Job folder, mounted as `/work` | `jobs/<repo>__<n>/` | runner (`prompt.md`), job container (`repo/`, `status.json`, `verify.json`, `verify.md`, `claude.jsonl`, `claude.err`, `setup.log`, `claude-session`, `claude-sessions/`, `screenshots/`); deleted at done | runner (`status.json`, `verify.json`, `claude.jsonl`, `claude.err`) | the next run clones again; a resume starts without the session; a run without `status.json` counts as failed |
+| Issue state `{lostRetries, resume, updatedFor, ci, platform}` | `state/<repo>__<n>.json` | runner; deleted at done | runner; admin page (`ci`: "waiting for CI") | a lost run gets another automatic restart; a paused issue resumes at once; a PR in review may get one more update run; the CI wait starts again from now; the spec type is read again |
+| Job folder, mounted as `/work` | `jobs/<repo>__<n>/` | runner (`prompt.md`, `ci-failed.log`), job container (`repo/`, `status.json`, `steps.jsonl`, `verify.json`, `verify.md`, `claude.jsonl`, `claude.err`, `setup.log`, `claude-session`, `claude-sessions/`, `screenshots/`); deleted at done | runner (`status.json`, `verify.json`, `claude.jsonl`, `claude.err`) | the next run clones again; a resume starts without the session; a run without `status.json` counts as failed |
 | Test scenarios | `scenarios/<repo>__<n>/scenarios.md` | check run (mounted read-write); deleted at done | acceptance run (read-only); never mounted in a build run | acceptance derives scenarios from the spec and says so |
 | Run summaries | `runs/<time>__<repo>__<n>__<phase>.json` | runner, after every run; never deleted | improvement run (read-only), admin board (questions, review summary, secrets) | board falls back to titles |
-| Metrics, one line per run | `metrics.jsonl` | runner (append) | `factory-stats`, improvement run (read-only) | statistics empty |
+| Metrics, one line per run (build runs with seconds per step), plus one line `"kind":"ci"` per CI gate result | `metrics.jsonl` | runner (append) | `factory-stats`, admin page, improvement run (read-only) | statistics empty |
 | Incident issues per alert | `incidents.json` | runner (intake) | runner | an alert whose issue a human closed opens a new one; a "resolved" comment may repeat |
 | Improvement run requested | `improve-requested` | `factory-improve`, admin page | runner: starts the run, deletes the file | nothing requested |
 | Last improvement run | `improve-last` | runner | runner (`improve.everyDays`) | due at once if scheduled |

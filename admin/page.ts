@@ -436,7 +436,7 @@ function timelineNode(repo, number) {
     d.source === "github" ? el("div", { class: "muted" }, T.timelineGithub) : null,
     d.error ? el("div", { class: "warn" }, fmt("timelinePartial", { error: d.error })) : null,
     d.entries.map(entryNode),
-    d.start ? el("div", { class: "tl-totals" }, fmt("tl_totals", { agent: span(s.agent), you: span(s.you), queued: span(s.queued), other: span(s.other) })) : null,
+    d.start ? el("div", { class: "tl-totals" }, fmt("tl_totals", { agent: span(s.agent), you: span(s.you), queued: span(s.queued), ci: span(s.ci ?? 0), other: span(s.other) })) : null,
     el("div", { class: "row" }, el("a", { href: d.url }, T.link_issue), d.links.pr ? el("a", { href: d.links.pr }, T.link_pr) : null,
       d.links.checks ? el("a", { href: d.links.checks }, T.link_checks) : null, d.links.preview ? el("a", { href: d.links.preview }, T.link_preview) : null));
 }
@@ -448,7 +448,8 @@ function progressText(p) {
   if (p.status === "waiting") parts.push(p.needs && p.needs.length ? fmt("prog_waiting", { needs: p.needs.map((n) => "#" + n).join(", ") }) : T.prog_waitingNone);
   else parts.push(T["prog_" + p.status] ?? p.status);
   if (p.step) parts.push(fmt("stepLine", { step: p.step }));
-  if (!p.run && ["checking", "working", "accepting"].includes(p.status)) parts.push(T.queuedSlot);
+  if (!p.run && p.ci) parts.push(T.waitingCi);
+  else if (!p.run && ["checking", "working", "accepting"].includes(p.status)) parts.push(T.queuedSlot);
   return parts.join(", ");
 }
 function issueRow(repo, p, done) {

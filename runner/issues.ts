@@ -30,7 +30,19 @@ export const setFactoryLogin = (login: string) => { FACTORY_LOGIN = login; };
 
 /** resume: Lauf wurde vom Nutzungslimit unterbrochen und wird ab `at` mit demselben Arbeitsstand fortgesetzt. */
 /** updatedFor: Stand des Standard-Branches (SHA), für den der PR im Review zuletzt aktualisiert wurde (keine Schleifen) */
-type IssueState = { lostRetries?: number; resume?: { at: string; phase: Phase; count: number }; updatedFor?: string };
+/** ci: CI-Gate für den Head-Commit `sha` (#59): seit wann gewartet wird und, sobald bekannt, das Ergebnis */
+/** platform: die Spec des Issues ist eine Plattform-Spec (Abnahme erst, wenn das Gate ein Ergebnis hat) */
+export type CiState = {
+  sha: string; since: string; result?: "green" | "red" | "none" | "timeout"; at?: string;
+  failing?: { name: string; state: string; url: string | null; app?: string; id?: number; summary?: string }[]; pending?: string[];
+};
+export type IssueState = {
+  lostRetries?: number; resume?: { at: string; phase: Phase; count: number }; updatedFor?: string; ci?: CiState; platform?: boolean;
+};
+/** Was nach einem beendeten Lauf vom Zustand bleibt: Update-Stand, CI-Gate, Art der Spec */
+export const keptState = (s: IssueState): IssueState => ({
+  ...(s.updatedFor ? { updatedFor: s.updatedFor } : {}), ...(s.ci ? { ci: s.ci } : {}), ...(typeof s.platform === "boolean" ? { platform: s.platform } : {}),
+});
 export const stateFile = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "state", `${repo.replace("/", "__")}__${n}.json`);
 export function getState(cfg: Config, repo: string, n: number): IssueState {
   try { return JSON.parse(readFileSync(stateFile(cfg, repo, n), "utf8")); } catch { return {}; }

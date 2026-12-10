@@ -1431,3 +1431,41 @@ test("Seite: Version und Weg zurück nur als Text, Skript gültig, Texte in beid
     for (const k of ["action_back", "backTo", "confirmBack", "backWarning", "notReversibleIn", "versionLatest", "versionNewer", "confirmRolloutTo"]) assert.ok(t[k], k);
   }
 });
+
+// ---------- Warten auf CI und Zeit je Bau-Schritt (#59) ----------
+
+test("Warten auf CI: eigene Art in der Zeitleiste (statt Warteschlange), Zahlen in Statistik und factory-stats", async () => {
+  const t0 = at("2026-12-08T10:00:00Z");
+  const iso = (min: number) => new Date(t0 + min * 60_000).toISOString();
+  const lines = [
+    { t: iso(30), repo: "a/b", issue: 7, phase: "build", mode: "new", status: "accepting", seconds: 1500, turns: 9, costUsd: 1, model: "opus",
+      steps: { architecture: 300, implementing: 900, verifying: 300 } },
+    { t: iso(50), repo: "a/b", issue: 7, phase: "accept", mode: "new", status: "review", seconds: 600, turns: 5, costUsd: 1, model: "opus" },
+    // CI vom Push (Minute 29) bis Minute 65: Die Abnahme (40–50) läuft parallel, danach wartet das Issue nur noch auf CI
+    { t: iso(65), kind: "ci", repo: "a/b", issue: 7, sha: "abc1234", result: "green", seconds: 36 * 60, checks: "required" },
+  ];
+  const changes = [{ at: t0, to: "new" }, { at: t0 + 60_000, to: "working" }, { at: t0 + 30 * 60_000, to: "accepting" }, { at: t0 + 65.5 * 60_000, to: "review" }];
+  const segs = classify(changes as any, lines as any, t0, t0 + 70 * 60_000);
+  const t = totals(segs);
+  assert.equal(t.total, t.agent + t.you + t.queued + t.ci + t.other, "die Teile ergeben die Summe");
+  assert.equal(t.ci, 15 * 60_000, "50–65: wartet auf CI");
+  assert.ok(segs.some((s) => s.category === "ci" && s.status === "accepting"));
+  assert.ok(!segs.some((s) => s.category === "ci" && s.run), "ein Lauf geht vor");
+  // Statistik: Läufe zählen ohne die CI-Zeilen; Wartezeit und Schritte als eigene Zahlen
+  const s = computeStats(lines as any, null, {}, t0 + 70 * 60_000);
+  assert.equal(s.laeufe, 2);
+  assert.deepEqual(s.ci, { commits: 1, medianSek: 2160, schnittSek: 2160, rot: 0, ohneErgebnis: 0 });
+  assert.deepEqual(s.schritte, { architecture: { laeufe: 1, medianSek: 300 }, implementing: { laeufe: 1, medianSek: 900 }, verifying: { laeufe: 1, medianSek: 300 } });
+  const rows = statRows(s, "de");
+  assert.equal(rows.find((r) => r.key === "ciWaitMedian")?.text, "36 min (1)");
+  assert.equal(rows.find((r) => r.key === "step_implementing")?.text, "15,0 Min. (1)");
+  const { ADMIN_TEXT } = await import("./strings.ts");
+  for (const r of rows) for (const l of ["de", "en"] as const) assert.ok((ADMIN_TEXT[l] as any)["stat_" + r.key], `${l}: Text für stat_${r.key}`);
+  // factory-stats zeigt dieselben Zahlen
+  const dir = mkdtempSync(join(tmpdir(), "sf-ci-"));
+  writeFileSync(join(dir, "metrics.jsonl"), lines.map((l) => JSON.stringify(l)).join("\n") + "\n");
+  const text = cli(dir, []);
+  assert.ok(text.includes("Läufe insgesamt              2"), text);
+  assert.ok(text.includes("Wartezeit auf CI             Median 36 min · Schnitt 36 min (1 Commits)"), text);
+  assert.ok(text.includes("Schritt Umsetzung          Median 15,0 Min. (1 Läufe)"), text);
+});

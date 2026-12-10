@@ -18,6 +18,8 @@ Bugs gehen auch ohne Spec: Issue mit Label `factory` anlegen und beschreiben, wa
 
 Ein Runner auf deinem Server prüft jede Minute die Issues mit Label `factory` und startet pro Issue und Phase einen eigenen Docker-Container mit Claude Code, Playbook und Workflow-Skills. Prüfung, Entwicklung und Abnahme sind getrennte Läufe: Neue Issues werden sofort geprüft, entwickelt wird, sobald ein Platz frei ist. Ergebnis ist ein Pull Request mit Belegen, den du reviewst und mergst. Ist etwas unklar, fragt die Factory im Issue nach.
 
+**CI wartet der Runner ab, nicht der Agent.** Der Bau meldet „gebaut“, sobald `factory-verify` auf dem gepushten Commit grün ist; die Abnahme startet sofort und läuft parallel zur CI des Pull Requests. Der Runner beobachtet die Checks des Head-Commits (die Pflicht-Checks des Repos, ohne solche alle Checks des PRs, ganz ohne Checks gilt das als bestanden) und setzt **Review** erst, wenn die Abnahme bestanden hat und die Checks grün sind. Bis dahin steht das Issue weiter auf Abnahme mit dem Schritt „Wartet auf CI“; einen Platz belegt das Warten nicht. **CI rot:** Eine laufende Abnahme wird angehalten, die Factory kommentiert die roten Checks mit Links und startet einen Bau-Lauf, der das Log bekommt und den Fehler behebt; danach läuft die Abnahme erneut. Das höchstens zweimal je Freigabe, beim dritten Mal entscheidest du. **CI ohne Ergebnis** nach `ciWaitMinutes` (Standard 60 Minuten): fehlgeschlagen, ein Kommentar startet einen neuen Versuch. **Plattform-Specs** behalten die alte Reihenfolge: Ihre Abnahme liest den CI-Lauf als Beleg und startet deshalb erst, wenn die Checks ein Ergebnis haben.
+
 Wie die Teile zusammenspielen, beschreibt das **[Architekturdokument](docs/architecture.md)** (auf Englisch): die Bausteine (Runner, Job-Image mit Werkzeugen und Git-Hooks, Admin-Seite, Playbooks, Workflow-Skills, lokale Skills, Betriebskonventionen und das Repo factory-pipelines), den Lebenslauf eines Issues mit allen Status und Kommentar-Markern, den Datenordner `/var/lib/software-factory` und die Vertrauensgrenzen. Die Regeln, an die sich jede Änderung an der Factory hält, stehen je als Entscheidung in [docs/decisions/](docs/decisions/).
 
 Zum Einstieg in die einzelnen Teile:
@@ -53,14 +55,14 @@ Die ausführliche Schritt-für-Schritt-Anleitung (inkl. Server bei Hostinger): [
 
 ## Messen und verbessern
 
-Jeder Lauf wird mit Dauer, Schritten und Ergebnis in `/var/lib/software-factory/metrics.jsonl` festgehalten. Auswertung auf dem Server:
+Jeder Lauf wird mit Dauer, Schritten und Ergebnis in `/var/lib/software-factory/metrics.jsonl` festgehalten, ein Bau-Lauf zusätzlich mit der Zeit je Schritt (Architektur, Umsetzung, Tests), dazu je Commit die Wartezeit auf CI vom Push bis zum Ergebnis. Auswertung auf dem Server:
 
 ```bash
 factory-stats            # alles
 factory-stats --tage 7   # letzte Woche
 ```
 
-Weil jede Aufgabe denselben Ablauf durchläuft, siehst du so, ob eine Änderung am Playbook, an den Skills oder am Modell etwas bringt: Laufzeit pro Aufgabe, Anteil Rückfragen, wie oft die Abnahme beim ersten Mal besteht.
+Weil jede Aufgabe denselben Ablauf durchläuft, siehst du so, ob eine Änderung am Playbook, an den Skills oder am Modell etwas bringt: Laufzeit pro Aufgabe, Anteil Rückfragen, wie oft die Abnahme beim ersten Mal besteht, Zeit je Bau-Schritt und wie lange auf CI gewartet wird.
 
 ## Versionen und Rollout
 

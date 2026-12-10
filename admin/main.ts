@@ -20,7 +20,7 @@ import { ADMIN_TEXT } from "./strings.ts";
 import { PAGE_CSS, PAGE_JS, pageHtml } from "./page.ts";
 import { ATTENTION, board, resetBoardCache, type RepoCard } from "./board.ts";
 import { comparePeriods, computeStats, statRows, statsCommand, type Lang } from "./stats.ts";
-import { currentStep, eventsAll, issueTimeline, metricsOf, needsOf } from "./timeline.ts";
+import { ciWaiting, currentStep, eventsAll, issueTimeline, metricsOf, needsOf } from "./timeline.ts";
 import { checksView, grafanaLinks, serverCapacity } from "./health.ts";
 import { fetchReleases, highestTag, readReleaseState, repoFromRemote, rollbackTarget, versionView } from "./release.ts";
 
@@ -327,15 +327,16 @@ function withPreviews(cfg: Config, card: RepoCard, previews: { repo: string; iss
  * Live-Angaben zur Liste "In Arbeit": laufender Lauf (wievielter, seit wann), Schritt aus dem Job, Abhängigkeiten eines
  * wartenden Issues. Nicht im Cache des Boards, weil sich der Schritt laufend ändert.
  */
-export function withProgress(cfg: Config, card: RepoCard, runs: Run[], data: { metrics: { repo: string; issue: number }[]; events: any[] }): RepoCard {
+export function withProgress(cfg: Config, card: RepoCard, runs: Run[], data: { metrics: { repo: string; issue: number; kind?: string }[]; events: any[] }): RepoCard {
   const progress = card.progress.map((p) => {
     const r = runs.find((x) => x.repo === card.repo && x.issue === p.number);
     const needs = p.status === "waiting" ? needsOf(data.events, card.repo, p.number) : [];
     const step = r ? currentStep(cfg, card.repo, p.number) : null;
+    const ci = !r && ["working", "accepting"].includes(p.status) && ciWaiting(cfg, card.repo, p.number);
     return {
       ...p,
-      ...(r ? { run: { n: data.metrics.filter((m) => m.repo === card.repo && m.issue === p.number).length + 1, startedAt: r.startedAt, phase: r.phase } } : {}),
-      ...(step ? { step } : {}), ...(needs.length ? { needs } : {}),
+      ...(r ? { run: { n: data.metrics.filter((m) => !m.kind && m.repo === card.repo && m.issue === p.number).length + 1, startedAt: r.startedAt, phase: r.phase } } : {}),
+      ...(step ? { step } : {}), ...(needs.length ? { needs } : {}), ...(ci ? { ci } : {}),
     };
   });
   return { ...card, progress };

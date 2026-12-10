@@ -2,11 +2,11 @@
 
 **As of:** commit `4d1f9e4` on `main`, 2026-12-10
 
-Every status change of a factory issue, with what triggers it and who makes it. Overview, diagram and marker legend: [architecture.md, section 3.1](architecture.md#31-the-life-of-an-issue). Code: `runner/main.ts` (`tickRepo`, `lostJob`), `runner/jobs.ts` (`launch`, `finish`), `runner/build-check.ts` (`checkBuild`) and `image/bin/factory-report`.
+Every status change of a factory issue, with what triggers it and who makes it. Overview, diagram and marker legend: [architecture.md, section 3.1](architecture.md#31-the-life-of-an-issue). Code: `runner/main.ts` (`tickRepo`, `lostJob`), `runner/jobs.ts` (`launch`, `finish`), `runner/build-check.ts` (`checkBuild`), `runner/ci.ts` (CI gate) and `image/bin/factory-report`.
 
 ## How a status changes
 
-- **The runner** sets the running status when it starts a run (`launch`: `checking`, `working` or `accepting`), and every status that follows from something outside a run: a merge, a human comment, a lost or stopped run, the usage limit, a failed build check.
+- **The runner** sets the running status when it starts a run (`launch`: `checking`, `working` or `accepting`), and every status that follows from something outside a run: a merge, a human comment, a lost or stopped run, the usage limit, a failed build check, and the CI gate (`review` only through the gate, see below).
 - **The agent** sets the end status of its run with `factory-report`, which swaps the label, writes a comment with a marker and writes `/work/status.json`. The runner reads `status.json` when the container has ended and accepts only the end statuses of the phase (below); anything else fails the run.
 - A run starts only when a slot is free (`maxParallel`, shared by all phases, repos and the improvement run), no usage-limit lock (`limit.json`) and no hold signal (`hold.json`) is active. Otherwise the issue keeps its status and is picked up on a later tick, oldest issue first.
 
@@ -25,11 +25,16 @@ Every status change of a factory issue, with what triggers it and who makes it. 
 | `waiting` | `question` | an issue in the needs marker is closed without merge, does not exist or is a PR | runner | `question:check` | – |
 | `waiting` | `checking` | trusted human comment | runner | – | check, `answer` |
 | `working` | `working` | `factory-report architecture`, `implementing`, `verifying`: only the board field `Step` changes | agent | – | – |
-| `working` | `accepting` | `factory-report built --pr <url>`, then the build check passes | agent | `accepting:build` | accept, `new` (round 1 to `maxReworks` + 1) |
-| `working` | `review` | `factory-report updated --pr <url>` in an update run, then the build check passes | agent | `review:build` | – |
+| `working` | `accepting` | `factory-report built --pr <url>`, then the build check passes; the CI gate starts for the verified commit | agent | `accepting:build` | accept, `new` (round 1 to `maxReworks` + 1), at once; for a platform spec only once the gate has a result |
+| `working` | `working` | `factory-report updated --pr <url>` in an update run, then the build check passes; the CI gate starts | agent | `updated:build` | – (waits for the gate, board step "waiting for CI") |
+| `working` with marker `updated` | `review` | CI gate green or no checks | runner | `review:build` | – |
 | `working` | `question` | `factory-report question` | agent | `question:build` | – |
-| `accepting` | `review` | `factory-report accepted`, default branch not ahead of the PR | agent | `review:accept`, PR comment `acceptance` | – |
-| `accepting` | `review` | `factory-report unresolved` (last round only) | agent | `review:accept`, PR comment `acceptance` | – |
+| `accepting` | `accepting` | `factory-report accepted`, default branch not ahead of the PR | agent | `passed:accept`, PR comment `acceptance` | – (waits for the gate, board step "waiting for CI") |
+| `accepting` | `accepting` | `factory-report unresolved` (last round only) | agent | `unresolved:accept`, PR comment `acceptance` | – (waits for the gate) |
+| `accepting` with marker `passed` or `unresolved` | `review` | CI gate green or no checks | runner | `review:accept` | – |
+| `accepting`, or `working` with marker `updated` | `working` | CI gate red, fewer than 2 `cifailed` markers since the last `approved`; a running acceptance is stopped first (metric `stopped`) | runner | `cifailed:build` (failing checks with links) | build, `ci-failed` (gets `/work/ci-failed.log`) |
+| `accepting`, or `working` with marker `updated` | `failed` | CI gate red a third time since the last `approved` | runner | `failed:build` | – |
+| `accepting`, or `working` with marker `updated` | `failed` | CI gate without a result `ciWaitMinutes` (default 60) after the push | runner | `failed:build` | – |
 | `accepting` | `working` | `factory-report rework` | agent | `rework:accept` | build, `rework` |
 | `accepting` | `working` | `factory-report accepted` while the default branch has commits the PR lacks | agent | `update:accept` | build, `update` |
 | `accepting` | `question` | `factory-report question` | agent | `question:accept` | – |
@@ -46,7 +51,7 @@ Every status change of a factory issue, with what triggers it and who makes it. 
 | `checking`, `working`, `accepting` | `failed` | no valid end status, CLI exit code or error, timeout (`jobTimeoutMinutes`), stopped on the admin page, usage limit a sixth time, build check failed | runner | `failed:<phase>` | – |
 | `checking`, `working` without a container | same status | run lost (e.g. server restart), first time | runner | – | same phase, `retry` |
 | `checking`, `working` without a container | `failed` | run lost a second time | runner | `failed:<phase>` | – |
-| `accepting` without a container | same status | run lost | runner | – | accept, `new` (no limit on restarts) |
+| `accepting` without a container, marker not `passed`/`unresolved` | same status | run lost | runner | – | accept, `new` (no limit on restarts) |
 | any | unchanged | label `factory` removed or issue closed: a running container is killed | runner | – | – |
 | `queued`, `triage`, `investigating`, `implementing`, `verifying`, `pr` | `new`, `checking`, `working`, `working`, `working`, `review` | labels of the first version | runner | – | – |
 
@@ -55,8 +60,8 @@ Every status change of a factory issue, with what triggers it and who makes it. 
 | Phase | `status.json` must say |
 |---|---|
 | check | `approved`, `waiting`, `question`, `rejected`, `failed` |
-| build | `accepting`, `question`, `failed`; in mode `update` also `review` |
-| accept | `review`, `working` (rework or update), `question`, `failed` |
+| build | `accepting`, `question`, `failed`; in mode `update` also `review` (`updated`: the label stays `working` until the gate is green) |
+| accept | `review` (`accepted` or `unresolved`: the label stays `accepting` until the gate is green), `working` (rework or update), `question`, `failed` |
 
 ## Build check after a build run
 
@@ -65,6 +70,17 @@ When a build run ends with `accepting` or `review`, the runner (`checkBuild`) re
 2. The branch `factory/<n>` is pushed and its head is the SHA in `verify.json`. If the commits after it are all by others: reverify instead of failure.
 3. No merge commits on the branch compared with the default branch. Merge commits only by others: reverify.
 4. The PR diff changes no path matching a `spec` or `scanner` rule and adds no line matching an `allow` rule of `image/hooks/protected-paths`.
+
+A build that passes starts the CI gate for the commit in `verify.json` (state file `ci`, from the time of `verify.json`).
+
+## CI gate
+
+No agent waits for CI. The runner (`runner/ci.ts`, `ciGate`) reads the checks of the PR's head commit on every tick while the issue is `accepting`, or `working` with the marker `updated`:
+- **Which checks:** the required checks of the default branch (rulesets, `GET repos/{repo}/rules/branches/{base}`, and classic branch protection, `GET repos/{repo}/branches/{base}`); a required check that does not exist yet counts as running. Without required checks: all check runs and commit statuses of the head commit. No checks at all: passes, but only 5 minutes after the push (CI may not have registered it yet).
+- **Results:** green (all relevant checks success, neutral or skipped), red (one relevant check failed, even while others still run), pending, none (no checks), timeout (pending longer than `ciWaitMinutes`). A result is kept per commit in `state/<repo>__<n>.json` → `ci` and written once to `metrics.jsonl` (`"kind":"ci"`, seconds from the push to the result; the push time is the earlier of `verify.json` and the first check's start).
+- **Review** only with a passed run (marker `passed`, `unresolved` or `updated`) and a green or empty gate. Until then the board field `Step` shows "waiting for CI"; no slot is held.
+- **Platform specs** (`**Type:** Platform` in the spec named by the issue's `Spec:` line): the acceptance starts only when the gate has a result, because it reads the CI run as evidence.
+- **Issues from before the gate:** `review` stays `review`; `accepting` without a passed marker gets its acceptance as before and then the gate; update, rework and reverify markers start their runs as before, which no longer wait for CI. Old `review:build` markers from `updated` keep resetting the round count.
 
 ## Run modes
 
@@ -75,9 +91,10 @@ When a build run ends with `accepting` or `review`, the runner (`checkBuild`) re
 | `change-request` | trusted comment while in review | change the open PR on the same branch |
 | `retry` | lost run, or comment on `failed` | new attempt, read the hints |
 | `rework` | marker `rework` | fix the acceptance findings |
-| `update` | marker `update` (from acceptance or review) | rebase, verify, wait for required checks; report `updated` |
+| `update` | marker `update` (from acceptance or review) | rebase, verify; report `updated` (no waiting for CI) |
 | `reverify` | marker `reverify` | rebase away others' merge commits, test, verify; report `built` |
+| `ci-failed` | marker `cifailed` (CI gate red) | read `/work/ci-failed.log`, fix (or re-run a check that failed outside the branch), verify; report `built` (acceptance runs again) |
 | `dependencies-merged` | all needs merged | check again against the merged code |
 | `resume` | after the usage limit | continue with the same working state and Claude session |
 
-Acceptance rounds: `maxReworks` (default 2) returns are counted since the last `approved` or `review` marker; the round after the last return may only report `accepted` or `unresolved`.
+Acceptance rounds: `maxReworks` (default 2) returns are counted since the last `approved` or `review` marker; the round after the last return may only report `accepted` or `unresolved`. CI returns: at most 2 `cifailed` markers since the last `approved` marker; the third red gate goes to the human as `failed`.

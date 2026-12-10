@@ -8,12 +8,13 @@
 //   factory-stats --seit 2026-11-12 [--bis 2026-11-19]   Zeitraum, z. B. vor/nach einer Playbook-Änderung
 //   factory-stats --json          Rohdaten zusammengefasst als JSON
 //
-// Durchlaufzeit, "wartet auf dich" und "Warteschlange" kommen aus events.jsonl (Statuswechsel, seit #50) im selben
+// metrics.jsonl hat außer den Läufen auch Wartezeiten auf CI ("kind":"ci", #59); Läufe zählen nur die Läufe.
+// Durchlaufzeit, "wartet auf dich", "Warteschlange" und "wartet auf CI" kommen aus events.jsonl (Statuswechsel, seit #50) im selben
 // Ordner. Für Zeiträume, die vor der ersten Zeile dieser Datei beginnen, gibt es sie nicht ("–").
 
 import { existsSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { computeStats, fmtDuration, fmtMinutes, fmtPct, fmtUsd, readJsonl, type MetricRun, type StatusEvent } from "../admin/stats.ts";
+import { BUILD_STEPS, computeStats, fmtDuration, fmtMinutes, fmtPct, fmtUsd, readJsonl, type MetricRun, type StatusEvent } from "../admin/stats.ts";
 
 const file = process.env.FACTORY_METRICS ?? "/var/lib/software-factory/metrics.jsonl";
 const eventsPath = process.env.FACTORY_EVENTS ?? join(dirname(file), "events.jsonl");
@@ -42,6 +43,7 @@ console.log(`Laufzeit pro Aufgabe         Median ${min(summary.laufzeitProAufgab
 console.log(`Durchlaufzeit bis Merge      Median ${fmtDuration(e?.durchlaufzeitMedianSek ?? null)}${e ? ` (${e.issues} Issues)` : ""}`);
 console.log(`  davon wartet auf dich      Median ${fmtDuration(e?.wartetAufDichMedianSek ?? null)}`);
 console.log(`  davon Warteschlange        Median ${fmtDuration(e?.warteschlangeMedianSek ?? null)}`);
+console.log(`  davon wartet auf CI        Median ${fmtDuration(e?.wartetAufCiMedianSek ?? null)}`);
 if (!e) console.log(`  (erst ab dem Beginn von ${eventsPath}${events?.length ? `, ${events[0].t.slice(0, 10)}` : ""})`);
 console.log(`\nPrüfung                      ${summary.pruefung.laeufe} Läufe`);
 console.log(`  freigegeben                ${summary.pruefung.freigegeben} (${pct(summary.pruefung.freigegeben, summary.pruefung.laeufe)})`);
@@ -51,6 +53,14 @@ console.log(`\nEntwicklung                  ${summary.entwicklung.laeufe} Läufe
 console.log(`  davon Änderungswünsche     ${summary.entwicklung.aenderungswuensche}`);
 console.log(`  davon Rückgaben Abnahme    ${summary.entwicklung.rueckgabenAusAbnahme}`);
 console.log(`  davon Branch-Updates       ${summary.entwicklung.aktualisierungen}`);
+const STEP_NAMES: Record<string, string> = { architecture: "Architektur", implementing: "Umsetzung", verifying: "Tests" };
+for (const step of BUILD_STEPS) {
+  const x = summary.schritte[step];
+  console.log(`  Schritt ${STEP_NAMES[step].padEnd(19)}${x ? `Median ${min(x.medianSek)} (${x.laeufe} Läufe)` : "–"}`);
+}
+console.log(`\nWartezeit auf CI             ${summary.ci.medianSek === null ? "–" : `Median ${fmtDuration(summary.ci.medianSek)} · Schnitt ${fmtDuration(summary.ci.schnittSek)} (${summary.ci.commits} Commits)`}`);
+console.log(`  davon rot                  ${summary.ci.rot}`);
+console.log(`  davon ohne Ergebnis        ${summary.ci.ohneErgebnis}`);
 console.log(`\nAbnahme                      ${summary.abnahme.laeufe} Läufe`);
 console.log(`  beim ersten Mal bestanden  ${summary.abnahme.beimErstenMalBestanden} von ${summary.abnahme.mitAbnahme} (${pct(summary.abnahme.beimErstenMalBestanden, summary.abnahme.mitAbnahme)})`);
 console.log(`  zurückgegeben              ${summary.abnahme.zurueckgegeben}`);
