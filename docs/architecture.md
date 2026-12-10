@@ -52,7 +52,7 @@ An arrow means "may depend on". A dependency that is not drawn is not allowed.
 |---|---|---|---|---|
 | Runner | `runner/` | Polls the issues, starts and evaluates the agent containers, sets labels, board and comments, keeps previews, the incident intake and the status in `features/INDEX.md`. Writes no code. | the exports of `runner/main.ts` (re-exported from the modules), `runner/strings.ts` | Job image (container contract, `image/hooks/protected-paths`) |
 | Job image | `image/` | The container of every agent run: Claude Code, `gh`, git, Node, Python (uv), Chromium, the platform-check tools and gitleaks; entrypoints for job, preview and improvement run; the git hooks | `factory-report`, `factory-verify`, `factory-screenshot`, `/factory/entrypoint.sh`, `preview.sh`, `improve.sh`, `/factory/hooks/` | Playbooks, Workflow skills, Conventions, Local skills (`check-rules.md` only) |
-| Admin page | `admin/` | Web page for the owner: board per repo, active runs, runner log, hold and stop requests, rollout, restart, improvement run. Changes no label, comment or container itself. | HTTP routes in `admin/main.ts` | Runner |
+| Admin page | `admin/` | Web page for the owner: board per repo, active runs, runner log, hold and stop requests, rollout of a version and the way back to the previous one, restart, improvement run. Changes no label, comment or container itself. | HTTP routes in `admin/main.ts` | Runner |
 | Playbooks | `playbooks/` | Fixed rules of every agent run (`factory.md`, appended to the system prompt) and of the improvement run (`improve.md`); in a project with `docs/architecture.md`, every phase reads it and the records in force | the two files | – |
 | Workflow skills | `workflows/starter-kit/` | How a feature is built: `architecture → build → qa`, templates, stack packs; keeps a project's `docs/architecture.md` and decision records current in the feature PR; reuses shared libraries named in `docs/stack.md`. Exchangeable via `config.json` → `workflow` | `workflow.md`, `skills/`, `stacks/` | – |
 | Local skills | `local-skills/` | The human's side on their own machine: `/init`, `/write-spec`, `/to-factory`, `/document-architecture` | each `SKILL.md`; `to-factory/check-rules.md` is shared with the server check | Conventions |
@@ -63,7 +63,7 @@ An arrow means "may depend on". A dependency that is not drawn is not allowed.
 
 | Module | Responsible for |
 |---|---|
-| `main.ts` | Start-up (config, job image, login, board, `runner.json`, exit code 78) and the main loop: `tick`, `tickRepo` (what comes next for each issue), `lostJob`; re-exports the earlier public API for the admin page and the tests |
+| `main.ts` | Start-up (config, job image, login, board, `runner.json`, exit code 78) and the main loop: `tick`, `tickRepo` (what comes next for each issue), `lostJob` |
 | `config.ts` | `Config`, `loadConfig`, shared types (`Issue`, `Comment`, `Container`, `Phase`, `Mode`), `CONFIG_PATH`, `FACTORY_DIR` |
 | `shell.ts` | Log lines (`log`) and external commands (`run`, `gh`, `docker`) |
 | `jobfiles.ts` | Reading and writing files in job folders without following links, the container user, `redact` |
@@ -85,7 +85,7 @@ An arrow means "may depend on". A dependency that is not drawn is not allowed.
 
 **Rules:**
 - The runner never writes code and never runs project code on the host; everything a project brings (install, checks, app) runs in a container.
-- The admin page uses only the exports of `runner/main.ts` and `runner/strings.ts`, and talks to the runner only through request files in the data folder (section 4).
+- The admin page imports from the runner's modules directly (`config`, `shell`, `jobfiles`, `control`, `limit`, `jobs`, `previews`, `incidents`, `strings`), never from `runner/main.ts`, and talks to the runner only through request files in the data folder (section 4).
 - Two files are deliberately shared across blocks, so one rule has one source: `image/hooks/protected-paths` (read by the git hooks in the job and by the runner after a build) and `local-skills/to-factory/check-rules.md` (copied into the job's playbook and read by `/to-factory`).
 - Instructions to agents (playbooks, skills, prompt) are in English; everything people read is written in the project language (`.factory/setup.json` → `language`).
 - In project repos, the factory reads `docs/architecture.md` and records in force as binding and updates them in the same PR as the code; it never creates them where they do not exist ([record](decisions/architecture-records-bind-project-builds.md)).
@@ -244,6 +244,7 @@ The data folder is `config.json` → `dataDir`, default `/var/lib/software-facto
 | Hold signal `{until, login, action}` | `hold.json` | admin page, before rollout or restart; removed when the action ends, expires after 45 min | runner (no new runs), admin page | no hold |
 | Stop request `{login, at}` | `stop/<container>.json` | admin page | runner: kills the run, comments "stopped by", deletes the file | no stop |
 | Runner state `{pid, version, startedAt, tickAt, heartbeat}` | `runner.json` | runner, at start, every tick, every heartbeat | admin page | page shows no version, tick or heartbeat |
+| Installed version `{mode, version, previous, commit, at}` | `release.json` | `factory-rollout` (`ops/rollout.sh`), `setup.sh` | admin page (Version section, target of the way back) | page shows the running commit only and offers no way back |
 | Issue state `{lostRetries, resume, updatedFor}` | `state/<repo>__<n>.json` | runner; deleted at done | runner | a lost run gets another automatic restart; a paused issue resumes at once; a PR in review may get one more update run |
 | Job folder, mounted as `/work` | `jobs/<repo>__<n>/` | runner (`prompt.md`), job container (`repo/`, `status.json`, `verify.json`, `verify.md`, `claude.jsonl`, `claude.err`, `setup.log`, `claude-session`, `claude-sessions/`, `screenshots/`); deleted at done | runner (`status.json`, `verify.json`, `claude.jsonl`, `claude.err`) | the next run clones again; a resume starts without the session; a run without `status.json` counts as failed |
 | Test scenarios | `scenarios/<repo>__<n>/scenarios.md` | check run (mounted read-write); deleted at done | acceptance run (read-only); never mounted in a build run | acceptance derives scenarios from the spec and says so |
@@ -277,7 +278,7 @@ Provided: the hand-over contract on GitHub (label `factory`, line `Spec: feature
 - **Logging:** `console.log` of one JSON object per line (`t`, `event`, data) to journald; events ending in `:error` are errors. Everything that goes to GitHub or the admin page passes `redact()` (tokens, `NAME=value` of known secrets).
 - **Configuration:** `/etc/software-factory/config.json` (defaults in `loadConfig`, example `factory.config.example.json`), re-read every tick; secrets only in `secrets.env` as environment of the runner unit.
 - **Language:** factory language (`config.json` → `language`) for board columns and server hints; project language for everything in a project (`runner/strings.ts`, `factory-report`, `factory-verify`).
-- **Testing:** `node --test runner/main.test.ts admin/main.test.ts` (Node 22.6+), without GitHub, Docker or systemd. No CI workflow in this repo.
+- **Testing:** `node --test runner/main.test.ts admin/main.test.ts scripts/pipelines-version.test.ts` (Node 22.6+), without GitHub, Docker or systemd. The only workflow in this repo is `release` (`.github/workflows/release.yml`), which runs these tests before it publishes a version; pull requests have no CI.
 
 ### Security and trust boundaries
 
@@ -307,7 +308,7 @@ Production secrets and data of projects never reach the factory: their names are
 
 ## 7. Deployment
 
-One Ubuntu server (tested: 24.04, 2 vCPU, 8 GB). `setup.sh` installs Docker, `gh`, Bun, builds the job image `software-factory-job:latest` and installs the systemd unit `software-factory` (runner) and, with `admin.domain`, `software-factory-admin`. `factory-rollout` pulls `main`, rebuilds the image and restarts both. Step-by-step guide: [hostinger-vps-setup.md](hostinger-vps-setup.md); observability stack: [ops/observability/README.md](../ops/observability/README.md).
+One Ubuntu server (tested: 24.04, 2 vCPU, 8 GB). `setup.sh` installs Docker, `gh` and Bun, checks out the newest release and pulls its job image (without a release yet: `main`, image built on the server), and installs the systemd unit `software-factory` (runner) and, with `admin.domain`, `software-factory-admin`. A release is made by the `release` workflow, started by hand with a version `vX.Y.Z`: tests, job image published as `ghcr.io/<owner>/<repo>/job:<version>`, tag, GitHub release with notes. `factory-rollout` (`ops/rollout.sh`) installs the newest release or a named one: it pulls the image, checks out the tag, provides the image under the name from the config and restarts both units; `--previous` goes back to the version that ran before, `--main` pulls `main` and builds the image on the server as before. It records the installed state in `release.json` (section 4). Step-by-step guide: [hostinger-vps-setup.md](hostinger-vps-setup.md); observability stack: [ops/observability/README.md](../ops/observability/README.md).
 
 ## 8. Decisions
 

@@ -62,6 +62,21 @@ factory-stats --tage 7   # letzte Woche
 
 Weil jede Aufgabe denselben Ablauf durchläuft, siehst du so, ob eine Änderung am Playbook, an den Skills oder am Modell etwas bringt: Laufzeit pro Aufgabe, Anteil Rückfragen, wie oft die Abnahme beim ersten Mal besteht.
 
+## Versionen und Rollout
+
+Die Factory hat Versionen (`vX.Y.Z`). Eine Veröffentlichung entsteht mit dem Workflow `release`, den du von Hand mit der Version startest: Tests, Job-Image nach `ghcr.io/<besitzer>/<repo>/job:<version>`, Tag und Notizen. Sind die Tests rot oder scheitert der Build, entsteht nichts davon.
+
+Auf dem Server:
+
+```bash
+factory-rollout              # neueste Veröffentlichung
+factory-rollout vX.Y.Z       # genau diese Version
+factory-rollout --previous   # zurück zur Version, die vorher lief
+factory-rollout --main       # wie früher: main holen und das Job-Image auf dem Server bauen
+```
+
+Ein Rollout lädt das Job-Image aus der Registry, statt es zu bauen. Die Admin-Seite zeigt die laufende und die neueste Version mit den Notizen dazwischen und bietet den Rollout und den Weg zurück zur vorigen Version an, beides nur, wenn kein Agent-Lauf aktiv ist. Was der Weg zurück nicht rückgängig macht (z. B. ein neues Dateiformat im Datenordner), steht in den Notizen unter „Not reversible“. Einzelheiten und der Umstieg eines bestehenden Servers: [docs/hostinger-vps-setup.md](docs/hostinger-vps-setup.md), Abschnitt 11b.
+
 ## Das Ziel-Repo
 
 Die Factory liest `.factory/setup.json` im Ziel-Repo:
