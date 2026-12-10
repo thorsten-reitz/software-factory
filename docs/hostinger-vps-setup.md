@@ -42,7 +42,9 @@ cd /opt/software-factory
 ./setup.sh
 ```
 
-Das Skript installiert Docker, die GitHub CLI und Bun, legt die Konfiguration unter `/etc/software-factory/` an, baut das Image für die Agent-Container und richtet den Runner als Systemdienst ein. Beim ersten Mal dauert das ein paar Minuten.
+Das Skript installiert Docker, die GitHub CLI und Bun, legt die Konfiguration unter `/etc/software-factory/` an, holt das Image für die Agent-Container und richtet den Runner als Systemdienst ein. Beim ersten Mal dauert das ein paar Minuten.
+
+Installiert wird die **neueste Veröffentlichung** (Tag `vX.Y.Z`, Abschnitt 11b): Das Skript checkt sie aus und lädt ihr Job-Image aus der Registry. Gibt es noch keine Veröffentlichung, nimmt es den Stand von `main` und baut das Image auf dem Server; das sagt es dann. Ist das Image nicht ladbar (privat, Registry nicht erreichbar), baut es dasselbe Image auf dem Server. `./setup.sh --main` installiert immer `main`.
 
 > **Tipp:** Willst du später die Verbesserungs-Vorschläge der Factory nutzen (Schritt 11), forke das Repo vorher auf GitHub und klone deinen Fork statt `AlexPEClub/software-factory`. Die Factory erkennt das automatisch.
 
@@ -95,7 +97,7 @@ systemctl restart software-factory
 journalctl -u software-factory -f
 ```
 
-In den Logs solltest du `runner:started` sehen. Die Zeile nennt unter `version` den Commit der laufenden Factory und unter `image.created` das Alter des Job-Images. Liegt die Factory hinter `origin/main`, meldet sie das beim Start und danach täglich als `runner:outdated` (dann `factory-rollout`). Mit `Strg+C` beendest du die Anzeige, die Factory läuft weiter. Nur die neuesten Einträge zeigt `journalctl -u software-factory -f --since "5 min ago"`.
+In den Logs solltest du `runner:started` sehen. Die Zeile nennt unter `version` den Commit der laufenden Factory und unter `image.created` das Alter des Job-Images. Läuft der Stand von `main` (`factory-rollout --main`) und liegt er hinter `origin/main`, meldet sie das beim Start und danach täglich als `runner:outdated` (dann `factory-rollout --main`). Läuft eine Veröffentlichung, kommt diese Meldung nicht; neuere Versionen zeigt die Admin-Seite (Abschnitt 11b). Mit `Strg+C` beendest du die Anzeige, die Factory läuft weiter. Nur die neuesten Einträge zeigt `journalctl -u software-factory -f --since "5 min ago"`.
 
 Noch hat die Factory kein Projekt. Bis du in Schritt 8 eins anbindest, meldet sie jede Minute einen `repo:error` für das Platzhalter-Repo `DEIN-GITHUB-NAME/dein-repo`. Das ist normal.
 
@@ -216,7 +218,7 @@ Der Runner pingt nach jedem Durchlauf, auch wenn einzelne Repos Fehler melden. B
 
 ## 6d. Admin-Seite (optional)
 
-Eine Status-Seite im Browser (auch am Handy): Läuft der Runner, welche Version und Läufe, pro Repo der Deploy-Stand und alles, was auf dich wartet (Board, siehe unten), das Log live. Dazu die Knöpfe **Rollout**, **Runner neu starten** (beide nur, solange kein Lauf aktiv ist), **Verbesserungs-Lauf starten** und **einzelnen Lauf stoppen**. Zugang nur mit deinem GitHub-Login. Die Seite läuft als eigener Dienst und funktioniert auch, wenn der Runner steht.
+Eine Status-Seite im Browser (auch am Handy): Läuft der Runner, welche Version und Läufe, pro Repo der Deploy-Stand und alles, was auf dich wartet (Board, siehe unten), das Log live. Dazu die Knöpfe **Rollout** (neueste Veröffentlichung), **Zurück zu vX.Y.Z** (vorige Version, Abschnitt 11b), **Runner neu starten** (alle drei nur, solange kein Lauf aktiv ist), **Verbesserungs-Lauf starten** und **einzelnen Lauf stoppen**. Zugang nur mit deinem GitHub-Login. Die Seite läuft als eigener Dienst und funktioniert auch, wenn der Runner steht.
 
 Voraussetzung: Die Vorschau läuft mit HTTPS (Schritt 6b, `preview.domain`), denn deren Caddy liefert auch die Admin-Seite aus.
 
@@ -436,13 +438,59 @@ factory-improve
 
 Ein Agent schaut sich Metriken, Rückfragen, Abnahme-Befunde und deine Änderungswünsche an. Findet er ein Muster mit mindestens zwei Belegen, öffnet er einen Pull Request in **deiner Kopie** des Factory-Repos (`factoryRepo` in der Konfiguration). Sonst legt er ein Issue mit der Auswertung an. Sinnvoll wird das ab etwa 20 Läufen.
 
-Hast du einen Verbesserungs-PR gemergt, holst du die neue Version auf den Server:
+Hast du einen Verbesserungs-PR gemergt, veröffentlichst du eine neue Version und holst sie auf den Server (Abschnitt 11b):
 
 ```bash
 factory-rollout
 ```
 
 > Damit Verbesserungs-PRs bei dir landen, brauchst du eine eigene Kopie: Hast du auf dem Server deinen Fork geklont (Tipp in Schritt 3), trägt `add-repo.sh` ihn automatisch als `factoryRepo` ein. Sonst kannst du ihn später in `/etc/software-factory/config.json` eintragen.
+
+## 11b. Veröffentlichungen, Rollout und Weg zurück
+
+Die Factory hat Versionen: Tags `vX.Y.Z` mit Notizen auf GitHub und einem fertigen Job-Image in der Registry. Der Server holt eine Version, statt `main` zu nehmen und das Image selbst zu bauen. Zwei Server mit derselben Version haben dasselbe Image, und es gibt einen Weg zurück.
+
+**Eine Version veröffentlichen.** Auf GitHub im Factory-Repo: **Actions → release → Run workflow**, Branch `main`, Version z. B. `v1.3.0` (höher als die letzte). Der Workflow
+
+1. führt die Tests aus (`node --test runner/main.test.ts admin/main.test.ts`),
+2. baut das Job-Image aus `image/Dockerfile` und veröffentlicht es als `ghcr.io/<besitzer>/<repo>/job:v1.3.0`,
+3. legt den Tag auf genau diesem Commit an und eine GitHub-Veröffentlichung mit erzeugten Notizen (die PRs seit der letzten Version).
+
+Sind die Tests rot oder scheitert der Build, gibt es weder Tag noch Veröffentlichung; das Image-Tag entsteht erst nach grünen Tests. Der Workflow nutzt nur `github.repository` und optional die Repository-Variablen `JOB_IMAGE` (anderer Image-Name) und `IMAGE_PLATFORMS` (Standard `linux/amd64`, für ARM-Server `linux/amd64,linux/arm64`); in einem Fork funktioniert er ohne Änderung.
+
+**Nicht umkehrbare Änderungen** (z. B. ein neues Format einer Datei im Datenordner, die eine ältere Version nicht mehr lesen kann) stehen in den Notizen unter der festen Überschrift **Not reversible**. Zwei Wege dahin: den PR mit dem Label `not-reversible` versehen (einmal anlegen: `gh label create not-reversible -R <besitzer>/<repo>`; `.github/release.yml` sortiert solche PRs unter die Überschrift), oder beim Start des Workflows das Feld `not_reversible` ausfüllen. Die Notizen lassen sich auf GitHub auch nachträglich ergänzen; die Admin-Seite liest sie bei jedem Abruf neu (höchstens alle 10 Minuten).
+
+**Das Image ist öffentlich.** Es enthält Claude Code, Werkzeuge, Playbook und Skills, keine Secrets und keine Projektinhalte. Eine neue Paket-Seite auf GitHub ist zunächst privat: nach der **ersten** Veröffentlichung einmal auf GitHub unter deinem Profil → **Packages** → `<repo>/job` → **Package settings** → **Change visibility** → **Public**. Soll es privat bleiben, meldet sich der Server einmal an der Registry an, mit einem Personal Access Token (classic) nur mit dem Recht `read:packages`:
+
+```bash
+echo DEIN_TOKEN | sudo docker login ghcr.io -u DEIN-GITHUB-NAME --password-stdin
+```
+
+Docker speichert die Anmeldung unter `/root/.docker/config.json`; `factory-rollout` lädt das Image danach ohne weiteres Zutun.
+
+**Eine Version auf den Server holen.** Am einfachsten auf der Admin-Seite mit **Rollout auf vX.Y.Z** (nur, solange kein Lauf aktiv ist; die Seite zeigt vorher die Notizen aller Versionen zwischen der laufenden und der neuesten). Oder auf dem Server:
+
+| Befehl | Was er tut |
+|---|---|
+| `factory-rollout` | neueste Veröffentlichung: Image laden, Code auschecken, Units aktualisieren, Runner und Admin-Seite neu starten. Gibt es noch keine, wie `--main` |
+| `factory-rollout v1.2.0` | genau diese Version, auch eine ältere |
+| `factory-rollout --previous` | die Version, die vorher lief (der Knopf **Zurück zu …** auf der Admin-Seite) |
+| `factory-rollout --main` | wie früher: `main` holen und das Image auf dem Server bauen. Für die Entwicklung und für Server ohne Zugang zur Registry |
+| `factory-rollout --status` | installierte, vorige und neueste Version, die Images auf dem Server |
+
+Auf dem Server gebaut wird bei einer Version nichts. Ausnahme: Projekte mit eigenem `.factory/Dockerfile`; deren Images baut der Runner beim nächsten Lauf auf dem neuen Job-Image neu (ihr Tag enthält die ID des Job-Images). Das Image der vorigen Version bleibt bis zum nächsten Rollout auf dem Server, ältere löscht der Rollout. Was installiert ist, steht in `/var/lib/software-factory/release.json`. Der Code liegt auf dem Branch `factory-release` (Upstream ist der Tag); ein Rollout schlägt fehl, solange im Factory-Ordner lokale Änderungen liegen.
+
+**Der Weg zurück.** Macht eine Version Probleme: auf der Admin-Seite **Zurück zu vX.Y.Z** oder `sudo factory-rollout --previous`. Das stellt Code, Units und Job-Image der vorigen Version wieder her, mit denselben Schutzregeln wie der Rollout (kein Lauf aktiv, Haltesignal, `admin:action` im Log mit beiden Versionen). Ist eine der Versionen, die damit zurückgenommen werden, als **Not reversible** markiert, zeigt die Seite das, bevor sie nach der Bestätigung fragt; die Daten im Datenordner bleiben dann im neuen Format. Nach dem Weg zurück bietet die Seite wieder den Rollout auf die neueste Version an, nicht noch einen Schritt zurück.
+
+**Schlägt ein Rollout fehl,** steht die Ausgabe auf der Admin-Seite unter der Aktion (bzw. in der Konsole). Lässt sich das Image nicht laden, ist nichts geändert: Workflow noch nicht fertig, Image privat (siehe oben) oder Registry nicht erreichbar (`factory-rollout --main`). Bricht er später ab, zeigt `sudo factory-rollout --status` den Stand; `sudo factory-rollout --previous` oder `sudo factory-rollout <version>` führt zurück. Reagiert die Admin-Seite nicht mehr, geht das per SSH genauso.
+
+**Vom alten Rollout umsteigen** (Server, der noch mit `git pull` auf `main` arbeitet): einmal auf dem Server
+
+```bash
+cd /opt/software-factory && sudo git pull --ff-only && sudo ops/rollout.sh
+```
+
+Das holt die neueste Veröffentlichung und ersetzt den Befehl `factory-rollout` durch die neue Fassung. Eine vorige Version gibt es danach noch nicht; die entsteht mit dem nächsten Rollout.
 
 ## 12. Einstellungen
 
@@ -465,6 +513,7 @@ Die Konfiguration liegt in `/etc/software-factory/config.json`. Die wichtigsten 
 | `incidents.enabled` | `false` | Alarme von healthchecks.io und Grafana als Issues mit Label `incident` (Schritt 6c) |
 | `incidents.projects` | – | Projektname → Repo, z. B. `{"meine-app": "dein-name/meine-app"}` |
 | `incidents.fallbackRepo` | leer | Repo für Alarme ohne zugeordnetes Projekt |
+| `releaseImage` | leer | Job-Image der Veröffentlichungen ohne Tag. Leer: `ghcr.io/<besitzer>/<repo>/job` aus dem Repo, aus dem der Server holt (`origin`). Nur nötig, wenn im Workflow `JOB_IMAGE` gesetzt ist (Abschnitt 11b) |
 
 Nach Änderungen: `systemctl restart software-factory`.
 
@@ -495,13 +544,16 @@ Der Standard `maxParallel: 2` passt zum KVM 2: zwei Läufe mit je bis zu 3 GB pl
 | Nichts passiert nach `/to-factory` | `journalctl -u software-factory -f` ansehen. Hat das Issue das Label `factory`? Ist das Repo mit `add-repo.sh` angebunden? |
 | `config:error … Weder CLAUDE_CODE_OAUTH_TOKEN noch ANTHROPIC_API_KEY` | Schritt 4 wiederholen, dann `systemctl restart software-factory` |
 | Admin-Seite nicht erreichbar | DNS-Eintrag prüfen (Schritt 6d), `factory-admin status`. Zeigt GitHub einen Fehler zur `redirect_uri`, stimmt die Callback-URL der OAuth App nicht. „403 Forbidden“ nach dem Login: Dein Login fehlt in `admin.users`: `sudo factory-admin configure` |
-| `config:error … Job-Image … fehlt`, Runner steht | Das Job-Image wurde gelöscht, meist durch `docker image prune -a` oder `docker system prune -a` (es wird nur während der Läufe benutzt). Neu bauen: `factory-rollout` oder auf der Admin-Seite **Rollout** (der Knopf **Runner neu starten** allein reicht nicht). Kommt es wieder, löscht ein Aufräum-Job es regelmäßig: `grep -rn prune /etc/cron* /var/spool/cron` zeigt ihn, z. B. `/etc/cron.d/docker-image-prune`. In dessen Zeile nach `prune` den Filter `--filter "label!=software-factory.keep"` ergänzen (mit `nano`, gerade Anführungszeichen); das Job-Image und die Projekt-Images tragen dieses Label. `setup.sh` warnt bei solchen Jobs ohne den Filter |
+| `config:error … Job-Image … fehlt`, Runner steht | Das Job-Image wurde gelöscht, meist durch `docker image prune -a` oder `docker system prune -a` (es wird nur während der Läufe benutzt). Neu holen: `factory-rollout` (bzw. `factory-rollout --main` auf einem Server, der `main` nutzt) oder auf der Admin-Seite **Rollout** (der Knopf **Runner neu starten** allein reicht nicht). Kommt es wieder, löscht ein Aufräum-Job es regelmäßig: `grep -rn prune /etc/cron* /var/spool/cron` zeigt ihn, z. B. `/etc/cron.d/docker-image-prune`. In dessen Zeile nach `prune` den Filter `--filter "label!=software-factory.keep"` ergänzen (mit `nano`, gerade Anführungszeichen); das Job-Image und die Projekt-Images tragen dieses Label. `setup.sh` warnt bei solchen Jobs ohne den Filter |
 | Beim Token-Einfügen landet ein Teil als Befehl in der Shell | Der Token wurde umgebrochen. `history -c` ausführen (löscht den Rest aus dem Verlauf), dann Schritt 4 mit Strg+D wiederholen |
 | `board:error` in den Logs | `gh auth refresh -s project`, dann `systemctl restart software-factory` |
 | Status **Fehlgeschlagen** | Der Fehler steht als Kommentar im Issue. Ursache beheben, dann im Issue kommentieren |
 | Vorschau lädt nicht bzw. kein Link im PR | Der Link kommt erst, wenn die App antwortet; nach jedem neuen Stand dauert das 1–2 Minuten. `preview:crashed` im Log (`journalctl -u software-factory`): Der `preview`-Befehl in `.factory/setup.json` passt nicht. Ist schon eine Vorschau aktiv (`preview.max`), bekommt der PR keine weitere. Mit Domain: Zeigt die Subdomain auf den Server und sind Port 80 und 443 offen? |
 | Claude-Limit erreicht | Das Issue steht auf **Pausiert**, die Factory macht nach dem Reset von selbst weiter. Früher fortsetzen: `/var/lib/software-factory/limit.json` löschen und im Issue kommentieren. Passiert es oft: `maxParallel` senken oder auf API-Key umsteigen |
-| Neue Version der Factory holen | `factory-rollout` |
+| Neue Version der Factory holen | Workflow **release** starten, dann `factory-rollout` oder **Rollout** auf der Admin-Seite (Abschnitt 11b) |
+| `factory-rollout`: Job-Image nicht ladbar | Nichts wurde geändert. Workflow **release** noch nicht fertig? Image privat: `docker login ghcr.io` (Abschnitt 11b). Keine Registry erreichbar: `factory-rollout --main` |
+| Nach einem Rollout läuft etwas nicht mehr | Admin-Seite **Zurück zu …** oder `sudo factory-rollout --previous` (Abschnitt 11b). Stand: `sudo factory-rollout --status` |
+| Admin-Seite: „Veröffentlichungen nicht abrufbar“ | Die Seite liest die Notizen mit dem `gh`-Login der Factory: `gh auth status`. Rollout und Weg zurück funktionieren trotzdem |
 | Grafana nicht erreichbar | Zeigt die Domain auf den Server, ist `preview.domain` gesetzt (Schritt 6b)? `factory-obs compose ps` zeigt, ob der Stack läuft. `caddy:sites-invalid` im Log: `factory-obs site` schreibt die Caddy-Site neu |
 | Kein Issue bei einem Alarm | `journalctl -u software-factory | grep incident`: `incident:unmapped` = Projekt fehlt in `incidents.projects`, `incident:source-error` = Schlüssel falsch oder Dienst nicht erreichbar. Nach Änderungen an `secrets.env` den Runner neu starten |
 | Incident-Issue wurde nicht neu geöffnet | Absicht: Hast du es geschlossen, solange der Alarm lief, öffnet erst der nächste Alarm wieder eins |

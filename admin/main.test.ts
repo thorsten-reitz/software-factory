@@ -27,6 +27,10 @@ let issueAnswers: Record<string, any> = {};
 /** Neueste Veröffentlichung je Repo (gh api repos/…/releases/latest --jq .tag_name) */
 let releases: Record<string, string> = {};
 let dockerDown = false;
+/** Factory-Repo (#69): URL von origin, Tags auf dem laufenden Commit, Antwort von GET repos/…/releases */
+let originUrl = "";
+let tagsAtCommit = "";
+let releaseList: any[] | null = null;
 const argValue = (cmd: string[], name: string) => cmd.find((a) => a.startsWith(`${name}=`))?.slice(name.length + 1);
 const streamOf = (s: string) => new Blob([s]).stream();
 (globalThis as any).Bun = {
@@ -48,6 +52,8 @@ const streamOf = (s: string) => new Blob([s]).stream();
     else if (bin === "systemctl" && a1 === "show") out = cmd.includes("--value") ? "inactive\n" : systemctlShow;
     else if (bin === "journalctl") out = journal;
     else if (bin === "git" && cmd.includes("rev-parse")) out = "9fdfc2b\n";
+    else if (bin === "git" && cmd.includes("get-url")) out = originUrl + "\n";
+    else if (bin === "git" && cmd.includes("--points-at")) out = tagsAtCommit;
     else if (bin === "git" && cmd.includes("rev-list")) out = "2\n";
     else if (bin === "gh" && a1 === "api" && a2 === "graphql") {
       const repo = `${argValue(cmd, "owner")}/${argValue(cmd, "name")}`;
@@ -60,7 +66,8 @@ const streamOf = (s: string) => new Blob([s]).stream();
     else if (bin === "gh" && a1 === "api") {
       const m = a2.match(/^repos\/([^/]+\/[^/]+)\/actions\/runs(?:\/(\d+)\/pending_deployments|\?status=waiting.*)$/);
       const rel = a2.match(/^repos\/([^/]+\/[^/]+)\/releases\/latest$/);
-      if (rel) { if (releases[rel[1]]) out = releases[rel[1]] + "\n"; else { code = 1; out = "HTTP 404: Not Found"; } }
+      if (/^repos\/[^/]+\/[^/]+\/releases\?per_page=50$/.test(a2)) { if (releaseList) out = JSON.stringify(releaseList); else { code = 1; out = "HTTP 404: Not Found"; } }
+      else if (rel) { if (releases[rel[1]]) out = releases[rel[1]] + "\n"; else { code = 1; out = "HTTP 404: Not Found"; } }
       else if (m && m[2]) out = JSON.stringify(pendingDeployments[m[2]] ?? []);
       else if (m) out = JSON.stringify({ total_count: (waitingRuns[m[1]] ?? []).length, workflow_runs: waitingRuns[m[1]] ?? [] });
       else { code = 1; out = `unexpected gh api ${a2}`; }
@@ -81,6 +88,10 @@ const {
 } = await import("./board.ts");
 const { ADMIN_TEXT } = await import("./strings.ts");
 const { resetReleaseCache } = await import("./health.ts");
+const {
+  highestTag, notReversible, parseReleases, readReleaseState, releasesBetween, repoFromRemote, resetReleasesCache, rollbackTarget,
+  sortReleases, versionView, fetchReleases,
+} = await import("./release.ts");
 const { heldUntil, holdFile, stopDir } = await import("../runner/main.ts");
 
 const DOMAIN = "sf-admin.example.org";
@@ -93,6 +104,7 @@ const cfg = (extra: Partial<Config> = {}): Config => ({
 const reset = () => {
   calls.length = 0; containers = {}; improveRunning = false; dockerDown = false;
   graphs = {}; specAnswers = {}; waitingRuns = {}; pendingDeployments = {}; ghFails = {}; issueAnswers = {}; releases = {}; resetBoardCache(); resetReleaseCache();
+  originUrl = ""; tagsAtCommit = ""; releaseList = null; resetReleasesCache();
 };
 const req = (path: string, init: RequestInit & { user?: string } = {}) => {
   const headers = new Headers(init.headers);
@@ -1199,5 +1211,223 @@ test("Texte für Checks und Kapazität in beiden Sprachen", () => {
   for (const t of [ADMIN_TEXT.de, ADMIN_TEXT.en] as Record<string, string>[]) {
     for (const s of ["up", "late", "down", "paused", "never", "unknown"]) assert.ok(t[`check_${s}`], s);
     for (const k of ["agents", "observability", "system", "previews", "environments", "reserve"]) assert.ok(t[`cap_${k}`], k);
+  }
+});
+
+// ---------- Versionen, Rollout und Weg zurück (#69) ----------
+
+const rel = (tag: string, body = "", extra: Record<string, unknown> = {}) => ({
+  tag_name: tag, name: tag, html_url: `https://github.com/me/software-factory/releases/tag/${tag}`,
+  published_at: "2026-12-01T10:00:00Z", body, draft: false, prerelease: false, ...extra,
+});
+const GENERATED_NR = "## What's Changed\n### Not reversible\n* Neues Format von events.jsonl by @me in #80\n### Changes\n* Kleinkram by @me in #81\n\n**Full Changelog**: …";
+const writeState = (c: Config, state: Record<string, unknown>) => writeFileSync(join(c.dataDir, "release.json"), JSON.stringify(state));
+
+test("Versionsvergleich: numerisch je Stelle, nur Tags vX.Y.Z, höchster Tag eines Commits", () => {
+  const tags = ["v1.10.0", "v1.9.0", "main", "v2.0.0", "v1.2", "v1.9.10", "v0.1.0"];
+  assert.deepEqual(sortReleases(tags.map((tag) => ({ tag }))).map((r) => r.tag), ["v0.1.0", "v1.9.0", "v1.9.10", "v1.10.0", "v2.0.0"]);
+  assert.equal(highestTag(["v1.2.0", "", "v1.10.0", "v1.9.9"]), "v1.10.0");
+  assert.equal(highestTag(["", "nightly"]), null);
+  const list = parseReleases(["v1.0.0", "v1.1.0", "v1.2.0", "v1.3.0"].map((t) => rel(t)));
+  assert.deepEqual(releasesBetween(list, "v1.1.0", "v1.3.0").map((r) => r.tag), ["v1.2.0", "v1.3.0"], "nach from bis einschließlich to");
+  assert.deepEqual(releasesBetween(list, "v1.3.0", "v1.3.0"), []);
+  assert.deepEqual(releasesBetween(list, "v1.2.0", null).map((r) => r.tag), ["v1.3.0"]);
+});
+
+test("Not reversible: Abschnitt unter der festen Überschrift, jede Ebene, bis zur nächsten Überschrift", () => {
+  assert.equal(notReversible(GENERATED_NR), "* Neues Format von events.jsonl by @me in #80");
+  assert.equal(notReversible("## Not reversible\n\nevents.jsonl hat ein neues Format.\n#### Details\nmehr\n## Changes\n* x"),
+    "events.jsonl hat ein neues Format.\n#### Details\nmehr", "tiefere Überschriften gehören dazu");
+  assert.equal(notReversible("# NOT REVERSIBLE\r\nDatenordner\r\n"), "Datenordner");
+  assert.equal(notReversible("### Not reversible\n### Changes\n* x"), "", "Überschrift ohne Text zählt trotzdem");
+  assert.equal(notReversible("Dieser PR ist not reversible\n* Not reversible"), null, "nur als Überschrift");
+  assert.equal(notReversible("## Changes\n* x"), null);
+  assert.equal(notReversible(""), null);
+});
+
+test("Veröffentlichungen von GitHub: ohne Entwürfe und Vorabversionen, sortiert, Links nur https, lange Notizen gekürzt", () => {
+  const list = parseReleases([
+    rel("v1.1.0"), rel("v1.0.0", GENERATED_NR), rel("v1.2.0", "", { draft: true }), rel("v1.3.0-rc1", "", { prerelease: true }),
+    rel("v1.1.1", "x".repeat(10_000), { html_url: "javascript:alert(1)" }), { tag_name: 5 }, null,
+  ]);
+  assert.deepEqual(list.map((r) => r.tag), ["v1.0.0", "v1.1.0", "v1.1.1"]);
+  assert.ok(list[0].notReversible?.includes("events.jsonl"));
+  assert.equal(list[1].notReversible, null);
+  assert.equal(list[2].url, "");
+  assert.ok(list[2].body.length < 6100);
+  assert.deepEqual(parseReleases({ message: "Not Found" }), []);
+});
+
+test("Repo der Veröffentlichungen aus der URL von origin", () => {
+  assert.equal(repoFromRemote("https://github.com/me/software-factory.git"), "me/software-factory");
+  assert.equal(repoFromRemote("https://github.com/me/software-factory"), "me/software-factory");
+  assert.equal(repoFromRemote("git@github.com:Me/software-factory.git\n"), "Me/software-factory");
+  assert.equal(repoFromRemote("ssh://git@github.com/me/sf.git"), "me/sf");
+  assert.equal(repoFromRemote("https://gitlab.com/me/sf.git"), null);
+  assert.equal(repoFromRemote(""), null);
+});
+
+test("Ziel für den Weg zurück: die vorige Version, nur wenn sie älter ist; nach main die zuletzt installierte", () => {
+  assert.equal(rollbackTarget({ mode: "release", version: "v1.2.0", previous: "v1.1.0" }), "v1.1.0");
+  assert.equal(rollbackTarget({ mode: "release", version: "v1.10.0", previous: "v1.9.0" }), "v1.9.0");
+  assert.equal(rollbackTarget({ mode: "release", version: "v1.1.0", previous: "v1.2.0" }), null, "nach dem Weg zurück: Rollout ist der Weg nach vorn");
+  assert.equal(rollbackTarget({ mode: "release", version: "v1.2.0", previous: null }), null);
+  assert.equal(rollbackTarget({ mode: "main", version: null, previous: "v1.2.0" }), "v1.2.0");
+  assert.equal(rollbackTarget({ mode: "release", version: "v1.2.0", previous: "main" }), null);
+  assert.equal(rollbackTarget({}), null);
+});
+
+test("release.json: nur gültige Werte, fehlt die Datei, ist nichts bekannt", () => {
+  const c = cfg();
+  assert.deepEqual(readReleaseState(c), {});
+  writeState(c, { mode: "release", version: "v1.2.0", previous: "$(rm -rf /)", commit: "abc1234", at: "2026-12-10T10:00:00Z" });
+  assert.deepEqual(readReleaseState(c), { mode: "release", version: "v1.2.0", previous: null, commit: "abc1234", at: "2026-12-10T10:00:00Z" });
+});
+
+test("Abschnitt Version: Notizen zwischen laufender und neuester Version, nicht Umkehrbares vor dem Weg zurück", () => {
+  const list = parseReleases([
+    rel("v1.1.0"), rel("v1.2.0", "## Not reversible\nNeues Format im Datenordner"), rel("v1.3.0", "## Changes\n* x"), rel("v1.4.0", GENERATED_NR),
+  ]);
+  const v = versionView({ mode: "release", version: "v1.3.0", previous: "v1.1.0" }, "v1.3.0", list);
+  assert.equal(v.current, "v1.3.0");
+  assert.equal(v.latest?.tag, "v1.4.0");
+  assert.deepEqual(v.between.map((r) => r.tag), ["v1.4.0"]);
+  assert.equal(v.back?.target, "v1.1.0");
+  // Zurückgenommen werden v1.2.0 und v1.3.0; nur v1.2.0 ist markiert. v1.4.0 ist nicht installiert und zählt nicht.
+  assert.deepEqual(v.back?.notReversible.map((n) => [n.tag, n.text]), [["v1.2.0", "Neues Format im Datenordner"]]);
+
+  const newest = versionView({ mode: "release", version: "v1.4.0", previous: "v1.3.0" }, "v1.4.0", list);
+  assert.deepEqual(newest.between, []);
+  assert.deepEqual(newest.back?.notReversible.map((n) => n.tag), ["v1.4.0"]);
+
+  // Vor dem ersten versionierten Rollout (keine release.json): Version aus dem Tag des laufenden Commits
+  const legacy = versionView({}, "v1.2.0", list);
+  assert.equal(legacy.current, "v1.2.0");
+  assert.deepEqual(legacy.between.map((r) => r.tag), ["v1.3.0", "v1.4.0"]);
+  assert.equal(legacy.back, null);
+
+  // main: keine Notizen dazwischen, Weg zurück zur zuletzt installierten Version
+  const dev = versionView({ mode: "main", version: null, previous: "v1.3.0" }, null, list);
+  assert.equal(dev.current, null);
+  assert.deepEqual(dev.between, []);
+  assert.equal(dev.back?.target, "v1.3.0");
+  assert.deepEqual(dev.back?.notReversible.map((n) => n.tag), ["v1.4.0"]);
+
+  const none = versionView({}, null, [], "HTTP 404");
+  assert.equal(none.latest, null);
+  assert.equal(none.releasesError, "HTTP 404");
+});
+
+test("Veröffentlichungen höchstens alle 10 Minuten von GitHub; Fehler behält die letzte Liste", async () => {
+  reset();
+  releaseList = [rel("v1.0.0")];
+  const t0 = Date.parse("2026-12-10T10:00:00Z");
+  const ghCalls = () => calls.filter((x) => x.cmd[0] === "gh").length;
+  assert.deepEqual((await fetchReleases("me/sf", t0)).releases.map((r) => r.tag), ["v1.0.0"]);
+  await fetchReleases("me/sf", t0 + 60_000);
+  assert.equal(ghCalls(), 1);
+  releaseList = null;
+  const failed = await fetchReleases("me/sf", t0 + 11 * 60_000);
+  assert.deepEqual(failed.releases.map((r) => r.tag), ["v1.0.0"]);
+  assert.match(String(failed.error), /404/);
+  assert.equal(ghCalls(), 2);
+});
+
+test("Status: laufende, neueste und vorige Version; Weg zurück gesperrt, solange ein Lauf aktiv ist", async () => {
+  reset();
+  originUrl = "https://github.com/me/software-factory.git";
+  tagsAtCommit = "v1.2.0\n";
+  releaseList = [rel("v1.1.0", GENERATED_NR), rel("v1.2.0"), rel("v1.3.0")];
+  const c = cfg();
+  writeFileSync(join(c.dataDir, "runner.json"), JSON.stringify({ version: "9fdfc2b" }));
+  writeState(c, { mode: "release", version: "v1.2.0", previous: "v1.1.0", commit: "9fdfc2b" });
+  const s = await status(c, "thorsten-reitz");
+  assert.equal(s.version.repo, "me/software-factory");
+  assert.equal(s.version.runningTag, "v1.2.0");
+  assert.equal(s.version.current, "v1.2.0");
+  assert.equal(s.version.latest?.tag, "v1.3.0");
+  assert.deepEqual(s.version.between.map((r) => r.tag), ["v1.3.0"]);
+  assert.equal(s.version.back?.target, "v1.1.0");
+  assert.deepEqual(s.version.back?.notReversible, [], "v1.1.0 selbst wird nicht zurückgenommen");
+  assert.equal(s.can.back, true);
+  assert.ok(calls.some((x) => x.cmd[0] === "gh" && x.cmd[2] === "repos/me/software-factory/releases?per_page=50"));
+
+  containers = { "sf-a-b-7": ["a/b", 7, "build"] };
+  assert.equal((await status(c, "thorsten-reitz")).can.back, false);
+
+  // Ohne vorige Version kein Knopf
+  containers = {};
+  writeState(c, { mode: "release", version: "v1.2.0", previous: null });
+  assert.equal((await status(c, "thorsten-reitz")).can.back, false);
+});
+
+test("Weg zurück: ohne vorige Version und bei aktivem Lauf abgelehnt, sonst fester Befehl mit den Versionen im Log", async () => {
+  reset();
+  const c = cfg();
+  const now = Date.parse("2026-12-10T12:00:00Z");
+  const none = await captureLog(() => startAction(c, "back", "thorsten-reitz", now));
+  assert.equal(none.result.status, 409);
+  assert.equal(none.result.body.error, "no-previous");
+  assert.equal(heldUntil(c, now), 0);
+  assert.ok(!calls.some((x) => x.cmd[0] === "systemd-run"));
+
+  writeState(c, { mode: "release", version: "v1.2.0", previous: "v1.1.0", commit: "9fdfc2b" });
+  containers = { "sf-a-b-7": ["a/b", 7, "build"] };
+  const busy = await captureLog(() => startAction(c, "back", "thorsten-reitz", now));
+  assert.equal(busy.result.status, 409);
+  assert.equal(busy.result.body.error, "runs-active");
+  assert.equal(heldUntil(c, now), 0);
+  assert.deepEqual(busy.lines.map((l) => [l.event, l.action, l.result, l.from, l.to]), [["admin:action", "back", "refused", "v1.2.0", "v1.1.0"]]);
+  assert.ok(!calls.some((x) => x.cmd[0] === "systemd-run"));
+
+  containers = {};
+  const ok = await captureLog(() => startAction(c, "back", "thorsten-reitz", now));
+  assert.equal(ok.result.status, 202);
+  assert.ok(heldUntil(c, now) > now, "Haltesignal wie beim Rollout");
+  const run = calls.find((x) => x.cmd[0] === "systemd-run")!.cmd;
+  assert.ok(run.includes(`--unit=sf-admin-back-${now}`));
+  assert.match(run[run.length - 1], /^\/usr\/local\/bin\/factory-rollout --previous; echo \$\? > '.*exit-\d+'$/, "Version nicht aus der Anfrage");
+  assert.deepEqual(ok.lines.map((l) => [l.action, l.result, l.from, l.to]), [["back", "started", "v1.2.0", "v1.1.0"]]);
+
+  // factory-rollout schreibt die neue release.json; das Ende nennt die installierte Version
+  writeState(c, { mode: "release", version: "v1.1.0", previous: "v1.2.0", commit: "1111111" });
+  writeFileSync(join(c.dataDir, "admin", `exit-${readAction(c)!.id}`), "0\n");
+  const done = await captureLog(() => reconcileAction(c, now + 60_000));
+  assert.deepEqual(done.lines.map((l) => [l.action, l.result, l.from, l.to, l.installed]), [["back", "success", "v1.2.0", "v1.1.0", "v1.1.0"]]);
+  assert.ok(!existsSync(holdFile(c)));
+});
+
+test("Rollout über die Seite: neueste Version im Log, Weg zurück per POST nur mit Origin und CSRF-Token", async () => {
+  reset();
+  originUrl = "git@github.com:me/software-factory.git";
+  releaseList = [rel("v1.2.0"), rel("v1.3.0")];
+  const c = cfg();
+  writeState(c, { mode: "main", version: null, previous: "v1.2.0", commit: "9fdfc2b" });
+  const handler = createHandler(() => c);
+  const token = csrfToken(adminSecret(c), "thorsten-reitz");
+  const post = (path: string, headers: Record<string, string>) => req(path, { method: "POST", user: "thorsten-reitz", headers });
+  const denied = await captureLog(() => handler(post("/api/action/back", { origin: `https://${DOMAIN}` })));
+  assert.equal(denied.result.status, 403);
+  assert.ok(!calls.some((x) => x.cmd[0] === "systemd-run"));
+
+  const rollout = await captureLog(() => handler(post("/api/action/rollout", { origin: `https://${DOMAIN}`, "x-csrf-token": token })));
+  assert.equal(rollout.result.status, 202);
+  assert.deepEqual(rollout.lines.map((l) => [l.action, l.result, l.from, l.to]), [["rollout", "started", "main 9fdfc2b", "v1.3.0"]]);
+  const cmd = calls.find((x) => x.cmd[0] === "systemd-run")!.cmd;
+  assert.match(cmd[cmd.length - 1], /^\/usr\/local\/bin\/factory-rollout; /);
+
+  // Während der Rollout läuft, ist auch der Weg zurück gesperrt
+  const back = await captureLog(() => handler(post("/api/action/back", { origin: `https://${DOMAIN}`, "x-csrf-token": token })));
+  assert.equal(back.result.status, 409);
+  assert.equal((await back.result.json()).error, "busy");
+});
+
+test("Seite: Version und Weg zurück nur als Text, Skript gültig, Texte in beiden Sprachen", async () => {
+  const { PAGE_JS } = await import("./page.ts");
+  assert.doesNotThrow(() => new Function(PAGE_JS), "Skript der Seite lässt sich parsen");
+  assert.ok(PAGE_JS.includes('"/api/action/" + kind') && PAGE_JS.includes('action("back"'));
+  assert.ok(!/innerHTML|insertAdjacentHTML|document\.write/.test(PAGE_JS));
+  for (const t of [ADMIN_TEXT.de, ADMIN_TEXT.en] as Record<string, string>[]) {
+    for (const k of ["action_back", "backTo", "confirmBack", "backWarning", "notReversibleIn", "versionLatest", "versionNewer", "confirmRolloutTo"]) assert.ok(t[k], k);
   }
 });

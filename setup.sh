@@ -2,10 +2,15 @@
 # Richtet die Software Factory auf einem frischen Ubuntu-Server ein (getestet: Ubuntu 24.04).
 # Aufruf als root im Repo-Ordner:  ./setup.sh
 # Mehrfach ausführen ist ok: bereits installierte Teile werden übersprungen.
+# Auf einem neuen Server installiert es die neueste Veröffentlichung (Tag vX.Y.Z, Job-Image aus der Registry),
+# gibt es noch keine, den Stand von main. ./setup.sh --main installiert immer main und baut das Job-Image selbst.
 set -euo pipefail
 cd "$(dirname "$0")"
 FACTORY_DIR="$(pwd)"
 CONF_DIR=/etc/software-factory
+CONFIG=$CONF_DIR/config.json
+# shellcheck source=ops/release-lib.sh
+. ops/release-lib.sh
 
 say() { printf "\n\033[1m▶ %s\033[0m\n" "$*"; }
 [ "$(id -u)" -eq 0 ] || { echo "Bitte als root ausführen (sudo ./setup.sh)"; exit 1; }
@@ -14,6 +19,19 @@ export DEBIAN_FRONTEND=noninteractive
 say "Systempakete"
 apt-get update -qq
 apt-get install -y -qq ca-certificates curl gnupg jq unzip git >/dev/null
+
+# Neuer Server: die neueste Veröffentlichung auschecken und setup.sh in deren Fassung neu starten.
+# Auf einem eingerichteten Server (Unit vorhanden) bleibt der Stand, wie er ist; Versionen wechselt factory-rollout.
+if [ ! -f /etc/systemd/system/software-factory.service ] && [ -z "${SF_SETUP_RELEASE:-}" ] && [ "${1:-}" != "--main" ]; then
+  fetch_releases || true
+  TAG=$(newest_release)
+  if [ -n "$TAG" ]; then
+    say "Neueste Veröffentlichung: $TAG"
+    checkout_release "$TAG"
+    SF_SETUP_RELEASE=$TAG exec ./setup.sh "$@"
+  fi
+  echo "  Noch keine Veröffentlichung (kein Tag vX.Y.Z auf origin): installiere den Stand von main."
+fi
 
 if ! command -v docker >/dev/null; then
   say "Docker installieren"
@@ -56,9 +74,20 @@ if jq -e '.preview.host == "AUTO" or .preview.password == "AUTO"' "$CONF_DIR/con
 fi
 docker pull -q caddy:2-alpine >/dev/null
 
-say "Job-Image bauen (dauert beim ersten Mal ein paar Minuten)"
-docker build -q -t software-factory-job:latest -f image/Dockerfile . >/dev/null
-echo "  ✓ software-factory-job:latest"
+# Job-Image: zu einer Veröffentlichung aus der Registry, sonst auf dem Server gebaut. Ein vorhandenes bleibt.
+VERSION=""
+[ "${1:-}" = "--main" ] || VERSION=$(release_at_head)
+if docker image inspect "$(local_image)" >/dev/null 2>&1 && [ -f /etc/systemd/system/software-factory.service ]; then
+  say "Job-Image $(local_image) vorhanden (neue Version: factory-rollout)"
+elif [ -n "$VERSION" ] && say "Job-Image $VERSION laden" && fetch_image "$VERSION"; then
+  use_image "$VERSION"
+  write_state release "$VERSION" ""
+else
+  [ -z "$VERSION" ] || echo "  ! Job-Image $(registry_image 2>/dev/null || echo '?'):$VERSION nicht ladbar (privat? Anleitung, Abschnitt Veröffentlichungen). Baue es auf dem Server."
+  say "Job-Image bauen (dauert beim ersten Mal ein paar Minuten)"
+  build_image
+  if [ -n "$VERSION" ]; then write_state release "$VERSION" ""; else write_state main "" ""; fi
+fi
 # Aufräum-Jobs, die ungenutzte Images löschen, nehmen das Job-Image nur mit dem Label-Filter aus
 for f in $(grep -rlE 'docker (image|system) prune[^#]*-a' /etc/cron* /var/spool/cron 2>/dev/null || true); do
   grep -q 'label!=software-factory.keep' "$f" || {
@@ -76,22 +105,8 @@ cat > /usr/local/bin/factory-improve <<'EOT'
 touch /var/lib/software-factory/improve-requested && echo "Verbesserungs-Lauf angefordert. Fortschritt: journalctl -u software-factory -f"
 EOT
 chmod +x /usr/local/bin/factory-improve
-cat > /usr/local/bin/factory-rollout <<EOT
-#!/bin/sh
-# Neue Version der Factory übernehmen (z. B. nach dem Merge eines Verbesserungs-PRs)
-set -e
-cd "$FACTORY_DIR"
-git pull --ff-only
-docker build -q -t software-factory-job:latest -f image/Dockerfile . >/dev/null
-# Auch die systemd-Unit kann sich geändert haben
-sed "s#/opt/software-factory#$FACTORY_DIR#g" deploy/software-factory.service > /etc/systemd/system/software-factory.service
-systemctl daemon-reload
-systemctl restart software-factory
-# Admin-Seite (nur wenn eingerichtet): Dienst, oauth2-proxy und Caddy-Site aktualisieren
-"$FACTORY_DIR/ops/admin/admin.sh" refresh || echo "Admin-Seite nicht aktualisiert, Details oben (factory-admin install)"
-echo "Factory aktualisiert: \$(git log -1 --format='%h %s')"
-EOT
-chmod +x /usr/local/bin/factory-rollout
+# Version wechseln: neueste Veröffentlichung, eine bestimmte, die vorige oder main (ops/rollout.sh)
+install_rollout_command
 
 say "Befehl factory-obs einrichten"
 printf '#!/bin/sh\nexec %s/ops/observability/obs.sh "$@"\n' "$FACTORY_DIR" > /usr/local/bin/factory-obs
