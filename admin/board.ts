@@ -100,7 +100,7 @@ export type RepoCard = {
   progress: IssueRow[]; done: IssueRow[];
   /** Abhängigkeits-Updates von Bots, älteste zuerst (#79). Nicht in items, nicht in der Zahl, nicht in der Reihenfolge. */
   deps: DepUpdate[];
-  /** factory-pipelines: aufgerufene Version, neueste, Renovate-PR (#51). null: kein Aufruf */
+  /** factory-pipelines: aufgerufene Version, neueste, offener Bump-PR (#51, #68). null: kein Aufruf */
   pipelines: PipelinesView | null;
   /** Aktionen vom Board, deren Eintrag nicht mehr da ist (#48). Live in main.ts ergänzt. */
   actions?: ActionNote[];
@@ -500,6 +500,8 @@ export function deriveRepo(repo: string, input: RepoInput, now = Date.now()): { 
   }
 
   // Andere offene PRs: alles außer den PRs der Factory zu offenen Factory-Issues. Updates von Dependency-Bots in die Gruppe.
+  // Bump-PRs für factory-pipelines (factory/pipelines-…, #68) und der Docs-PR (factory/index-status) sind keine Issue-PRs:
+  // FACTORY_BRANCH passt nur auf factory/<nr>, sie bleiben normale Einträge.
   const deps: DepUpdate[] = [];
   for (const p of prs) {
     const m = String(p.headRefName ?? "").match(FACTORY_BRANCH);

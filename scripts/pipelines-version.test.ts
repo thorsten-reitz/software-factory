@@ -33,8 +33,6 @@ const SKIP_PATHS: [string, string][] = [
 ];
 /** Single lines that are not checked: [file, text on the line, reason]. */
 const SKIP_LINES: [string, string, string][] = [
-  ["docs/hostinger-vps-setup.md", "Kommentar `# v0.4.2`", "example of a SHA pin with version comment (could be `# vX.Y.Z`)"],
-  ["admin/health.ts", "Vergleich zweier Versionen (v0.4.2", "example inputs of the version comparison"],
 ];
 
 const VERSION = /(?<![\w.])v\d+\.\d+(?:\.\d+)?(?![\w.]*\d)/g;

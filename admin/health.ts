@@ -9,6 +9,7 @@ import { gh, run } from "../runner/shell.ts";
 import { projectForCheck } from "../runner/incidents.ts";
 import { redact } from "../runner/jobfiles.ts";
 import { type Config } from "../runner/config.ts";
+import { compareVersions, isBumpBranch, type PipelineCall } from "../runner/pipelines.ts";
 import { type HealthcheckState, type RunnerState } from "../runner/control.ts";
 
 const short = (s: unknown, max = 200) => redact(String(s ?? "")).replace(/\s+/g, " ").trim().slice(0, max);
@@ -56,45 +57,19 @@ export function checksView(cfg: Config, state: RunnerState): ChecksView | null {
 
 // ---------- factory-pipelines ----------
 
-export type PipelineCall = { file: string; repo: string; ref: string; version: string | null };
-const USES = /^\s*-?\s*uses:\s*["']?([A-Za-z0-9_.-]+\/factory-pipelines)\/[^@\s"']+@([^\s"'#]+)["']?(?:\s*#\s*(\S+))?/;
+// Welche Version ein Repo aufruft, rechnet runner/pipelines.ts: dieselbe Rechnung für das Board und die Bump-PRs (#68)
+export { pipelineCalls, compareVersions, type PipelineCall } from "../runner/pipelines.ts";
 const VERSION = /^v?\d+(?:\.\d+){0,2}$/;
-
-/** Aufrufe von factory-pipelines in den Workflows des Standard-Branches. Eine SHA mit Kommentar (Renovate) zählt als dessen Version. */
-export function pipelineCalls(tree: any): PipelineCall[] {
-  const entries = Array.isArray(tree?.entries) ? tree.entries : [];
-  const out: PipelineCall[] = [];
-  for (const e of entries) {
-    const name = String(e?.name ?? "");
-    const text = e?.object?.text;
-    if (!/\.ya?ml$/.test(name) || typeof text !== "string") continue;
-    for (const line of text.split(/\r?\n/)) {
-      const m = line.match(USES);
-      if (!m) continue;
-      const ref = m[2];
-      const version = VERSION.test(ref) ? ref : m[3] && VERSION.test(m[3]) ? m[3] : null;
-      out.push({ file: short(name, 100), repo: m[1], ref: short(ref, 60), version });
-    }
-  }
-  return out;
-}
-
-/** Vergleich zweier Versionen (v0.4.2, 0.4, v1). Nur die angegebenen Stellen zählen: v1 folgt jeder 1.x. null: keine Version. */
-export function compareVersions(a: string | null, b: string | null): number | null {
-  const parse = (v: string | null) => (v && VERSION.test(v) ? v.replace(/^v/, "").split(".").map(Number) : null);
-  const x = parse(a), y = parse(b);
-  if (!x || !y) return null;
-  for (let i = 0; i < Math.min(x.length, y.length); i++) if (x[i] !== y[i]) return x[i] < y[i] ? -1 : 1;
-  return 0;
-}
 
 export type PipelinesView = {
   repo: string; versions: string[]; latest: string | null; outdated: boolean;
-  renovate?: { number: number; url: string; title: string };
+  /** Offener Bump-PR: der der Factory (Branch factory/pipelines-…, #68), sonst einer von Renovate */
+  bump?: { number: number; url: string; title: string };
   /** Aufrufe ohne lesbare Version (Branch, SHA ohne Kommentar) */
   unknown?: string[];
 };
 
+const isBump = (p: any) => isBumpBranch(p?.headRefName);
 const isRenovate = (p: any) => /renovate/i.test(String(p?.author?.login ?? "")) || String(p?.headRefName ?? "").startsWith("renovate/");
 
 /** Stand je Repo. Ohne Aufruf von factory-pipelines: null (die Karte zeigt nichts). */
@@ -104,10 +79,12 @@ export function pipelinesView(calls: PipelineCall[], latest: string | null, prs:
     .sort((a, b) => compareVersions(a, b) ?? 0);
   const unknown = [...new Set(calls.filter((c) => !c.version).map((c) => c.ref))];
   const outdated = versions.some((v) => (compareVersions(v, latest) ?? 0) < 0);
-  const pr = prs.find((p) => isRenovate(p) && /factory-pipelines/i.test(`${p?.title ?? ""} ${p?.headRefName ?? ""}`) && /^https:\/\//.test(String(p?.url ?? "")));
+  const link = (p: any) => /^https:\/\//.test(String(p?.url ?? ""));
+  const pr = prs.find((p) => isBump(p) && link(p))
+    ?? prs.find((p) => isRenovate(p) && /factory-pipelines/i.test(`${p?.title ?? ""} ${p?.headRefName ?? ""}`) && link(p));
   return {
     repo: calls[0].repo, versions, latest, outdated,
-    ...(pr ? { renovate: { number: pr.number, url: pr.url, title: short(pr.title, 200) } } : {}),
+    ...(pr ? { bump: { number: pr.number, url: pr.url, title: short(pr.title, 200) } } : {}),
     ...(unknown.length ? { unknown } : {}),
   };
 }

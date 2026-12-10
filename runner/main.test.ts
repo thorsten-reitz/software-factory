@@ -3125,3 +3125,213 @@ test("repo-control.sh: pausieren, fortsetzen, abhängen; unbekannte Schlüssel b
   const unknown = repoControl(["pause", "x/y"], base)!;
   assert.notEqual(unknown.status, 0);
 });
+
+// ---------- Bump-PRs für factory-pipelines (#68) ----------
+
+const P = await import("./pipelines.ts");
+const SRC = "thorsten-reitz/factory-pipelines";
+const wf = (files: Record<string, string>) => ({ entries: Object.entries(files).map(([name, text]) => ({ name, mode: 33188, object: { text } })) });
+
+test("Bump: alle Workflow-Aufrufe und Schema-URLs, sonst nichts; SHA, Branch und Haupt-Tag bleiben und werden genannt", () => {
+  const plan = P.planBump({
+    workflows: wf({
+      "delivery.yml": "jobs:\r\n  d:\r\n    uses: thorsten-reitz/factory-pipelines/.github/workflows/delivery.yml@v1.0.0\r\n    with:\r\n      x: 1\r\n",
+      "release.yml": [
+        "jobs:",
+        "  b:",
+        "    uses: 'thorsten-reitz/factory-pipelines/.github/workflows/java-release-build.yml@v1.0.0'",
+        "  p:",
+        "    uses: Thorsten-Reitz/Factory-Pipelines/.github/workflows/java-release-publish.yml@v0.9.1 # alt",
+        "  s:",
+        "    steps:",
+        "      - uses: thorsten-reitz/factory-pipelines/.github/actions/setup@v1.0.0",
+        "      - uses: actions/checkout@v1.0.0",
+        "      - uses: other/factory-pipelines/.github/actions/setup@v1.0.0",
+        "      - uses: thorsten-reitz/factory-pipelines/.github/actions/pin@0123456789abcdef0123456789abcdef01234567 # v1.0.0",
+        "      - uses: thorsten-reitz/factory-pipelines/.github/actions/major@v1",
+        "      - uses: thorsten-reitz/factory-pipelines/.github/actions/edge@main",
+        "      - run: echo thorsten-reitz/factory-pipelines/.github/workflows/x.yml@v1.0.0",
+      ].join("\n"),
+      "plain.yml": "jobs:\n  t:\n    runs-on: ubuntu-latest\n",
+      "README.md": "uses: thorsten-reitz/factory-pipelines/x.yml@v1.0.0",
+    }),
+    files: [
+      { path: ".factory/delivery.json", text: '{\n  "$schema": "https://raw.githubusercontent.com/thorsten-reitz/factory-pipelines/v1.0.0/schema/delivery.schema.json",\n  "x": "thorsten-reitz/factory-pipelines/v1.0.0/README.md"\n}\n' },
+      { path: ".factory/release.json", text: '{ "$schema": "https://raw.githubusercontent.com/thorsten-reitz/factory-pipelines/v1.0.0/schema/release.schema.json" }' },
+      { path: ".factory/setup.json", text: '{ "language": "de" }' },
+    ],
+  }, SRC, "v1.1.0");
+  assert.equal(plan.calls, true);
+  assert.deepEqual(plan.from, ["v0.9.1", "v1.0.0"]);
+  assert.deepEqual(plan.changes.map((f) => f.path), [".github/workflows/delivery.yml", ".github/workflows/release.yml", ".factory/delivery.json", ".factory/release.json"]);
+  const [d, r, dj, rj] = plan.changes.map((f) => f.text);
+  assert.equal(d, "jobs:\r\n  d:\r\n    uses: thorsten-reitz/factory-pipelines/.github/workflows/delivery.yml@v1.1.0\r\n    with:\r\n      x: 1\r\n", "CRLF bleibt");
+  assert.equal(plan.changes[0].mode, "100644");
+  const lines = r.split("\n");
+  assert.equal(lines[2], "    uses: 'thorsten-reitz/factory-pipelines/.github/workflows/java-release-build.yml@v1.1.0'");
+  assert.equal(lines[4], "    uses: Thorsten-Reitz/Factory-Pipelines/.github/workflows/java-release-publish.yml@v1.1.0 # alt");
+  assert.equal(lines[7], "      - uses: thorsten-reitz/factory-pipelines/.github/actions/setup@v1.1.0");
+  assert.equal(lines[8], "      - uses: actions/checkout@v1.0.0", "andere Actions nie");
+  assert.equal(lines[9], "      - uses: other/factory-pipelines/.github/actions/setup@v1.0.0", "anderes Repo gleichen Namens nie");
+  assert.match(lines[10], /@0123456789abcdef0123456789abcdef01234567 # v1\.0\.0$/, "SHA-Pin bleibt");
+  assert.match(lines[11], /@v1$/, "Haupt-Tag bleibt");
+  assert.match(lines[12], /@main$/, "Branch bleibt");
+  assert.match(lines[13], /x\.yml@v1\.0\.0$/, "nur uses:-Zeilen");
+  assert.equal(dj, '{\n  "$schema": "https://raw.githubusercontent.com/thorsten-reitz/factory-pipelines/v1.1.0/schema/delivery.schema.json",\n  "x": "thorsten-reitz/factory-pipelines/v1.0.0/README.md"\n}\n');
+  assert.match(rj, /factory-pipelines\/v1\.1\.0\/schema\/release\.schema\.json/);
+  assert.deepEqual(plan.skipped.map((s) => `${s.path}:${s.line}:${s.ref}`), [
+    ".github/workflows/release.yml:11:0123456789abcdef0123456789abcdef01234567", ".github/workflows/release.yml:12:v1", ".github/workflows/release.yml:13:main"]);
+});
+
+test("Bump: kein Aufruf, keine Änderung; nie eine ältere Version; Factory-Repo nur die Versionsdatei", () => {
+  const none = P.planBump({ workflows: wf({ "ci.yml": "    uses: actions/checkout@v4\n" }), files: [{ path: ".factory/delivery.json", text: "{}" }] }, SRC, "v1.1.0");
+  assert.equal(none.calls, false);
+  assert.deepEqual(none.changes, []);
+  const newer = P.planBump({ workflows: wf({ "d.yml": "    uses: thorsten-reitz/factory-pipelines/.github/workflows/delivery.yml@v1.2.0\n" }), files: [] }, SRC, "v1.1.0");
+  assert.equal(newer.calls, true);
+  assert.deepEqual(newer.changes, [], "nie zurück auf eine ältere Version");
+  const own = P.planBump({ workflows: null, files: [{ path: P.VERSION_FILE, text: "v1.0.0\n" }] }, SRC, "v1.1.0");
+  assert.deepEqual(own.changes.map((f) => [f.path, f.text]), [[P.VERSION_FILE, "v1.1.0\n"]]);
+  assert.deepEqual(P.bumpVersionFile("v1.2.0\n", "v1.1.0").from, []);
+  assert.equal(P.pipelinesRepoOf({}), P.DEFAULT_PIPELINES_REPO);
+  assert.equal(P.pipelinesRepoOf({ pipelinesRepo: " " }), "");
+});
+
+test("Upgrade-Schritte: Abschnitt bis zum nächsten ##, none, ohne Abschnitt; mehrere Veröffentlichungen, die neueste zuletzt", () => {
+  const body = "## What's Changed\n* x\n\n## Upgrade steps\n\n- [ ] `.factory/delivery.json`: neues Feld `y`\n### Hinweis\n> erst nach dem Merge\n\n## Full Changelog\nz";
+  assert.equal(P.upgradeSteps(body), "- [ ] `.factory/delivery.json`: neues Feld `y`\n### Hinweis\n> erst nach dem Merge");
+  assert.equal(P.upgradeSteps("## Upgrade steps\r\nnone\r\n"), "none");
+  assert.equal(P.upgradeSteps("## What's Changed\n* x"), null);
+  assert.equal(P.upgradeSteps(null), null);
+  const list = [
+    { tag_name: "v1.3.0", html_url: "https://github.com/x/r/3", body: "## Upgrade steps\nnone", draft: true },
+    { tag_name: "v1.2.0", html_url: "https://github.com/x/r/2", body: "## Upgrade steps\n- [ ] `a`: b" },
+    { tag_name: "v1.2.0-rc.1", html_url: "https://github.com/x/r/rc", body: "", prerelease: true },
+    { tag_name: "v1.1.0", html_url: "https://github.com/x/r/1", body: "## Upgrade steps\nnone" },
+    { tag_name: "v1.0.0", html_url: "https://github.com/x/r/0", body: "" },
+  ];
+  assert.deepEqual(P.releasesBetween(list, "v1.0.0", "v1.2.0").map((r) => r.tag), ["v1.1.0", "v1.2.0"]);
+  const info = { pipelinesRepo: SRC, from: ["v1.0.0"], to: "v1.2.0", releaseUrl: "https://github.com/x/r/2", files: [".github/workflows/d.yml"], skipped: [],
+    steps: [{ tag: "v1.1.0", url: "https://github.com/x/r/1", steps: "none" as const }, { tag: "v1.2.0", url: "https://github.com/x/r/2", steps: "- [ ] `a`: b" }] };
+  assert.equal(P.needsMore(info), true);
+  for (const lang of ["de", "en"] as const) {
+    const t = TEXT_OF(lang).pipelinesBump(info);
+    assert.ok(t.body.indexOf("**v1.1.0**") < t.body.indexOf("**v1.2.0**"), "die neueste zuletzt");
+    assert.match(t.body, /- \[ \] `a`: b/);
+    assert.match(t.body, lang === "de" ? /braucht mehr als diese Änderung/ : /needs more than this change/);
+    assert.match(t.title, /^ci: factory-pipelines .*v1\.2\.0$/);
+    const plain = TEXT_OF(lang).pipelinesBump({ ...info, steps: [{ tag: "v1.2.0", url: "", steps: null }] });
+    assert.doesNotMatch(plain.body, /braucht mehr|needs more/);
+    assert.match(plain.body, lang === "de" ? /nennt keine Upgrade-Schritte/ : /names no upgrade steps/);
+  }
+});
+const { TEXT: TEXTS } = await import("./strings.ts");
+const TEXT_OF = (l: "de" | "en") => TEXTS[l];
+
+/** GitHub-Attrappe für den Bump: Dateien, Bump-PRs und Aufrufe je Repo */
+function fakeHub(latest: () => string | null, repos: Record<string, { workflows?: Record<string, string>; files?: { path: string; text: string }[]; fail?: string }>) {
+  const prs: Record<string, any[]> = {};
+  const calls: string[] = [];
+  let n = 100;
+  const hub: import("./pipelines.ts").Hub = {
+    async latest() { calls.push("latest"); return latest(); },
+    async releases() { return [{ tag_name: "v1.0.0", body: "" }, { tag_name: "v1.1.0", html_url: "https://github.com/x/r/1", body: "## Upgrade steps\nnone" },
+      { tag_name: "v1.2.0", html_url: "https://github.com/x/r/2", body: "## Upgrade steps\n- [ ] `.factory/delivery.json`: neues Feld" }]; },
+    async snapshot(repo, withVersionFile) {
+      calls.push(`snapshot ${repo}`);
+      const r = repos[repo];
+      if (!r || r.fail) throw new Error(r?.fail ?? "HTTP 404: Not Found");
+      return { base: "main", oid: "o", tree: "t", workflows: r.workflows ? wf(r.workflows) : null,
+        files: (r.files ?? []).filter((f) => withVersionFile || f.path !== P.VERSION_FILE) };
+    },
+    async bumpPrs(repo) { return prs[repo] ?? []; },
+    async commit(repo, _s, files) { calls.push(`commit ${repo} ${files.map((f) => f.path).join(",")}`); return "c0ffee"; },
+    async setBranch(repo, branch) { calls.push(`branch ${repo} ${branch}`); },
+    async createPr(repo, _b, branch, _t, body) {
+      calls.push(`create ${repo} ${branch}`);
+      const pr = { number: ++n, url: `https://github.com/${repo}/pull/${n}`, state: "open", branch, body };
+      (prs[repo] ??= []).push(pr);
+      return pr;
+    },
+    async editPr(repo, number, _t, body) { calls.push(`edit ${repo} #${number}`); prs[repo].find((p) => p.number === number)!.body = body; },
+    async language() { return "en"; },
+  };
+  return { hub, prs, calls };
+}
+const callsOf = (calls: string[], prefix: string) => calls.filter((c) => c.startsWith(prefix));
+const usesAt = (v: string) => ({ "delivery.yml": `    uses: thorsten-reitz/factory-pipelines/.github/workflows/delivery.yml@${v}\n` });
+
+test("Bump-Durchlauf: je Repo genau ein PR, ohne Aufruf keiner, pausiert und unlesbar übersprungen, Factory-Repo die eine Zeile", async () => {
+  let latest = "v1.1.0";
+  const { hub, prs, calls } = fakeHub(() => latest, {
+    "a/old": { workflows: usesAt("v1.0.0"), files: [{ path: ".factory/delivery.json", text: '{"$schema":"https://raw.githubusercontent.com/thorsten-reitz/factory-pipelines/v1.0.0/schema/delivery.schema.json"}' }] },
+    "a/none": { workflows: { "ci.yml": "    uses: actions/checkout@v4\n" } },
+    "a/current": { workflows: usesAt("v1.1.0") },
+    "a/paused": { workflows: usesAt("v1.0.0") },
+    "a/secret": { fail: "HTTP 403: Resource not accessible" },
+    "f/factory": { files: [{ path: P.VERSION_FILE, text: "v1.0.0\n" }] },
+  });
+  const config = cfg({ repos: ["a/old", "a/none", "a/current", "a/paused", "a/secret"], factoryRepo: "f/factory", paused: { "a/paused": {} } });
+  const logs: string[] = [];
+  const orig = console.log;
+  console.log = (s: string) => { logs.push(String(s)); };
+  try {
+    P.resetBumpCheck();
+    const t0 = Date.parse("2026-12-10T12:00:00Z");
+    assert.deepEqual(await P.pipelinesPass(config, hub, t0), {
+      "a/old": "opened", "a/none": "none", "a/current": "current", "a/paused": "paused", "a/secret": "error", "f/factory": "opened" });
+    assert.deepEqual(callsOf(calls, "create"), ["create a/old factory/pipelines-v1.1.0", "create f/factory factory/pipelines-v1.1.0"]);
+    assert.deepEqual(callsOf(calls, "commit"), ["commit a/old .github/workflows/delivery.yml,.factory/delivery.json", `commit f/factory ${P.VERSION_FILE}`]);
+    assert.ok(!calls.includes("snapshot a/paused"), "pausiert: nicht einmal gelesen");
+    assert.match(prs["a/old"][0].body, /^<!-- factory:pipelines-bump v1\.1\.0 -->/);
+    assert.match(prs["a/old"][0].body, /`v1\.0\.0` → \*\*`v1\.1\.0`\*\*/);
+
+    // Innerhalb der Stunde fragt der Runner gar nicht
+    assert.deepEqual(await P.pipelinesPass(config, hub, t0 + 30 * 60_000), {});
+    assert.equal(callsOf(calls, "latest").length, 1);
+
+    // Nächste Stunde, gleiche Version: kein zweiter PR; das unlesbare Repo bleibt bei einer Log-Zeile
+    const again = await P.pipelinesPass(config, hub, t0 + 61 * 60_000);
+    assert.equal(again["a/old"], "open");
+    assert.equal(callsOf(calls, "create").length, 2);
+    assert.equal(logs.filter((l) => l.includes('"pipelines:skipped"') && l.includes("a/secret")).length, 1);
+
+    // Neuere Veröffentlichung vor dem Merge: derselbe PR wird aktualisiert, kein zweiter
+    latest = "v1.2.0";
+    const newer = await P.pipelinesPass(config, hub, t0 + 2 * 61 * 60_000);
+    assert.equal(newer["a/old"], "updated");
+    assert.equal(prs["a/old"].length, 1);
+    assert.ok(calls.includes("branch a/old factory/pipelines-v1.1.0") && calls.includes(`edit a/old #${prs["a/old"][0].number}`));
+    assert.match(prs["a/old"][0].body, /^<!-- factory:pipelines-bump v1\.2\.0 -->/);
+    assert.ok(prs["a/old"][0].body.indexOf("**v1.1.0**") < prs["a/old"][0].body.indexOf("**v1.2.0**"), "Schritte beider Veröffentlichungen, die neueste zuletzt");
+    assert.match(prs["a/old"][0].body, /needs more than this change/);
+    assert.equal(newer["a/current"], "opened", "jetzt auch das Repo, das eben noch aktuell war");
+    assert.equal(logs.filter((l) => l.includes('"pipelines:skipped"') && l.includes("a/secret")).length, 2, "eine Zeile je Repo und Version");
+
+    // Der Mensch schließt den PR: für diese Version kein neuer
+    prs["a/old"][0].state = "closed";
+    const created = callsOf(calls, "create").length;
+    const closed = await P.pipelinesPass(config, hub, t0 + 3 * 61 * 60_000);
+    assert.equal(closed["a/old"], "closed");
+    assert.equal(callsOf(calls, "create").length, created);
+    assert.equal(P.readBumpState(config).repos["a/old"].status, "closed");
+
+    // Neustart (Zustand weg): GitHub ist die Wahrheit, weiter kein neuer PR
+    rmSync(join(config.dataDir, "pipelines.json"));
+    assert.equal((await P.pipelinesPass(config, hub, t0 + 4 * 61 * 60_000))["a/old"], "closed");
+    assert.equal(callsOf(calls, "create").length, created);
+
+    // Neueste Veröffentlichung älter als der offene Bump (Backport): nie zurück
+    latest = "v1.1.0";
+    const back = await P.pipelinesPass(config, hub, t0 + 5 * 61 * 60_000);
+    assert.equal(back["f/factory"], "open");
+    assert.ok(!calls.slice(-10).some((c) => c.startsWith("edit f/factory")));
+  } finally { console.log = orig; }
+});
+
+test("Bump-Durchlauf: pipelinesRepo leer schaltet ab; kein Aufruf bei GitHub", async () => {
+  const { hub, calls } = fakeHub(() => "v1.1.0", { "a/old": { workflows: usesAt("v1.0.0") } });
+  P.resetBumpCheck();
+  assert.deepEqual(await P.pipelinesPass(cfg({ repos: ["a/old"], pipelinesRepo: "" }), hub), {});
+  assert.deepEqual(calls, []);
+});
