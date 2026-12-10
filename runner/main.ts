@@ -6,7 +6,7 @@
 import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, chownSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
-import { BOARD, DEFAULT_LANGUAGE, languageName } from "./strings.ts";
+import { DEFAULT_LANGUAGE, languageName } from "./strings.ts";
 import {
   type Config, type Comment, type Issue, type Container, type Phase, type Mode, CONFIG_PATH, FACTORY_DIR, loadConfig,
 } from "./config.ts";
@@ -22,14 +22,10 @@ import {
   ensureStatusLabels,
 } from "./issues.ts";
 import { incidentIntake, heartbeat } from "./incidents.ts";
+import { initBoard, syncBoard } from "./board.ts";
 
 /** Exit-Code bei Konfigurationsfehlern (EX_CONFIG). Die systemd-Unit startet den Runner danach nicht neu. */
 export const EXIT_CONFIG = 78;
-// Status eines Issues (Label factory:<status>) und die Spalte dazu auf dem Board. Namen in der Factory-Sprache (strings.ts).
-const STATUS_COLORS: Record<string, string> = {
-  new: "GRAY", checking: "BLUE", question: "YELLOW", rejected: "RED", waiting: "PURPLE", approved: "PURPLE", working: "ORANGE",
-  accepting: "BLUE", review: "PINK", done: "GREEN", failed: "RED", paused: "GRAY",
-};
 
 // ---------- Warten auf Abhängigkeiten (Status "waiting") ----------
 // Die Prüfung meldet `factory-report waiting … --needs "12 15"`. Der Kommentar trägt neben dem Status-Marker
@@ -220,113 +216,6 @@ async function syncIndex(cfg: Config, repo: string, merged: { number: number; bo
   }
   await indexPullRequest(repo, base, text, t.indexCommit(features), t.indexPr(features)); // ohne [skip ci], s. skipCi
   log("index:updated", { repo, features: changed, via: "pr" });
-}
-
-// ---------- Board (GitHub Projects, optional) ----------
-// Spalten = Standardfeld "Status" des Boards. Zusatzfeld "Schritt" zeigt bei "In Arbeit" den genauen Schritt.
-
-type BoardField = { id: string; options: Record<string, string> };
-let board: { id: string; status: BoardField; step: BoardField } | null = null;
-const boardItems = new Map<string, { itemId: string; key?: string }>();
-
-async function fieldList(owner: string, number: number) {
-  return JSON.parse(await gh(["project", "field-list", String(number), "--owner", owner, "--format", "json"])).fields as any[];
-}
-const toField = (f: any): BoardField => ({ id: f.id, options: Object.fromEntries((f.options ?? []).map((o: any) => [o.name, o.id])) });
-
-async function initBoard(cfg: Config) {
-  if (!cfg.project) return;
-  const { owner, number } = cfg.project;
-  try {
-    const project = JSON.parse(await gh(["project", "view", String(number), "--owner", owner, "--format", "json"]));
-    let fields = await fieldList(owner, number);
-
-    // Spalten im Standardfeld "Status" einrichten (ersetzt Todo / In Progress / Done).
-    // Wechselt die Factory-Sprache, werden die Spalten umbenannt; offene Issues bekommen ihre Spalte beim nächsten Durchlauf neu.
-    const text = boardText(cfg);
-    const status = fields.find((f) => f.name === "Status");
-    const have = new Set((status?.options ?? []).map((o: any) => o.name));
-    if (status && Object.values(text.status).some((s) => !have.has(s.name))) {
-      // Die neuen Optionen ersetzen die alten samt IDs, dabei verlieren alle Karten ihre Spalte (auch fertige).
-      // Deshalb vorher die Spalte jeder Karte merken und danach wieder setzen, über die Sprachen hinweg.
-      let before: { id: string; status?: string }[] = [];
-      try {
-        const items = JSON.parse(await gh(["project", "item-list", String(number), "--owner", owner, "--format", "json", "--limit", "5000"])).items ?? [];
-        before = items.map((i: any) => ({ id: i.id, status: i.status ?? i.Status })); // gh liefert Felder unter ihrem Namen
-      } catch (e) { log("board:item-list-error", { error: String(e) }); }
-      const options = Object.entries(text.status).map(([key, s]) => `{name: ${JSON.stringify(s.name)}, color: ${STATUS_COLORS[key]}, description: ${JSON.stringify(s.description)}}`).join(", ");
-      await gh(["api", "graphql", "-f", `query=mutation { updateProjectV2Field(input: {fieldId: "${status.id}", singleSelectOptions: [${options}]}) { clientMutationId } }`]);
-      log("board:columns", { columns: Object.values(text.status).map((s) => s.name) });
-      const renewed = toField((await fieldList(owner, number)).find((f) => f.name === "Status"));
-      let restored = 0;
-      for (const item of boardStatusRestore(before, text)) {
-        const optionId = renewed.options[item.name];
-        if (!optionId) continue;
-        try {
-          await gh(["project", "item-edit", "--id", item.id, "--project-id", project.id, "--field-id", renewed.id, "--single-select-option-id", optionId]);
-          restored++;
-        } catch (e) { log("board:restore-error", { item: item.id, error: String(e) }); }
-      }
-      if (before.length) log("board:restored", { items: restored });
-    }
-    // Zusatzfeld für den Schritt: Feld der anderen Sprache und das alte Feld "Factory" der ersten Version entfernen,
-    // ebenso ein Feld mit falschen Optionen (wird neu angelegt)
-    const stepNames = Object.values(text.steps);
-    for (const f of fields) {
-      const otherLanguage = Object.values(BOARD).some((b) => b.stepField === f.name) && f.name !== text.stepField;
-      const wrongOptions = f.name === text.stepField && stepNames.some((n) => !(f.options ?? []).some((o: any) => o.name === n));
-      if (f.name === "Factory" || otherLanguage || wrongOptions) await gh(["project", "field-delete", "--id", f.id]);
-    }
-    fields = await fieldList(owner, number);
-    if (!fields.find((f) => f.name === text.stepField)) {
-      await gh(["project", "field-create", String(number), "--owner", owner, "--name", text.stepField,
-        "--data-type", "SINGLE_SELECT", "--single-select-options", stepNames.join(",")]);
-    }
-
-    fields = await fieldList(owner, number);
-    board = { id: project.id, status: toField(fields.find((f) => f.name === "Status")), step: toField(fields.find((f) => f.name === text.stepField)) };
-    log("board:ready", { project: project.title });
-  } catch (e) {
-    log("board:error", { error: String(e) });
-  }
-}
-
-/**
- * Welche Karte nach dem Neuanlegen der Spalten wieder in welche Spalte kommt: alte Spaltennamen in irgendeiner Sprache
- * → Status → Spaltenname in der aktuellen Factory-Sprache. Karten ohne bekannte Spalte bleiben, wie sie sind.
- */
-export function boardStatusRestore(items: { id: string; status?: string }[], text: (typeof BOARD)[keyof typeof BOARD]): { id: string; name: string }[] {
-  const keyByName = new Map<string, string>();
-  for (const b of Object.values(BOARD)) for (const [key, s] of Object.entries(b.status)) keyByName.set(s.name, key);
-  return items.flatMap((item) => {
-    const key = item.status ? keyByName.get(item.status) : undefined;
-    const name = key ? text.status[key]?.name : undefined;
-    return item.id && name ? [{ id: item.id, name }] : [];
-  });
-}
-
-async function syncBoard(cfg: Config, url: string, status: string, step?: string) {
-  if (!board || !cfg.project) return;
-  const text = boardText(cfg);
-  const optionId = board.status.options[text.status[status]?.name];
-  if (!optionId) return;
-  const key = `${status}:${step ?? ""}`;
-  let entry = boardItems.get(url);
-  if (entry?.key === key) return;
-  try {
-    if (!entry) {
-      const item = JSON.parse(await gh(["project", "item-add", String(cfg.project.number), "--owner", cfg.project.owner, "--url", url, "--format", "json"]));
-      entry = { itemId: item.id };
-      boardItems.set(url, entry);
-    }
-    await gh(["project", "item-edit", "--id", entry.itemId, "--project-id", board.id, "--field-id", board.status.id, "--single-select-option-id", optionId]);
-    const stepId = status === "working" && step ? board.step.options[text.steps[step]] : undefined;
-    if (stepId) await gh(["project", "item-edit", "--id", entry.itemId, "--project-id", board.id, "--field-id", board.step.id, "--single-select-option-id", stepId]);
-    else await gh(["project", "item-edit", "--id", entry.itemId, "--project-id", board.id, "--field-id", board.step.id, "--clear"]);
-    entry.key = key;
-  } catch (e) {
-    log("board:sync-error", { url, error: String(e) });
-  }
 }
 
 // ---------- Jobs ----------
@@ -1301,5 +1190,6 @@ export {
   type IncidentSource, type Alert, projectForCheck, fetchHealthchecks, fetchGrafanaAlerts, incidentRepo, syncIncidents,
   incidentIntake, heartbeat,
 } from "./incidents.ts";
+export { boardStatusRestore } from "./board.ts";
 
 if ((import.meta as any).main) main().catch((e) => startupFailed(e));
