@@ -1,6 +1,6 @@
 # Issue lifecycle
 
-**As of:** commit `719b9a8` on `main`, 2026-12-10
+**As of:** commit `4d1f9e4` on `main`, 2026-12-10
 
 Every status change of a factory issue, with what triggers it and who makes it. Overview, diagram and marker legend: [architecture.md, section 3.1](architecture.md#31-the-life-of-an-issue). Code: `runner/main.ts` (`tickRepo`, `launch`, `finish`, `checkBuild`, `lostJob`) and `image/bin/factory-report`.
 
