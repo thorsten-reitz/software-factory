@@ -15,6 +15,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 FACTORY_DIR="$(pwd)"
+. scripts/lib/config.sh
 CONF=/etc/software-factory/config.json
 SECRETS=/etc/software-factory/secrets.env
 SITES=/etc/software-factory/sites.d
@@ -106,10 +107,8 @@ else
     echo "  ✓ gespeichert"
   fi
 fi
-TMP=$(mktemp)
-jq --arg p "$PROJECT" --arg r "$REPO" '.incidents.enabled = true
-  | .incidents.projects = ((.incidents.projects // {}) | del(.["dein-projekt"]) + {($p): $r})' "$CONF" > "$TMP"
-install -m 600 "$TMP" "$CONF"; rm -f "$TMP"
+config_edit "$CONF" '.incidents.enabled = true
+  | .incidents.projects = ((.incidents.projects // {}) | del(.["dein-projekt"]) + {($p): $r})' --arg p "$PROJECT" --arg r "$REPO"
 echo "  ✓ Projekt $PROJECT → $REPO"
 systemctl restart software-factory
 

@@ -44,6 +44,7 @@ export function pageHtml(t: AdminText, login: string, csrf: string, lang: string
   <section id="capacity"><h2>${escapeHtml(t.capacity)}</h2><div class="body"></div></section>
   <section id="runner"><h2>${escapeHtml(t.runner)}</h2><div class="body"></div></section>
   <section id="actions"><h2>${escapeHtml(t.actions)}</h2><div class="body"></div></section>
+  <section id="attach"><h2>${escapeHtml(t.repos)}</h2><div class="body"></div></section>
   <section id="runs"><h2>${escapeHtml(t.runs)}</h2><div class="body"></div></section>
   <section id="version"><h2>${escapeHtml(t.version)}</h2><div class="body"></div></section>
   <section id="state"><h2>${escapeHtml(t.state)}</h2><div class="body"></div></section>
@@ -101,6 +102,8 @@ h2.sub { margin-top: 10px; }
 .card:first-child { border-top: 0; padding-top: 0; }
 .card-head { display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: baseline; }
 .card-head .repo { font-weight: 700; }
+.setup ul { margin: 4px 0; padding-left: 18px; }
+.setup summary, .repo-actions { font-size: 13px; }
 .deploy { font-size: 13px; }
 .items { margin: 6px 0 0; }
 .item { display: grid; grid-template-columns: 6.5em 7.5em 1fr; gap: 2px 10px; align-items: baseline; padding: 2px 0; }
@@ -688,9 +691,86 @@ function cardNode(c) {
       empty && !c.error ? el("span", { class: "muted" }, T.nothingOpen) : null,
       c.grafana ? el("a", { href: c.grafana, class: "deploy" }, T.grafana) : null),
     healthNodes(c, empty),
+    c.paused ? el("p", { class: "banner warn" }, fmt("repoPaused", { login: c.paused.by ?? "?", time: time(c.paused.at) })) : null,
     c.error ? el("p", { class: "bad muted" }, fmt("repoError", { error: c.error })) : null,
     empty ? null : el("div", { class: "items" }, c.items.map((i) => itemNode(c.repo, i))),
-    actNotesNode(c), listNode(c, "progress"), listNode(c, "done"), depsNode(c));
+    actNotesNode(c), listNode(c, "progress"), listNode(c, "done"), depsNode(c), setupNode(c), repoActionsNode(c));
+}
+
+// ---------- Repos: Einrichtung, anbinden, pausieren, abhängen (#49) ----------
+// Die Seite schreibt nichts selbst: POST /api/repos startet add-repo.sh bzw. repo-control.sh als eigene Unit; die
+// Ausgabe steht wie beim Rollout unter "Aktionen".
+const openSetups = new Set();
+const SETUP_CLASS = { ok: "ok", open: "warn", na: "muted", unknown: "bad" };
+function setupNode(c) {
+  const s = c.setup;
+  if (!s) return null;
+  const open = s.items.filter((i) => i.state === "open" || i.state === "unknown").length;
+  return el("details", { class: "setup", open: openSetups.has(c.repo) || undefined,
+      ontoggle: (ev) => { if (ev.target.open) openSetups.add(c.repo); else openSetups.delete(c.repo); } },
+    el("summary", { class: s.complete ? "ok" : "warn" }, s.complete ? T.setupComplete : fmt("setupOpen", { n: open })),
+    el("ul", {}, s.items.map((i) => el("li", { class: SETUP_CLASS[i.state] ?? "" },
+      (T["setup_" + i.key] ?? i.key) + ": " + (T["setupState_" + i.state] ?? i.state),
+      i.detail ? " · " + (T["setupDetail_" + i.detail] ?? i.detail) : "",
+      i.state !== "ok" && i.state !== "na" && i.fix ? " · " + T["setupFix_" + i.fix] : "",
+      i.state !== "ok" && i.state !== "na" && i.command ? [" ", el("code", {}, i.command)] : null))),
+    el("div", { class: "muted" }, fmt("setupMode", { mode: T["mode_" + s.mode] ?? s.mode })));
+}
+async function repoPost(action, repo) {
+  const data = await post("/api/repos", { action, repo });
+  if (!data) return;
+  if (data.result) alert(T["repoResult_" + data.result] ?? data.result);
+  load();
+}
+function repoActionsNode(c) {
+  const can = !!(last && last.can && last.can.repos);
+  const btn = (action, label, question) => el("button", { type: "button", disabled: !can,
+    onclick: () => { if (confirm(question)) repoPost(action, c.repo); } }, label);
+  const mapped = c.incidentProjects && c.incidentProjects.length ? "\\n\\n" + fmt("detachIncidents", { projects: c.incidentProjects.join(", ") }) : "";
+  return el("div", { class: "row repo-actions" },
+    btn("repair", T.repoRepair, fmt("confirmRepair", { repo: c.repo })),
+    c.paused ? btn("resume", T.repoResume, fmt("confirmResume", { repo: c.repo })) : btn("pause", T.repoPause, fmt("confirmPause", { repo: c.repo })),
+    btn("detach", T.repoDetach, fmt("confirmDetach", { repo: c.repo }) + mapped),
+    c.incidentProjects && c.incidentProjects.length ? el("span", { class: "muted" }, fmt("incidentMapped", { projects: c.incidentProjects.join(", ") })) : null);
+}
+/** Anbinden: Liste erst auf Knopfdruck laden (Aufrufe an GitHub), Auswahl übersteht das Neuladen des Status */
+let attachList = null;
+let attachChoice = "";
+let attachLoading = false;
+async function loadAttachable() {
+  attachLoading = true;
+  if (last) renderRepos(last);
+  try {
+    const res = await fetch("/api/repos/attachable", { credentials: "same-origin", headers: { accept: "application/json" } });
+    attachList = res.ok ? await res.json() : { owners: [], repos: [], errors: [{ owner: "?", error: "HTTP " + res.status }] };
+  } catch (e) { attachList = { owners: [], repos: [], errors: [{ owner: "?", error: String(e.message ?? e) }] }; }
+  attachLoading = false;
+  if (last) renderRepos(last);
+}
+function renderRepos(s) {
+  const f = document.activeElement;
+  if (f && f.closest && f.closest("#attach") && f.tagName === "SELECT") return;
+  const can = !!s.can.repos;
+  let form = null;
+  if (attachList) {
+    const options = attachList.repos.map((r) => el("option", { value: r.repo, selected: r.repo === attachChoice || undefined },
+      r.repo + (r.private ? " · " + T.privateRepo : "") + (r.description ? " · " + r.description : "")));
+    if (!attachList.repos.some((r) => r.repo === attachChoice)) attachChoice = attachList.repos[0] ? attachList.repos[0].repo : "";
+    form = el("div", {},
+      attachList.repos.length ? el("div", { class: "row" },
+        el("select", { id: "attach-repo", onchange: (ev) => { attachChoice = ev.target.value; } }, options),
+        el("button", { type: "button", class: "primary", disabled: !can || !attachChoice,
+          onclick: () => { if (attachChoice && confirm(fmt("confirmAttach", { repo: attachChoice }))) repoPost("attach", attachChoice); } }, T.repoAttach))
+        : el("p", { class: "muted" }, T.noAttachable),
+      el("div", { class: "muted" }, fmt("attachOwners", { owners: attachList.owners.join(", ") || "–" })),
+      attachList.errors.map((e) => el("div", { class: "bad muted" }, e.owner + ": " + e.error)));
+  }
+  fill("attach",
+    el("div", { class: "muted" }, fmt("reposWatched", { n: s.repos.length })),
+    el("div", { class: "row" }, el("button", { type: "button", disabled: attachLoading, onclick: loadAttachable },
+      attachLoading ? T.attachLoading : attachList ? T.attachReload : T.attachShow)),
+    form,
+    el("div", { class: "muted" }, T.reposHint));
 }
 function renderBoard(s) {
   const b = s.board;
@@ -702,6 +782,15 @@ function renderBoard(s) {
   fill("board", b.repos.length ? b.repos.map(cardNode) : el("p", { class: "muted" }, T.noRepos), unassignedNode(s.health));
 }
 
+/** GitHub-Projects-Board (#77): optional; nicht erreichbar heißt, die Factory arbeitet ohne es weiter */
+function projectBoardNode(b) {
+  if (!b) return null;
+  if (b.state === "off") return el("div", { class: "muted" }, T.projectBoardOff);
+  if (b.state === "ready") return el("div", { class: "muted" }, fmt("projectBoardReady", { project: b.project }));
+  if (b.state === "pending") return el("div", { class: "muted" }, fmt("projectBoardPending", { project: b.project }));
+  return el("div", { class: "banner warn" }, el("div", {}, fmt("projectBoardUnreachable", { project: b.project, time: time(b.at) })),
+    b.error ? el("div", { class: "muted" }, b.error) : null);
+}
 function renderState(s) {
   const hb = s.heartbeat;
   fill("state",
@@ -710,6 +799,7 @@ function renderState(s) {
     el("div", { class: !hb.configured ? "muted" : hb.ok === false ? "bad" : "" },
       !hb.configured ? T.heartbeatOff : !hb.at ? T.heartbeatNone : fmt(hb.ok ? "heartbeatOk" : "heartbeatFailed", { time: time(hb.at) })),
     el("div", { class: "muted" }, s.incidents ? T.incidentsOn : T.incidentsOff),
+    projectBoardNode(s.projectBoard),
     el("h2", { class: "sub" }, T.previews),
     s.previews.length ? el("ul", {}, s.previews.map((p) => el("li", {}, el("a", { href: p.link }, p.repo + "#" + p.issue))))
       : el("p", { class: "muted" }, T.noPreviews));
@@ -736,8 +826,8 @@ function renderActions(s) {
   };
   let status = null;
   if (a) {
-    const vars = { action: T["action_" + a.kind] ?? a.kind, time: time(a.endedAt ?? a.startedAt), login: a.login, code: a.exitCode ?? "?" };
-    const versions = a.kind !== "restart" && (a.from || a.to || a.installed)
+    const vars = { action: (T["action_" + a.kind] ?? a.kind) + (a.repo ? " " + a.repo : ""), time: time(a.endedAt ?? a.startedAt), login: a.login, code: a.exitCode ?? "?" };
+    const versions = (a.kind === "rollout" || a.kind === "back") && (a.from || a.to || a.installed)
       ? " · " + fmt("actionVersions", { from: a.from ?? "?", to: a.installed ?? a.to ?? "?" }) : "";
     status = el("details", { open: busy || undefined, ontoggle: (ev) => { if (ev.target.open) openActionLog(); } },
       el("summary", { class: busy ? "warn" : a.result === "success" ? "ok" : "bad" }, (busy ? fmt("actionRunning", vars) : fmt("action_" + a.result, vars)) + versions),
@@ -818,7 +908,7 @@ function render(s) {
   last = s;
   document.getElementById("error").hidden = true;
   document.getElementById("updated").textContent = fmt("updated", { time: new Date().toLocaleTimeString(LANG) });
-  renderBoard(s); renderCapacity(s); renderRunner(s); renderActions(s); renderRuns(s); renderVersion(s); renderState(s); renderRepoOptions(s);
+  renderBoard(s); renderCapacity(s); renderRunner(s); renderActions(s); renderRepos(s); renderRuns(s); renderVersion(s); renderState(s); renderRepoOptions(s);
   fillStatsControls(s);
   if (Date.now() - statsAt > 60000) loadStats();
 }

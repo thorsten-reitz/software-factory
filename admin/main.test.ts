@@ -29,6 +29,8 @@ let issueAnswers: Record<string, any> = {};
 /** Neueste Veröffentlichung je Repo (gh api repos/…/releases/latest --jq .tag_name) */
 let releases: Record<string, string> = {};
 let dockerDown = false;
+/** gh repo list <owner> (#49): Besitzer → Repos */
+let repoLists: Record<string, any[]> = {};
 /** Factory-Repo (#69): URL von origin, Tags auf dem laufenden Commit, Antwort von GET repos/…/releases */
 let originUrl = "";
 let tagsAtCommit = "";
@@ -62,6 +64,9 @@ const streamOf = (s: string) => new Blob([s]).stream();
     else if (bin === "git" && cmd.includes("get-url")) out = originUrl + "\n";
     else if (bin === "git" && cmd.includes("--points-at")) out = tagsAtCommit;
     else if (bin === "git" && cmd.includes("rev-list")) out = "2\n";
+    else if (bin === "gh" && a1 === "repo" && a2 === "list") {
+      if (repoLists[cmd[3]]) out = JSON.stringify(repoLists[cmd[3]]); else { code = 1; out = `HTTP 404: owner ${cmd[3]} not found`; }
+    }
     else if (bin === "gh" && a1 === "api" && a2 === "graphql") {
       const repo = `${argValue(cmd, "owner")}/${argValue(cmd, "name")}`;
       const query = argValue(cmd, "query") ?? "";
@@ -86,7 +91,7 @@ const streamOf = (s: string) => new Blob([s]).stream();
 };
 
 const {
-  ATTENTION, adminSecret, createHandler, csrfToken, lastConfigError, logFilter, loginOf, parseShow, readAction,
+  ATTENTION, adminSecret, boardView, createHandler, csrfToken, lastConfigError, requestRepoAction, unitArgs, withRepoState, logFilter, loginOf, parseShow, readAction,
   reconcileAction, requestStop, runnerHealth, sse, startAction, status,
 } = await import("./main.ts");
 const {
@@ -96,6 +101,10 @@ const {
 const { ADMIN_TEXT } = await import("./strings.ts");
 const { PAGE_JS } = await import("./page.ts");
 const { resetReleaseCache } = await import("./health.ts");
+const {
+  addRepoLabels, attachableFrom, codeownersCovers, knownOwners, operatingMode, plannedHere, repoCommand, resetRepoCaches, setupCheck,
+  ADD_REPO_SCRIPT, REPO_CONTROL_SCRIPT,
+} = await import("./repos.ts");
 const {
   highestTag, notReversible, parseReleases, readReleaseState, releasesBetween, repoFromRemote, resetReleasesCache, rollbackTarget,
   sortReleases, versionView, fetchReleases,
@@ -112,7 +121,7 @@ const cfg = (extra: Partial<Config> = {}): Config => ({
 const reset = () => {
   calls.length = 0; containers = {}; improveRunning = false; triageRunning = null; dockerDown = false;
   graphs = {}; specAnswers = {}; waitingRuns = {}; pendingDeployments = {}; ghFails = {}; issueAnswers = {}; releases = {}; resetBoardCache(); resetReleaseCache();
-  originUrl = ""; tagsAtCommit = ""; releaseList = null; resetReleasesCache();
+  originUrl = ""; tagsAtCommit = ""; releaseList = null; resetReleasesCache(); repoLists = {}; resetRepoCaches();
 };
 const req = (path: string, init: RequestInit & { user?: string } = {}) => {
   const headers = new Headers(init.headers);
@@ -757,7 +766,12 @@ test("Board über GitHub: wenige lesende Aufrufe pro Repo, Cache, Fehler bleibt 
   // a/b: Board-Abfrage, Specs, wartende Läufe, Umgebungen des einen wartenden Laufs; c/d: Board-Abfrage, wartende Läufe
   const per = (repo: string) => gh.filter((cmd) => cmd.join(" ").includes(repo.replace("/", "/")) ||
     (argValue(cmd, "owner") === repo.split("/")[0] && argValue(cmd, "name") === repo.split("/")[1])).length;
-  assert.equal(per("a/b"), 4);
+  // Checkliste der Einrichtung (#49): eigene Zusatzabfragen (Umgebungen, Variablen), SETUP_TTL_MS im Cache; c/d hat
+  // keine Board-Abfrage, also auch keine Checkliste
+  const setupCalls = (repo: string) => gh.filter((cmd) => new RegExp(`^repos/${repo}/(environments|actions/variables)`).test(String(cmd[2]))).length;
+  assert.ok(setupCalls("a/b") >= 1 && setupCalls("a/b") <= 4, String(setupCalls("a/b")));
+  assert.equal(setupCalls("c/d"), 0);
+  assert.equal(per("a/b") - setupCalls("a/b"), 4);
   assert.equal(per("c/d"), 2);
 
   // Innerhalb von 60 s kein weiterer Aufruf, danach wieder
@@ -1956,4 +1970,283 @@ test("Seite: Steuerelemente nur mit can.act, Formulare überstehen das Neuladen,
     ...["stale", "not-on-board", "not-trusted", "empty", "too-long", "bad-option", "no-pr", "already"].map((e) => `error_${e}`)];
   for (const lang of ["de", "en"] as const) for (const key of keys) assert.ok((ADMIN_TEXT[lang] as Record<string, string>)[key], `${lang}.${key}`);
   assert.equal(itemKey({ action: "answer", issue: 85 }), "issue-85");
+});
+
+// ---------- GitHub-Board optional (#77) ----------
+
+test("GitHub-Board: aus ohne project, sonst der Zustand, den der Runner für genau dieses Board meldet", async () => {
+  assert.deepEqual(boardView(cfg(), {}), { state: "off" });
+  assert.deepEqual(boardView(cfg(), { board: { state: "ready", project: "org/3" } }), { state: "off" }, "Config zählt, nicht ein alter Zustand");
+  const withBoard = cfg({ project: { owner: "org", number: 3 } });
+  assert.deepEqual(boardView(withBoard, {}), { state: "pending", project: "org/3" });
+  assert.deepEqual(boardView(withBoard, { board: { state: "ready", project: "org/1" } }), { state: "pending", project: "org/3" });
+  assert.equal(boardView(withBoard, { board: { state: "ready", project: "org/3", at: "x" } }).state, "ready");
+  const down = boardView(withBoard, { board: { state: "unreachable", project: "org/3", error: "HTTP 403 GH_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789", at: "x" } });
+  assert.equal(down.state, "unreachable");
+  assert.doesNotMatch(down.error ?? "", /ghp_/);
+  // Die Seite zeigt den Zustand unter "Zustand" in beiden Sprachen
+  reset();
+  const c = cfg({ repos: [] });
+  writeFileSync(join(c.dataDir, "runner.json"), JSON.stringify({ board: { state: "off", at: "x" } }));
+  assert.deepEqual((await status(c, "thorsten-reitz")).projectBoard, { state: "off" });
+  assert.match(PAGE_JS, /projectBoardNode/);
+  for (const k of ["projectBoardOff", "projectBoardReady", "projectBoardPending", "projectBoardUnreachable"]) {
+    assert.ok((ADMIN_TEXT.de as any)[k] && (ADMIN_TEXT.en as any)[k], k);
+  }
+});
+
+// ---------- Repos anbinden, pausieren, abhängen, Checkliste (#49) ----------
+
+const systemdRuns = () => calls.filter((c) => c.cmd[0] === "systemd-run");
+const writeRunner = (c: Config, login = "factory-bot") => writeFileSync(join(c.dataDir, "runner.json"), JSON.stringify({ login }));
+
+test("Besitzer-Regel: Login der Factory, Besitzer beobachteter Repos, admin.repoOwners; sonst nicht angeboten", () => {
+  const c = cfg({ repos: ["a/b", "Org/x"], admin: { domain: DOMAIN, users: ["thorsten-reitz"], oauthClientId: "x", repoOwners: ["Partner", "bad name"] } });
+  assert.deepEqual(knownOwners(c, "factory-bot"), ["a", "factory-bot", "org", "partner"]);
+  assert.deepEqual(knownOwners(c, undefined), ["a", "org", "partner"]);
+  const listed = [
+    { nameWithOwner: "a/b", visibility: "PRIVATE" },            // schon angebunden
+    { nameWithOwner: "a/new", visibility: "PRIVATE" },
+    { nameWithOwner: "Partner/tool", visibility: "PUBLIC", description: "x" },
+    { nameWithOwner: "stranger/evil", visibility: "PUBLIC" },   // unbekannter Besitzer
+    { nameWithOwner: "a/old", isArchived: true },
+    { nameWithOwner: "a/b c" },                                 // ungültiger Name
+  ];
+  assert.deepEqual(attachableFrom(c, knownOwners(c, "factory-bot"), listed).map((r) => r.repo), ["a/new", "Partner/tool"]);
+});
+
+test("Anbinden: nur angebotene Repos; gefälschte Anfrage für einen unbekannten Besitzer abgewiesen; schon angebunden ändert nichts", async () => {
+  reset();
+  const c = cfg({ repos: ["a/b"] });
+  writeRunner(c);
+  repoLists = { "a": [{ nameWithOwner: "a/b" }, { nameWithOwner: "a/new", visibility: "PRIVATE" }], "factory-bot": [] };
+  const listed = await createHandler(() => c)(req("/api/repos/attachable", { user: "thorsten-reitz" }));
+  assert.deepEqual((await listed.json()).repos.map((r: any) => r.repo), ["a/new"]);
+
+  const forged = await captureLog(() => requestRepoAction(c, "thorsten-reitz", { action: "attach", repo: "stranger/evil" }));
+  assert.equal(forged.result.status, 409);
+  assert.equal(forged.result.body.error, "not-offered");
+  assert.equal(systemdRuns().length, 0);
+  assert.ok(forged.lines.some((l) => l.event === "admin:action" && l.action === "attach" && l.repo === "stranger/evil" && l.result === "refused"));
+
+  for (const repo of ["a/new; rm -rf /", "../etc", "a/..", "", 7]) {
+    const r = await requestRepoAction(c, "thorsten-reitz", { action: "attach", repo });
+    assert.equal(r.status, 400, String(repo));
+  }
+  assert.equal((await requestRepoAction(c, "thorsten-reitz", { action: "merge", repo: "a/b" })).status, 400);
+
+  const already = await captureLog(() => requestRepoAction(c, "thorsten-reitz", { action: "attach", repo: "A/B" }));
+  assert.equal(already.result.status, 200);
+  assert.equal(already.result.body.result, "already-attached");
+  assert.equal(systemdRuns().length, 0, "schon angebunden: kein Skript");
+  assert.ok(already.lines.some((l) => l.event === "admin:action" && l.result === "already-attached"));
+
+  const ok = await captureLog(() => requestRepoAction(c, "thorsten-reitz", { action: "attach", repo: "a/new" }));
+  assert.equal(ok.result.status, 202);
+  const unit = systemdRuns()[0].cmd;
+  const shell = unit.indexOf("-c");
+  assert.equal(unit[shell - 1], "/bin/sh");
+  assert.doesNotMatch(unit[shell + 1], /a\/new/, "der Repo-Name steht nicht im Shell-Text");
+  assert.deepEqual(unit.slice(shell + 2), ["sf-admin", ADD_REPO_SCRIPT, "a/new"]);
+  assert.equal(readAction(c)?.repo, "a/new");
+  assert.equal(readAction(c)?.kind, "attach");
+  assert.equal(ok.lines.filter((l) => l.event === "admin:action").length, 1);
+  // Eine Aktion zur Zeit
+  assert.equal((await requestRepoAction(c, "thorsten-reitz", { action: "repair", repo: "a/b" })).status, 409);
+});
+
+test("Befehle der Repo-Aktionen: feste Skripte, Repo und Login als eigene Argumente", () => {
+  assert.deepEqual(repoCommand("repair", "a/b", "x"), [ADD_REPO_SCRIPT, "a/b"]);
+  assert.deepEqual(repoCommand("pause", "a/b", "thorsten-reitz"), [REPO_CONTROL_SCRIPT, "pause", "a/b", "thorsten-reitz"]);
+  assert.deepEqual(repoCommand("pause", "a/b", "bad login;"), [REPO_CONTROL_SCRIPT, "pause", "a/b"]);
+  assert.deepEqual(repoCommand("resume", "a/b", "x"), [REPO_CONTROL_SCRIPT, "resume", "a/b"]);
+  assert.deepEqual(repoCommand("detach", "a/b", "x"), [REPO_CONTROL_SCRIPT, "detach", "a/b"]);
+  assert.throws(() => repoCommand("detach", "a/b; id", "x"));
+  assert.deepEqual(unitArgs(["s", "a/b"], "/d/exit-1"), ["/bin/sh", "-c", `"$@"; echo $? > '/d/exit-1'`, "sf-admin", "s", "a/b"]);
+});
+
+test("Pausieren und Fortsetzen: nur angebundene Repos; schon so meldet Erfolg; Karte zeigt wer und seit wann; keine Triage", async () => {
+  reset();
+  const c = cfg({ repos: ["a/b"] });
+  assert.equal((await requestRepoAction(c, "thorsten-reitz", { action: "pause", repo: "x/y" })).body.error, "not-attached");
+  const p = await requestRepoAction(c, "thorsten-reitz", { action: "pause", repo: "a/b" });
+  assert.equal(p.status, 202);
+  assert.deepEqual(systemdRuns()[0].cmd.slice(-4), [REPO_CONTROL_SCRIPT, "pause", "a/b", "thorsten-reitz"]);
+  const paused = cfg({ repos: ["a/b"], paused: { "a/b": { by: "thorsten-reitz", at: "2026-12-10T10:00:00Z" } }, incidents: { enabled: true, projects: { app: "a/b" } } });
+  assert.equal((await requestRepoAction(paused, "thorsten-reitz", { action: "pause", repo: "a/b" })).body.result, "already-paused");
+  assert.equal((await requestRepoAction(c, "thorsten-reitz", { action: "resume", repo: "a/b" })).body.result, "not-paused");
+  const card = withRepoState(paused, { repo: "a/b" } as any);
+  assert.deepEqual(card.paused, { by: "thorsten-reitz", at: "2026-12-10T10:00:00Z" });
+  assert.deepEqual(card.incidentProjects, ["app"]);
+  assert.equal(withRepoState(c, { repo: "a/b" } as any).paused, null);
+  writeRunner(paused, "thorsten-reitz");
+  const t = await requestTriage({ ...paused, allowedUsers: ["thorsten-reitz"] }, "thorsten-reitz", { repo: "a/b", all: true });
+  assert.equal(t.status, 409);
+  assert.equal(t.body.error, "paused");
+});
+
+test("Abhängen: abgewiesen, solange ein Lauf des Repos aktiv ist; sonst repo-control.sh detach", async () => {
+  reset();
+  const c = cfg({ repos: ["a/b", "c/d"] });
+  containers = { "sf-a-b-7": ["a/b", 7, "build"] };
+  const busy = await captureLog(() => requestRepoAction(c, "thorsten-reitz", { action: "detach", repo: "a/b" }));
+  assert.equal(busy.result.status, 409);
+  assert.equal(busy.result.body.error, "runs-active");
+  assert.deepEqual(busy.result.body.runs, ["sf-a-b-7"]);
+  assert.equal(systemdRuns().length, 0);
+  triageRunning = { repo: "a/b", prs: [3] };
+  containers = {};
+  assert.equal((await requestRepoAction(c, "thorsten-reitz", { action: "detach", repo: "a/b" })).body.error, "runs-active", "auch ein Triage-Lauf");
+  triageRunning = null;
+  containers = { "sf-c-d-1": ["c/d", 1, "build"] };
+  const ok = await requestRepoAction(c, "thorsten-reitz", { action: "detach", repo: "a/b" });
+  assert.equal(ok.status, 202, "ein Lauf eines anderen Repos stört nicht");
+  assert.deepEqual(systemdRuns()[0].cmd.slice(-3), [REPO_CONTROL_SCRIPT, "detach", "a/b"]);
+  dockerDown = true;
+  const c2 = cfg({ repos: ["a/b"] });
+  assert.equal((await requestRepoAction(c2, "thorsten-reitz", { action: "detach", repo: "a/b" })).status, 503, "ohne Docker kein Abhängen");
+});
+
+test("Repo-Aktionen: nur aus admin.users, nur POST von der eigenen Seite mit CSRF-Token", async () => {
+  reset();
+  const c = cfg({ repos: ["a/b"] });
+  const handler = createHandler(() => c);
+  const secret = adminSecret(c);
+  const body = JSON.stringify({ action: "pause", repo: "a/b" });
+  const post = (headers: Record<string, string>, user = "thorsten-reitz") => handler(req("/api/repos", { method: "POST", user, headers, body }));
+  assert.equal((await post({ origin: `https://${DOMAIN}`, "x-csrf-token": csrfToken(secret, "someone") }, "someone")).status, 403, "nicht in admin.users");
+  assert.equal((await post({ origin: "https://evil.example", "x-csrf-token": csrfToken(secret, "thorsten-reitz") })).status, 403, "fremder Origin");
+  assert.equal((await post({ origin: `https://${DOMAIN}` })).status, 403, "ohne CSRF-Token");
+  assert.equal((await post({ origin: `https://${DOMAIN}`, "x-csrf-token": csrfToken(secret, "other") })).status, 403, "Token eines anderen Logins");
+  assert.equal(systemdRuns().length, 0);
+  assert.equal((await post({ origin: `https://${DOMAIN}`, "x-csrf-token": csrfToken(secret, "thorsten-reitz") })).status, 202);
+  assert.equal(systemdRuns().length, 1);
+});
+
+// Abfrage des Boards für die Checkliste: ein vollständig eingerichtetes, betriebenes Projekt
+const FULL_OPS = "**Betriebsart:** betrieben. Dieses Projekt betreibt app selbst.\n\n| Umgebung | Host | Domain |\n|---|---|---|\n| test | GitHub-Runner | – |\n| staging | Factory-Server | s.example |\n| production | eigene VM | app.example |\n";
+const fullGraph = () => ({
+  defaultBranchRef: { name: "main" },
+  repoLabels: { nodes: addRepoLabels().map((name) => ({ name })) },
+  setupFile: { text: JSON.stringify({ install: "npm ci", checks: { test: "npm test" } }) },
+  deliveryFile: { text: "{}" },
+  operationsFile: { text: FULL_OPS },
+  codeowners: { text: "/.github/ @owner\n/.factory/delivery.json @owner\n/deploy/ @owner\n" },
+  workflows: { entries: [{ name: "delivery.yml", object: { text: "jobs:\n  d:\n    uses: thorsten-reitz/factory-pipelines/.github/workflows/delivery.yml@v0.4.0\n" } }] },
+});
+const fullExtras = () => ({
+  environments: [
+    { name: "staging", protection_rules: [{ type: "branch_policy" }], deployment_branch_policy: { custom_branch_policies: true } },
+    { name: "production", protection_rules: [{ type: "required_reviewers" }], deployment_branch_policy: { custom_branch_policies: true } },
+  ],
+  branchPolicies: { staging: ["main"], production: ["main"] },
+  variables: ["INFISICAL_PROJECT_ID", "INFISICAL_IDENTITY_ID"],
+  boardLinked: true,
+  errors: {},
+});
+const opsCfg = (extra: Partial<Config> = {}) => cfg({ repos: ["a/b"], project: { owner: "a", number: 1 }, incidents: { enabled: true, projects: { app: "a/b" } }, ...extra });
+const item = (s: any, key: string) => s.items.find((i: any) => i.key === key);
+
+test("Checkliste: vollständig eingerichtet heißt vollständig; Labels kommen aus add-repo.sh", () => {
+  const labels = addRepoLabels();
+  for (const l of ["factory", "factory:new", "factory:review", "factory:paused", "incident", "deploy-failed"]) assert.ok(labels.includes(l), l);
+  assert.equal(labels.length, 15);
+  const s = setupCheck(opsCfg(), "a/b", fullGraph(), fullExtras());
+  assert.equal(s.mode, "operated");
+  assert.deepEqual(s.items.filter((i: any) => i.state !== "ok").map((i: any) => i.key), []);
+  assert.equal(s.complete, true);
+});
+
+test("Checkliste: jeder Punkt meldet, was fehlt, und wer es behebt", () => {
+  const c = opsCfg();
+  const g = () => fullGraph();
+  const x = () => fullExtras();
+  // Labels
+  const noLabel = g(); noLabel.repoLabels.nodes = noLabel.repoLabels.nodes.filter((l: any) => l.name !== "factory:waiting");
+  assert.deepEqual(item(setupCheck(c, "a/b", noLabel, x()), "labels"), { key: "labels", state: "open", detail: "factory:waiting", fix: "repair" });
+  // Umgebungen: fehlt (Reparieren), nicht auf den Standard-Branch begrenzt (Reparieren), ohne Pflicht-Prüfer (von Hand)
+  const noEnv = x(); noEnv.environments = noEnv.environments.filter((e) => e.name !== "production");
+  assert.equal(item(setupCheck(c, "a/b", g(), noEnv), "environments").fix, "repair");
+  assert.match(item(setupCheck(c, "a/b", g(), noEnv), "environments").detail, /production: missing/);
+  const otherBranch = x(); otherBranch.branchPolicies.staging = ["develop"];
+  assert.match(item(setupCheck(c, "a/b", g(), otherBranch), "environments").detail, /staging: not limited to main/);
+  const noReviewer = x(); noReviewer.environments[1].protection_rules = [];
+  assert.deepEqual(item(setupCheck(c, "a/b", g(), noReviewer), "environments"), { key: "environments", state: "open", detail: "production: no required reviewer", fix: "human" });
+  assert.equal(item(setupCheck(c, "a/b", g(), { ...x(), environments: null, errors: { environments: "HTTP 403" } }), "environments").state, "unknown");
+  // Board: entfällt ohne Board (#77), offen wenn nicht verknüpft, nicht lesbar ohne Scope
+  assert.deepEqual(item(setupCheck(opsCfg({ project: undefined }), "a/b", g(), x()), "board"), { key: "board", state: "na", detail: "no-board" });
+  assert.equal(item(setupCheck(c, "a/b", g(), { ...x(), boardLinked: false }), "board").fix, "repair");
+  assert.equal(item(setupCheck(c, "a/b", g(), { ...x(), boardLinked: null, errors: { board: "INSUFFICIENT_SCOPES" } }), "board").state, "unknown");
+  // setup.json: fehlt, ungültig, ohne Check
+  for (const [text, detail] of [[null, "missing"], ["{", "invalid"], ['{"checks": {}}', "no-checks"], ['{"checks": ["npm test"]}', "no-checks"]] as const) {
+    const gg: any = g(); gg.setupFile = text === null ? null : { text };
+    assert.deepEqual(item(setupCheck(c, "a/b", gg, x()), "setup"), { key: "setup", state: "open", detail, fix: "human", command: "/init" });
+  }
+  // delivery.json
+  const noDelivery: any = g(); noDelivery.deliveryFile = null;
+  assert.equal(item(setupCheck(c, "a/b", noDelivery, x()), "delivery").detail, "missing");
+  // Aufruf-Workflow
+  const noWorkflow: any = g(); noWorkflow.workflows = { entries: [{ name: "ci.yml", object: { text: "jobs: {}" } }] };
+  assert.equal(item(setupCheck(c, "a/b", noWorkflow, x()), "workflow").state, "open");
+  // CODEOWNERS: fehlt, deckt deploy/ nicht ab; * deckt alles ab; letzte Regel ohne Besitzer hebt auf
+  const noOwners: any = g(); noOwners.codeowners = null;
+  assert.equal(item(setupCheck(c, "a/b", noOwners, x()), "codeowners").detail, "missing");
+  const partial: any = g(); partial.codeowners = { text: ".github/ @o\n.factory/delivery.json @o\n" };
+  assert.equal(item(setupCheck(c, "a/b", partial, x()), "codeowners").detail, "deploy/");
+  assert.ok(codeownersCovers("* @owner", "deploy/compose.yml"));
+  assert.ok(codeownersCovers("/.github/ @o", ".github/workflows/delivery.yml"));
+  assert.ok(codeownersCovers("deploy/** @o", "deploy/compose.yml"));
+  assert.ok(!codeownersCovers("* @o\n/deploy/", "deploy/compose.yml"));
+  assert.ok(!codeownersCovers("/docs/ @o", ".factory/delivery.json"));
+  // Infisical-Variablen
+  assert.deepEqual(item(setupCheck(c, "a/b", g(), { ...x(), variables: ["INFISICAL_PROJECT_ID"] }), "infisical"),
+    { key: "infisical", state: "open", detail: "INFISICAL_IDENTITY_ID", fix: "human" });
+  // Incident-Intake: entfällt, wenn aus; offen mit Befehl, wenn an und nicht zugeordnet
+  assert.equal(item(setupCheck(opsCfg({ incidents: { enabled: false } }), "a/b", g(), x()), "incidents").state, "na");
+  const unmapped = opsCfg({ incidents: { enabled: true, projects: {} } });
+  assert.deepEqual(item(setupCheck(unmapped, "a/b", g(), x()), "incidents"),
+    { key: "incidents", state: "open", fix: "human", command: "./scripts/enable-operations.sh --repo a/b" });
+  // Betrieb auf diesem Server: offen mit Befehl, solange enable-operations.sh nicht gelaufen ist; entfällt ohne Umgebung hier
+  assert.equal(item(setupCheck(unmapped, "a/b", g(), x()), "operations").command, "./scripts/enable-operations.sh --repo a/b");
+  assert.equal(item(setupCheck(c, "a/b", g(), x()), "operations").state, "ok");
+  const elsewhere: any = g(); elsewhere.operationsFile = { text: FULL_OPS.replace("Factory-Server", "eigene VM") };
+  assert.deepEqual(item(setupCheck(c, "a/b", elsewhere, x()), "operations"), { key: "operations", state: "na", detail: "not-here" });
+  assert.ok(plannedHere(cfg({ preview: { host: "203.0.113.7", password: "x" } }), "| staging | 203.0.113.7 | s |"));
+  assert.equal(setupCheck(unmapped, "a/b", g(), x()).complete, false);
+});
+
+test("Checkliste: was für die Betriebsart nicht gilt, entfällt (ausgeliefert, kein Dienst)", () => {
+  assert.equal(operatingMode("**Betriebsart:** ausgeliefert, nicht betrieben."), "delivered");
+  assert.equal(operatingMode("**Operating mode:** delivered, not deployed."), "delivered");
+  assert.equal(operatingMode("**Betriebsart:** kein Dienst"), "none");
+  assert.equal(operatingMode("**Operating mode:** deployed."), "operated");
+  assert.equal(operatingMode(null), "unknown");
+  const delivered: any = fullGraph(); delivered.operationsFile = { text: "**Betriebsart:** ausgeliefert, nicht betrieben." };
+  const s = setupCheck(opsCfg(), "a/b", delivered, { boardLinked: true, errors: {} } as any);
+  for (const k of ["environments", "infisical", "incidents", "operations"]) assert.equal(item(s, k).state, "na", k);
+  assert.equal(item(s, "delivery").state, "ok");
+  assert.equal(s.complete, true, "ohne Umgebungen und Variablen vollständig");
+  const none: any = fullGraph(); none.operationsFile = { text: "**Betriebsart:** kein Dienst" }; none.deliveryFile = null;
+  assert.equal(item(setupCheck(opsCfg(), "a/b", none, { errors: {} } as any), "delivery").state, "na");
+});
+
+test("Checkliste auf der Karte: mit der Abfrage des Boards, Zusatzabfragen gecacht, Fehler bleiben in der Checkliste", async () => {
+  reset();
+  const c = cfg({ repos: ["a/b"] });
+  graphs["a/b"] = { ...fullGraph(), url: "https://github.com/a/b", factory: { nodes: [] } };
+  const first = (await board(c)).repos[0];
+  assert.equal(first.error, null, "Fehler der Zusatzabfragen nicht im Fehler der Karte");
+  assert.ok(first.setup);
+  assert.equal(item(first.setup, "environments").state, "unknown");
+  const extra = calls.filter((x) => x.cmd[1] === "api" && /environments|variables/.test(String(x.cmd[2]))).length;
+  assert.ok(extra >= 1 && extra <= 3, String(extra));
+  resetBoardCache();
+  calls.length = 0;
+  await board(c);
+  assert.equal(calls.filter((x) => x.cmd[1] === "api" && /environments|variables/.test(String(x.cmd[2]))).length, 0, "Zusatzabfragen aus dem Cache");
+  assert.match(BOARD_QUERY, /repoLabels: labels\(first: 100\)/);
+  assert.match(PAGE_JS, /function setupNode/);
+  for (const k of ["setupComplete", "setupOpen", "repoRepair", "repoPause", "repoResume", "repoDetach", "confirmAttach", "repoPaused", "detachIncidents"]) {
+    assert.ok((ADMIN_TEXT.de as any)[k] && (ADMIN_TEXT.en as any)[k], k);
+  }
 });

@@ -12,7 +12,7 @@ Factory projects are written in different languages, while one set of playbooks 
 
 - Everything people read in a project (issue and PR comments, PR text, commit message text, documents, test scenarios) is written in the project language, `.factory/setup.json` → `language` (BCP 47, default `de`). German and English are fully supported; other languages get English fixed texts and agent output in that language.
 - Instructions to agents (playbooks, skills, prompt) are in English. Code identifiers, code comments and commit prefixes are always English.
-- The factory language (`config.json` → `language`) is separate and applies only to the shared board and server hints.
+- The factory language (`config.json` → `language`) is separate and applies only to the admin page, the optional GitHub board and server hints.
 
 ## Alternatives considered
 

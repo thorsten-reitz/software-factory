@@ -4,6 +4,7 @@ import { BOARD } from "./strings.ts";
 import type { Config } from "./config.ts";
 import { log, gh } from "./shell.ts";
 import { boardText } from "./language.ts";
+import { updateRunnerState } from "./control.ts";
 
 // Status eines Issues (Label factory:<status>) und die Spalte dazu auf dem Board. Namen in der Factory-Sprache (strings.ts).
 const STATUS_COLORS: Record<string, string> = {
@@ -11,13 +12,62 @@ const STATUS_COLORS: Record<string, string> = {
   accepting: "BLUE", review: "PINK", done: "GREEN", failed: "RED", paused: "GRAY",
 };
 
-// ---------- Board (GitHub Projects, optional) ----------
+// ---------- Board (GitHub Projects, optional, #77) ----------
 // Spalten = Standardfeld "Status" des Boards. Zusatzfeld "Schritt" zeigt bei "In Arbeit" den genauen Schritt und bei
 // jedem Status "Wartet auf CI", solange das CI-Gate offen ist (#59).
+// Ohne `project` in der Config läuft die Factory ohne Board: Der Status steht in den Labels und auf der Admin-Seite.
+// Ein eingetragenes Board, das mit dem Login der Factory nicht erreichbar ist, wird einmal gemeldet (Log und
+// runner.json → board, die Admin-Seite zeigt es); danach arbeitet die Factory ohne Board weiter. Neu versucht wird erst,
+// wenn sich `project` in der Config ändert, oder nach einem Neustart.
 
 type BoardField = { id: string; options: Record<string, string> };
 let board: { id: string; status: BoardField; step: BoardField } | null = null;
 const boardItems = new Map<string, { itemId: string; key?: string }>();
+
+/** Zustand des Boards für runner.json und die Admin-Seite */
+export type BoardStatus = { state: "off" | "ready" | "unreachable"; project?: string; error?: string; at: string };
+/** Board, für das der Zustand gilt ("owner/nummer"; "" = keins eingetragen). null: noch nicht eingerichtet. */
+let boardFor: string | null = null;
+let status: BoardStatus | null = null;
+export const boardStatus = (): BoardStatus | null => status;
+export const projectKey = (cfg: Pick<Config, "project">) => (cfg.project ? `${cfg.project.owner}/${cfg.project.number}` : "");
+
+/** Fehler, an denen das Board mit dem Login der Factory nicht erreichbar ist (fehlender Scope, keine Rechte, unbekannt) */
+export const BOARD_ACCESS = /INSUFFICIENT_SCOPES|required scopes|has not been granted|not have permission|Resource not accessible|Could not resolve to a ProjectV2|HTTP 40[13]/i;
+
+function setStatus(cfg: Config, next: Omit<BoardStatus, "at">) {
+  status = { ...next, at: new Date().toISOString() };
+  updateRunnerState(cfg, { board: status });
+}
+
+/** Board nicht erreichbar: einmal melden, danach ohne Board weiter */
+function unreachable(cfg: Config, error: unknown) {
+  board = null;
+  boardItems.clear();
+  const text = String(error).slice(0, 500);
+  if (status?.state === "unreachable" && status.project === projectKey(cfg)) return;
+  log("board:error", { project: projectKey(cfg), error: text, unreachable: true,
+    fix: "Board-Zugriff des Factory-Logins prüfen (gh auth refresh -s project) oder project aus der Config entfernen; die Factory arbeitet ohne Board weiter" });
+  setStatus(cfg, { state: "unreachable", project: projectKey(cfg), error: text });
+}
+
+/**
+ * Board einrichten, wenn es sich seit dem letzten Mal geändert hat (Start, neue Config mit anderem `project`). Bei jedem
+ * Durchlauf aufgerufen; ohne Änderung tut es nichts, auch keinen Aufruf an GitHub.
+ */
+export async function ensureBoard(cfg: Config) {
+  const key = projectKey(cfg);
+  if (key === boardFor) return;
+  boardFor = key;
+  board = null;
+  boardItems.clear();
+  if (!key) {
+    log("board:off", { note: "kein project in der Config: Status in den Labels und auf der Admin-Seite" });
+    setStatus(cfg, { state: "off" });
+    return;
+  }
+  await initBoard(cfg);
+}
 
 async function fieldList(owner: string, number: number) {
   return JSON.parse(await gh(["project", "field-list", String(number), "--owner", owner, "--format", "json"])).fields as any[];
@@ -76,8 +126,9 @@ export async function initBoard(cfg: Config) {
     fields = await fieldList(owner, number);
     board = { id: project.id, status: toField(fields.find((f) => f.name === "Status")), step: toField(fields.find((f) => f.name === text.stepField)) };
     log("board:ready", { project: project.title });
+    setStatus(cfg, { state: "ready", project: projectKey(cfg) });
   } catch (e) {
-    log("board:error", { error: String(e) });
+    unreachable(cfg, e);
   }
 }
 
@@ -116,6 +167,11 @@ export async function syncBoard(cfg: Config, url: string, status: string, step?:
     else await gh(["project", "item-edit", "--id", entry.itemId, "--project-id", board.id, "--field-id", board.step.id, "--clear"]);
     entry.key = key;
   } catch (e) {
-    log("board:sync-error", { url, error: String(e) });
+    // Rechte verloren (z. B. Scope entzogen): einmal melden und ohne Board weiter, statt bei jedem Durchlauf zu scheitern
+    if (BOARD_ACCESS.test(String(e))) unreachable(cfg, e);
+    else log("board:sync-error", { url, error: String(e) });
   }
 }
+
+/** Nur für Tests: Zustand des Boards zurücksetzen */
+export function resetBoardForTests() { board = null; boardItems.clear(); boardFor = null; status = null; }

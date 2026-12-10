@@ -22,7 +22,7 @@
 
 import { appendFileSync, chownSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { type Config, modelOf } from "./config.ts";
+import { type Config, REPO_NAME, isPaused, modelOf } from "./config.ts";
 import { log, gh, docker } from "./shell.ts";
 import { CONTAINER_UID, readJobFile, redact, writeJobFile } from "./jobfiles.ts";
 import { MARK, isTrusted } from "./issues.ts";
@@ -35,7 +35,8 @@ import { type CiCheck, failingLog, headChecks } from "./ci.ts";
 
 /** Dependabot oder Renovate, in jeder Schreibweise des Logins (dependabot[bot], app/dependabot, renovate[bot], …) */
 export const isDepBot = (login: unknown) => /dependabot|renovate/i.test(String(login ?? ""));
-export const REPO_NAME = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+/** Dasselbe Muster wie überall (runner/config.ts, #49) */
+export { REPO_NAME };
 /** So viele PRs höchstens in einem Lauf; weitere Anfragen desselben Repos warten auf den nächsten */
 export const MAX_PRS_PER_RUN = 10;
 /** Größter Diff, der dem Agent ganz übergeben wird (Lockfiles können riesig sein) */
@@ -278,6 +279,7 @@ export async function maybeTriage(cfg: Config, slots: { free: number }, running:
   for (const [repo, reqs] of byRepo) {
     if (slots.free <= 0) break;
     if (running.has(repo)) continue;                                   // wartet auf das Ende des laufenden
+    if (isPaused(cfg, repo)) continue;                                 // pausiertes Repo (#49): wartet bis zur Fortsetzung
     try {
       if (await startTriage(cfg, repo, reqs.slice(0, MAX_PRS_PER_RUN))) { slots.free--; running.add(repo); }
     } catch (e) {

@@ -1045,7 +1045,7 @@ test("Admin-Seite: Haltesignal verhindert neue Läufe und läuft von selbst ab",
 
 // ---------- Warten auf Abhängigkeiten (Status "waiting") ----------
 
-import { boardStatusRestore } from "./board.ts";
+import { boardStatusRestore, ensureBoard, resetBoardForTests, syncBoard } from "./board.ts";
 import { dependencyState, waitingFor } from "./dependencies.ts";
 import { BOARD } from "./strings.ts";
 
@@ -1091,6 +1091,93 @@ test("Board: nach dem Neuanlegen der Spalten kommt jede Karte zurück in ihre Sp
   assert.deepEqual(boardStatusRestore(items, BOARD.en), [{ id: "a", name: "Done" }, { id: "b", name: "Question" }]);
   assert.deepEqual(boardStatusRestore([{ id: "a", status: "Fertig" }], BOARD.de), [{ id: "a", name: "Fertig" }]);
   for (const b of Object.values(BOARD)) assert.ok(b.status.waiting, "Spalte Wartet / Waiting");
+});
+
+// ---------- Board optional (#77) ----------
+
+/** gh project … für ein erreichbares Board mit fertigen Spalten (Factory-Sprache de) */
+function withProject<T>(fn: () => Promise<T>): Promise<T> {
+  const spawn = (globalThis as any).Bun.spawn;
+  const reply = (out: string) => ({ stdout: new Blob([out]).stream(), stderr: new Blob([""]).stream(), kill() {}, exited: Promise.resolve(0) });
+  (globalThis as any).Bun.spawn = (cmd: string[], opts: any) => {
+    if (cmd[0] === "gh" && cmd[1] === "project" && failWith(cmd) === null) {
+      calls.push({ cmd, stdin: "" });
+      if (cmd[2] === "view") return reply(JSON.stringify({ id: "PVT_1", title: "Software Factory" }));
+      if (cmd[2] === "field-list") return reply(JSON.stringify({ fields: [
+        { id: "F_status", name: "Status", options: Object.values(BOARD.de.status).map((x, i) => ({ id: `o${i}`, name: x.name })) },
+        { id: "F_step", name: BOARD.de.stepField, options: Object.values(BOARD.de.steps).map((x, i) => ({ id: `s${i}`, name: x })) },
+      ] }));
+      if (cmd[2] === "item-add") return reply(JSON.stringify({ id: "ITEM_1" }));
+      return reply("");
+    }
+    return spawn(cmd, opts);
+  };
+  return fn().finally(() => { (globalThis as any).Bun.spawn = spawn; });
+}
+const runnerJson = (c: Config) => JSON.parse(readFileSync(join(c.dataDir, "runner.json"), "utf8"));
+
+test("Board optional: ohne project läuft die Factory ohne Board, ohne Aufruf an GitHub und ohne Fehler im Log", async () => {
+  resetBoardForTests();
+  const config = cfg({ language: "de" });
+  calls.length = 0;
+  const lines = await captureLog(async () => {
+    await ensureBoard(config);
+    await ensureBoard(config); // zweiter Durchlauf: nichts Neues
+    await syncBoard(config, "https://github.com/a/b/issues/7", "working", "build");
+  });
+  assert.equal(calls.filter((c) => c.cmd[1] === "project").length, 0);
+  assert.equal(lines.filter((l) => String(l.event).endsWith(":error")).length, 0);
+  assert.equal(lines.filter((l) => l.event === "board:off").length, 1, "einmal, nicht bei jedem Durchlauf");
+  assert.equal(runnerJson(config).board.state, "off");
+});
+
+test("Board optional: ein erreichbares Board wird eingerichtet und aktuell gehalten", async () => {
+  resetBoardForTests();
+  const config = cfg({ language: "de", project: { owner: "org", number: 3 } });
+  calls.length = 0;
+  await withProject(async () => {
+    await ensureBoard(config);
+    await syncBoard(config, "https://github.com/a/b/issues/7", "working", "build");
+  });
+  assert.equal(runnerJson(config).board.state, "ready");
+  assert.equal(runnerJson(config).board.project, "org/3");
+  const project = calls.filter((c) => c.cmd[1] === "project").map((c) => c.cmd[2]);
+  assert.ok(project.includes("item-add") && project.includes("item-edit"), project.join(" "));
+});
+
+test("Board optional: ein nicht erreichbares Board wird einmal gemeldet, danach arbeitet die Factory ohne es", async () => {
+  resetBoardForTests();
+  const config = cfg({ language: "de", project: { owner: "someone", number: 1 } });
+  failWith = (cmd) => (cmd[0] === "gh" && cmd[1] === "project" ? "GraphQL: Resource not accessible by integration" : null);
+  calls.length = 0;
+  try {
+    const lines = await captureLog(async () => {
+      await ensureBoard(config);
+      await ensureBoard(config);
+      await syncBoard(config, "https://github.com/a/b/issues/7", "working", "build");
+    });
+    const reported = lines.filter((l) => l.event === "board:error");
+    assert.equal(reported.length, 1);
+    assert.equal(reported[0].unreachable, true);
+    assert.equal(calls.filter((c) => c.cmd[1] === "project").length, 1, "nur der eine Versuch beim Einrichten");
+    const state = runnerJson(config).board;
+    assert.equal(state.state, "unreachable");
+    assert.match(state.error, /not accessible/);
+  } finally { failWith = () => null; }
+
+  // Rechte gehen später verloren: einmal melden, nicht bei jedem Durchlauf
+  resetBoardForTests();
+  const later = cfg({ language: "de", project: { owner: "org", number: 3 } });
+  await withProject(() => ensureBoard(later));
+  failWith = (cmd) => (cmd[0] === "gh" && cmd[1] === "project" && cmd[2] === "item-add" ? "HTTP 403: Resource not accessible" : null);
+  try {
+    const lines = await captureLog(() => withProject(async () => {
+      await syncBoard(later, "https://github.com/a/b/issues/8", "working");
+      await syncBoard(later, "https://github.com/a/b/issues/9", "review");
+    }));
+    assert.equal(lines.filter((l) => l.event === "board:error").length, 1);
+    assert.equal(runnerJson(later).board.state, "unreachable");
+  } finally { failWith = () => null; resetBoardForTests(); }
 });
 
 test("factory-report waiting: Marker mit den Issues, Text in der Projektsprache, nur in der Prüfung", () => {
@@ -2912,4 +2999,129 @@ test("Spec übergeben: Issue wie /to-factory (Titel, Spec-Zeile, Kriterien, Labe
     "# PROJ-5: Production approval\n\n## User Stories\n- As an owner I want …\n\n## Acceptance Criteria\n- [ ] AC-1: Production waits for approval\n", "en", "bob");
   assert.equal(en.title, "PROJ-5: Production approval");
   assert.ok(en.body.includes("**Acceptance criteria (short):**\n- AC-1: Production waits for approval") && en.body.includes("_The spec is the contract."), en.body);
+});
+
+// ---------- Repos pausieren und abhängen (#49) ----------
+
+import { isPaused, REPO_NAME } from "./config.ts";
+import { pruneDetachedPreviews } from "./previews.ts";
+
+test("Pause: ein pausiertes Repo startet keinen Lauf; nach dem Fortsetzen startet das wartende Issue", async () => {
+  listIssues = JSON.stringify([{ ...issue([]), labels: [{ name: "factory" }] }]);
+  try {
+    const paused = tmp();
+    calls.length = 0;
+    const lines = await captureLog(() => tick(cfg({ dataDir: paused, repos: ["a/b"], maxParallel: 2, paused: { "a/b": { by: "thorsten-reitz", at: "2026-12-10T10:00:00Z" } } })));
+    assert.ok(!existsSync(join(paused, "jobs", "a__b__7")), "pausiert: kein Job angelegt");
+    assert.ok(!calls.some((x) => x.cmd[0] === "docker" && x.cmd[1] === "run"), "kein Lauf");
+    assert.ok(!calls.some((x) => x.cmd[0] === "gh" && x.cmd.includes("a/b")), "kein Aufruf für das Repo (keine Folgen des CI-Gates, kein Rebase, keine Vorschau)");
+    assert.ok(lines.some((l) => l.event === "repo:paused"));
+    // Fortsetzen: Eintrag weg, das wartende Issue startet
+    const resumed = tmp();
+    const after = await captureLog(() => tick(cfg({ dataDir: resumed, repos: ["a/b"], maxParallel: 2 })));
+    assert.ok(existsSync(join(resumed, "jobs", "a__b__7")), "nach dem Fortsetzen wird gestartet");
+    assert.ok(after.some((l) => l.event === "repo:resumed" && l.repo === "a/b"));
+  } finally { listIssues = "[]"; }
+});
+
+test("Pause: laufende Arbeit endet normal, auch im pausierten Repo", async () => {
+  // finish() wertet beendete Container unabhängig von der Pause aus; tick ruft es für jeden beendeten Container
+  const dataDir = tmp();
+  const before = runningContainers;
+  runningContainers = {};
+  try {
+    calls.length = 0;
+    await tick(cfg({ dataDir, repos: ["a/b"], paused: { "a/b": {} } }));
+    assert.ok(calls.some((x) => x.cmd[0] === "docker" && x.cmd[1] === "ps"), "Container werden wie immer gelistet und ausgewertet");
+  } finally { runningContainers = before; }
+  assert.equal(isPaused({ paused: { "a/b": {} } }, "a/b"), true);
+  assert.equal(isPaused({ paused: { "a/b": {} } }, "a/c"), false);
+  assert.equal(isPaused({}, "a/b"), false);
+  assert.equal(isPaused({ paused: { "constructor": {} } } as any, "toString"), false);
+});
+
+test("Pause: eine Triage-Anfrage für ein pausiertes Repo wartet bis zur Fortsetzung", async () => {
+  const config = cfg({ repos: ["a/b"], paused: { "a/b": {} } });
+  mkdirSync(join(config.dataDir, "triage", "requests"), { recursive: true });
+  writeFileSync(triageRequestFile(config, "a/b", 5), JSON.stringify({ repo: "a/b", pr: 5, login: "thorsten-reitz", at: new Date().toISOString() }));
+  calls.length = 0;
+  await maybeTriage(config, { free: 2 }, new Set());
+  assert.ok(existsSync(triageRequestFile(config, "a/b", 5)), "Anfrage bleibt liegen");
+  assert.equal(calls.length, 0, "kein Aufruf an GitHub oder Docker");
+});
+
+test("Abhängen: Vorschauen von Repos, die nicht mehr in repos stehen, beendet der Runner", async () => {
+  const spawn = (globalThis as any).Bun.spawn;
+  const reply = (out: string) => ({ stdout: new Blob([out]).stream(), stderr: new Blob([""]).stream(), kill() {}, exited: Promise.resolve(0) });
+  const previews: Record<string, string> = { "sf-preview-x-y-3": "x/y", "sf-preview-a-b-4": "a/b" };
+  const removed: string[] = [];
+  (globalThis as any).Bun.spawn = (cmd: string[], opts: any) => {
+    if (cmd[0] === "docker" && cmd[1] === "ps" && cmd.includes("label=sf.preview=1")) return reply(Object.keys(previews).join("\n"));
+    if (cmd[0] === "docker" && cmd[1] === "inspect" && previews[cmd[2]]) {
+      return reply(JSON.stringify([{ Config: { Labels: { "sf.repo": previews[cmd[2]], "sf.issue": "3", "sf.sha": "abc", "sf.slot": "1" } }, State: { Running: true } }]));
+    }
+    if (cmd[0] === "docker" && cmd[1] === "rm") { removed.push(cmd[3]); delete previews[cmd[3]]; return reply(""); }
+    return spawn(cmd, opts);
+  };
+  try {
+    const lines = await captureLog(() => pruneDetachedPreviews(cfg({ repos: ["a/b"] })));
+    assert.deepEqual(removed, ["sf-preview-x-y-3"], "nur die Vorschau des abgehängten Repos");
+    assert.ok(lines.some((l) => l.event === "preview:stopped" && l.repo === "x/y"));
+  } finally { (globalThis as any).Bun.spawn = spawn; }
+});
+
+test("Repo-Namen: dasselbe Muster im Runner, auf der Admin-Seite und in den Skripten (scripts/lib/config.sh)", () => {
+  const good = ["a/b", "thorsten-reitz/software-factory", "Org1/repo.name_x-1", "a/.github"];
+  const bad = ["a", "a/", "/b", "a/b/c", "a/..", "a/.", "-a/b", "a/b; rm -rf /", "a/$(id)", "a/b c", "a/`id`", "a\nb/c", "x".repeat(40) + "/b"];
+  for (const n of good) assert.ok(REPO_NAME.test(n), n);
+  for (const n of bad) assert.ok(!REPO_NAME.test(n), JSON.stringify(n));
+  const lib = join(process.cwd(), "scripts", "lib", "config.sh");
+  // Namen über die Standardeingabe (NUL-getrennt): Unter Windows verändert die Übergabe als Argument manche Namen
+  const bash = spawnSync("bash", ["-c", 'source "$1"; while IFS= read -r -d "" n; do if valid_repo "$n"; then echo "ok"; else echo "no"; fi; done', "x", lib],
+    { encoding: "utf8", input: [...good, ...bad].map((n) => n + "\0").join("") });
+  if (bash.status !== 0) return; // ohne bash nichts zu vergleichen
+  assert.deepEqual(bash.stdout.trim().split(/\r?\n/), [...good.map(() => "ok"), ...bad.map(() => "no")]);
+});
+
+/** scripts/repo-control.sh mit echtem jq; docker als Attrappe (Läufe je Repo). Ohne jq: null (Test übersprungen). */
+function repoControl(args: string[], config: object, running = ""): { status: number | null; out: string; config: any } | null {
+  if (spawnSync("jq", ["--version"]).status !== 0) return null;
+  const d = tmp();
+  const bin = join(d, "bin");
+  mkdirSync(bin);
+  writeFileSync(join(bin, "docker"), `#!/usr/bin/env bash\nprintf '%s' "${running}"\n`, { mode: 0o755 });
+  const conf = join(d, "config.json");
+  writeFileSync(conf, JSON.stringify(config), { mode: 0o600 });
+  const r = spawnSync("bash", [join(process.cwd(), "scripts", "repo-control.sh"), ...args], {
+    encoding: "utf8", env: { ...process.env, FACTORY_CONFIG: conf, PATH: `${bin}:${process.env.PATH}` },
+  });
+  return { status: r.status, out: r.stdout + r.stderr, config: JSON.parse(readFileSync(conf, "utf8")) };
+}
+
+test("repo-control.sh: pausieren, fortsetzen, abhängen; unbekannte Schlüssel bleiben; Abhängen während eines Laufs abgewiesen (braucht jq)", (t) => {
+  const base = { repos: ["a/b", "c/d"], somethingNew: { keep: true }, incidents: { projects: { app: "a/b" } } };
+  const p = repoControl(["pause", "a/b", "thorsten-reitz"], base);
+  if (!p) { t.skip("jq ist auf diesem Rechner nicht installiert"); return; }
+  assert.equal(p.status, 0, p.out);
+  assert.equal(p.config.paused["a/b"].by, "thorsten-reitz");
+  assert.deepEqual(p.config.somethingNew, { keep: true });
+  const again = repoControl(["pause", "a/b"], p.config)!;
+  assert.equal(again.status, 0);
+  assert.match(again.out, /schon pausiert/);
+  const r = repoControl(["resume", "a/b"], p.config)!;
+  assert.equal(r.status, 0, r.out);
+  assert.equal(r.config.paused, undefined);
+  const busy = repoControl(["detach", "a/b"], p.config, "sf-a-b-7 \n")!;
+  assert.equal(busy.status, 3, busy.out);
+  assert.deepEqual(busy.config.repos, ["a/b", "c/d"], "nichts geändert");
+  const gone = repoControl(["detach", "a/b"], p.config)!;
+  assert.equal(gone.status, 0, gone.out);
+  assert.deepEqual(gone.config.repos, ["c/d"]);
+  assert.equal(gone.config.paused, undefined);
+  assert.deepEqual(gone.config.somethingNew, { keep: true });
+  assert.match(gone.out, /incidents\.projects ordnet noch zu: app/);
+  const forged = repoControl(["pause", "a/b; touch /tmp/x"], base)!;
+  assert.equal(forged.status, 2);
+  const unknown = repoControl(["pause", "x/y"], base)!;
+  assert.notEqual(unknown.status, 0);
 });

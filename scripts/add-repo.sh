@@ -1,13 +1,32 @@
 #!/usr/bin/env bash
 # Bindet ein GitHub-Repo an die Factory an: legt die Labels und die GitHub-Umgebungen staging und production an,
-# trägt das Repo in die Config ein und verknüpft es mit dem Board. Gibt es noch kein Board, wird eins angelegt.
-#   ./scripts/add-repo.sh besitzer/repo
+# trägt das Repo in die Config ein und verknüpft es mit dem GitHub-Board, wenn eins eingetragen ist.
+#   ./scripts/add-repo.sh besitzer/repo [--new-board]
+# Das Board ist optional (#77): Ohne steht der Status in den Labels und auf der Admin-Seite. --new-board legt eins an
+# (braucht den Scope project: gh auth refresh -s project), wenn noch keins eingetragen ist.
 # Für jedes weitere Repo einfach erneut ausführen; alle Repos teilen sich ein Board.
+#
+# Dieselben Schritte startet die Admin-Seite beim Anbinden und bei "Reparieren" (#49), als eigene systemd-Unit.
+# Mehrfach ausführen ist sicher: Was schon da ist, bleibt. Ein pausiertes Repo bleibt pausiert.
+# Schritte: 1. Labels  2. GitHub-Umgebungen (eigener Block, #75 macht daraus einen Schritt für den Menschen)
+#           3. Eintrag in der Config  4. Board (optional)
 set -euo pipefail
-REPO="${1:?Aufruf: ./scripts/add-repo.sh besitzer/repo}"
+. "$(dirname "$0")/lib/config.sh"
+REPO=""; NEW_BOARD_WANTED=0
+for arg in "$@"; do
+  case "$arg" in
+    --new-board) NEW_BOARD_WANTED=1 ;;
+    -*) echo "Unbekannte Option: $arg"; exit 2 ;;
+    *) [ -z "$REPO" ] || { echo "Nur ein Repo angeben."; exit 2; }; REPO="$arg" ;;
+  esac
+done
+[ -n "$REPO" ] || { echo "Aufruf: ./scripts/add-repo.sh besitzer/repo [--new-board]"; exit 2; }
 CONF="${FACTORY_CONFIG:-/etc/software-factory/config.json}"
+valid_repo "$REPO" || { echo "Ungültiger Repo-Name: $REPO (erwartet: besitzer/repo)"; exit 2; }
 
 gh repo view "$REPO" --json name >/dev/null 2>&1 || { echo "Repo $REPO nicht gefunden oder kein Zugriff (gh auth status prüfen)."; exit 1; }
+
+# ---------- 1. Labels ----------
 
 label() { gh label create "$1" -R "$REPO" --color "$2" --description "$3" --force >/dev/null; echo "  ✓ $1"; }
 echo "Labels in $REPO:"
@@ -30,13 +49,18 @@ label "deploy-failed"          "B60205" "Deploy fehlgeschlagen, von der Pipeline
 # Labels aus der ersten Version entfernen (factory:waiting ist seit dem Status "Wartet" wieder in Gebrauch)
 for old in queued triage investigating implementing verifying pr; do gh label delete "factory:$old" -R "$REPO" --yes >/dev/null 2>&1 || true; done
 
-# GitHub-Umgebungen für die Pipeline (Betriebskonventionen, Abschnitt 13): Secrets für staging und production gibt es
-# nur in Läufen auf main, production braucht zusätzlich die Freigabe des Repo-Besitzers.
+# ---------- 2. GitHub-Umgebungen ----------
+# Für die Pipeline (Betriebskonventionen, Abschnitt 13): Secrets für staging und production gibt es nur in Läufen auf
+# dem Standard-Branch, production braucht zusätzlich die Freigabe des Repo-Besitzers. Dieser Block steht für sich,
+# damit #75 ihn als Schritt für den Menschen abtrennen kann; die Checkliste der Admin-Seite prüft dasselbe.
+setup_environments() {
 ERR=$(mktemp)
+BRANCH=$(gh api "repos/$REPO" --jq .default_branch 2>/dev/null || echo main)
+[[ "$BRANCH" =~ ^[A-Za-z0-9._/-]{1,200}$ ]] || BRANCH=main
 only_main() { # UMGEBUNG
   local have
   have=$(gh api "repos/$REPO/environments/$1/deployment-branch-policies" --jq '.branch_policies[] | select(.type != "tag") | .name' 2>/dev/null || true)
-  grep -qx main <<<"$have" || gh api -X POST "repos/$REPO/environments/$1/deployment-branch-policies" -f name=main -f type=branch >/dev/null
+  grep -qxF "$BRANCH" <<<"$have" || gh api -X POST "repos/$REPO/environments/$1/deployment-branch-policies" -f "name=$BRANCH" -f type=branch >/dev/null
 }
 environment() { # UMGEBUNG JSON [JSON-ohne-Freigabe] [Hinweis]
   local note="${4:-}"
@@ -48,8 +72,8 @@ environment() { # UMGEBUNG JSON [JSON-ohne-Freigabe] [Hinweis]
   else
     echo "  ! Umgebung $1 nicht angelegt: $(tr '\n' ' ' < "$ERR")"; return 0
   fi
-  if only_main "$1" 2>>"$ERR"; then echo "  ✓ $1 (nur Branch main$note)"
-  else echo "  ! $1 angelegt, Branch-Regel main fehlt: $(tr '\n' ' ' < "$ERR")"; fi
+  if only_main "$1" 2>>"$ERR"; then echo "  ✓ $1 (nur Branch $BRANCH$note)"
+  else echo "  ! $1 angelegt, Branch-Regel $BRANCH fehlt: $(tr '\n' ' ' < "$ERR")"; fi
 }
 echo "Umgebungen in $REPO:"
 BRANCHES='"deployment_branch_policy": {"protected_branches": false, "custom_branch_policies": true}'
@@ -63,11 +87,20 @@ else
   echo "  ! ${REPO%%/*} ist eine Organisation: Pflicht-Freigabe für production unter Settings → Environments selbst eintragen."
 fi
 rm -f "$ERR"
+}
+setup_environments
 
+# ---------- 3. Eintrag in der Config ----------
 if [ -f "$CONF" ]; then
-  TMP=$(mktemp)
-  jq --arg r "$REPO" '.repos = ((.repos // []) | map(select(. != "DEIN-GITHUB-NAME/dein-repo")) + [$r] | unique)' "$CONF" > "$TMP" && mv "$TMP" "$CONF"
-  echo "In $CONF eingetragen."
+  if jq -e --arg r "$REPO" '(.repos // []) | index($r) != null' "$CONF" >/dev/null 2>&1; then
+    echo "Steht schon in $CONF."
+  else
+    config_edit "$CONF" '.repos = ((.repos // []) | map(select(. != "DEIN-GITHUB-NAME/dein-repo")) + [$r] | unique)' --arg r "$REPO"
+    echo "In $CONF eingetragen."
+  fi
+  if jq -e --arg r "$REPO" '(.paused // {}) | has($r)' "$CONF" >/dev/null 2>&1; then
+    echo "  ! $REPO ist pausiert: Die Factory startet dort nichts, bis es fortgesetzt wird (Admin-Seite oder ./scripts/repo-control.sh resume $REPO)."
+  fi
 fi
 
 # Factory-Repo für den Verbesserungs-Lauf: deine eigene Kopie (Fork), aus der dieser Server installiert wurde
@@ -75,33 +108,32 @@ if [ -f "$CONF" ] && jq -e '.factoryRepo == "AUTO"' "$CONF" >/dev/null 2>&1; the
   ORIGIN=$(git -C "$(dirname "$0")/.." remote get-url origin 2>/dev/null | sed -E 's#^(git@github\.com:|https://github\.com/)##; s#\.git$##')
   ME=$(gh api user --jq .login)
   if [ -n "$ORIGIN" ] && [ "${ORIGIN%%/*}" = "$ME" ]; then FR="$ORIGIN"; else FR=""; fi
-  TMP=$(mktemp)
-  jq --arg r "$FR" '.factoryRepo = $r' "$CONF" > "$TMP" && mv "$TMP" "$CONF"
+  config_edit "$CONF" '.factoryRepo = $r' --arg r "$FR"
   if [ -n "$FR" ]; then echo "Verbesserungs-Vorschläge landen in $FR."
   else echo "Hinweis: Für Verbesserungs-Vorschläge brauchst du eine eigene Kopie der Factory (Fork), siehe Anleitung."; fi
 fi
 
-# Board: vorhandenes verknüpfen, sonst einmalig anlegen
-NEW_BOARD=0
+# ---------- 4. Board (optional, #77) ----------: verknüpfen, wenn eins eingetragen ist; anlegen nur mit --new-board
 if [ -f "$CONF" ]; then
   if ! jq -e '(.project.number | type) == "number" and .project.owner != "DEIN-GITHUB-NAME"' "$CONF" >/dev/null 2>&1; then
-    OWNER="${REPO%%/*}"
-    echo "Noch kein Board eingetragen, lege eins an ($OWNER):"
-    NR=$(gh project create --owner "$OWNER" --title "Software Factory" --format json --jq .number) \
-      || { echo "Board konnte nicht angelegt werden. Fehlt die Berechtigung? → gh auth refresh -s project"; exit 1; }
-    TMP=$(mktemp)
-    jq --arg o "$OWNER" --argjson n "$NR" '.project = {owner: $o, number: $n}' "$CONF" > "$TMP" && mv "$TMP" "$CONF"
-    echo "  ✓ Board $NR angelegt und in $CONF eingetragen"
-    NEW_BOARD=1
+    if [ "$NEW_BOARD_WANTED" = 1 ]; then
+      OWNER="${REPO%%/*}"
+      echo "Lege ein Board an ($OWNER):"
+      NR=$(gh project create --owner "$OWNER" --title "Software Factory" --format json --jq .number) \
+        || { echo "Board konnte nicht angelegt werden. Fehlt die Berechtigung? → gh auth refresh -s project"; exit 1; }
+      config_edit "$CONF" '.project = {owner: $o, number: $n}' --arg o "$OWNER" --argjson n "$NR"
+      echo "  ✓ Board $NR angelegt und in $CONF eingetragen (der Runner richtet die Spalten beim nächsten Durchlauf ein)"
+    else
+      echo "Kein GitHub-Board eingetragen: Der Status steht in den Labels und auf der Admin-Seite (Board anlegen: --new-board)."
+    fi
   fi
-  OWNER=$(jq -r '.project.owner' "$CONF"); NR=$(jq -r '.project.number' "$CONF")
-  gh project link "$NR" --owner "$OWNER" --repo "$REPO" >/dev/null 2>&1 && echo "Mit Board $OWNER/$NR verknüpft." || true
-  URL=$(gh project view "$NR" --owner "$OWNER" --format json --jq .url 2>/dev/null || true)
-  [ -n "$URL" ] && echo "Board: $URL"
+  if jq -e '(.project.number | type) == "number" and .project.owner != "DEIN-GITHUB-NAME"' "$CONF" >/dev/null 2>&1; then
+    OWNER=$(jq -r '.project.owner' "$CONF"); NR=$(jq -r '.project.number' "$CONF")
+    if gh project link "$NR" --owner "$OWNER" --repo "$REPO" >/dev/null 2>&1; then echo "Mit Board $OWNER/$NR verknüpft."
+    else echo "  ! Board $OWNER/$NR nicht erreichbar oder nicht verknüpfbar (Scope project?). Die Factory arbeitet ohne Board weiter."; fi
+    URL=$(gh project view "$NR" --owner "$OWNER" --format json --jq .url 2>/dev/null || true)
+    [ -n "$URL" ] && echo "Board: $URL"
+  fi
 fi
 
-# Neues Board: Runner neu starten, damit er die Spalten einrichtet
-if [ "$NEW_BOARD" = 1 ] && systemctl is-active --quiet software-factory 2>/dev/null; then
-  systemctl restart software-factory && echo "Runner neu gestartet, die Spalten erscheinen in wenigen Sekunden."
-fi
 echo "Fertig. Die Factory übernimmt Issues mit Label 'factory' in $REPO ab der nächsten Minute."

@@ -5,7 +5,7 @@
 
 import { rmSync } from "node:fs";
 import { join } from "node:path";
-import { type Config, type Issue, type Container, type Phase, type Mode, CONFIG_PATH, EFFORTS, FACTORY_DIR, loadConfig, modelConfigErrors } from "./config.ts";
+import { type Config, type Issue, type Container, type Phase, type Mode, CONFIG_PATH, EFFORTS, FACTORY_DIR, isPaused, loadConfig, modelConfigErrors } from "./config.ts";
 import { log, run, gh, docker } from "./shell.ts";
 import { CONTAINER_UID, setContainerUid, readJobJson } from "./jobfiles.ts";
 import { limitUntil } from "./limit.ts";
@@ -17,7 +17,7 @@ import {
   reworksSinceApproval, humanCommentsSinceFactory, findPr, ensureStatusLabels,
 } from "./issues.ts";
 import { incidentIntake, heartbeat } from "./incidents.ts";
-import { initBoard, syncBoard } from "./board.ts";
+import { ensureBoard, syncBoard } from "./board.ts";
 import { waitingFor, type DependencyState, dependencyStates } from "./dependencies.ts";
 import { syncIndex } from "./feature-index.ts";
 import { branchRules, isOwnRebase, reviewUpdateReason } from "./build-check.ts";
@@ -26,7 +26,7 @@ import {
   type CiCheck, REBASE_WAIT_MS, ciGate, failingLog, gateRed, gateTimeout, gateToReview, isPlatformSpec, requestRebase, requiredChecks, startGate,
 } from "./ci.ts";
 import type { RebaseState } from "./issues.ts";
-import { previewLink, syncPreviews } from "./previews.ts";
+import { previewLink, pruneDetachedPreviews, syncPreviews } from "./previews.ts";
 import { improveRunning, maybeImprove } from "./improve.ts";
 import { maybeTriage, syncTriage } from "./triage.ts";
 import { answerLine, chosenOption } from "./report.ts";
@@ -337,6 +337,8 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
 }
 
 async function tick(cfg: Config) {
+  // Board (#77): nur neu einrichten, wenn sich project in der Config geändert hat; ohne Board nichts
+  await ensureBoard(cfg).catch((e) => log("board:error", { error: String(e).slice(0, 500) }));
   let containers = await listContainers();
   const stops = stopRequests(cfg);
 
@@ -381,10 +383,17 @@ async function tick(cfg: Config) {
 
   // Ein fehlerhaftes Repo darf die anderen nicht blockieren
   let allRepos = true;
+  notePaused(cfg);
   for (const repo of cfg.repos) {
+    // Pausiert (#49): nichts Neues für dieses Repo (Läufe, Folgen des CI-Gates, Rebase und Aktualisierung im Review,
+    // Vorschauen). Laufende Läufe werden oben ausgewertet wie alle anderen.
+    if (isPaused(cfg, repo)) continue;
     try { await tickRepo(cfg, repo, containers, slots); }
     catch (e) { allRepos = false; log("repo:error", { repo, error: String(e) }); }
   }
+
+  // Vorschauen abgehängter Repos beenden (#49): Ihr Repo bekommt keinen Durchlauf mehr, der sie aufräumt
+  await pruneDetachedPreviews(cfg).catch((e) => log("preview:error", { error: String(e).slice(0, 500) }));
 
   if (await maybeImprove(cfg, slots.free).catch((e) => { log("improve:error", { error: String(e) }); return false; })) slots.free--;
   // Triage nur mit Plätzen, die in diesem Durchlauf kein Issue gebraucht hat: Jedes Issue, das einen Platz wollte, hat
@@ -395,6 +404,17 @@ async function tick(cfg: Config) {
   await heartbeat(cfg);
   await incidentIntake(cfg).catch((e) => log("incident:error", { error: String(e) }));
   updateRunnerState(cfg, { tickAt: new Date().toISOString() });
+}
+
+/** Pause und Fortsetzung eines Repos einmal ins Log, nicht bei jedem Durchlauf */
+let pausedBefore: Set<string> | null = null;
+function notePaused(cfg: Config) {
+  const now = new Set(cfg.repos.filter((r) => isPaused(cfg, r)));
+  if (pausedBefore) {
+    for (const r of now) if (!pausedBefore.has(r)) log("repo:paused", { repo: r, by: cfg.paused?.[r]?.by ?? null, at: cfg.paused?.[r]?.at ?? null });
+    for (const r of pausedBefore) if (!now.has(r) && cfg.repos.includes(r)) log("repo:resumed", { repo: r });
+  } else if (now.size) log("repo:paused", { repos: [...now] });
+  pausedBefore = now;
 }
 
 // ---------- Start ----------
@@ -508,7 +528,7 @@ async function main() {
   setContainerUid(image.uid);
   const efforts = await checkModelConfig(cfg);
   setFactoryLogin((await gh(["api", "user", "--jq", ".login"])).trim());
-  await initBoard(cfg);
+  await ensureBoard(cfg);
   const version = await factoryVersion();
   // login: der Login der Factory, dem der Runner wie allowedUsers vertraut (die Admin-Seite zeigt ihm die Triage, #79)
   updateRunnerState(cfg, { pid: process.pid, version, startedAt: new Date().toISOString(), tickAt: undefined, login: FACTORY_LOGIN });

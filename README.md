@@ -12,7 +12,7 @@ Eine Software Factory mit Claude Code, die rund um die Uhr auf einem eigenen Ser
 
 Bugs gehen auch ohne Spec: Issue mit Label `factory` anlegen und beschreiben, was falsch ist und was du erwartest.
 
-**Status auf dem Board:** Neu → In Prüfung → Rückfrage / Abgelehnt / Wartet → Freigegeben → In Arbeit (Architektur · Umsetzung · Tests) → Abnahme → Review → Fertig, bei technischen Fehlern Fehlgeschlagen, beim Nutzungslimit von Claude Code Pausiert (danach setzt die Factory von selbst fort). **Wartet** heißt: Die Spec braucht übergebene, noch nicht gemergte Features; sobald sie gemergt sind, baut die Factory von selbst. Aufeinander aufbauende Features lassen sich so auf einmal übergeben. **Review:** Den Branch hält die Factory selbst aktuell (per Rebase); bitte nicht den Standard-Branch in Factory-Branches mergen. Ist ein PR im Review nur veraltet, bittet der Runner GitHub um den Rebase (wie „Update with rebase“ auf der PR-Seite), ohne Agent-Lauf und ohne Kommentar; grüne Pflicht-Checks gelten dann als Prüfung des neuen Stands. Nur bei einem Konflikt, bei roter CI danach oder in Repos ohne Pflicht-Checks startet ein Agent-Lauf. Wer welchen Status wann setzt: [Lebenslauf eines Issues](docs/architecture.md#31-the-life-of-an-issue).
+**Status (Label `factory:<status>`, auf der Admin-Seite und, falls eingerichtet, auf dem GitHub-Board):** Neu → In Prüfung → Rückfrage / Abgelehnt / Wartet → Freigegeben → In Arbeit (Architektur · Umsetzung · Tests) → Abnahme → Review → Fertig, bei technischen Fehlern Fehlgeschlagen, beim Nutzungslimit von Claude Code Pausiert (danach setzt die Factory von selbst fort). **Wartet** heißt: Die Spec braucht übergebene, noch nicht gemergte Features; sobald sie gemergt sind, baut die Factory von selbst. Aufeinander aufbauende Features lassen sich so auf einmal übergeben. **Review:** Den Branch hält die Factory selbst aktuell (per Rebase); bitte nicht den Standard-Branch in Factory-Branches mergen. Ist ein PR im Review nur veraltet, bittet der Runner GitHub um den Rebase (wie „Update with rebase“ auf der PR-Seite), ohne Agent-Lauf und ohne Kommentar; grüne Pflicht-Checks gelten dann als Prüfung des neuen Stands. Nur bei einem Konflikt, bei roter CI danach oder in Repos ohne Pflicht-Checks startet ein Agent-Lauf. Wer welchen Status wann setzt: [Lebenslauf eines Issues](docs/architecture.md#31-the-life-of-an-issue).
 
 ## So funktioniert es
 
@@ -44,12 +44,14 @@ cd /opt/software-factory
 
 Danach:
 1. **Claude-Login:** auf deinem Rechner `claude setup-token` ausführen und den Token als `CLAUDE_CODE_OAUTH_TOKEN=...` in `/etc/software-factory/secrets.env` eintragen
-2. **GitHub-Login** auf dem Server: `gh auth login -s project`
+2. **GitHub-Login** auf dem Server: `gh auth login -s workflow` (ein GitHub-Board ist optional, dafür zusätzlich `-s project`)
 3. **Factory starten:** `systemctl restart software-factory`
-4. **Auf deinem Rechner:** `./scripts/install-local-skills.sh`, dann `FACTORY_SERVER=root@DEINE-IP ./scripts/new-project.sh mein-projekt`. Legt das Repo aus der Vorlage an und bindet es samt Labels und Kanban-Board an die Factory an. Ein bestehendes Repo bindest du stattdessen auf dem Server mit `./scripts/add-repo.sh dein-name/dein-repo` an; `/document-architecture` hält dann im Projekt fest, wie es gebaut ist.
+4. **Auf deinem Rechner:** `./scripts/install-local-skills.sh`, dann `FACTORY_SERVER=root@DEINE-IP ./scripts/new-project.sh mein-projekt`. Legt das Repo aus der Vorlage an und bindet es samt Labels an die Factory an (mit einem GitHub-Board, wenn eins eingetragen ist). Ein bestehendes Repo bindest du stattdessen auf der Admin-Seite an (dieselben Schritte, mit Checkliste der Einrichtung, Pausieren und Abhängen) oder auf dem Server mit `./scripts/add-repo.sh dein-name/dein-repo`; `/document-architecture` hält dann im Projekt fest, wie es gebaut ist.
 5. Im Projekt: Briefing in `docs/briefing.md` → `/init` (legt auch Betrieb und Plattform-Specs an) → Plattform-Specs mit `/to-factory` übergeben → pro Produkt-Feature `/write-spec` → `/to-factory`
 
 Die ausführliche Schritt-für-Schritt-Anleitung (inkl. Server bei Hostinger): [docs/hostinger-vps-setup.md](docs/hostinger-vps-setup.md).
+
+**GitHub-Board (optional):** Die Factory braucht kein GitHub-Projects-Board. Der Status steht in den Labels `factory:<status>`, und die Admin-Seite zeigt mehr als die Spalten eines Boards: was auf dich wartet, Deploy-Stand, Zeitleiste, Gesundheit. Ist in der Config `project` eingetragen, hält der Runner das Board weiter aktuell; ist es mit dem Login der Factory nicht erreichbar, meldet er das einmal im Log und auf der Admin-Seite und arbeitet ohne Board weiter. `add-repo.sh` legt ein Board nur mit `--new-board` an.
 
 **Betrieb der Projekte (optional):** `add-repo.sh` legt im Projekt-Repo auch die GitHub-Umgebungen `staging` und `production` und die Labels `incident` und `deploy-failed` an. Mit `observability.domain` in der Config richtet `setup.sh` Grafana, Loki und Prometheus auf dem Server ein ([ops/observability](ops/observability/README.md)). Mit `incidents.enabled` öffnet der Runner für Alarme von healthchecks.io und Grafana je ein Issue mit Label `incident` und schließt es nach der Erholung; diese Issues bekommen nie automatisch das Label `factory`, an die Factory übergibst du sie selbst, indem du es setzt. Anleitung: Schritt 6c in der Server-Anleitung.
 
@@ -114,7 +116,7 @@ Jedes Projekt hat eine **Projektsprache**, in der die Factory alles schreibt, wa
 - **Ohne Angabe** gilt Deutsch. Bestehende Projekte verhalten sich also wie bisher.
 - Die **Sprache der App-Oberfläche** ist davon unabhängig. `/init` fragt sie getrennt ab und hält sie in `docs/PRD.md` fest.
 
-Die Anweisungen an die Agents (Playbook, Skills, Prompt) sind auf Englisch, damit nichts die Ausgabe in eine Sprache zieht. Die **Factory-Sprache** (`language` in `/etc/software-factory/config.json`, `de` oder `en`) gilt für die Spalten des gemeinsamen Boards und Hinweise auf dem Server. Die Projekt-Vorlage [factory-template](https://github.com/AlexPEClub/factory-template) ist deutsch; für andere Projektsprachen übersetzt `/init` ihre Überschriften beim Ausfüllen. Wer viele englische Projekte anlegt, kann eine eigene englische Vorlage pflegen und mit `FACTORY_TEMPLATE` an `new-project.sh` übergeben.
+Die Anweisungen an die Agents (Playbook, Skills, Prompt) sind auf Englisch, damit nichts die Ausgabe in eine Sprache zieht. Die **Factory-Sprache** (`language` in `/etc/software-factory/config.json`, `de` oder `en`) gilt für die Admin-Seite, die Spalten des GitHub-Boards (falls eingerichtet) und Hinweise auf dem Server. Die Projekt-Vorlage [factory-template](https://github.com/AlexPEClub/factory-template) ist deutsch; für andere Projektsprachen übersetzt `/init` ihre Überschriften beim Ausfüllen. Wer viele englische Projekte anlegt, kann eine eigene englische Vorlage pflegen und mit `FACTORY_TEMPLATE` an `new-project.sh` übergeben.
 
 ## Claude-Abo: was ist erlaubt?
 

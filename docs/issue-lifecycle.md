@@ -74,6 +74,10 @@ The board adds no transition of its own. Each action leads to a trigger in the t
 
 A board comment counts as the human comment of the login its marker names, if the factory's own login wrote it and that login is trusted (`runner/issues.ts`, `speakerOf`).
 
+## Paused repos (#49)
+
+A repo listed in `config.json` → `paused` keeps its issues in their status: the runner skips it in the loop (no `tickRepo`), so it starts no run, writes no CI-gate result, asks GitHub for no rebase, starts no update of a PR in review, keeps no preview current and starts no triage. A run that is active when the pause starts ends normally: its container is evaluated like every other one, and its end status is set. Actions from the board are still executed (they only write comments and labels); what they ask for starts after the repo is resumed. Removing the entry resumes the repo on the next tick. The `paused` status above is the usage limit and has nothing to do with this.
+
 ## End statuses the runner accepts
 
 | Phase | `status.json` must say |
@@ -97,7 +101,7 @@ A build that passes starts the CI gate for the commit in `verify.json` (state fi
 No agent waits for CI. The runner (`runner/ci.ts`, `ciGate`) reads the checks of the PR's head commit on every tick while the issue is `accepting`, or `working` with the marker `updated`:
 - **Which checks:** the required checks of the default branch (rulesets, `GET repos/{repo}/rules/branches/{base}`, and classic branch protection, `GET repos/{repo}/branches/{base}`); a required check that does not exist yet counts as running. Without required checks: all check runs and commit statuses of the head commit. No checks at all: passes, but only 5 minutes after the push (CI may not have registered it yet).
 - **Results:** green (all relevant checks success, neutral or skipped), red (one relevant check failed, even while others still run), pending, none (no checks), timeout (pending longer than `ciWaitMinutes`). A result is kept per commit in `state/<repo>__<n>.json` → `ci` and written once to `metrics.jsonl` (`"kind":"ci"`, seconds from the push to the result; the push time is the earlier of `verify.json` and the first check's start).
-- **Review** only with a passed run (marker `passed`, `unresolved` or `updated`) and a green or empty gate. Until then the board field `Step` shows "waiting for CI"; no slot is held.
+- **Review** only with a passed run (marker `passed`, `unresolved` or `updated`) and a green or empty gate. Until then the board field `Step` shows "waiting for CI" (where a board is configured; the admin page shows it in any case); no slot is held.
 - **Platform specs** (`**Type:** Platform` in the spec named by the issue's `Spec:` line): the acceptance starts only when the gate has a result, because it reads the CI run as evidence.
 - **The runner's own rebase (#60):** after GitHub rebased a PR in review, the new head counts as the runner's own if the commits on the branch (compare with the default branch) are all by the factory; the state file keeps it as `rebased`. Green required checks replace `factory-verify` for exactly that commit. Commits pushed by others in between are not taken as the rebase.
 - **Acceptance reuse (#60):** after a build passes, the runner keeps a copy of `verify.json` and `verify.md` (`build-verify.*` in the job folder). If it is for the PR's head when the acceptance starts, the acceptance gets it and does not run `factory-verify` again.
