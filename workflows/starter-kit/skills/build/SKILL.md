@@ -17,6 +17,7 @@ If `docs/stack.md` does not exist, derive the stack from the repo (manifests, co
 2. Read `docs/stack.md` — the stack and conventions are **binding**. For every name under "Stack-Packs" (or "Stack packs") read `/factory/workflows/starter-kit/stacks/<name>.md` (stack-specific rules).
 3. Read `features/INDEX.md` for related features. Do not change it: the board shows the progress, and the runner sets the final status after the merge.
 4. Look at what exists before creating anything new: `git ls-files | head -200`, existing components, routes, API/handlers, data access, tests
+   - **Shared libraries** (only if `docs/stack.md` lists them): use what `design.md` section I says was reused, and never rebuild what a library provides at the version the project uses. To look something up, read the library as the architecture skill describes (`/factory/workflows/starter-kit/skills/architecture/SKILL.md`, "Shared Libraries": `gh api` at the tag of that version, or the installed package). If you build something here that matches a library's placement rule and section I does not list it, add it there as a candidate to move, with the reason.
 5. Read `docs/design-system.md` and `.factory/setup.json` (install, dev, checks)
 
 ## Step 1: Decide What Is Needed
@@ -61,6 +62,7 @@ Applies when the project has `docs/operations.md` and `.factory/delivery.json` (
 - [ ] Every acceptance criterion from `spec.md` is addressed in code
 - [ ] Nothing built that `design.md` does not justify: no dependency, service, stored state, configuration setting or abstraction layer without the criterion that needs it. If the build needed one the design did not plan, the "Implementation" notes name it with its criterion.
 - [ ] Existing components reused, no duplicates
+- [ ] Shared libraries (if `docs/stack.md` lists them): nothing rebuilt that a library provides; `design.md` section I lists what was reused and every candidate to move
 - [ ] Loading, error and empty states exist
 - [ ] Backend (if any): migrations, RLS, validation, auth checks, integration tests
 - [ ] Operations (if the project follows the conventions): health check per new dependency, `state` per new state, secret names in `docs/operations.md`, flag for bigger features

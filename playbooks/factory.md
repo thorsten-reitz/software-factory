@@ -96,7 +96,7 @@ Then end the run.
    1. `Closes #<number>` (this keyword stays in English, GitHub needs it)
    2. **Spec:** link to `spec.md` (for features)
    3. **What was built** (2–4 sentences, understandable without knowing the code)
-   4. **Design at a glance** (for features; German heading: `Design auf einen Blick`), taken from `design.md`: the significant decisions, each with the rejected alternative (Decision Log); the cost drivers, marking those the spec did not list under "Accepted cost drivers", with the cheaper variant (section G); the consequences against the project's limits (section H). A few lines, not a copy of `design.md`. This section reports; it is never a reason to ask or to stop.
+   4. **Design at a glance** (for features; German heading: `Design auf einen Blick`), taken from `design.md`: the significant decisions, each with the rejected alternative (Decision Log); the cost drivers, marking those the spec did not list under "Accepted cost drivers", with the cheaper variant (section G); the consequences against the project's limits (section H); with shared libraries (section I), what was reused from each library, every candidate to move with its reason, and a library that could not be read. A few lines, not a copy of `design.md`. This section reports; it is never a reason to ask or to stop.
    5. **Acceptance criteria** from the spec, each with its result (✅ / ❌); for a criterion with a limit, the measured value and the volume
    6. **Assumptions I made** (one per line, or "none")
    7. **Checks** (content of `/work/verify.md`)

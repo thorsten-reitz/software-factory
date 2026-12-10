@@ -30,6 +30,13 @@ docs/
 
 **Architektur und Entscheidungen.** `docs/architecture.md` beschreibt das Projekt, wie es auf dem Standard-Branch ist: neun feste Abschnitte, etwa 300 Zeilen, Diagramme in Mermaid. Entscheidungen, die nur ein Feature betreffen, bleiben im Decision Log seines `design.md`. Was spätere Features bindet (z. B. „der Runner führt keinen Prüfcode aus“), steht in `docs/decisions/`, je Entscheidung eine Datei, benannt nach dem Feature, das sie getroffen hat, mit dem Status „in Kraft“ oder „ersetzt durch …“; ersetzte Einträge bleiben liegen. Beides schreibt der lokale Skill `/document-architecture`: beim ersten Aufruf aus Code, Designs und Dokumenten, mit Rückfragen nur zu Lücken und Widersprüchen; bei jedem weiteren Aufruf gleicht er Dokument und Entscheidungen mit dem Code ab. Er schreibt nur Dokumente, committen tust du. Für neue Projekte legt `/init` eine erste Fassung an.
 
+## Geteilte Bibliotheken
+
+Baut ein Projekt auf einer Bibliothek auf, die es mit anderen Projekten teilt (z. B. off-engine auf off-core), steht sie in `docs/stack.md` im Abschnitt „Geteilte Bibliotheken“: Repo, wie sie eingebunden ist, eine Platzierungsregel (was in die Bibliothek gehört) und wo ihr Überblick steht. `/init` fragt danach; bestehende Projekte ergänzen den Abschnitt von Hand. Ohne den Abschnitt ändert sich nichts.
+
+- **Spec:** `/write-spec` liest die Bibliotheken vor dem Interview, nennt dir, was es dort schon gibt, und schlägt für einen Teil, der zur Platzierungsregel passt, eine eigene Spec im Repo der Bibliothek vor. Du entscheidest; die Entscheidung steht in den Product Decisions. Die Factory baut die Spec erst, wenn die Bibliothek den Teil in einer freigegebenen Version enthält, die das Projekt einbindet; bis dahin fragt die Prüfung nach.
+- **Factory:** Sie liest, was die Bibliothek in der eingebundenen Version bietet, und baut es nie nach. In `design.md` (Abschnitt „Geteilter Code“) und im PR steht, was sie wiederverwendet hat und was sie hier gebaut hat, obwohl es zur Platzierungsregel passt (Kandidat zum Verschieben). Kann sie eine Bibliothek nicht lesen, steht das dort. Angehalten wird dafür nicht.
+
 ## Plattform-Specs
 
 `/init` legt neben den Produkt-Features die Plattform-Specs PROJ-1 bis PROJ-7 an (Typ `Plattform` in `features/INDEX.md`): Konventionen prüfen, CI, Health-Check, Deploy staging, Production-Freigabe, Backup, Observability. Sie laufen durch dieselben Phasen, mit drei Unterschieden:

@@ -41,5 +41,12 @@ Bei der Last aus der Spec (oder angenommen: …):
 - **Speicherwachstum:** …
 - **Laufende Kosten:** keine / …
 
+## I) Geteilter Code
+<!-- Nur wenn docs/stack.md geteilte Bibliotheken nennt; sonst diesen Abschnitt löschen. -->
+**<Bibliothek> `<Version>`** (gelesen aus: Tag `<Tag>` / installiertem Paket)
+- **Wiederverwendet:** `<was>` (nötig für AK-…) / nichts
+- **Kandidat zum Verschieben** (hier gebaut, obwohl die Platzierungsregel passt): keiner / `<was>`: warum es hier gebaut wurde
+- _Oder stattdessen:_ **Nicht lesbar:** <was fehlschlug>; entworfen nur mit dem, was der Code schon davon nutzt
+
 ## Decision Log
 - **Entscheidung:** … | **Einfachere Alternative:** … | **Warum nicht ausreichend:** … (YYYY-MM-DD)

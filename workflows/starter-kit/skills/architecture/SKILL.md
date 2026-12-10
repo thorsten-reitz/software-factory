@@ -27,6 +27,7 @@ If `docs/stack.md` does not exist, derive the stack from the repo (manifests, co
 4. Check what exists: `git ls-files | head -200`
 5. Stay inside the stack from `docs/stack.md`. Do not introduce a new framework, database or service unless the spec cannot be done without it — then ask via `factory-report question … --question …`.
 6. Read the project's limits if present: memory limits in `deploy/compose.yml`, resources and budgets in `docs/operations.md`.
+7. If `docs/stack.md` has the section "Shared libraries" ("Geteilte Bibliotheken"), read what each library listed there provides before you design (see "Shared Libraries").
 
 ## Build Only What the Criteria Need
 Every new
@@ -39,6 +40,21 @@ Every new
 names in `design.md` the acceptance criterion, edge case or Technical Constraint that needs it. Without one, leave it out. The Decision Log records the simpler alternative you considered (e.g. no new table, a constant instead of a setting, a direct call instead of a layer) and why it was not enough.
 
 What the operations conventions require for something justified (its health check, `state` entry, secret name, a feature flag for a bigger feature, see "Operations") counts as justified by the same criterion.
+
+## Shared Libraries
+Applies only when `docs/stack.md` has the section "Shared libraries" ("Geteilte Bibliotheken"): one entry per library with its repo, how the project consumes it ("Consumed as" / "Eingebunden als"), its placement rule ("Placement rule" / "Platzierungsregel") and where its overview is ("Overview" / "Überblick"). Without the section, `design.md` has no section I and nothing here applies.
+
+**Read what each library provides, at the version the project uses.** The job container has `gh` (logged in) and the project's installed dependencies, nothing else; there is no checkout of the library.
+1. **Version:** where "Consumed as" points (e.g. the property in `pom.xml`, `package.json` with the lock file).
+2. **Overview** from the library's repo at that version. Find the tag: `gh api "repos/<owner>/<name>/tags" --paginate --jq '.[].name' | grep -F -- '<version>'` (often `v<version>`, for Maven releases often `<artifactId>-<version>`). Read the overview file: `gh api -H "Accept: application/vnd.github.raw" "repos/<owner>/<name>/contents/<path>?ref=<tag>"`. The file list at that tag: `gh api "repos/<owner>/<name>/git/trees/<tag>?recursive=1" --jq '.tree[].path'`.
+3. **Details** of what the feature might use: the source files at that tag (same call), or the installed package, which is exactly the version used: `node_modules/<package>/` (README, type definitions), the package folder in Python's `site-packages`, for Maven `~/.m2/repository/<group path>/<artifact>/<version>/` (`unzip -l` on the jar lists the classes; a `-sources.jar` there has the source).
+4. **Cannot be read:** the repo answers 403 or 404, no tag matches the version (e.g. a `-SNAPSHOT`) and the installed package does not answer the question either. Do not guess what the library provides, and do not read its default branch instead. Write in section I which library and version, and what failed. Design with only what the project's code already uses from it, and go on.
+
+**Rules:**
+- **Never rebuild what a library provides** at the version the project uses. Use it, even where a local copy would be a few lines.
+- A library provides what the feature needs only in a newer version: either raise the version (a dependency change, justified by the criterion that needs it; check the library's changelog or release notes for changes that break what the project uses), or build it here and list it as a candidate to move with that reason. The Decision Log names the choice.
+- Something the feature needs matches a library's placement rule, but the library does not provide it: build it here and list it in section I as a **candidate to move**, with the reason it was built here (e.g. the spec's Product Decisions chose to build it here, or the library lacks it).
+- Section I reports. Like sections G and H, it is never a reason to ask or to stop; a library that cannot be read is no reason either.
 
 ## Decisions You Make Yourself (no questions in factory mode)
 - **Storage:** Use the data storage from `docs/stack.md`. If the spec needs a database but the stack has none, that is a blocking decision → `factory-report question … --question …` with options.
@@ -54,6 +70,7 @@ Write it in the project language (`FACTORY_LANGUAGE`). Use the template for that
 - **F) Operations** (see below)
 - **G) Cost drivers** (see below)
 - **H) Consequences** (see below)
+- **I) Shared code**, only when `docs/stack.md` lists shared libraries (see "Shared Libraries"): per library the version read and from where; what was reused, with the criterion it serves; what was built here although it matches the placement rule (candidate to move), with the reason; or that it could not be read, and why
 - **Decision Log** with the simpler alternative considered and why it was not enough
 
 ## Cost Drivers (section G)
