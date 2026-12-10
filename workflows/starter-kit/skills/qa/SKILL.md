@@ -25,6 +25,8 @@ Run the checks from `.factory/setup.json` (and E2E tests if the stack has them).
 ### 2. Test every acceptance criterion
 Start the dev server (`.factory/setup.json` → `dev`) on a free port, test each acceptance criterion and edge case and mark pass/fail. Test at 375px and 1440px for UI features.
 
+**Limits:** for each criterion that states a limit (response time, memory, storage, throughput, cost), generate data at the stated volume, measure, and record the value, the volume and the method (how the data was made, what was measured with which tool, how many runs) in `qa-report.md`. If the criterion names no volume, use the load from the spec's "Load and limits" ("Last und Grenzen"), otherwise the load `design.md` assumed in section H, and say which. A value over the limit fails the criterion.
+
 ### 3. Security check (think like an attacker)
 - Can user X see or change user Y's data?
 - Input injection (XSS via text fields, SQL via inputs)
@@ -34,13 +36,14 @@ Start the dev server (`.factory/setup.json` → `dev`) on a free port, test each
 ### 4. Write tests
 - Unit tests for non-trivial logic that is not covered yet
 - E2E test per passing acceptance criterion if the stack has an E2E framework (one test per acceptance criterion, named after the PROJ-ID and the criterion ID)
+- No timing thresholds in these tests unless the spec asks for them: they are flaky on shared CI runners. The measurement of a limit goes into `qa-report.md`, not into CI.
 - All tests green
 
 ### 5. Screenshots
 For every changed page or state: `factory-screenshot http://localhost:<port>/<path> <name> "<what to look at>"`. Keep the Markdown lines for the PR.
 
 ### 6. Write `features/<folder>/qa-report.md`
-Write it in the project language (`FACTORY_LANGUAGE`) with the template for that language: [template.de.md](template.de.md) for German, [template.en.md](template.en.md) for English; for any other language use `template.en.md` and write its headings in the project language. Contents: each acceptance criterion and edge case with result, bugs with severity and repro steps, security findings, screenshots, production-ready decision.
+Write it in the project language (`FACTORY_LANGUAGE`) with the template for that language: [template.de.md](template.de.md) for German, [template.en.md](template.en.md) for English; for any other language use `template.en.md` and write its headings in the project language. Contents: each acceptance criterion and edge case with result, measured limits, bugs with severity and repro steps, security findings, screenshots, production-ready decision.
 
 ## Bug Severity
 - **Critical:** security hole, data loss, feature completely broken

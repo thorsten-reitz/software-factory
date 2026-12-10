@@ -16,11 +16,29 @@ No code in `design.md`: no SQL, no TypeScript, no snippets.
 ## Before Starting
 If `docs/stack.md` does not exist, derive the stack from the repo (manifests, config files, existing code) and follow its conventions strictly.
 
-1. Read `features/<folder>/spec.md`. It was written and approved by the human and is **read-only**: never change it. If it does not exist, stop and ask via `factory-report question "<what you found>" --question "<question with options>"`.
+1. Read `features/<folder>/spec.md`. It was written and approved by the human and is **read-only**: never change it. If it does not exist, stop and ask via `factory-report question "<what you found>" --question "<question with options>"`. Besides the criteria, read the sections the design depends on (German headings in brackets):
+   - **Technical Constraints** ("Technische Vorgaben"): binding like the criteria. Older specs have "Technical Requirements (optional)" ("Technische Anforderungen (optional)") instead; treat pinned choices there the same way.
+   - **Load and limits** ("Last und Grenzen"): the load for section H.
+   - **Accepted cost drivers** ("Akzeptierte Kostentreiber"): for section G.
+   - **Product Decisions**: including the rejected options; do not build a rejected option.
+   A spec without these sections is built as before; sections G and H then state the assumptions they use.
 2. Read `features/INDEX.md` and existing `design.md` files of related features
 3. Read `docs/stack.md` (binding stack + conventions) and the stack packs it lists under `/factory/workflows/starter-kit/stacks/<name>.md`. Read `docs/PRD.md`, `docs/design-system.md`, `docs/data-model.md` if present.
 4. Check what exists: `git ls-files | head -200`
 5. Stay inside the stack from `docs/stack.md`. Do not introduce a new framework, database or service unless the spec cannot be done without it — then ask via `factory-report question … --question …`.
+6. Read the project's limits if present: memory limits in `deploy/compose.yml`, resources and budgets in `docs/operations.md`.
+
+## Build Only What the Criteria Need
+Every new
+- dependency (package, external service or API),
+- service,
+- stored state (table, column, file, cache, volume),
+- configuration setting,
+- abstraction layer (interface, base class, plugin point, generic mechanism)
+
+names in `design.md` the acceptance criterion, edge case or Technical Constraint that needs it. Without one, leave it out. The Decision Log records the simpler alternative you considered (e.g. no new table, a constant instead of a setting, a direct call instead of a layer) and why it was not enough.
+
+What the operations conventions require for something justified (its health check, `state` entry, secret name, a feature flag for a bigger feature, see "Operations") counts as justified by the same criterion.
 
 ## Decisions You Make Yourself (no questions in factory mode)
 - **Storage:** Use the data storage from `docs/stack.md`. If the spec needs a database but the stack has none, that is a blocking decision → `factory-report question … --question …` with options.
@@ -30,11 +48,27 @@ If `docs/stack.md` does not exist, derive the stack from the repo (manifests, co
 Write it in the project language (`FACTORY_LANGUAGE`). Use the template for that language: [template.de.md](template.de.md) for German, [template.en.md](template.en.md) for English. For any other language use `template.en.md` and write its headings in the project language.
 - **A) Component structure** as a simple tree (which UI parts)
 - **B) Data model** in plain language (what is stored, where, limits)
-- **C) Tech decisions** with a WHY a PM understands
-- **D) Dependencies** (packages with a one-line purpose; prefer none)
+- **C) Tech decisions** with a WHY a PM understands, naming the criterion that needs each
+- **D) Dependencies** (packages with a one-line purpose and the criterion; prefer none)
 - **E) Backend needed?** yes/no with reason (database, auth, server logic, API, multi-user sync)
 - **F) Operations** (see below)
-- **Decision Log** with alternative considered + trade-off
+- **G) Cost drivers** (see below)
+- **H) Consequences** (see below)
+- **Decision Log** with the simpler alternative considered and why it was not enough
+
+## Cost Drivers (section G)
+List the criteria that shaped the design most, each with one line on why. Mark each as **listed** or **not listed** in the spec's "Accepted cost drivers". A driver the spec did not list gets a cheaper variant of the requirement, so the human can change the next spec or request a change. If the spec has no such section, every driver counts as not listed.
+
+## Consequences (section H)
+State, at the load from the spec's "Load and limits":
+- expected memory,
+- response time,
+- storage growth,
+- running cost (e.g. paid API calls).
+
+"Unchanged" is a valid answer for an item. If the spec states no load, state the load you assumed. Where the project has limits (`deploy/compose.yml`, `docs/operations.md`), compare against them. If a limit has to change, plan the change in section F; the PR then lists it under "Changes to pipeline and operations configuration", which needs the human's review.
+
+Sections G and H report to the human. They are never a reason to ask or to stop: a driver the spec did not list or a limit that has to change is planned and reported, not asked about.
 
 ## Operations
 If the project has `docs/operations.md` and `.factory/delivery.json`, it follows the factory's operations conventions (`/factory/conventions/README.md`). Read both, then plan in section F of `design.md`:

@@ -54,10 +54,12 @@ Applies when the project has `docs/operations.md` and `.factory/delivery.json` (
 
 ## Step 6: Tests
 - Unit tests for non-trivial logic (hooks, utilities, validation), co-located next to the source file
+- No timing thresholds in the project's tests unless the spec asks for them: they are flaky on shared CI runners. QA measures limits separately.
 - Run the project's tests (as defined in `.factory/setup.json` → `checks`) until green
 
 ## Checklist (before handing over to QA)
 - [ ] Every acceptance criterion from `spec.md` is addressed in code
+- [ ] Nothing built that `design.md` does not justify: no dependency, service, stored state, configuration setting or abstraction layer without the criterion that needs it. If the build needed one the design did not plan, the "Implementation" notes name it with its criterion.
 - [ ] Existing components reused, no duplicates
 - [ ] Loading, error and empty states exist
 - [ ] Backend (if any): migrations, RLS, validation, auth checks, integration tests

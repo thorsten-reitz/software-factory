@@ -73,6 +73,7 @@ Goal: a clear decision within a few minutes. **No code, no commits, no push.**
 - Write them to `/scenarios/scenarios.md`. This folder is **outside the repo**. The developer agent never sees it, only the later acceptance. Do not put any of it into the repo, commits or comments.
 - At least one scenario per acceptance criterion (or per bug), plus the most important edge cases. Every scenario has an ID (`S-1` …), a reference (the criterion ID from the spec, e.g. `AK-2` or `AC-2`), a starting point, concrete steps in the browser or the call to make, and the expected result.
 - Write from the user's point of view, without knowledge of the later implementation (no file names, no function names). Write them in the project language.
+- **Criteria with a limit** (response time, memory, storage, throughput, cost): the scenario names the volume, how the test data is created, and the measurement (what is measured, from when to when, how many runs).
 - **Platform specs:** the "user" is the project owner or the pipeline. The scenarios name what to check in the CI run of the PR, which static check or local call to make, and the expected result. File names from the spec itself (e.g. `.factory/delivery.json`) are allowed. Criteria marked _(nach dem Merge)_ / _(after merge)_ get a scenario that says how to verify them after the merge, marked the same way.
 
 Then end the run.
@@ -95,13 +96,14 @@ Then end the run.
    1. `Closes #<number>` (this keyword stays in English, GitHub needs it)
    2. **Spec:** link to `spec.md` (for features)
    3. **What was built** (2–4 sentences, understandable without knowing the code)
-   4. **Acceptance criteria** from the spec, each with its result (✅ / ❌)
-   5. **Assumptions I made** (one per line, or "none")
-   6. **Checks** (content of `/work/verify.md`)
-   7. **Screenshots** (output of `factory-screenshot`), if there are visible changes
-   8. **Changes to pipeline and operations configuration**, if the PR touches `.github/`, `.factory/delivery.json` or `deploy/`: every changed file with one line on what and why (German heading: `Änderungen an Pipeline und Betriebskonfiguration`). These files need the human's review (CODEOWNERS).
-   9. **Verified after merge**, for platform specs: every criterion marked _(nach dem Merge)_ / _(after merge)_ with how it will be visible (German heading: `Wird nach dem Merge geprüft`). The pipeline comments the result of the first deploy on the PR and opens a `deploy-failed` issue if it fails.
-   10. **Assessment**: "safe" or "please check carefully" (in the project language, e.g. `Sicher` / `Bitte genau prüfen` in German) with a reason in 1–2 sentences
+   4. **Design at a glance** (for features; German heading: `Design auf einen Blick`), taken from `design.md`: the significant decisions, each with the rejected alternative (Decision Log); the cost drivers, marking those the spec did not list under "Accepted cost drivers", with the cheaper variant (section G); the consequences against the project's limits (section H). A few lines, not a copy of `design.md`. This section reports; it is never a reason to ask or to stop.
+   5. **Acceptance criteria** from the spec, each with its result (✅ / ❌); for a criterion with a limit, the measured value and the volume
+   6. **Assumptions I made** (one per line, or "none")
+   7. **Checks** (content of `/work/verify.md`)
+   8. **Screenshots** (output of `factory-screenshot`), if there are visible changes
+   9. **Changes to pipeline and operations configuration**, if the PR touches `.github/`, `.factory/delivery.json` or `deploy/`, or changes a limit in `docs/operations.md`: every changed file with one line on what and why (German heading: `Änderungen an Pipeline und Betriebskonfiguration`). These files need the human's review (CODEOWNERS).
+   10. **Verified after merge**, for platform specs: every criterion marked _(nach dem Merge)_ / _(after merge)_ with how it will be visible (German heading: `Wird nach dem Merge geprüft`). The pipeline comments the result of the first deploy on the PR and opens a `deploy-failed` issue if it fails.
+   11. **Assessment**: "safe" or "please check carefully" (in the project language, e.g. `Sicher` / `Bitte genau prüfen` in German) with a reason in 1–2 sentences
 5. `factory-report built "<summary in 1–2 sentences>" --pr <url>` and end the run. An independent agent then checks your result.
    The runner only accepts `built` if `factory-verify` was green **on exactly the pushed commit** and the PR does not change the spec. So after every further commit, run `factory-verify` again.
 
@@ -116,7 +118,7 @@ Platform specs (`**Typ:** Plattform` / `**Type:** Platform`) set up the project'
 - **Use the templates, do not invent pipelines.** CI/CD logic lives in the public repo `thorsten-reitz/factory-pipelines` at the version pinned in `.github/workflows/delivery.yml` (e.g. `@v0.4.0`). Take files from its `templates/` folder at exactly that version (`gh api -H "Accept: application/vnd.github.raw" "repos/thorsten-reitz/factory-pipelines/contents/templates/<file>?ref=<version>"`) and adapt only what the project needs. The `@<version>` in the caller workflow stays at the pinned version, also where a template names another one (templates of tags before v0.4.0 named the previous version). No deploy, backup or secret handling of your own in the project: no extra jobs in the caller workflow, no `secrets:`, no shell scripts that do what factory-pipelines does. CI skips documentation-only changes and already verified code by itself (`docs` in `.factory/setup.json`, default `docs/**`, `features/**`, `*.md`): no `paths-ignore` or own skip logic, and no test that reads a file under these paths unless it is listed under `docs.except`. Further JDK versions go into `java_versions` of the caller workflow, not into a workflow of their own.
 - `.factory/delivery.json` must stay valid against the schema (check `delivery-config`). Add the platform checks the spec names to `.factory/setup.json` → `checks` (list in the conventions guide).
 - **Secrets:** never write a secret value anywhere. New secret names go into `docs/operations.md` (section "Secrets"); the human sets the values in Infisical.
-- Every PR that changes `.github/`, `.factory/delivery.json` or `deploy/` lists those changes in the PR body (item 8 above), platform spec or not.
+- Every PR that changes `.github/`, `.factory/delivery.json` or `deploy/` lists those changes in the PR body (item 9 above), platform spec or not.
 - The job container has no Docker daemon: `docker compose config`, `helm lint`, `kubeconform`, `actionlint`, `hadolint` and `check-jsonschema` work, running containers does not. The test environment with real services is the CI run of the PR.
 
 **Return from acceptance:** if the history contains an acceptance comment with findings (rework), fix exactly those findings on the same branch, bring the branch up to date (as in step 3), verify again (`verifying`), push, update the PR body and report `built` again.
@@ -132,13 +134,14 @@ You do not report intermediate steps in this phase. At the end you report exactl
 1. Read the spec (`spec.md` in the feature folder) and the test scenarios in `/scenarios/scenarios.md`. If the scenarios are missing, derive them yourself from the acceptance criteria and note that in the report.
 2. You are on the branch of the pull request. Run `factory-verify`. Check the required checks of the PR (`gh pr checks <url> --required`; wait with `--watch`, at most about 20 minutes). A red or unfinished required check counts as a failed scenario.
 3. Start the app (`.factory/setup.json` → `dev`) on a free port and test **every scenario yourself in the browser** (Playwright script with Node, Chromium is installed). Capture important states with `factory-screenshot`.
+   **Limits:** for every scenario with a limit, create the data at the stated volume and measure yourself, independently of the numbers in `qa-report.md` or the PR. A value over the limit fails the scenario.
    **Platform specs** (`**Typ:** Plattform` / `**Type:** Platform`): no browser test unless a scenario asks for one (e.g. a health endpoint of the app started locally). Instead:
    - **CI run of the PR:** `gh pr checks <url>` and `gh run view <run-id> --log-failed`. The `delivery` workflow must be green on the PR's head commit; the test environment *is* this run. If it is still running, wait (`gh pr checks <url> --watch`, at most about 20 minutes). Red or not finished counts as a failed scenario.
    - **Static checks:** `factory-verify` (schema of `.factory/delivery.json`, `actionlint`, `docker compose config` …) plus the calls named in the scenarios.
    - **Files:** inspect what the criteria require (no secret values, memory limits, `state` complete, secret names in `docs/operations.md` …).
    - **After-merge criteria** (_(nach dem Merge)_ / _(after merge)_) cannot be tested yet. They are not a failure: check that the PR body lists them under "Verified after merge" and mark them ⏳ in your report. If they are missing from the PR body, that is a finding.
 4. Also check briefly for the obvious: console errors, broken layout at 375px, inputs that crash the app (skip this for platform specs that do not change the UI).
-5. Write the **acceptance report** to a file, in the project language: per scenario ✅ / ❌ with a one-sentence reason, problems found with steps to reproduce, checks, screenshots.
+5. Write the **acceptance report** to a file, in the project language: per scenario ✅ / ❌ with a one-sentence reason (for a limit: the measured value, the volume and the method), problems found with steps to reproduce, checks, screenshots.
 6. Decision:
    - **All scenarios passed, no serious problems** → `factory-report accepted "<1–2 sentences>" --pr <url> --body-file <report>`. If the default branch has moved since the build, `factory-report` notices it itself and announces a short update run instead of the review; you do nothing else.
    - **A scenario failed or a serious problem** → `factory-report rework "<1–2 sentences>" --body-file <findings>`. The findings must be understandable and reproducible without asking.
