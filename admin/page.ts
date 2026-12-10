@@ -92,6 +92,9 @@ pre.log, pre.output { margin: 8px 0 0; padding: 8px; background: var(--bg); bord
 .controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
 .line-error { color: var(--bad); }
 details summary { cursor: pointer; }
+.notes { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; margin: 4px 0; }
+details.release { margin: 4px 0; }
+#actions .banner, #version .banner { margin-top: 6px; }
 h2.sub { margin-top: 10px; }
 .needs { font-weight: 700; margin-top: 4px; }
 .card { border-top: 1px solid var(--line); padding: 8px 0; }
@@ -207,13 +210,43 @@ function renderRunner(s) {
   );
 }
 
+// ---------- Version (#69) ----------
+// Notizen der Veröffentlichungen kommen von GitHub und erscheinen nur als Text (textContent), nie als HTML.
+const openReleases = new Set();
+function notReversibleNode(tag, text) {
+  return el("div", { class: "banner warn notes" }, el("strong", {}, fmt("notReversibleIn", { version: tag })), text ? el("div", {}, text) : null);
+}
+function releaseNode(r) {
+  return el("details", { class: "release", open: openReleases.has(r.tag) || undefined,
+      ontoggle: (ev) => { if (ev.target.open) openReleases.add(r.tag); else openReleases.delete(r.tag); } },
+    el("summary", {}, el("code", {}, r.tag), r.publishedAt ? " · " + time(r.publishedAt) : "",
+      r.notReversible !== null ? el("span", { class: "bad" }, " · " + T.notReversible) : null),
+    r.url ? el("div", {}, el("a", { href: r.url }, T.releaseOnGithub)) : null,
+    el("div", { class: "notes" }, r.body || T.noNotes));
+}
+/** Warnung vor dem Weg zurück: Versionen, deren Änderungen er nicht zurücknimmt */
+function backWarnings(back) {
+  return back && back.notReversible.length ? back.notReversible.map((n) => notReversibleNode(n.tag, n.text)) : null;
+}
 function renderVersion(s) {
   const v = s.version;
   const pending = v.running && v.onDisk && v.running !== v.onDisk;
+  const current = v.current ?? (v.mode === "main" ? "main" : null);
+  const latest = v.latest;
   fill("version",
-    el("div", {}, T.versionRunning + ": ", el("code", {}, v.running ?? "–")),
-    el("div", {}, T.versionOnDisk + ": ", el("code", {}, v.onDisk ?? "–"), pending ? el("span", { class: "warn" }, " – " + T.restartPending) : null),
-    el("div", { class: v.behind ? "warn" : "muted" }, v.behind === null ? T.behindUnknown : v.behind > 0 ? fmt("behind", { n: v.behind }) : T.upToDate),
+    el("div", {}, T.versionRunning + ": ", el("code", {}, current ?? v.running ?? "–"),
+      current && v.running ? el("span", { class: "muted" }, " · " + fmt("versionCommit", { commit: v.running })) : null),
+    pending ? el("div", {}, T.versionOnDisk + ": ", el("code", {}, v.onDisk), el("span", { class: "warn" }, " – " + T.restartPending)) : null,
+    el("div", {}, T.versionLatest + ": ", latest ? (latest.url ? el("a", { href: latest.url }, latest.tag) : el("code", {}, latest.tag)) : T.versionNoRelease),
+    v.releasesError ? el("div", { class: "warn" }, fmt("releasesError", { error: v.releasesError })) : null,
+    v.mode === "main" ? el("div", { class: "muted" }, T.versionMainHint) : null,
+    v.mode === "main" || (!v.current && !latest)
+      ? el("div", { class: v.behind ? "warn" : "muted" }, v.behind === null ? T.behindUnknown : v.behind > 0 ? fmt("behind", { n: v.behind }) : T.upToDate)
+      : null,
+    v.between.length ? [el("div", { class: "warn" }, fmt("versionNewer", { n: v.between.length })), v.between.slice().reverse().map(releaseNode)]
+      : v.current && latest && v.current === latest.tag ? el("div", { class: "ok" }, T.versionIsLatest) : null,
+    v.back ? el("div", {}, T.versionPrevious + ": ", el("code", {}, v.back.target)) : null,
+    backWarnings(v.back),
     el("div", { class: v.imageCreated ? "muted" : "bad" }, v.imageCreated ? T.image + ": " + time(v.imageCreated) : T.imageMissing),
   );
 }
@@ -536,20 +569,36 @@ function renderActions(s) {
     : (s.runs.length || s.improve) ? fmt("blockedRuns", { n: s.runs.length + (s.improve ? 1 : 0),
         list: s.runs.map((r) => r.repo + "#" + r.issue + " " + (T["phase_" + r.phase] ?? r.phase)).concat(s.improve ? [T.improveRun] : []).join(", ") })
     : null;
-  const action = (kind, label, confirmKey, primary) => el("button", { type: "button", class: primary ? "primary" : "", disabled: !s.can[kind],
-    onclick: async () => { if (confirm(T[confirmKey]) && await post("/api/action/" + kind)) load(); } }, label);
+  const action = (kind, label, question, primary) => el("button", { type: "button", class: primary ? "primary" : "", disabled: !s.can[kind],
+    onclick: async () => { if (confirm(question()) && await post("/api/action/" + kind)) load(); } }, label);
+  const v = s.version;
+  // Weg zurück: Was nicht umkehrbar ist, steht unter dem Knopf und noch einmal in der Rückfrage
+  const backQuestion = () => {
+    const b = last?.version?.back ?? v.back;
+    if (!b) return T.noPrevious;
+    const warn = b.notReversible.map((n) => fmt("notReversibleIn", { version: n.tag }) + (n.text ? "\\n" + n.text : "")).join("\\n\\n");
+    return (warn ? T.backWarning + "\\n\\n" + warn + "\\n\\n" : "") + fmt("confirmBack", { from: v.current ?? v.running ?? "?", to: b.target });
+  };
   let status = null;
   if (a) {
     const vars = { action: T["action_" + a.kind] ?? a.kind, time: time(a.endedAt ?? a.startedAt), login: a.login, code: a.exitCode ?? "?" };
+    const versions = a.kind !== "restart" && (a.from || a.to || a.installed)
+      ? " · " + fmt("actionVersions", { from: a.from ?? "?", to: a.installed ?? a.to ?? "?" }) : "";
     status = el("details", { open: busy || undefined, ontoggle: (ev) => { if (ev.target.open) openActionLog(); } },
-      el("summary", { class: busy ? "warn" : a.result === "success" ? "ok" : "bad" }, busy ? fmt("actionRunning", vars) : fmt("action_" + a.result, vars)),
+      el("summary", { class: busy ? "warn" : a.result === "success" ? "ok" : "bad" }, (busy ? fmt("actionRunning", vars) : fmt("action_" + a.result, vars)) + versions),
       el("pre", { class: "output", id: "action-output" }));
   }
   fill("actions",
-    el("div", { class: "row" }, action("rollout", T.rollout, "confirmRollout", true), action("restart", T.restart, "confirmRestart"),
+    el("div", { class: "row" },
+      action("rollout", v.latest ? fmt("rolloutTo", { version: v.latest.tag }) : T.rollout,
+        () => v.latest ? fmt("confirmRolloutTo", { version: v.latest.tag }) : T.confirmRollout, true),
+      v.back ? action("back", fmt("backTo", { version: v.back.target }), backQuestion) : null,
+      action("restart", T.restart, () => T.confirmRestart),
       el("button", { type: "button", disabled: !s.can.improve, title: s.can.improve ? null : T.noFactoryRepo,
         onclick: async () => { if (await post("/api/action/improve")) alert(T.improveRequested); } }, T.improve)),
     el("div", { class: "muted" }, T.rolloutHint),
+    v.back ? el("div", { class: "muted" }, T.backHint) : null,
+    backWarnings(v.back),
     blocked ? el("p", { class: "warn" }, blocked) : null,
     status);
   if (busy) openActionLog();

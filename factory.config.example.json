@@ -18,6 +18,7 @@
     "max": 1
   },
   "factoryRepo": "AUTO",
+  "releaseImage": "",
   "improve": {
     "everyDays": 0
   },

@@ -19,13 +19,14 @@ import { ATTENTION, board, resetBoardCache, type RepoCard } from "./board.ts";
 import { comparePeriods, computeStats, statRows, statsCommand, type Lang } from "./stats.ts";
 import { currentStep, eventsAll, issueTimeline, metricsOf, needsOf } from "./timeline.ts";
 import { checksView, grafanaLinks, serverCapacity } from "./health.ts";
+import { fetchReleases, highestTag, readReleaseState, repoFromRemote, rollbackTarget, versionView } from "./release.ts";
 
 export { ATTENTION };
 
 export const RUNNER_UNIT = "software-factory";
 export const DEFAULT_PORT = 4190;
 const FACTORY_DIR = join(dirname(fileURLToPath(import.meta.url)), "..");
-/** Spätestens dann läuft das Haltesignal ab, auch wenn das Ende der Aktion nicht erkannt wird (Rollout baut das Image) */
+/** Spätestens dann läuft das Haltesignal ab, auch wenn das Ende der Aktion nicht erkannt wird (Rollout lädt oder baut das Image) */
 const HOLD_MS = 45 * 60_000;
 
 function log(event: string, data: Record<string, unknown> = {}) {
@@ -117,16 +118,40 @@ async function runnerUnit() {
 
 const VERSION_FETCH_MS = 10 * 60_000;
 let fetchedAt = 0;
+const git = (...args: string[]) => run(["git", "-C", FACTORY_DIR, ...args], { timeoutMs: 60_000 }).then((s) => s.trim());
+
+/** Repo mit den Veröffentlichungen: das, aus dem der Server holt (origin), sonst factoryRepo aus der Config */
+async function releaseRepo(cfg: Config): Promise<string | null> {
+  const fromOrigin = repoFromRemote(await git("remote", "get-url", "origin").catch(() => ""));
+  if (fromOrigin) return fromOrigin;
+  return cfg.factoryRepo && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(cfg.factoryRepo) ? cfg.factoryRepo : null;
+}
+
+/** Neueste Veröffentlichung (aus dem Zwischenspeicher, höchstens alle 10 Minuten von GitHub) */
+async function latestVersion(cfg: Config): Promise<string | null> {
+  const repo = await releaseRepo(cfg);
+  return repo ? (await fetchReleases(repo)).releases.at(-1)?.tag ?? null : null;
+}
+
 async function versionInfo(cfg: Config) {
-  const git = (...args: string[]) => run(["git", "-C", FACTORY_DIR, ...args], { timeoutMs: 60_000 }).then((s) => s.trim());
   if (Date.now() - fetchedAt > VERSION_FETCH_MS) {
     fetchedAt = Date.now();
-    await git("fetch", "--quiet", "origin").catch((e) => log("admin:version-error", { error: String(e) }));
+    await git("fetch", "--quiet", "--tags", "origin").catch((e) => log("admin:version-error", { error: String(e) }));
   }
   const onDisk = await git("rev-parse", "--short", "HEAD").catch(() => null);
   const behind = Number(await git("rev-list", "--count", "HEAD..@{upstream}").catch(() => "NaN"));
   const imageCreated = await run(["docker", "image", "inspect", cfg.image, "--format", "{{.Created}}"]).then((s) => s.trim()).catch(() => null);
-  return { running: readRunnerState(cfg).version ?? null, onDisk, behind: Number.isInteger(behind) ? behind : null, imageCreated };
+  const running = readRunnerState(cfg).version ?? null;
+  // Version des laufenden Commits: Tag vX.Y.Z auf genau diesem Commit (nur eine Commit-ID geht an git)
+  const runningTag = running && /^[0-9a-f]{4,40}$/.test(running)
+    ? highestTag((await git("tag", "--points-at", running, "--list", "v*").catch(() => "")).split("\n").map((t) => t.trim()))
+    : null;
+  const repo = await releaseRepo(cfg);
+  const { releases, error } = repo ? await fetchReleases(repo) : { releases: [], error: "no-repo" };
+  return {
+    running, runningTag, onDisk, behind: Number.isInteger(behind) ? behind : null, imageCreated, repo,
+    ...versionView(readReleaseState(cfg), runningTag, releases, error),
+  };
 }
 
 // ---------- Läufe ----------
@@ -152,9 +177,11 @@ export async function activeRuns(): Promise<{ runs: Run[]; improve: { startedAt:
 
 // ---------- Aktionen ----------
 
-export type ActionKind = "rollout" | "restart";
+export type ActionKind = "rollout" | "back" | "restart";
 export type Action = {
   id: string; kind: ActionKind; unit: string; login: string; startedAt: string;
+  /** Rollout und Weg zurück: Version vorher und Ziel; nach dem Ende die installierte Version (release.json) */
+  from?: string | null; to?: string | null; installed?: string | null;
   endedAt?: string; result?: "success" | "failed" | "unknown"; exitCode?: number;
 };
 const adminDir = (cfg: Config) => join(cfg.dataDir, "admin");
@@ -171,9 +198,18 @@ function writeAction(cfg: Config, a: Action) {
 
 /** Befehle der Aktionen. Feste Texte, nie Eingaben aus der Anfrage. */
 export const ACTION_COMMAND: Record<ActionKind, string> = {
+  // Neueste Veröffentlichung (ops/rollout.sh)
   rollout: "/usr/local/bin/factory-rollout",
+  // Die Version, die vorher lief: Das Skript liest sie selbst aus release.json, die Anfrage nennt keine Version
+  back: "/usr/local/bin/factory-rollout --previous",
   restart: `/bin/systemctl restart ${RUNNER_UNIT}`,
 };
+
+/** Version vorher für das Log: installierte Veröffentlichung, sonst "main" oder der Commit */
+function installedVersion(cfg: Config): string | null {
+  const s = readReleaseState(cfg);
+  return s.mode === "release" ? s.version ?? null : s.mode === "main" ? `main${s.commit ? ` ${s.commit}` : ""}` : null;
+}
 
 /**
  * Ist die letzte Aktion beendet? Dann Ergebnis festhalten, Haltesignal entfernen, admin:action loggen.
@@ -195,19 +231,31 @@ export async function reconcileAction(cfg: Config, now = Date.now()): Promise<Ac
     a.result = code === 0 ? "success" : "failed";
   }
   a.endedAt = new Date(now).toISOString();
+  if (a.kind !== "restart") a.installed = installedVersion(cfg);
   writeAction(cfg, a);
   rmSync(exitFile(cfg, a.id), { force: true });
   rmSync(holdFile(cfg), { force: true });
-  log("admin:action", { login: a.login, action: a.kind, unit: a.unit, result: a.result, exitCode: a.exitCode });
+  log("admin:action", { login: a.login, action: a.kind, unit: a.unit, result: a.result, exitCode: a.exitCode, ...versionsOf(a) });
   return a;
 }
 
+const versionsOf = (a: { kind: ActionKind; from?: string | null; to?: string | null; installed?: string | null }) =>
+  a.kind === "restart" ? {} : { from: a.from ?? null, to: a.to ?? null, ...(a.installed !== undefined ? { installed: a.installed } : {}) };
+
 type Outcome = { status: number; body: Record<string, unknown> };
 
-/** Rollout oder Neustart: nur ohne laufende Agent-Läufe. Erst Haltesignal setzen, dann prüfen, dann starten. */
-export async function startAction(cfg: Config, kind: ActionKind, login: string, now = Date.now()): Promise<Outcome> {
+/**
+ * Rollout, Weg zurück oder Neustart: nur ohne laufende Agent-Läufe. Erst Haltesignal setzen, dann prüfen, dann starten.
+ * `latest`: neueste bekannte Veröffentlichung, nur für das Log (welche Version es wird, entscheidet factory-rollout).
+ */
+export async function startAction(cfg: Config, kind: ActionKind, login: string, now = Date.now(), latest: string | null = null): Promise<Outcome> {
   const current = await reconcileAction(cfg, now);
   if (current && !current.result) return { status: 409, body: { error: "busy", action: current } };
+  const versions: { from?: string | null; to?: string | null } = kind === "restart" ? {} : { from: installedVersion(cfg), to: kind === "back" ? rollbackTarget(readReleaseState(cfg)) : latest };
+  if (kind === "back" && !versions.to) {
+    log("admin:action", { login, action: kind, result: "refused", reason: "no-previous", ...versions });
+    return { status: 409, body: { error: "no-previous" } };
+  }
   mkdirSync(cfg.dataDir, { recursive: true });
   writeFileSync(holdFile(cfg), JSON.stringify({ until: new Date(now + HOLD_MS).toISOString(), login, action: kind }));
   let active: Awaited<ReturnType<typeof activeRuns>>;
@@ -218,7 +266,7 @@ export async function startAction(cfg: Config, kind: ActionKind, login: string, 
   const { runs, improve } = active;
   if (runs.length || improve) {
     rmSync(holdFile(cfg), { force: true });
-    log("admin:action", { login, action: kind, result: "refused", runs: runs.map((r) => r.name) });
+    log("admin:action", { login, action: kind, result: "refused", runs: runs.map((r) => r.name), ...versions });
     return { status: 409, body: { error: "runs-active", runs, improve } };
   }
   const id = `${now}`;
@@ -231,12 +279,12 @@ export async function startAction(cfg: Config, kind: ActionKind, login: string, 
       "/bin/sh", "-c", script]);
   } catch (e) {
     rmSync(holdFile(cfg), { force: true });
-    log("admin:action", { login, action: kind, result: "error", error: String(e) });
+    log("admin:action", { login, action: kind, result: "error", error: String(e), ...versions });
     return { status: 500, body: { error: "start-failed", detail: redact(String(e)).slice(0, 300) } };
   }
-  const action: Action = { id, kind, unit, login, startedAt: new Date(now).toISOString() };
+  const action: Action = { id, kind, unit, login, startedAt: new Date(now).toISOString(), ...versions };
   writeAction(cfg, action);
-  log("admin:action", { login, action: kind, unit, result: "started" });
+  log("admin:action", { login, action: kind, unit, result: "started", ...versions });
   return { status: 202, body: { action } };
 }
 
@@ -346,7 +394,7 @@ export async function status(cfg: Config, login: string) {
     incidents: !!cfg.incidents?.enabled,
     action,
     can: {
-      rollout: idle && !busy, restart: idle && !busy, improve: !!cfg.factoryRepo,
+      rollout: idle && !busy, back: idle && !busy && !!version.back, restart: idle && !busy, improve: !!cfg.factoryRepo,
       stop: runner.health === "running",
     },
   };
@@ -472,7 +520,8 @@ export function createHandler(getConfig: () => Config) {
     }
     let out: Outcome;
     switch (url.pathname) {
-      case "/api/action/rollout": out = await startAction(cfg, "rollout", login); break;
+      case "/api/action/rollout": out = await startAction(cfg, "rollout", login, Date.now(), await latestVersion(cfg).catch(() => null)); break;
+      case "/api/action/back": out = await startAction(cfg, "back", login); break;
       case "/api/action/restart": out = await startAction(cfg, "restart", login); break;
       case "/api/action/improve": out = requestImprove(cfg, login); break;
       case "/api/stop": {

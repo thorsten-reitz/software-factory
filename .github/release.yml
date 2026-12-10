@@ -1,0 +1,12 @@
+# Gliederung der erzeugten Notizen einer Veröffentlichung (Workflow release, gh release create --generate-notes).
+# PRs mit dem Label not-reversible landen unter der festen Überschrift "Not reversible": Ihre Änderung lässt sich
+# durch den Weg zurück zur vorigen Version nicht rückgängig machen (z. B. ein neues Format im Datenordner).
+# Die Admin-Seite zeigt diesen Abschnitt vor dem Weg zurück. Die Überschrift nicht umbenennen.
+changelog:
+  categories:
+    - title: Not reversible
+      labels:
+        - not-reversible
+    - title: Changes
+      labels:
+        - "*"

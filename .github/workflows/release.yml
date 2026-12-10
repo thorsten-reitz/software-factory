@@ -1,0 +1,120 @@
+# Veröffentlichung der Factory (#69), von Hand gestartet: Actions → release → Run workflow, Version vX.Y.Z.
+#   1. Tests (node --test runner/main.test.ts admin/main.test.ts)
+#   2. Job-Image aus image/Dockerfile bauen und als <registry>/job:<version> veröffentlichen
+#   3. Commit taggen und GitHub-Release mit erzeugten Notizen anlegen
+# Rote Tests oder ein fehlgeschlagener Build: kein Image-Tag in der Registry, kein Git-Tag, keine Veröffentlichung.
+#
+# Nicht umkehrbare Änderungen (z. B. ein neues Format einer Datei im Datenordner) stehen in den Notizen unter der
+# festen Überschrift "Not reversible": PRs mit dem Label not-reversible (.github/release.yml) und/oder der Text aus
+# der Eingabe not_reversible. Die Admin-Seite zeigt diese Abschnitte, bevor sie einen Weg zurück bestätigen lässt.
+#
+# Ohne Besitzernamen: Repo aus github.repository. Repository-Variablen (optional):
+#   JOB_IMAGE        Image ohne Tag, Standard ghcr.io/<owner>/<repo>/job (kleingeschrieben).
+#                    Wer ihn ändert, setzt auf dem Server releaseImage in config.json gleich.
+#   IMAGE_PLATFORMS  Standard linux/amd64; z. B. linux/amd64,linux/arm64 für ARM-Server (Build dauert länger)
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version, z. B. v1.2.0 (höher als die letzte)"
+        required: true
+        type: string
+      not_reversible:
+        description: "Optional: was sich durch den Weg zurück nicht rückgängig machen lässt (erscheint unter 'Not reversible')"
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+# Nie zwei Veröffentlichungen gleichzeitig
+concurrency:
+  group: release
+  cancel-in-progress: false
+
+jobs:
+  check:
+    name: Version und Tests
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      image: ${{ steps.version.outputs.image }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+      - id: version
+        name: Version prüfen
+        env:
+          VERSION: ${{ inputs.version }}
+          JOB_IMAGE: ${{ vars.JOB_IMAGE }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Version '$VERSION' hat nicht die Form vX.Y.Z"; exit 1; }
+          [ "$GITHUB_REF_NAME" = "$DEFAULT_BRANCH" ] || { echo "::error::Veröffentlichungen nur vom Standard-Branch $DEFAULT_BRANCH (gestartet auf $GITHUB_REF_NAME)"; exit 1; }
+          if git rev-parse -q --verify "refs/tags/$VERSION" >/dev/null; then echo "::error::Tag $VERSION gibt es schon"; exit 1; fi
+          LAST=$(git tag -l 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1 || true)
+          if [ -n "$LAST" ] && [ "$(printf '%s\n%s\n' "$LAST" "$VERSION" | sort -V | tail -1)" != "$VERSION" ]; then
+            echo "::error::$VERSION ist nicht höher als die letzte Veröffentlichung $LAST"; exit 1
+          fi
+          IMAGE="${JOB_IMAGE:-ghcr.io/${GITHUB_REPOSITORY}/job}"
+          echo "image=${IMAGE,,}" >> "$GITHUB_OUTPUT"
+          echo "Veröffentliche $VERSION aus $GITHUB_SHA (zuletzt: ${LAST:-keine}), Image ${IMAGE,,}:$VERSION"
+      - uses: actions/setup-node@v7
+        with:
+          node-version: 24
+      - name: Tests
+        run: node --test runner/main.test.ts admin/main.test.ts
+
+  image:
+    name: Job-Image
+    needs: check
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v7
+      - uses: docker/setup-buildx-action@v4
+      - uses: docker/login-action@v4
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ github.token }}
+      - uses: docker/build-push-action@v7
+        with:
+          context: .
+          file: image/Dockerfile
+          platforms: ${{ vars.IMAGE_PLATFORMS || 'linux/amd64' }}
+          push: true
+          tags: ${{ needs.check.outputs.image }}:${{ inputs.version }}
+          labels: |
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
+            org.opencontainers.image.revision=${{ github.sha }}
+            org.opencontainers.image.version=${{ inputs.version }}
+          cache-from: type=gha
+          cache-to: type=gha,mode=max
+
+  release:
+    name: Tag und Veröffentlichung
+    needs: image
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Tag und GitHub-Release anlegen
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VERSION: ${{ inputs.version }}
+          NOT_REVERSIBLE: ${{ inputs.not_reversible }}
+        run: |
+          # gh legt den Tag auf dem getesteten Commit an (--target); die Notizen erzeugt GitHub seit dem letzten Tag.
+          args=(--repo "$GITHUB_REPOSITORY" --target "$GITHUB_SHA" --title "$VERSION" --generate-notes)
+          if [ -n "$NOT_REVERSIBLE" ]; then
+            args+=(--notes "$(printf '## Not reversible\n\n%s\n' "$NOT_REVERSIBLE")")
+          fi
+          gh release create "$VERSION" "${args[@]}"
+          echo "Veröffentlicht: $GITHUB_SERVER_URL/$GITHUB_REPOSITORY/releases/tag/$VERSION"
