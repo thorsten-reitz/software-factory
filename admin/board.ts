@@ -1,0 +1,533 @@
+// Board der Admin-Seite: eine Karte pro beobachtetem Repo mit dem Deploy-Stand und allem, was auf den Menschen wartet.
+// Nichts wird gespeichert: Jeder Eintrag wird bei jedem Laden aus GitHub und den Lauf-Zusammenfassungen (runs/ im
+// Datenordner) abgeleitet und pro Repo etwa 60 s zwischengespeichert. Nur lesende Aufrufe an GitHub.
+//
+// Aufrufe pro Repo und Laden (ohne Cache-Treffer):
+//   1. GraphQL: Issues, Pull Requests, Deployments, features/INDEX.md (ein Aufruf)
+//   2. REST: Workflow-Läufe, die auf eine Freigabe warten
+//   3. nur wenn nötig: GraphQL für Plattform-Specs und Specs ohne Issue (Text bzw. Datum der letzten Änderung)
+//   4. nur bei wartenden Läufen: pro Lauf die Umgebungen, auf die er wartet
+
+import { readdirSync, readFileSync, statSync } from "node:fs";
+import { join } from "node:path";
+import { gh, redact, type Config } from "../runner/main.ts";
+
+/** Status der Factory-Issues, die einen Menschen brauchen (Label factory:<status>) */
+export const ATTENTION = ["question", "rejected", "failed", "review", "paused"];
+export const ENVIRONMENTS = ["staging", "production", "release"] as const;
+/** Umgebungen, an denen ein wartender Lauf als Freigabe auf dem Board steht */
+export const APPROVAL_ENVIRONMENTS = ["production", "release"];
+export const INCIDENT_LABELS = ["incident", "deploy-failed"];
+export const BOARD_TTL_MS = 60_000;
+/** Status in INDEX.md, mit denen ein Feature fertig ist */
+const INDEX_FINAL = new Set(["done", "deployed"]);
+const MAX_SPEC_LOOKUPS = 40;
+
+export type Kind = "question" | "rejected" | "failed" | "paused" | "review" | "approval" | "incident" | "pr" | "todo" | "spec";
+export type Checks = { state: "success" | "failure" | "pending" | null; passed: number; total: number };
+export type ReviewSummary = {
+  assessment?: "safe" | "careful"; assessmentReason?: string; built?: string;
+  criteria?: { passed: number; total: number }; assumptions?: string[]; acceptance?: { passed: boolean; round: number };
+};
+export type BoardItem = {
+  kind: Kind;
+  /** Seit wann der Eintrag wartet (ISO). null: unbekannt */
+  since: string | null;
+  title: string;
+  url: string;
+  number?: number;
+  // Je nach Art
+  question?: { text: string; options: string[]; recommend?: number };
+  pr?: { number: number; url: string; checks: Checks; mergeable: string | null; mergeState: string | null; author?: string; draft?: boolean };
+  summary?: ReviewSummary;
+  preview?: string;
+  environment?: string;
+  label?: string;
+  spec?: string;
+  secret?: { name: string; environments: string[] };
+};
+export type DeployState = "ok" | "failed" | "running" | "waiting" | "unknown";
+export type Deploy = {
+  environment: string; state: DeployState; version: string | null; at: string | null; url: string | null;
+  approval?: { since: string | null; url: string };
+};
+export type RepoCard = { repo: string; url: string; error: string | null; deploys: Deploy[]; items: BoardItem[] };
+
+const short = (s: unknown, max = 300) => redact(String(s ?? "")).replace(/\s+/g, " ").trim().slice(0, max);
+const isStr = (v: unknown): v is string => typeof v === "string" && v.trim() !== "";
+const nodes = (c: any): any[] => (Array.isArray(c?.nodes) ? c.nodes.filter(Boolean) : []);
+const labelNames = (i: any): string[] => nodes(i?.labels).map((l: any) => String(l.name ?? ""));
+const httpsUrl = (u: unknown): string | null => (typeof u === "string" && /^https:\/\//.test(u) ? u : null);
+
+// ---------- Felder aus den Lauf-Zusammenfassungen (#46) ----------
+
+/**
+ * Strukturierte Felder eines Laufs. #46 lässt factory-report sie in status.json schreiben; der Runner kopiert sie in die
+ * Zusammenfassung unter runs/. Gelesen wird oben in der Zusammenfassung und unter `reported` (Inhalt von status.json).
+ * Fehlt ein Feld oder passt es nicht, bleibt es weg: Die Seite fällt dann auf den Titel bzw. eine Zeile zurück.
+ */
+export type ReportFields = {
+  status?: string; summary?: string; question?: string;
+  options?: string[]; recommend?: number; assessment?: "safe" | "careful"; assessmentReason?: string;
+  criteria?: { passed: number; total: number }; assumptions?: string[]; secrets?: string[];
+};
+export const REPORT_FIELDS = ["options", "recommend", "assessment", "assessmentReason", "criteria", "assumptions", "secrets"] as const;
+export const SECRET_NAME = /^[A-Za-z_][A-Za-z0-9_.-]{0,99}$/;
+
+export function reportFields(run: any): ReportFields {
+  const r = run && typeof run === "object" ? run : {};
+  const rep = r.reported && typeof r.reported === "object" ? r.reported : {};
+  const get = (k: string) => (r[k] !== undefined ? r[k] : rep[k]);
+  const strings = (v: unknown, max: number) =>
+    Array.isArray(v) && v.length ? v.filter(isStr).slice(0, 20).map((s) => short(s, max)) : undefined;
+  const out: ReportFields = {};
+  if (isStr(r.status)) out.status = r.status;
+  if (isStr(rep.summary)) out.summary = short(rep.summary, 600);
+  if (isStr(rep.question)) out.question = short(rep.question, 600);
+  const options = strings(get("options"), 300);
+  if (options && options.length) out.options = options;
+  const rec = Number(get("recommend"));
+  if (out.options && Number.isInteger(rec) && rec >= 1 && rec <= out.options.length) out.recommend = rec;
+  const assessment = get("assessment");
+  if (assessment === "safe" || assessment === "careful") out.assessment = assessment;
+  if (isStr(get("assessmentReason"))) out.assessmentReason = short(get("assessmentReason"), 600);
+  const c = get("criteria");
+  if (c && typeof c === "object" && Number.isInteger(c.passed) && Number.isInteger(c.total) && c.passed >= 0 && c.passed <= c.total) {
+    out.criteria = { passed: c.passed, total: c.total };
+  }
+  const assumptions = strings(get("assumptions"), 300);
+  if (assumptions) out.assumptions = assumptions;
+  const secrets = Array.isArray(get("secrets")) ? get("secrets").filter((s: unknown) => typeof s === "string" && SECRET_NAME.test(s)) : [];
+  if (secrets.length) out.secrets = [...new Set<string>(secrets)];
+  return out;
+}
+
+export type RunSummary = { file: string; issue: number; phase: string; fields: ReportFields };
+const runsDir = (cfg: Config) => join(cfg.dataDir, "runs");
+const RUN_FILE = /^(.+?)__(.+)__(\d+)__([a-z]+)\.json$/;
+
+/** Zusammenfassungen der Läufe für `issues` eines Repos, neueste zuerst. Liest nur die Dateien dieser Issues. */
+export function runSummaries(cfg: Config, repo: string, issues: Set<number>, perIssue = 30): Map<number, RunSummary[]> {
+  const out = new Map<number, RunSummary[]>();
+  if (!issues.size) return out;
+  let files: string[] = [];
+  try { files = readdirSync(runsDir(cfg)); } catch { return out; }
+  const slug = repo.replace("/", "__");
+  const matching: { file: string; issue: number; phase: string }[] = [];
+  for (const file of files) {
+    const m = file.match(RUN_FILE);
+    if (!m || m[2] !== slug || !issues.has(Number(m[3]))) continue;
+    matching.push({ file, issue: Number(m[3]), phase: m[4] });
+  }
+  matching.sort((a, b) => (a.file < b.file ? 1 : a.file > b.file ? -1 : 0));
+  for (const f of matching) {
+    const list = out.get(f.issue) ?? [];
+    if (list.length >= perIssue) continue;
+    try {
+      const path = join(runsDir(cfg), f.file);
+      if (statSync(path).size > 1_000_000) continue;
+      list.push({ ...f, fields: reportFields(JSON.parse(readFileSync(path, "utf8"))) });
+      out.set(f.issue, list);
+    } catch {}
+  }
+  return out;
+}
+
+// ---------- features/INDEX.md und Specs ----------
+
+export type IndexRow = { id: string; name: string; type: string; status: string; folder: string | null };
+const TABLE_RULE = /^\s*\|?\s*:?-{3,}/;
+const cellText = (s: string) => s.trim().replace(/^\[([^\]]*)\]\([^)]*\)$/, "$1").replace(/`/g, "").trim();
+
+/** Spec-Datei aus der Spalte Ordner/Folder, z. B. features/PROJ-3-x/ → features/PROJ-3-x/spec.md. Unsicheres: null. */
+export function specPath(cell: string): string | null {
+  let f = cell.trim().replace(/^\[([^\]]*)\]\(([^)]*)\)$/, "$2").replace(/`/g, "").trim().replace(/^\.\//, "");
+  if (!f) return null;
+  if (!f.startsWith("features/")) f = `features/${f}`;
+  if (!f.endsWith(".md")) f = `${f.replace(/\/+$/, "")}/spec.md`;
+  return /^[A-Za-z0-9._\/-]+$/.test(f) && !f.includes("..") ? f : null;
+}
+
+/** Zeilen der Tabellen in INDEX.md. Spalten über die Kopfzeile (ID zuerst, Status, Typ/Type, Ordner/Folder, Feature). */
+export function parseIndex(text: string): IndexRow[] {
+  const rows: IndexRow[] = [];
+  const lines = text.split(/\r?\n/);
+  let cols: { status: number; type: number; folder: number; name: number } | null = null;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line.trim().startsWith("|")) { cols = null; continue; }
+    const parts = line.split(/(?<!\\)\|/);
+    if (!cols) {
+      if (!TABLE_RULE.test(lines[i + 1] ?? "")) continue;
+      const head = parts.map((p) => p.trim().toLowerCase());
+      cols = {
+        status: head.indexOf("status"), type: head.findIndex((h) => h === "type" || h === "typ"),
+        folder: head.findIndex((h) => h === "folder" || h === "ordner"), name: head.indexOf("feature"),
+      };
+      i++; // Trennzeile
+      continue;
+    }
+    const id = cellText(parts[1] ?? "");
+    if (!/^[A-Za-z][A-Za-z0-9]*-\d+$/.test(id) || cols.status < 0) continue;
+    rows.push({
+      id, status: cellText(parts[cols.status] ?? ""),
+      name: cols.name > 0 ? cellText(parts[cols.name] ?? "") : "",
+      type: cols.type > 0 ? cellText(parts[cols.type] ?? "") : "",
+      folder: cols.folder > 0 ? specPath(parts[cols.folder] ?? "") : null,
+    });
+  }
+  return rows;
+}
+
+const isPlatform = (r: IndexRow) => /^(platform|plattform)$/i.test(r.type);
+const isFinal = (r: IndexRow) => INDEX_FINAL.has(r.status.toLowerCase());
+
+/** Nicht abgehakte Punkte unter "Prerequisites (human)" bzw. "Voraussetzungen (Mensch)" */
+export function openPrerequisites(spec: string): string[] {
+  const out: string[] = [];
+  let inside = false;
+  for (const line of spec.split(/\r?\n/)) {
+    if (/^#{1,2}\s/.test(line)) { inside = /^##\s+(prerequisites \(human\)|voraussetzungen \(mensch\))\s*$/i.test(line.trim()); continue; }
+    if (!inside) continue;
+    const m = line.match(/^\s*[-*]\s+\[ \]\s+(.+?)\s*$/);
+    if (m) out.push(short(m[1], 300));
+  }
+  return out;
+}
+
+/** Hat die Factory ein Issue, dessen Titel mit der Feature-ID beginnt? (PROJ-2 passt nicht zu "PROJ-27 …") */
+export const titleHasId = (title: string, id: string) =>
+  title.trim().toLowerCase().startsWith(id.toLowerCase()) && !/^\d/.test(title.trim().slice(id.length));
+
+// ---------- GitHub ----------
+
+export const BOARD_QUERY = `query($owner: String!, $name: String!, $label: String!) {
+  repository(owner: $owner, name: $name) {
+    url
+    defaultBranchRef { name }
+    index: object(expression: "HEAD:features/INDEX.md") { ... on Blob { text } }
+    factory: issues(states: OPEN, labels: [$label], first: 100) {
+      nodes {
+        number title url createdAt updatedAt
+        labels(first: 20) { nodes { name } }
+        timelineItems(itemTypes: [LABELED_EVENT], last: 10) { nodes { ... on LabeledEvent { createdAt label { name } } } }
+        comments(last: 5) { nodes { url createdAt } }
+      }
+    }
+    closedFactory: issues(states: CLOSED, labels: [$label], first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { title } }
+    incidents: issues(states: OPEN, labels: ["incident", "deploy-failed"], first: 50) {
+      nodes { number title url createdAt labels(first: 20) { nodes { name } } }
+    }
+    prs: pullRequests(states: OPEN, first: 50, orderBy: {field: CREATED_AT, direction: ASC}) {
+      nodes {
+        number title url createdAt isDraft headRefName author { login } mergeable mergeStateStatus
+        commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 1) {
+          checkRunCount checkRunCountsByState { state count } statusContextCount statusContextCountsByState { state count } } } } } }
+      }
+    }
+    merged: pullRequests(states: MERGED, first: 30, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { number url headRefName mergedAt } }
+    staging: deployments(environments: ["staging"], first: 10, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { ...D } }
+    production: deployments(environments: ["production"], first: 10, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { ...D } }
+    release: deployments(environments: ["release"], first: 10, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { ...D } }
+  }
+}
+fragment D on Deployment { createdAt state commitOid ref { name } latestStatus { state createdAt logUrl } }`;
+
+/** Abfrage für Specs: Text (nur Plattform-Specs) und Datum der letzten Änderung auf dem Standard-Branch. Pfade als Variablen. */
+export function specQuery(paths: { path: string; text: boolean }[]): { query: string; vars: string[] } {
+  const decl: string[] = ["$owner: String!", "$name: String!"];
+  const vars: string[] = [];
+  const blobs: string[] = [];
+  const hist: string[] = [];
+  paths.forEach((p, i) => {
+    decl.push(`$p${i}: String!`);
+    vars.push("-f", `p${i}=${p.path}`);
+    if (p.text) { decl.push(`$e${i}: String!`); vars.push("-f", `e${i}=HEAD:${p.path}`); blobs.push(`s${i}: object(expression: $e${i}) { ... on Blob { text } }`); }
+    hist.push(`h${i}: history(first: 1, path: $p${i}) { nodes { committedDate } }`);
+  });
+  const query = `query(${decl.join(", ")}) { repository(owner: $owner, name: $name) { ${blobs.join(" ")} ` +
+    `defaultBranchRef { target { ... on Commit { ${hist.join(" ")} } } } } }`;
+  return { query, vars };
+}
+
+export type SpecFiles = Record<string, { text: string | null; changedAt: string | null }>;
+export type WaitingRun = { run: any; environments: string[] };
+export type RepoInput = { graph: any; specs: SpecFiles; waiting: WaitingRun[]; summaries: Map<number, RunSummary[]> };
+
+/** Welche Specs für Board-Einträge gelesen werden müssen (zweite Abfrage) */
+export function specsToRead(graph: any): { path: string; text: boolean }[] {
+  const rows = isStr(graph?.index?.text) ? parseIndex(graph.index.text) : [];
+  const titles = [...nodes(graph?.factory), ...nodes(graph?.closedFactory)].map((i) => String(i.title ?? ""));
+  const want = new Map<string, boolean>();
+  for (const r of rows) {
+    if (!r.folder) continue;
+    if (isPlatform(r) && !isFinal(r)) want.set(r.folder, true);
+    else if (r.status.toLowerCase() === "planned" && !titles.some((t) => titleHasId(t, r.id)) && !want.has(r.folder)) want.set(r.folder, false);
+  }
+  return [...want].slice(0, MAX_SPEC_LOOKUPS).map(([path, text]) => ({ path, text }));
+}
+
+// ---------- Ableitung (rein, ohne GitHub: Grundlage der Tests) ----------
+
+const ROLLUP: Record<string, Checks["state"]> = { SUCCESS: "success", FAILURE: "failure", ERROR: "failure", PENDING: "pending", EXPECTED: "pending" };
+const PASSED = new Set(["SUCCESS", "NEUTRAL", "SKIPPED"]);
+export function checksOf(pr: any): Checks {
+  const rollup = nodes(pr?.commits)[0]?.commit?.statusCheckRollup;
+  const ctx = rollup?.contexts ?? {};
+  const count = (list: any[]) => (Array.isArray(list) ? list : []).reduce((n, s) => n + (PASSED.has(s.state) ? s.count : 0), 0);
+  return {
+    state: rollup ? ROLLUP[rollup.state] ?? null : null,
+    passed: count(ctx.checkRunCountsByState) + count(ctx.statusContextCountsByState),
+    total: (ctx.checkRunCount ?? 0) + (ctx.statusContextCount ?? 0),
+  };
+}
+
+const DEPLOY_STATE: Record<string, DeployState> = {
+  SUCCESS: "ok", ACTIVE: "ok", INACTIVE: "ok", FAILURE: "failed", ERROR: "failed",
+  PENDING: "running", QUEUED: "running", IN_PROGRESS: "running", WAITING: "waiting",
+};
+const isGreen = (d: any) => ["SUCCESS", "ACTIVE", "INACTIVE"].includes(d?.latestStatus?.state ?? d?.state);
+const versionOf = (d: any): string | null => {
+  const ref = d?.ref?.name;
+  if (isStr(ref) && /^v?\d+\.\d+/.test(ref)) return short(ref, 40);
+  return isStr(d?.commitOid) ? d.commitOid.slice(0, 7) : isStr(ref) ? short(ref, 40) : null;
+};
+
+/** Letzter Deploy je Umgebung, dazu der Zeitpunkt des letzten grünen Deploys (für die Secret-To-dos) */
+export function deploysOf(graph: any, waiting: WaitingRun[]): { deploys: Deploy[]; lastGreen: Record<string, string | null> } {
+  const deploys: Deploy[] = [];
+  const lastGreen: Record<string, string | null> = {};
+  for (const env of ENVIRONMENTS) {
+    const list = nodes(graph?.[env]);
+    const approval = waiting.find((w) => w.environments.includes(env));
+    const appr = approval && httpsUrl(approval.run?.html_url)
+      ? { since: approval.run.updated_at ?? approval.run.created_at ?? null, url: approval.run.html_url } : undefined;
+    if (!list.length) {
+      if (appr) deploys.push({ environment: env, state: "waiting", version: null, at: null, url: null, approval: appr });
+      continue;
+    }
+    const d = list[0];
+    lastGreen[env] = list.find(isGreen)?.createdAt ?? null;
+    deploys.push({
+      environment: env, state: DEPLOY_STATE[d.latestStatus?.state ?? d.state] ?? "unknown", version: versionOf(d),
+      at: d.latestStatus?.createdAt ?? d.createdAt ?? null, url: httpsUrl(d.latestStatus?.logUrl),
+      ...(appr ? { approval: appr } : {}),
+    });
+  }
+  return { deploys, lastGreen };
+}
+
+const FACTORY_BRANCH = /^factory\/(\d+)$/;
+const statusOf = (i: any) => labelNames(i).find((n) => n.startsWith("factory:"))?.slice("factory:".length);
+const before = (a: string | null, b: string | null) => (a ?? "") < (b ?? "");
+
+/** Review-Zusammenfassung aus den Läufen eines Issues (neueste zuerst). Ohne Felder aus #46: undefined (eine Zeile). */
+export function reviewSummary(runs: RunSummary[]): ReviewSummary | undefined {
+  const pick = <K extends keyof ReportFields>(k: K) => runs.find((r) => r.fields[k] !== undefined)?.fields[k];
+  const assessment = pick("assessment");
+  const criteria = pick("criteria");
+  const assumptions = pick("assumptions");
+  if (!assessment && !criteria && !assumptions) return undefined;
+  const accepts = runs.filter((r) => r.phase === "accept" && ["review", "unresolved", "working"].includes(r.fields.status ?? ""));
+  const build = runs.find((r) => r.phase === "build" && ["accepting", "review"].includes(r.fields.status ?? ""));
+  return {
+    ...(assessment ? { assessment } : {}),
+    ...(pick("assessmentReason") ? { assessmentReason: pick("assessmentReason") } : {}),
+    ...(build?.fields.summary ? { built: build.fields.summary } : {}),
+    ...(criteria ? { criteria } : {}),
+    ...(assumptions ? { assumptions } : {}),
+    ...(accepts.length ? { acceptance: { passed: accepts[0].fields.status === "review", round: accepts.length } } : {}),
+  };
+}
+
+/** Alle Einträge und den Deploy-Stand eines Repos aus den Antworten von GitHub und den Lauf-Zusammenfassungen */
+export function deriveRepo(repo: string, input: RepoInput): { deploys: Deploy[]; items: BoardItem[] } {
+  const { graph, specs, waiting, summaries } = input;
+  const repoUrl = httpsUrl(graph?.url) ?? `https://github.com/${repo}`;
+  const branch = isStr(graph?.defaultBranchRef?.name) ? graph.defaultBranchRef.name : "HEAD";
+  const blob = (path: string) => `${repoUrl}/blob/${encodeURIComponent(branch)}/${path}`;
+  const items: BoardItem[] = [];
+  const { deploys, lastGreen } = deploysOf(graph, waiting);
+
+  const openFactory = nodes(graph?.factory);
+  const openFactoryNumbers = new Set(openFactory.map((i) => i.number));
+  const prs = nodes(graph?.prs);
+  const prOf = (n: number) => prs.find((p) => p.headRefName === `factory/${n}`);
+  const prInfo = (p: any) => ({
+    number: p.number, url: p.url, checks: checksOf(p), mergeable: p.mergeable ?? null, mergeState: p.mergeStateStatus ?? null,
+    ...(p.author?.login ? { author: short(p.author.login, 60) } : {}), ...(p.isDraft ? { draft: true } : {}),
+  });
+
+  // Factory-Issues mit einem Status, der den Menschen braucht
+  for (const i of openFactory) {
+    const status = statusOf(i);
+    if (!status || !ATTENTION.includes(status)) continue;
+    const labelled = nodes(i.timelineItems).filter((e) => e.label?.name === `factory:${status}`).pop()?.createdAt ?? null;
+    const since = labelled ?? i.updatedAt ?? i.createdAt ?? null;
+    // Der Kommentar der Factory folgt gleich auf den Wechsel des Labels: dorthin verlinken
+    const cmt = labelled ? nodes(i.comments).find((c) => Date.parse(c.createdAt) >= Date.parse(labelled) - 5_000) : null;
+    const item: BoardItem = { kind: status as Kind, since, title: short(i.title, 200), url: httpsUrl(cmt?.url) ?? i.url, number: i.number };
+    const runs = summaries.get(i.number) ?? [];
+    if (status === "question") {
+      const q = runs.find((r) => r.fields.status === "question")?.fields;
+      if (q?.options) item.question = { text: q.question ?? "", options: q.options, ...(q.recommend ? { recommend: q.recommend } : {}) };
+    }
+    if (status === "review") {
+      const pr = prOf(i.number);
+      if (pr) { item.pr = prInfo(pr); item.url = pr.url; }
+      const summary = reviewSummary(runs);
+      if (summary) item.summary = summary;
+    }
+    items.push(item);
+  }
+
+  // Freigaben für production und release
+  for (const w of waiting) {
+    for (const env of w.environments.filter((e) => APPROVAL_ENVIRONMENTS.includes(e))) {
+      const url = httpsUrl(w.run?.html_url);
+      if (!url) continue;
+      items.push({ kind: "approval", since: w.run.updated_at ?? w.run.created_at ?? null, environment: env,
+        title: short(w.run.display_title ?? w.run.name ?? "", 200), url });
+    }
+  }
+
+  // Incidents und fehlgeschlagene Deploys (ein Issue, das schon als Factory-Eintrag dasteht, nur einmal)
+  const listed = new Set(items.filter((i) => i.number).map((i) => i.number));
+  for (const i of nodes(graph?.incidents)) {
+    if (listed.has(i.number)) continue;
+    const label = labelNames(i).find((n) => INCIDENT_LABELS.includes(n));
+    if (!label) continue;
+    listed.add(i.number);
+    items.push({ kind: "incident", since: i.createdAt ?? null, title: short(i.title, 200), url: i.url, number: i.number, label });
+  }
+
+  // Andere offene PRs: alles außer den PRs der Factory zu offenen Factory-Issues
+  for (const p of prs) {
+    const m = String(p.headRefName ?? "").match(FACTORY_BRANCH);
+    if (m && openFactoryNumbers.has(Number(m[1]))) continue;
+    items.push({ kind: "pr", since: p.createdAt ?? null, title: short(p.title, 200), url: p.url, number: p.number, pr: prInfo(p) });
+  }
+
+  // To-dos aus Plattform-Specs, die nicht fertig sind
+  const rows = isStr(graph?.index?.text) ? parseIndex(graph.index.text) : [];
+  for (const r of rows) {
+    if (!isPlatform(r) || isFinal(r) || !r.folder) continue;
+    const f = specs[r.folder];
+    if (!f?.text) continue;
+    for (const p of openPrerequisites(f.text)) items.push({ kind: "todo", since: f.changedAt, title: p, url: blob(r.folder), spec: r.id });
+  }
+
+  // To-dos aus Secret-Namen gemergter Builds: je Umgebung bis zu deren nächstem grünen Deploy
+  const secrets = new Map<string, BoardItem>();
+  for (const p of nodes(graph?.merged)) {
+    const m = String(p.headRefName ?? "").match(FACTORY_BRANCH);
+    if (!m || !isStr(p.mergedAt)) continue;
+    const names = (summaries.get(Number(m[1])) ?? []).find((r) => r.phase === "build" && r.fields.secrets)?.fields.secrets ?? [];
+    const envs = Object.keys(lastGreen).filter((env) => before(lastGreen[env], p.mergedAt));
+    if (!envs.length) continue;
+    for (const name of names) {
+      const have = secrets.get(name);
+      if (!have) { secrets.set(name, { kind: "todo", since: p.mergedAt, title: name, url: p.url, secret: { name, environments: envs } }); continue; }
+      have.secret!.environments = ENVIRONMENTS.filter((e) => have.secret!.environments.includes(e) || envs.includes(e));
+      if (before(p.mergedAt, have.since)) { have.since = p.mergedAt; have.url = p.url; }
+    }
+  }
+  items.push(...secrets.values());
+
+  // Specs mit Status Planned ohne Factory-Issue
+  const titles = [...openFactory, ...nodes(graph?.closedFactory)].map((i) => String(i.title ?? ""));
+  for (const r of rows) {
+    if (r.status.toLowerCase() !== "planned" || titles.some((t) => titleHasId(t, r.id))) continue;
+    items.push({ kind: "spec", since: r.folder ? specs[r.folder]?.changedAt ?? null : null, spec: r.id,
+      title: short(`${r.id} ${r.name}`, 200), url: r.folder ? blob(r.folder) : blob("features/INDEX.md") });
+  }
+
+  items.sort(bySince);
+  return { deploys, items };
+}
+
+/** Älteste zuerst, unbekannte Wartezeit zuletzt */
+export function bySince(a: { since: string | null }, b: { since: string | null }): number {
+  if (a.since && b.since) return Date.parse(a.since) - Date.parse(b.since);
+  return a.since ? -1 : b.since ? 1 : 0;
+}
+
+/** Karten nach ihrem am längsten wartenden Eintrag; dann Repos mit Fehler, dann Repos ohne Einträge (eingeklappt) */
+export function sortCards(cards: RepoCard[]): RepoCard[] {
+  const oldest = (c: RepoCard) => [...c.items].sort(bySince)[0]?.since ?? null;
+  const group = (c: RepoCard) => (c.items.length ? 0 : c.error ? 1 : 2);
+  return [...cards].sort((a, b) => group(a) - group(b) || bySince({ since: oldest(a) }, { since: oldest(b) }) || a.repo.localeCompare(b.repo));
+}
+
+// ---------- Laden mit Cache ----------
+
+const errorText = (e: unknown) => short(e instanceof Error ? e.message : e, 300);
+
+/** Wartende Workflow-Läufe und die Umgebungen, auf die sie warten */
+async function waitingRuns(repo: string): Promise<WaitingRun[]> {
+  const runs = JSON.parse(await gh(["api", `repos/${repo}/actions/runs?status=waiting&per_page=20`])).workflow_runs ?? [];
+  const out: WaitingRun[] = [];
+  for (const run of runs) {
+    let environments: string[] = [];
+    try {
+      environments = JSON.parse(await gh(["api", `repos/${repo}/actions/runs/${Number(run.id)}/pending_deployments`]))
+        .map((p: any) => String(p.environment?.name ?? "")).filter(Boolean);
+    } catch {}
+    out.push({ run, environments });
+  }
+  return out;
+}
+
+async function readSpecs(repo: string, wanted: { path: string; text: boolean }[]): Promise<SpecFiles> {
+  if (!wanted.length) return {};
+  const [owner, name] = repo.split("/");
+  const { query, vars } = specQuery(wanted);
+  const data = JSON.parse(await gh(["api", "graphql", "-f", `owner=${owner}`, "-f", `name=${name}`, ...vars, "-f", `query=${query}`]));
+  const r = data?.data?.repository ?? {};
+  const commit = r.defaultBranchRef?.target ?? {};
+  const out: SpecFiles = {};
+  wanted.forEach((w, i) => {
+    out[w.path] = { text: typeof r[`s${i}`]?.text === "string" ? r[`s${i}`].text : null, changedAt: nodes(commit[`h${i}`])[0]?.committedDate ?? null };
+  });
+  return out;
+}
+
+/** Karte eines Repos. Fehler bleiben auf der Karte; was trotzdem lesbar ist, erscheint. */
+export async function repoCard(cfg: Config, repo: string): Promise<RepoCard> {
+  const errors: string[] = [];
+  const [owner, name] = repo.split("/");
+  const [graph, waiting] = await Promise.all([
+    gh(["api", "graphql", "-f", `owner=${owner}`, "-f", `name=${name}`, "-f", `label=${cfg.label}`, "-f", `query=${BOARD_QUERY}`])
+      .then((s) => {
+        const d = JSON.parse(s);
+        if (!d?.data?.repository) throw new Error(d?.errors?.[0]?.message ?? "repository not found");
+        return d.data.repository;
+      })
+      .catch((e) => { errors.push(errorText(e)); return null; }),
+    waitingRuns(repo).catch((e) => { errors.push(errorText(e)); return [] as WaitingRun[]; }),
+  ]);
+  let specs: SpecFiles = {};
+  if (graph) specs = await readSpecs(repo, specsToRead(graph)).catch((e) => { errors.push(errorText(e)); return {}; });
+  // Lauf-Zusammenfassungen nur für Issues, die sie brauchen: Rückfragen, Reviews, gemergte Factory-PRs
+  const wantRuns = new Set<number>();
+  for (const i of nodes(graph?.factory)) if (["question", "review"].includes(statusOf(i) ?? "")) wantRuns.add(i.number);
+  for (const p of nodes(graph?.merged)) { const m = String(p.headRefName ?? "").match(FACTORY_BRANCH); if (m) wantRuns.add(Number(m[1])); }
+  const { deploys, items } = deriveRepo(repo, { graph, specs, waiting, summaries: runSummaries(cfg, repo, wantRuns) });
+  return { repo, url: httpsUrl(graph?.url) ?? `https://github.com/${repo}`, error: errors.length ? errors.join(" · ") : null, deploys, items };
+}
+
+const cache = new Map<string, { at: number; card: RepoCard }>();
+export const resetBoardCache = () => cache.clear();
+
+/** Board über alle beobachteten Repos. Pro Repo höchstens einmal pro BOARD_TTL_MS von GitHub. */
+export async function board(cfg: Config, now = Date.now()): Promise<{ total: number; repos: RepoCard[] }> {
+  const cards = await Promise.all(cfg.repos.map(async (repo) => {
+    const hit = cache.get(repo);
+    if (hit && now - hit.at < BOARD_TTL_MS) return hit.card;
+    const card = await repoCard(cfg, repo);
+    cache.set(repo, { at: now, card });
+    return card;
+  }));
+  for (const repo of cache.keys()) if (!cfg.repos.includes(repo)) cache.delete(repo);
+  return { total: cards.reduce((n, c) => n + c.items.length, 0), repos: sortCards(cards) };
+}

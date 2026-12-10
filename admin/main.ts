@@ -9,20 +9,21 @@ import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  CONTAINER_NAME, gh, heldUntil, holdFile, limitUntil, listContainers, listPreviews, loadConfig, previewLink,
+  CONTAINER_NAME, heldUntil, holdFile, limitUntil, listContainers, listPreviews, loadConfig, previewLink,
   readRunnerState, redact, run, stopDir, stopRequests, type Config,
 } from "../runner/main.ts";
 import { textLang } from "../runner/strings.ts";
 import { ADMIN_TEXT } from "./strings.ts";
 import { PAGE_CSS, PAGE_JS, pageHtml } from "./page.ts";
+import { ATTENTION, board, resetBoardCache, type RepoCard } from "./board.ts";
+
+export { ATTENTION };
 
 export const RUNNER_UNIT = "software-factory";
 export const DEFAULT_PORT = 4190;
 const FACTORY_DIR = join(dirname(fileURLToPath(import.meta.url)), "..");
 /** Spätestens dann läuft das Haltesignal ab, auch wenn das Ende der Aktion nicht erkannt wird (Rollout baut das Image) */
 const HOLD_MS = 45 * 60_000;
-/** Status der Issues auf GitHub, die einen Menschen brauchen */
-export const ATTENTION = ["question", "rejected", "failed", "review", "paused"];
 
 function log(event: string, data: Record<string, unknown> = {}) {
   console.log(JSON.stringify({ t: new Date().toISOString(), event, ...data }));
@@ -125,7 +126,7 @@ async function versionInfo(cfg: Config) {
   return { running: readRunnerState(cfg).version ?? null, onDisk, behind: Number.isInteger(behind) ? behind : null, imageCreated };
 }
 
-// ---------- Issues und Läufe ----------
+// ---------- Läufe ----------
 
 export type Run = { name: string; repo: string; issue: number; phase: string; mode: string; startedAt: string; url: string };
 
@@ -145,30 +146,6 @@ export async function activeRuns(): Promise<{ runs: Run[]; improve: { startedAt:
   return { runs, improve };
 }
 
-type Attention = { repo: string; number: number; title: string; url: string; status: string };
-const ATTENTION_TTL_MS = 60_000;
-let attentionCache: { at: number; issues: Attention[]; errors: { repo: string; error: string }[] } | null = null;
-/** Offene Factory-Issues, die einen Menschen brauchen. Höchstens einmal pro Minute von GitHub (Rate-Limit). */
-export async function attentionIssues(cfg: Config, now = Date.now()) {
-  if (attentionCache && now - attentionCache.at < ATTENTION_TTL_MS) return attentionCache;
-  const issues: Attention[] = [];
-  const errors: { repo: string; error: string }[] = [];
-  for (const repo of cfg.repos) {
-    try {
-      const list = JSON.parse(await gh(["issue", "list", "-R", repo, "--label", cfg.label, "--state", "open",
-        "--json", "number,title,url,labels", "--limit", "100"]));
-      for (const i of list) {
-        const status = (i.labels ?? []).map((l: { name: string }) => l.name).find((n: string) => n.startsWith("factory:"))?.slice(8);
-        if (status && ATTENTION.includes(status)) issues.push({ repo, number: i.number, title: i.title, url: i.url, status });
-      }
-    } catch (e) {
-      errors.push({ repo, error: redact(String(e)).slice(0, 300) });
-    }
-  }
-  attentionCache = { at: now, issues, errors };
-  return attentionCache;
-}
-export const resetAttentionCache = () => { attentionCache = null; };
 
 // ---------- Aktionen ----------
 
@@ -283,12 +260,21 @@ export async function requestStop(cfg: Config, login: string, name: unknown, hea
 
 // ---------- Status für die Seite ----------
 
+/** Vorschau-Link an Reviews hängen. Die Vorschauen kommen live von Docker, nicht aus dem Cache des Boards. */
+function withPreviews(cfg: Config, card: RepoCard, previews: { repo: string; issue: number; slot: number; running: boolean }[]): RepoCard {
+  const items = card.items.map((i) => {
+    const p = i.kind === "review" && i.summary ? previews.find((x) => x.running && x.repo === card.repo && x.issue === i.number) : undefined;
+    return p ? { ...i, preview: previewLink(cfg, p.slot) } : i;
+  });
+  return { ...card, items };
+}
+
 export async function status(cfg: Config, login: string) {
   let dockerError: string | null = null;
-  const [runner, version, maybeActive, attention, previews, action] = await Promise.all([
+  const [runner, version, maybeActive, cards, previews, action] = await Promise.all([
     runnerUnit(), versionInfo(cfg),
     activeRuns().catch((e) => { dockerError = redact(String(e)).slice(0, 300); return null; }),
-    attentionIssues(cfg), listPreviews().catch(() => []), reconcileAction(cfg),
+    board(cfg), listPreviews().catch(() => []), reconcileAction(cfg),
   ]);
   const active = maybeActive ?? { runs: [], improve: null };
   const state = readRunnerState(cfg);
@@ -301,7 +287,7 @@ export async function status(cfg: Config, login: string) {
     runner: { ...runner, pid: state.pid ?? null, startedAt: state.startedAt ?? null, tickAt: state.tickAt ?? null, pollSeconds: cfg.pollSeconds },
     version, repos: cfg.repos, dockerError,
     runs: active.runs.map((r) => ({ ...r, stopping: stopping.has(r.name) })), improve: active.improve,
-    attention: attention.issues, attentionErrors: attention.errors,
+    board: { total: cards.total, repos: cards.repos.map((c) => withPreviews(cfg, c, previews)) },
     limitUntil: limitUntil(cfg) > Date.now() ? new Date(limitUntil(cfg)).toISOString() : null,
     holdUntil: heldUntil(cfg) ? new Date(heldUntil(cfg)).toISOString() : null,
     previews: previews.filter((p) => p.running).map((p) => ({ repo: p.repo, issue: p.issue, link: previewLink(cfg, p.slot) })),
@@ -429,7 +415,7 @@ export function createHandler(getConfig: () => Config) {
       }
       default: return text(404, "Not found");
     }
-    resetAttentionCache();
+    resetBoardCache();
     return json(out.status, out.body);
   };
 }

@@ -1,5 +1,6 @@
 // HTML, CSS und JavaScript der Admin-Seite. Kein Build-Schritt, keine externen Dateien (CSP: nur 'self').
-// Alle Werte aus Status und Log kommen per textContent auf die Seite, nie als HTML.
+// Alle Werte aus Status und Log kommen per textContent auf die Seite, nie als HTML. Kein Markdown, keine Bilder von außen;
+// Links nur mit https (el()).
 
 import type { AdminText } from "./strings.ts";
 
@@ -25,16 +26,16 @@ export function pageHtml(t: AdminText, login: string, csrf: string, lang: string
   <h1>${escapeHtml(t.title)}</h1>
   <div class="who"><span>${escapeHtml(t.loggedInAs.replace("{login}", login))}</span> · <a href="/oauth2/sign_out">${escapeHtml(t.logout)}</a></div>
   <div id="updated" class="muted"></div>
+  <div id="needs" class="needs"></div>
 </header>
 <main>
   <p id="error" class="banner bad" hidden></p>
+  <section id="board" class="wide"><h2>${escapeHtml(t.board)}</h2><div class="body"></div></section>
   <section id="runner"><h2>${escapeHtml(t.runner)}</h2><div class="body"></div></section>
   <section id="actions"><h2>${escapeHtml(t.actions)}</h2><div class="body"></div></section>
   <section id="runs"><h2>${escapeHtml(t.runs)}</h2><div class="body"></div></section>
-  <section id="attention"><h2>${escapeHtml(t.attention)}</h2><div class="body"></div></section>
   <section id="version"><h2>${escapeHtml(t.version)}</h2><div class="body"></div></section>
   <section id="state"><h2>${escapeHtml(t.state)}</h2><div class="body"></div></section>
-  <section id="repos"><h2>${escapeHtml(t.repos)}</h2><div class="body"></div></section>
   <section id="log" class="wide">
     <h2>${escapeHtml(t.log)}</h2>
     <div class="controls">
@@ -81,6 +82,31 @@ pre.log, pre.output { margin: 8px 0 0; padding: 8px; background: var(--bg); bord
 .line-error { color: var(--bad); }
 details summary { cursor: pointer; }
 h2.sub { margin-top: 10px; }
+.needs { font-weight: 700; margin-top: 4px; }
+.card { border-top: 1px solid var(--line); padding: 8px 0; }
+.card:first-child { border-top: 0; padding-top: 0; }
+.card-head { display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: baseline; }
+.card-head .repo { font-weight: 700; }
+.deploy { font-size: 13px; }
+.items { margin: 6px 0 0; }
+.item { display: grid; grid-template-columns: 6.5em 7.5em 1fr; gap: 2px 10px; align-items: baseline; padding: 2px 0; }
+.item .wait { text-align: right; color: var(--muted); font-size: 13px; white-space: nowrap; }
+.item .kind { font-size: 11px; padding: 0 8px; text-align: center; }
+.item .what { min-width: 0; overflow-wrap: anywhere; }
+.item .more { grid-column: 3; color: var(--muted); font-size: 13px; }
+details.review > summary { list-style: none; }
+details.review > summary::-webkit-details-marker { display: none; }
+details.review > summary .what::after { content: " ▸"; color: var(--muted); }
+details.review[open] > summary .what::after { content: " ▾"; }
+.summary-card { grid-column: 1 / -1; margin: 4px 0 6px calc(14em + 20px); padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); font-size: 13px; }
+.summary-card div { margin: 2px 0; overflow-wrap: anywhere; }
+.summary-card .indent { padding-left: 14px; }
+@media (max-width: 640px) {
+  .item { grid-template-columns: 5em 1fr; }
+  .item .kind { grid-column: 2; justify-self: start; }
+  .item .what, .item .more { grid-column: 1 / -1; }
+  .summary-card { margin-left: 0; }
+}
 `;
 
 export const PAGE_JS = `
@@ -92,6 +118,7 @@ const fmt = (key, vars = {}) => String(T[key] ?? key).replace(/\\{(\\w+)\\}/g, (
 const time = (iso) => (iso ? new Date(iso).toLocaleString(LANG) : "–");
 function duration(iso) {
   const m = Math.max(0, Math.floor((Date.now() - Date.parse(iso)) / 60000));
+  if (m >= 2880) return Math.floor(m / 1440) + " d " + Math.floor((m % 1440) / 60) + " h";
   return m >= 60 ? Math.floor(m / 60) + " h " + (m % 60) + " min" : m + " min";
 }
 /** Element bauen. Texte immer als Textknoten, Links nur https. */
@@ -152,8 +179,7 @@ function renderVersion(s) {
   );
 }
 
-function renderRepos(s) {
-  fill("repos", el("ul", {}, s.repos.map((r) => el("li", {}, el("a", { href: "https://github.com/" + r }, r)))));
+function renderRepoOptions(s) {
   if (!repoOptionsFilled) {
     const sel = document.getElementById("log-repo");
     for (const r of s.repos) sel.append(el("option", { value: r }, r));
@@ -176,13 +202,104 @@ function renderRuns(s) {
     items.length ? el("ul", {}, items) : el("p", { class: "muted" }, T.noRuns));
 }
 
-function renderAttention(s) {
-  const items = s.attention.map((i) => el("li", {},
-    el("span", { class: "pill " + (i.status === "failed" || i.status === "rejected" ? "bad" : i.status === "review" ? "ok" : "warn") }, T["status_" + i.status] ?? i.status), " ",
-    el("a", { href: i.url }, i.repo + "#" + i.number), " ", i.title));
-  fill("attention",
-    items.length ? el("ul", {}, items) : el("p", { class: "muted" }, T.noAttention),
-    s.attentionErrors.map((e) => el("p", { class: "bad muted" }, fmt("repoError", e))));
+// ---------- Board: eine Karte pro Repo ----------
+const KIND_CLASS = { question: "warn", rejected: "bad", failed: "bad", paused: "warn", review: "ok", approval: "warn", incident: "bad", pr: "", todo: "warn", spec: "" };
+const DEPLOY_CLASS = { ok: "ok", failed: "bad", running: "warn", waiting: "warn", unknown: "muted" };
+/** Offene Review-Karten bleiben beim Neuladen offen */
+const openReviews = new Set();
+const since = (iso) => (iso ? duration(iso) : "–");
+const kindText = (i) => (i.kind === "incident" && i.label === "deploy-failed" ? T.kind_deployFailed : T["kind_" + i.kind] ?? i.kind);
+const checksText = (c) => (c && c.state ? T["checks_" + c.state] : null);
+function mergeText(pr, long) {
+  if (pr.mergeable === "CONFLICTING" || pr.mergeState === "DIRTY") return T.merge_conflict;
+  if (pr.mergeState === "BEHIND") return T.merge_behind;
+  if (pr.mergeState === "BLOCKED") return T.merge_blocked;
+  if (pr.mergeable === "MERGEABLE") return long ? T.merge_yesUpToDate : T.merge_yes;
+  return T.merge_unknown;
+}
+function itemWhat(i) {
+  switch (i.kind) {
+    case "todo":
+      return i.secret ? [el("a", { href: i.url }, fmt("todoSecret", { name: i.secret.name, envs: i.secret.environments.join(", ") }))]
+        : [el("a", { href: i.url }, i.spec), ": ", i.title];
+    case "spec": return [el("a", { href: i.url }, i.title), " ", el("span", { class: "muted" }, "· " + T.specNotHandedOver)];
+    case "approval": return [el("a", { href: i.url }, fmt("approvalFor", { env: i.environment })), " ", i.title];
+    default: return [el("a", { href: i.url }, i.number ? "#" + i.number : "↗"), " ", i.title];
+  }
+}
+function itemMore(i) {
+  const parts = [];
+  if (i.pr) {
+    const c = checksText(i.pr.checks);
+    if (c) parts.push(c);
+    if (i.kind === "review") parts.push(mergeText(i.pr));
+    if (i.pr.draft) parts.push(T.draft);
+    if (i.kind === "pr" && i.pr.author) parts.push(fmt("byAuthor", { login: i.pr.author }));
+  }
+  if (i.summary && i.summary.assessment) parts.push(T["assessment_" + i.summary.assessment]);
+  return parts.length ? parts.join(" · ") : null;
+}
+function questionNode(q) {
+  return el("div", { class: "more" }, q.text ? el("div", {}, q.text) : null,
+    q.options.map((o, n) => el("div", {}, String.fromCharCode(65 + n) + "  " + o + (q.recommend === n + 1 ? " " + T.recommended : ""))));
+}
+function itemRow(i, tag) {
+  const more = itemMore(i);
+  return el(tag || "div", { class: "item" },
+    el("span", { class: "wait" }, since(i.since)),
+    el("span", { class: "pill kind " + (KIND_CLASS[i.kind] ?? "") }, kindText(i)),
+    el("span", { class: "what" }, itemWhat(i)),
+    more ? el("span", { class: "more" }, more) : null,
+    i.question ? questionNode(i.question) : null);
+}
+function summaryCard(i) {
+  const s = i.summary, pr = i.pr;
+  const lines = [];
+  if (s.assessment) lines.push(el("div", {}, fmt("assessmentLine", { value: T["assessment_" + s.assessment] })));
+  if (s.assessmentReason) lines.push(el("div", { class: "indent" }, s.assessmentReason));
+  if (s.built) lines.push(el("div", {}, fmt("builtLine", { text: s.built })));
+  const result = [s.criteria ? fmt("criteriaLine", s.criteria) : null,
+    s.acceptance ? fmt(s.acceptance.passed ? "acceptancePassed" : "acceptanceFailed", s.acceptance) : null].filter(Boolean);
+  if (result.length) lines.push(el("div", {}, result.join(" · ")));
+  if (s.assumptions) {
+    lines.push(el("div", {}, fmt("assumptionsLine", { n: s.assumptions.length })));
+    for (const a of s.assumptions) lines.push(el("div", { class: "indent" }, "- " + a));
+  }
+  if (pr) lines.push(el("div", {}, [pr.checks.total ? fmt("checksLine", pr.checks) : checksText(pr.checks),
+    fmt("mergeableLine", { value: mergeText(pr, true) })].filter(Boolean).join(" · ")));
+  if (i.preview) lines.push(el("div", {}, T.preview + ": ", el("a", { href: i.preview }, i.preview)));
+  if (pr) lines.push(el("div", { class: "row" }, el("a", { href: pr.url + "/files" }, T.openDiff), el("a", { href: pr.url }, T.openPr)));
+  return el("div", { class: "summary-card" }, lines);
+}
+function reviewNode(repo, i) {
+  const key = repo + "#" + i.number;
+  return el("details", { class: "review", open: openReviews.has(key) || undefined,
+    ontoggle: (ev) => { if (ev.target.open) openReviews.add(key); else openReviews.delete(key); } },
+    itemRow(i, "summary"), summaryCard(i));
+}
+function deployNode(d) {
+  const waitingOnly = d.state === "waiting" && !d.version && d.approval;
+  return el("span", { class: "deploy" }, el("b", {}, d.environment), " ",
+    waitingOnly ? null : el("span", { class: DEPLOY_CLASS[d.state] ?? "" }, T["deploy_" + d.state] ?? d.state),
+    d.version ? [" ", el("code", {}, d.version)] : null,
+    d.at ? " (" + fmt("ago", { duration: duration(d.at) }) + ")" : null,
+    d.url ? [" ", el("a", { href: d.url }, T.runLink)] : null,
+    d.approval ? [waitingOnly ? null : " · ", el("span", { class: "warn" }, fmt("approvalWaiting", { duration: since(d.approval.since) })),
+      " ", el("a", { href: d.approval.url }, T.runLink)] : null);
+}
+function cardNode(c) {
+  const empty = !c.items.length;
+  return el("div", { class: "card" + (empty ? " empty" : "") },
+    el("div", { class: "card-head" }, el("a", { href: c.url, class: "repo" }, c.repo), c.deploys.map(deployNode),
+      empty && !c.error ? el("span", { class: "muted" }, T.nothingOpen) : null),
+    c.error ? el("p", { class: "bad muted" }, fmt("repoError", { error: c.error })) : null,
+    empty ? null : el("div", { class: "items" }, c.items.map((i) => (i.kind === "review" && i.summary ? reviewNode(c.repo, i) : itemRow(i)))));
+}
+function renderBoard(s) {
+  const b = s.board;
+  document.getElementById("needs").textContent = fmt("needsYou", { n: b.total });
+  document.title = (b.total ? "(" + b.total + ") " : "") + T.title;
+  fill("board", b.repos.length ? b.repos.map(cardNode) : el("p", { class: "muted" }, T.noRepos));
 }
 
 function renderState(s) {
@@ -245,7 +362,7 @@ function render(s) {
   last = s;
   document.getElementById("error").hidden = true;
   document.getElementById("updated").textContent = fmt("updated", { time: new Date().toLocaleTimeString(LANG) });
-  renderRunner(s); renderActions(s); renderRuns(s); renderAttention(s); renderVersion(s); renderState(s); renderRepos(s);
+  renderBoard(s); renderRunner(s); renderActions(s); renderRuns(s); renderVersion(s); renderState(s); renderRepoOptions(s);
 }
 
 async function load() {
