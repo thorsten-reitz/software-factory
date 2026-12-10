@@ -2,7 +2,7 @@
 
 **As of:** commit `4d1f9e4` on `main`, 2026-12-10
 
-Every status change of a factory issue, with what triggers it and who makes it. Overview, diagram and marker legend: [architecture.md, section 3.1](architecture.md#31-the-life-of-an-issue). Code: `runner/main.ts` (`tickRepo`, `launch`, `finish`, `checkBuild`, `lostJob`) and `image/bin/factory-report`.
+Every status change of a factory issue, with what triggers it and who makes it. Overview, diagram and marker legend: [architecture.md, section 3.1](architecture.md#31-the-life-of-an-issue). Code: `runner/main.ts` (`tickRepo`, `lostJob`), `runner/jobs.ts` (`launch`, `finish`), `runner/build-check.ts` (`checkBuild`) and `image/bin/factory-report`.
 
 ## How a status changes
 

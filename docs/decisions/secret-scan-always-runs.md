@@ -2,7 +2,7 @@
 
 **Status:** in force
 **Date:** 2026-12-10
-**Source:** interview on 2026-12-10; fixed limit in `playbooks/improve.md`; `playbooks/factory.md` (rules 9 and 10), `image/bin/factory-verify`, `image/hooks/`, `runner/main.ts` (`checkBuild`)
+**Source:** interview on 2026-12-10; fixed limit in `playbooks/improve.md`; `playbooks/factory.md` (rules 9 and 10), `image/bin/factory-verify`, `image/hooks/`, `runner/build-check.ts` (`checkBuild`)
 
 ## Context
 
@@ -27,5 +27,5 @@ Agents write test data and may produce key- or token-like material. The organisa
 ## Check
 
 - `grep -n 'secret-scan' image/bin/factory-verify` finds the check appended unconditionally.
-- `git grep -n "SECRET_SCAN_CHECK" -- runner/main.ts` finds the requirement in `checkBuild`.
+- `git grep -n "SECRET_SCAN_CHECK" -- runner/build-check.ts` finds the requirement in `checkBuild`.
 - `grep -nE '^(scanner|allow) ' image/hooks/protected-paths` finds both rule kinds.

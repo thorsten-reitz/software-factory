@@ -2,7 +2,7 @@
 
 **Status:** in force
 **Date:** 2026-12-10
-**Source:** interview on 2026-12-10; `runner/main.ts` (incident intake comment and `syncIncidents`), `scripts/add-repo.sh`, `README.md` ("Betrieb der Projekte")
+**Source:** interview on 2026-12-10; `runner/incidents.ts` (incident intake comment and `syncIncidents`), `scripts/add-repo.sh`, `README.md` ("Betrieb der Projekte")
 
 ## Context
 
@@ -23,5 +23,5 @@ The incident intake opens, comments and closes issues labelled `incident` only. 
 
 ## Check
 
-- `git grep -n "add-label" -- runner/main.ts` finds only `setStage`.
-- `git grep -n '"--label", INCIDENT_LABEL' -- runner/main.ts` finds the issue creation and the list of open incidents, both with `incident` only.
+- `git grep -n "add-label" -- runner/ ':!runner/*.test.ts'` finds only `setStage`.
+- `git grep -n '"--label", INCIDENT_LABEL' -- runner/incidents.ts` finds the issue creation and the list of open incidents, both with `incident` only.

@@ -2,7 +2,7 @@
 
 **Status:** in force
 **Date:** 2026-12-10
-**Source:** interview on 2026-12-10; fixed limit in `playbooks/improve.md`; `playbooks/factory.md` ("Updating the branch"), `runner/main.ts` (`checkBuild`, `mergeCommitsOnBranch`), `README.md`
+**Source:** interview on 2026-12-10; fixed limit in `playbooks/improve.md`; `playbooks/factory.md` ("Updating the branch"), `runner/build-check.ts` (`checkBuild`, `mergeCommitsOnBranch`), `README.md`
 
 ## Context
 
@@ -23,5 +23,5 @@ A factory branch `factory/<n>` is brought up to date only by rebasing onto the d
 
 ## Check
 
-- `git grep -n "mergeCommitsOnBranch(" -- runner/main.ts` finds the check in `checkBuild`.
+- `git grep -n "mergeCommitsOnBranch(" -- runner/build-check.ts` finds the check in `checkBuild`.
 - `git grep -nE "git (merge|pull)\b" -- playbooks/ workflows/ image/` finds only the prohibition in `playbooks/factory.md` ("Never use `git merge`").

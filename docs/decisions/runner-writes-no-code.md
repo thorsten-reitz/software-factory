@@ -23,5 +23,5 @@ The runner orchestrates only: it reads issues, starts and evaluates containers, 
 
 ## Check
 
-- `git grep -nE '"-X", "(PUT|POST|PATCH)"' -- runner/main.ts` finds only the writes of `features/INDEX.md` in `syncIndex` and `indexPullRequest`.
-- `git grep -nE '"git", .*"(commit|push)"' -- runner/main.ts` finds nothing.
+- `git grep -nE '"-X", "(PUT|POST|PATCH)"' -- runner/ ':!runner/*.test.ts'` finds only the writes of `features/INDEX.md` in `syncIndex` and `indexPullRequest`.
+- `git grep -nE '"git", .*"(commit|push)"' -- runner/ ':!runner/*.test.ts'` finds nothing.

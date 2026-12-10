@@ -2,7 +2,7 @@
 
 **Status:** in force
 **Date:** 2026-12-10
-**Source:** interview on 2026-12-10; fixed limit in `playbooks/improve.md`; `playbooks/factory.md` (phases Check and Acceptance), `runner/main.ts` (`launch`), `image/entrypoint.sh`
+**Source:** interview on 2026-12-10; fixed limit in `playbooks/improve.md`; `playbooks/factory.md` (phases Check and Acceptance), `runner/jobs.ts` (`launch`), `image/entrypoint.sh`
 
 ## Context
 
@@ -27,6 +27,6 @@ A developer agent that knows the tests builds towards them. A tester that built 
 
 ## Check
 
-- `git grep -n "scenarioMount" -- runner/main.ts` shows `/scenarios` mounted only for `check` (read-write) and `accept` (`:ro`).
+- `git grep -n "scenarioMount" -- runner/jobs.ts` shows `/scenarios` mounted only for `check` (read-write) and `accept` (`:ro`).
 - `git grep -n "/scenarios" -- workflows/` finds nothing.
 - `git grep -n 'PHASE" = "accept"' -- image/entrypoint.sh` finds the reset to `origin/$BRANCH` before the acceptance.

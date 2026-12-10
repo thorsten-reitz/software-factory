@@ -2,7 +2,7 @@
 
 **Status:** in force
 **Date:** 2026-12-10
-**Source:** interview on 2026-12-10; `image/hooks/protected-paths` (header), `runner/main.ts` (`parseProtectedRules`), `image/Dockerfile`, `local-skills/to-factory/check-rules.md` (header)
+**Source:** interview on 2026-12-10; `image/hooks/protected-paths` (header), `runner/build-check.ts` (`parseProtectedRules`), `image/Dockerfile`, `local-skills/to-factory/check-rules.md` (header)
 
 ## Context
 
@@ -26,5 +26,5 @@ Each rule set lives in exactly one file, read by both places:
 
 ## Check
 
-- `git grep -n 'gitleaksignore' -- runner/main.ts image/hooks/factory-hook image/bin/` finds nothing: the patterns live only in `protected-paths`.
+- `git grep -n 'gitleaksignore' -- runner/ ':!runner/*.test.ts' image/hooks/factory-hook image/bin/` finds nothing: the patterns live only in `protected-paths`.
 - `git ls-files '*check-rules*'` lists exactly `local-skills/to-factory/check-rules.md`; `grep -n check-rules image/Dockerfile` finds the copy into the playbook.

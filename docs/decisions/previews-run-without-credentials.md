@@ -2,7 +2,7 @@
 
 **Status:** in force
 **Date:** 2026-12-10
-**Source:** interview on 2026-12-10; `image/preview.sh` (header comment), `runner/main.ts` (`syncPreviews`, `caddyConfig`), `README.md` ("Sicherheit und Grenzen")
+**Source:** interview on 2026-12-10; `image/preview.sh` (header comment), `runner/previews.ts` (`syncPreviews`, `caddyConfig`), `README.md` ("Sicherheit und Grenzen")
 
 ## Context
 
@@ -23,5 +23,5 @@ A preview container gets no credentials: no GitHub token, no Claude token, no se
 
 ## Check
 
-- `grep -n -A6 '"sf.preview=1"' runner/main.ts | grep -iE "token|GH_|ANTHROPIC|CLAUDE"` finds nothing.
-- `git grep -nF '127.0.0.1:${INTERNAL_PORT(slot)}:3000' -- runner/main.ts` finds the port binding.
+- `grep -n -A6 '"sf.preview=1"' runner/previews.ts | grep -iE "token|GH_|ANTHROPIC|CLAUDE"` finds nothing.
+- `git grep -nF '127.0.0.1:${INTERNAL_PORT(slot)}:3000' -- runner/previews.ts` finds the port binding.
