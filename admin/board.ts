@@ -10,7 +10,9 @@
 
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { gh, redact, type Config } from "../runner/main.ts";
+import { gh } from "../runner/shell.ts";
+import { redact } from "../runner/jobfiles.ts";
+import { type Config } from "../runner/config.ts";
 import { latestRelease, pipelineCalls, pipelinesView, type PipelinesView } from "./health.ts";
 
 /** Status der Factory-Issues, die einen Menschen brauchen (Label factory:<status>) */

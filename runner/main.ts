@@ -350,34 +350,5 @@ async function main() {
 }
 
 export { tick }; // für Tests
-// Bisherige Exporte von runner/main.ts, jetzt aus den Modulen: Die Admin-Seite (admin/*.ts) und die Tests importieren sie von hier
-export { type Config, loadConfig, type Container } from "./config.ts";
-export { gh, run } from "./shell.ts";
-export { readJobFile, writeJobFile, redact } from "./jobfiles.ts";
-export { limitResumeAt, limitUntil } from "./limit.ts";
-export {
-  holdFile, heldUntil, CONTAINER_NAME, stopDir, stopRequests, type RunnerState, type HealthcheckState, runnerStateFile,
-  readRunnerState,
-} from "./control.ts";
-export { type StatusEvent, eventsFile, forgetKnownStatus, recordStatus } from "./events.ts";
-export { languageFromSetup, projectLanguage } from "./language.ts";
-export {
-  setFactoryLogin, isFactoryComment, isTrusted, lastFactoryMarker, reworksSinceApproval, humanCommentsSinceFactory,
-} from "./issues.ts";
-export {
-  type IncidentSource, type Alert, projectForCheck, fetchHealthchecks, fetchGrafanaAlerts, incidentRepo, syncIncidents,
-  incidentIntake, heartbeat,
-} from "./incidents.ts";
-export { boardStatusRestore } from "./board.ts";
-export { waitingFor, type DependencyState, dependencyState } from "./dependencies.ts";
-export { INDEX_BRANCH, featureIdOf, markIndexDone, skipCi } from "./feature-index.ts";
-export {
-  SECRET_SCAN_CHECK, type ProtectedRules, parseProtectedRules, PROTECTED_RULES_FILE, reviewUpdateReason, type BranchCommit,
-  isFactoryCommit, mergeCommitsOnBranch,
-} from "./build-check.ts";
-export { languageRule, buildPrompt } from "./prompt.ts";
-export { JOB_OUTPUTS, launch, finish, listContainers } from "./jobs.ts";
-export { previewEnabled, httpAnswers, previewLink, caddyConfig, sitesSignature, listPreviews, type Preview } from "./previews.ts";
-export { improveRunning } from "./improve.ts";
 
 if ((import.meta as any).main) main().catch((e) => startupFailed(e));

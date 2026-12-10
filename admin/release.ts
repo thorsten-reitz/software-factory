@@ -8,7 +8,9 @@
 
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
-import { gh, redact, type Config } from "../runner/main.ts";
+import { gh } from "../runner/shell.ts";
+import { redact } from "../runner/jobfiles.ts";
+import { type Config } from "../runner/config.ts";
 import { compareVersions } from "./health.ts";
 
 export const RELEASE_TAG = /^v\d+\.\d+\.\d+$/;

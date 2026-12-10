@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Config } from "../runner/main.ts";
+import type { Config } from "../runner/config.ts";
 
 // ---------- Simulierte Befehle (Bun.spawn) ----------
 
@@ -92,7 +92,7 @@ const {
   highestTag, notReversible, parseReleases, readReleaseState, releasesBetween, repoFromRemote, resetReleasesCache, rollbackTarget,
   sortReleases, versionView, fetchReleases,
 } = await import("./release.ts");
-const { heldUntil, holdFile, stopDir } = await import("../runner/main.ts");
+const { heldUntil, holdFile, stopDir } = await import("../runner/control.ts");
 
 const DOMAIN = "sf-admin.example.org";
 const cfg = (extra: Partial<Config> = {}): Config => ({
