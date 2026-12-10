@@ -1,5 +1,5 @@
 # Veröffentlichung der Factory (#69), von Hand gestartet: Actions → release → Run workflow, Version vX.Y.Z.
-#   1. Tests (node --test runner/main.test.ts admin/main.test.ts)
+#   1. Tests (node --test runner/main.test.ts admin/main.test.ts scripts/pipelines-version.test.ts)
 #   2. Job-Image aus image/Dockerfile bauen und als <registry>/job:<version> veröffentlichen
 #   3. Commit taggen und GitHub-Release mit erzeugten Notizen anlegen
 # Rote Tests oder ein fehlgeschlagener Build: kein Image-Tag in der Registry, kein Git-Tag, keine Veröffentlichung.
@@ -67,7 +67,7 @@ jobs:
         with:
           node-version: 24
       - name: Tests
-        run: node --test runner/main.test.ts admin/main.test.ts
+        run: node --test runner/main.test.ts admin/main.test.ts scripts/pipelines-version.test.ts
 
   image:
     name: Job-Image

@@ -7,10 +7,12 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFileSync, lstatSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import {
-  buildPrompt, caddyConfig, httpAnswers, humanCommentsSinceFactory, languageFromSetup, lastFactoryMarker, readJobFile, redact,
-  previewEnabled, reworksSinceApproval, setFactoryLogin, sitesSignature, writeJobFile, type Config,
-} from "./main.ts";
+import { buildPrompt } from "./prompt.ts";
+import { caddyConfig, httpAnswers, previewEnabled, sitesSignature } from "./previews.ts";
+import { humanCommentsSinceFactory, lastFactoryMarker, reworksSinceApproval, setFactoryLogin } from "./issues.ts";
+import { languageFromSetup } from "./language.ts";
+import { readJobFile, redact, writeJobFile } from "./jobfiles.ts";
+import { type Config } from "./config.ts";
 import { normalizeLanguage, textLang } from "./strings.ts";
 
 // Weiter unten ersetzen die Incident-Tests fetch global durch eine Attrappe; der Vorschau-Test braucht das echte.
@@ -281,7 +283,9 @@ test("factory-verify: ganze Historie, wenn ein Workflow gitleaks nutzt, sonst nu
 
 // ---------- Auswertung eines beendeten Laufs (GitHub und Docker simuliert) ----------
 
-import { finish, launch, tick, limitResumeAt, limitUntil, JOB_OUTPUTS } from "./main.ts";
+import { finish, launch, JOB_OUTPUTS } from "./jobs.ts";
+import { tick } from "./main.ts";
+import { limitResumeAt, limitUntil } from "./limit.ts";
 
 type Call = { cmd: string[]; stdin: string };
 const calls: Call[] = [];
@@ -652,7 +656,7 @@ test("factory-report: Rückfrage auf Deutsch (Standard), Englisch und für ander
 
 // ---------- Incident-Intake (healthchecks.io und Grafana simuliert, kein Netz) ----------
 
-import { fetchGrafanaAlerts, fetchHealthchecks, heartbeat, incidentIntake, projectForCheck, syncIncidents, type Alert } from "./main.ts";
+import { fetchGrafanaAlerts, fetchHealthchecks, heartbeat, incidentIntake, projectForCheck, syncIncidents, type Alert } from "./incidents.ts";
 
 const fetchCalls: { url: string; headers: Record<string, string> }[] = [];
 let hcResponse: any = { checks: [] };
@@ -970,7 +974,7 @@ test("Version der Factory: Commit, Rückstand gegenüber dem Upstream, runner:ou
 
 // ---------- Steuerung durch die Admin-Seite ----------
 
-import { heldUntil, readRunnerState, stopDir, stopRequests } from "./main.ts";
+import { heldUntil, readRunnerState, stopDir, stopRequests } from "./control.ts";
 import { readdirSync } from "node:fs";
 
 test("Admin-Seite: Stopp-Anfrage beendet genau diesen Lauf mit Kommentar und wird danach entfernt", async () => {
@@ -1012,7 +1016,8 @@ test("Admin-Seite: Haltesignal verhindert neue Läufe und läuft von selbst ab",
 
 // ---------- Warten auf Abhängigkeiten (Status "waiting") ----------
 
-import { boardStatusRestore, dependencyState, waitingFor } from "./main.ts";
+import { boardStatusRestore } from "./board.ts";
+import { dependencyState, waitingFor } from "./dependencies.ts";
 import { BOARD } from "./strings.ts";
 
 const waitingComment = (needs: string, login = "alex") =>
@@ -1132,7 +1137,7 @@ test("Fehlende Status-Labels legt der Runner einmal pro Repo an", async () => {
 
 import { delimiter, dirname } from "node:path";
 import { rmSync } from "node:fs";
-import { PROTECTED_RULES_FILE, parseProtectedRules } from "./main.ts";
+import { PROTECTED_RULES_FILE, parseProtectedRules } from "./build-check.ts";
 
 test("Regeln der Factory: eine Datei für Hooks und Runner", () => {
   const rules = parseProtectedRules(readFileSync(PROTECTED_RULES_FILE, "utf8"));
@@ -1293,7 +1298,7 @@ test("Hooks des Repos laufen nach den Prüfungen weiter: .git/hooks (git-lfs) un
 
 // ---------- Feature-Status in features/INDEX.md nach dem Merge ----------
 
-import { featureIdOf, INDEX_BRANCH, markIndexDone, skipCi } from "./main.ts";
+import { featureIdOf, INDEX_BRANCH, markIndexDone, skipCi } from "./feature-index.ts";
 
 // Die beiden Formate aus echten Projekten: Status als dritte bzw. vierte Spalte, Ordner als Text bzw. Link
 const INDEX_A = [
@@ -1501,7 +1506,7 @@ test("Update-Lauf: Review nur mit grünen Checks auf dem gepushten Stand; Abnahm
 
 // ---------- PR im Review aktuell halten, Commits anderer erneut prüfen (Issue #28) ----------
 
-import { isFactoryCommit, reviewUpdateReason } from "./main.ts";
+import { isFactoryCommit, reviewUpdateReason } from "./build-check.ts";
 
 test("reviewUpdateReason: Konflikt oder veraltet, sonst nichts (auch nicht bei UNKNOWN)", () => {
   assert.equal(reviewUpdateReason({ mergeable: "CONFLICTING", mergeStateStatus: "DIRTY" }), "conflict");
@@ -1600,7 +1605,7 @@ test("Nach dem Erneut-prüfen-Marker startet ein Lauf im Modus reverify, der mit
 
 // ---------- Statuswechsel in events.jsonl (#50) ----------
 
-import { eventsFile, forgetKnownStatus, recordStatus } from "./main.ts";
+import { eventsFile, forgetKnownStatus, recordStatus } from "./events.ts";
 
 const events = (config: Config) => existsSync(eventsFile(config))
   ? readFileSync(eventsFile(config), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];

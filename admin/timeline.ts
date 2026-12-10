@@ -5,7 +5,9 @@
 
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
-import { gh, readJobFile, redact, type Config } from "../runner/main.ts";
+import { gh } from "../runner/shell.ts";
+import { readJobFile, redact } from "../runner/jobfiles.ts";
+import { type Config } from "../runner/config.ts";
 import {
   classify, completeHistory, eventsOf, readJsonl, totals, type Category, type Change, type MetricRun, type StatusEvent, type Totals,
 } from "./stats.ts";

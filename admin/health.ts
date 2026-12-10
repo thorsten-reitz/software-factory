@@ -5,7 +5,11 @@
 
 import { statfsSync } from "node:fs";
 import { totalmem } from "node:os";
-import { gh, projectForCheck, redact, run, type Config, type HealthcheckState, type RunnerState } from "../runner/main.ts";
+import { gh, run } from "../runner/shell.ts";
+import { projectForCheck } from "../runner/incidents.ts";
+import { redact } from "../runner/jobfiles.ts";
+import { type Config } from "../runner/config.ts";
+import { type HealthcheckState, type RunnerState } from "../runner/control.ts";
 
 const short = (s: unknown, max = 200) => redact(String(s ?? "")).replace(/\s+/g, " ").trim().slice(0, max);
 const GB = 1024 ** 3;

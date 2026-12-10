@@ -8,10 +8,13 @@ import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import {
-  CONTAINER_NAME, heldUntil, holdFile, limitUntil, listContainers, listPreviews, loadConfig, previewLink,
-  readRunnerState, redact, run, stopDir, stopRequests, type Config,
-} from "../runner/main.ts";
+import { CONTAINER_NAME, heldUntil, holdFile, readRunnerState, stopDir, stopRequests } from "../runner/control.ts";
+import { limitUntil } from "../runner/limit.ts";
+import { listContainers } from "../runner/jobs.ts";
+import { listPreviews, previewLink } from "../runner/previews.ts";
+import { loadConfig, type Config } from "../runner/config.ts";
+import { redact } from "../runner/jobfiles.ts";
+import { run } from "../runner/shell.ts";
 import { textLang } from "../runner/strings.ts";
 import { ADMIN_TEXT } from "./strings.ts";
 import { PAGE_CSS, PAGE_JS, pageHtml } from "./page.ts";
