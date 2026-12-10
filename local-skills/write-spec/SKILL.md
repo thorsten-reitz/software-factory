@@ -64,6 +64,11 @@ How the feature is built is the factory's decision, in `design.md`. You explain 
 1. Read `docs/PRD.md` if it exists — understand the project vision and target users
 2. Read `features/INDEX.md` — see existing features, find the next available PROJ-X ID, check for duplicates. Create it from the format below if it does not exist.
 3. Get a picture of the codebase: `git ls-files | head -100`
+4. **Shared libraries:** if `docs/stack.md` has the section "Shared libraries" ("Geteilte Bibliotheken"), read every library it lists before the interview. Without the section, skip this step; nothing else in this skill about libraries applies then.
+   - **Where:** a checkout next to the project (`../<name>`) if `git -C ../<name> remote get-url origin` names the library's repo: `git -C ../<name> fetch`, then read with `git -C ../<name> show origin/<default branch>:<path>` and search with `git -C ../<name> grep -n <term> origin/<default branch>`. Otherwise through `gh`: `gh api -H "Accept: application/vnd.github.raw" "repos/<owner>/<name>/contents/<path>"` for a file, `gh api "repos/<owner>/<name>/git/trees/HEAD?recursive=1" --jq '.tree[].path'` for the file list.
+   - **What:** the overview the entry names (line "Overview" / "Überblick"), then the parts of the library the feature is likely to use.
+   - **Version:** the project uses the version that "Consumed as" points to. Something that exists on the library's default branch but not in that version (compare with the tag of that version: `git -C ../<name> tag --list`, or `gh api "repos/<owner>/<name>/tags" --paginate --jq '.[].name'`) needs a newer version; say so whenever you name it.
+   - A library you cannot read (no access, repo not found): tell the user, go on without it, and ask what it provides where the feature depends on it.
 
 **If no argument was provided**, ask: "Which feature would you like to spec out?" and list features with status "Roadmap" from INDEX.md.
 
@@ -89,6 +94,15 @@ Cover these topics through natural conversation (not as a checklist):
 **For edge cases, always be concrete:**
 - "What happens when the user submits an empty form?"
 - "What should happen if the API call times out?"
+
+### Shared Libraries
+Only when `docs/stack.md` lists shared libraries (see "Before Starting"). Placement across repos is settled now, while the user is in the conversation; the factory later only reuses and reports.
+- **Name what exists.** When the feature needs something a library already provides, tell the user in the question it concerns, with where it is (`off-core: ValidationService`, `README.md` section …) and whether the project's version has it. Criteria then describe the behaviour, not a second implementation.
+- **Propose a library spec.** When a part of the feature matches a library's **placement rule** ("Platzierungsregel") and the library does not provide it yet, propose a separate spec for that part in the library's repo. This is a significant decision (see "Significant Decisions"), e.g. A) a spec in the library, this spec depends on it; B) built in this project, the factory reports it as a candidate to move. Recommend A when the rule clearly fits.
+- **The user decides.** Record the decision in "Product Decisions" with the rejected option. With a library spec:
+  - "Dependencies" names it: `- <owner>/<library>: <what the library part provides> (own spec in that repo, needs a released version)`, with its PROJ-ID once it exists.
+  - The part goes under "Out of Scope" here, and the criteria of this spec use it.
+  - You do not write the library spec in this session. At the end, tell the user to write it with `/write-spec` in the library's repo, with the part described in one or two sentences they can paste. The factory builds this spec once a released version of the library contains the part and the project uses that version; until then its check asks.
 
 ## Write the Spec
 
@@ -167,13 +181,14 @@ Status of the new feature: `Planned` (status values stay in English in every lan
 - [ ] Technical Constraints holds only what the user pinned explicitly, each with its reason (or "None")
 - [ ] Load and limits filled in, or "Not relevant because …"; every limit that must hold is a criterion with figure, volume and measurement
 - [ ] Cost-driver review done before saving: every driver had a cheaper variant; kept ones are in "Accepted cost drivers", changed or dropped ones in "Product Decisions" (and "Out of Scope")
+- [ ] Shared libraries (only if `docs/stack.md` lists them): read, existing capabilities named to the user, every part that matches a placement rule decided (library spec under "Dependencies", or built here) and logged in "Product Decisions"
 - [ ] Spec written in the project language
 - [ ] File saved to `features/PROJ-X-feature-name/spec.md`
 - [ ] `features/INDEX.md` updated
 - [ ] User has reviewed and approved the spec
 
 ## Handoff
-Tell the user, in their language: the spec is ready; commit and push it to main, then run `/to-factory PROJ-X` to hand it to the Software Factory.
+Tell the user, in their language: the spec is ready; commit and push it to main, then run `/to-factory PROJ-X` to hand it to the Software Factory. If the spec depends on a library spec still to be written, say that one comes first: `/write-spec` in the library's repo, built and released there, the new version used here; only then will the factory's check pass.
 
 ## Git Commit
 Prefix in English, text in the project language:

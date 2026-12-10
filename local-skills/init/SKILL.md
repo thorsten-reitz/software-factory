@@ -58,6 +58,14 @@ Resolve before the feature map. Ask what the product must run on (web app, API, 
 
 Resolve with the user: language/runtime, framework, UI, data storage, migration tool, login, tests, package manager, hosting.
 
+**Shared libraries.** Then ask whether the project builds on a library it shares with other projects (e.g. a core library several components use). Recommend from the briefing; "none" is a common answer. For each library, resolve:
+- the repo (`owner/name`),
+- how the project consumes it (Maven coordinates, npm package, Python package …) and where its version is pinned (e.g. a property in `pom.xml`),
+- the **placement rule**: what belongs in the library rather than in this project, e.g. "data model, validation, and anything two components need",
+- where the library's overview of what it provides is: its `docs/architecture.md` (section 5, "Interfaces", table "Provided"), its `README.md`, or its API docs.
+
+Read that overview before you recommend a placement rule: from a checkout next to the project (`../<name>`, if `git -C ../<name> remote get-url origin` names the repo), otherwise with `gh api -H "Accept: application/vnd.github.raw" "repos/<owner>/<name>/contents/<path>"`. If you cannot read it, say so and ask the user what the library holds.
+
 ### Mandatory: Operations
 Right after the stack decision, before the design system. Same rules as the rest of the interview: **one question per turn, always with a recommendation** derived from the briefing, the stack and `conventions/README.md`.
 
@@ -106,6 +114,15 @@ Write them in the project language. The project template may contain German head
 
 1. **`docs/PRD.md`**: vision, target group, core functions (2–3 sentences, no feature table), success criteria, constraints (incl. lines for data protection, hosting and **UI language(s)**, e.g. `Datenschutz:`, `Hosting:`, `UI-Sprache(n):` in German or `Data protection:`, `Hosting:`, `UI language(s):` in English), non-goals.
 2. **`docs/stack.md`**: fill every line of the template. Under **Stack-Packs** list the factory packs that apply (`nextjs`, `postgres`, `supabase`, `java-maven`, … — only names that exist in the Software Factory repo under `workflows/starter-kit/stacks/`; if none fits, write "none" in the project language and put the key conventions directly under the conventions heading, **Konventionen** in the German template).
+   **Shared libraries:** if the project uses one, add the section `## Shared libraries` (German `## Geteilte Bibliotheken`) after the conventions section; the template does not have it. One block per library, with these four lines (German labels `Repo`, `Eingebunden als`, `Platzierungsregel`, `Überblick`):
+   ```
+   ### off-core
+   - **Repo:** `<owner>/off-core`
+   - **Consumed as:** Maven `org.example:off-core`, version in `pom.xml` (property `off-core.version`)
+   - **Placement rule:** data model, validation, and anything two components need
+   - **Overview:** `docs/architecture.md`, section 5 "Interfaces" (table "Provided"); otherwise `README.md`
+   ```
+   Without shared libraries, leave the section out: `/write-spec` and the factory then work as before. Existing projects add the section by hand in the same form.
 3. **`docs/operations.md`** from `conventions/templates/operations.<lang>.md` (`de` for German, `en` for every other language, translated into the project language). Fill every placeholder and every italic fill-in hint from the Operations section: environments and placement, tier with reason and the capacity calculation, state and backup, location of the offline key copy, health components, observability and watchdog, secret names (fixed names plus every app secret the stack needs, e.g. `DATABASE_URL`, `POSTGRES_PASSWORD`, login secrets), additional requirements, deviations with reason and date. Keep the variants for the chosen operating mode (`<!-- nur wenn: Betriebsart … -->` / `<!-- only if: operating mode … -->`) and replace `{{DEPLOYED_BY}}`. Remove lines, table rows and sections whose condition does not hold (the three forms of the comment are explained in `conventions/README.md`); with **not a service**, keep the variants for deployed (as before the operating mode existed) and write "not applicable" with the reason wherever they do not apply. The same holds for the platform specs. Never write a secret value.
 4. **`docs/design-system.md`**
 5. **Platform specs** from `conventions/specs/de/` (German) or `conventions/specs/en/` (every other language, translated): PROJ-1 to PROJ-7, each saved as `features/<file name without .md>/spec.md` (e.g. `features/PROJ-4-deploy-staging/spec.md`). For each one: replace every `{{…}}` placeholder (table in `conventions/README.md`), remove lines whose condition comment does not hold and the comments of those that do, renumber the acceptance criteria without gaps. Skip PROJ-6 if the project has no state, PROJ-7 if both observability and watchdog are off (record either in `docs/operations.md`). Operating mode **delivered**: only PROJ-1 to PROJ-3; **not a service**: only PROJ-1 and PROJ-2. Show the user the list of platform specs with one line each and the prerequisites (human) of each; they approve them like any spec. Status `Planned`.
@@ -123,7 +140,7 @@ Write them in the project language. The project template may contain German head
    - 1 Context: from the PRD (what, who uses it) and the neighbouring systems the briefing or the interview named; with operating mode **delivered**, the deploying project.
    - 2 Building blocks: the planned ones from the stack decision and the feature map (e.g. web app, API, database access, background jobs), each marked `(geplant)` / `(planned)`, with the dependency rules the stack implies. Name paths only where the stack's generator fixes them.
    - 4 Data and state: the state from the Operations section, marked as planned.
-   - 5 Interfaces: as far as known, marked as planned (the API other repos use, consumed services such as mail or login providers).
+   - 5 Interfaces: as far as known, marked as planned (the API other repos use, consumed services such as mail or login providers, and the shared libraries from `docs/stack.md`).
    - 6 Cross-cutting: what `docs/stack.md` and `docs/operations.md` already fix (tests, logging, secrets, configuration).
    - 7 Deployment: the pointer to `docs/operations.md`.
    - 3 Key flows, 8 Decisions, 9 Known debt: one line each saying there is nothing yet (section 8 also links `stack.md` and `operations.md`, which hold the decisions of `/init`).
@@ -185,6 +202,7 @@ After the documents are approved:
 - [ ] Project language confirmed and saved in `.factory/setup.json` → `language`
 - [ ] UI language(s) of the app recorded in the PRD
 - [ ] `docs/PRD.md`, `docs/stack.md`, `docs/design-system.md` written and approved
+- [ ] Shared libraries asked; if the project uses one, `docs/stack.md` has the section "Shared libraries" with repo, consumed as, placement rule and overview per library
 - [ ] Operating mode chosen (deployed, delivered, not a service); with delivered, the deploying project named
 - [ ] Operations section done, `docs/operations.md` written and approved
 - [ ] Platform specs in `features/PROJ-*/spec.md`, placeholders replaced, approved

@@ -81,10 +81,11 @@ Then end the run.
 ## Phase "Build"
 
 1. **Architecture:** `factory-report architecture "..."`
-   - Feature: skill `architecture` → `design.md` in the feature folder of the spec.
+   - Feature: skill `architecture` → `design.md` in the feature folder of the spec. If the repo has `docs/architecture.md`, the design reads it and the decision records in force under `docs/decisions/`; a spec that cannot be built without going against such a record is asked about before building (the skill says how).
    - Bug: reproduce the error, write a test that shows it and let it fail.
 2. **Implementation:** `factory-report implementing "..."`
    - Feature: skill `build`. Bug: the fix. Commit order for a bug: first the failing test, then the fix.
+   - Feature in a repo with `docs/architecture.md`: the build updates the document and writes the new decision records in the same pull request (skill `build`, step 7). A bug fix leaves them alone unless it changes the structure (a building block, a dependency between blocks, stored state or an interface); then it updates the sections concerned the same way and lists them under "What was built".
    - Small, meaningful commits with the feature ID from the spec, otherwise the issue number: `feat(PROJ-3): ... (#12)`, `fix(#12): ...`. Prefix in English, the text after it in the project language.
 3. **Tests:** `factory-report verifying "..."`
    - Skill `qa` → `qa-report.md` in the feature folder (for a bug: the result goes into the PR).
@@ -96,7 +97,7 @@ Then end the run.
    1. `Closes #<number>` (this keyword stays in English, GitHub needs it)
    2. **Spec:** link to `spec.md` (for features)
    3. **What was built** (2–4 sentences, understandable without knowing the code)
-   4. **Design at a glance** (for features; German heading: `Design auf einen Blick`), taken from `design.md`: the significant decisions, each with the rejected alternative (Decision Log); the cost drivers, marking those the spec did not list under "Accepted cost drivers", with the cheaper variant (section G); the consequences against the project's limits (section H). A few lines, not a copy of `design.md`. This section reports; it is never a reason to ask or to stop.
+   4. **Design at a glance** (for features; German heading: `Design auf einen Blick`), taken from `design.md`: the significant decisions, each with the rejected alternative (Decision Log); the cost drivers, marking those the spec did not list under "Accepted cost drivers", with the cheaper variant (section G); the consequences against the project's limits (section H); with shared libraries (section I), what was reused from each library, every candidate to move with its reason, and a library that could not be read; with `docs/architecture.md`, the "Architecture impact" line: the changed sections of the document and the decision records added or replaced, each linked. A few lines, not a copy of `design.md`. This section reports; it is never a reason to ask or to stop.
    5. **Acceptance criteria** from the spec, each with its result (✅ / ❌); for a criterion with a limit, the measured value and the volume
    6. **Assumptions I made** (one per line, or "none")
    7. **Checks** (content of `/work/verify.md`)
@@ -170,7 +171,7 @@ git rebase "origin/$FACTORY_DEFAULT_BRANCH"
 git push --force-with-lease="factory/$ISSUE:$OLD" origin HEAD
 ```
 
-- **Conflicts:** you know your own changes, so resolve them, `git add` and `git rebase --continue`. Then test again (`factory-verify`). If you cannot resolve a conflict without guessing what the other change intended, `git rebase --abort` and ask (`question`).
+- **Conflicts:** you know your own changes, so resolve them, `git add` and `git rebase --continue`. Then test again (`factory-verify`). A conflict in `docs/architecture.md` (two pull requests changed the same section) is resolved like any other: keep both sides' entries, since both describe code that exists. If you cannot resolve a conflict without guessing what the other change intended, `git rebase --abort` and ask (`question`).
 - **Push rejected** (the lease failed): someone else pushed to the branch. Do not force. Fetch, look at what changed, rebase onto it, and push again with the new lease. If it is unclear, ask.
 - **Branch not pushed yet:** just rebase; there is nothing to force.
 - Never use `git merge`, `git pull` without `--rebase`, or a plain `--force`.

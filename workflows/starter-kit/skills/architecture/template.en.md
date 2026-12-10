@@ -2,6 +2,9 @@
 
 **Spec:** [spec.md](spec.md)
 
+**Architecture impact:** none / Building blocks: …; Data and state: …; records: new `docs/decisions/<ID>-<slug>.md`, replaces `docs/decisions/<file>`
+<!-- Only if docs/architecture.md exists; otherwise delete the line above. -->
+
 ## A) Components
 ```
 Page
@@ -41,5 +44,14 @@ At the load from the spec (or assumed: …):
 - **Storage growth:** …
 - **Running cost:** none / …
 
+## I) Shared code
+<!-- Only if docs/stack.md lists shared libraries; otherwise delete this section. -->
+**<library> `<version>`** (read from: tag `<tag>` / installed package)
+- **Reused:** `<what>` (needed by AC-…) / nothing
+- **Candidate to move** (built here although the placement rule fits): none / `<what>`: why it was built here
+- _Or instead:_ **Could not be read:** <what failed>; designed with only what the code already uses from it
+
 ## Decision Log
 - **Decision:** … | **Simpler alternative:** … | **Why not enough:** … (YYYY-MM-DD)
+<!-- A decision that binds later features ends with: → record docs/decisions/<ID>-<slug>.md (only if docs/architecture.md exists) -->
+

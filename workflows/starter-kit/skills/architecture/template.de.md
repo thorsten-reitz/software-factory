@@ -2,6 +2,9 @@
 
 **Spec:** [spec.md](spec.md)
 
+**Auswirkung auf die Architektur:** keine / Bausteine: …; Daten und Zustand: …; Entscheidungen: neu `docs/decisions/<ID>-<slug>.md`, ersetzt `docs/decisions/<Datei>`
+<!-- Nur wenn docs/architecture.md existiert; sonst die Zeile darüber löschen. -->
+
 ## A) Komponenten
 ```
 Seite
@@ -41,5 +44,14 @@ Bei der Last aus der Spec (oder angenommen: …):
 - **Speicherwachstum:** …
 - **Laufende Kosten:** keine / …
 
+## I) Geteilter Code
+<!-- Nur wenn docs/stack.md geteilte Bibliotheken nennt; sonst diesen Abschnitt löschen. -->
+**<Bibliothek> `<Version>`** (gelesen aus: Tag `<Tag>` / installiertem Paket)
+- **Wiederverwendet:** `<was>` (nötig für AK-…) / nichts
+- **Kandidat zum Verschieben** (hier gebaut, obwohl die Platzierungsregel passt): keiner / `<was>`: warum es hier gebaut wurde
+- _Oder stattdessen:_ **Nicht lesbar:** <was fehlschlug>; entworfen nur mit dem, was der Code schon davon nutzt
+
 ## Decision Log
 - **Entscheidung:** … | **Einfachere Alternative:** … | **Warum nicht ausreichend:** … (YYYY-MM-DD)
+<!-- Eine Entscheidung, die spätere Features bindet, endet mit: → Eintrag docs/decisions/<ID>-<slug>.md (nur wenn docs/architecture.md existiert) -->
+

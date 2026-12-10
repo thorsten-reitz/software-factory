@@ -23,12 +23,27 @@ features/
     design.md                      WIE: Komponenten, Datenmodell, Tech-Entscheidungen (Factory)
     qa-report.md                   ERGEBNIS: Testlauf gegen die Akzeptanzkriterien (Factory)
 docs/
-  architecture.md                  GESAMTBILD: Bausteine, Abläufe, Daten, Schnittstellen, Schulden (von dir, mit /document-architecture)
+  architecture.md                  GESAMTBILD: Bausteine, Abläufe, Daten, Schnittstellen, Schulden (von dir mit /document-architecture, die Factory pflegt es in jedem Feature-PR mit)
   decisions/
     PROJ-20-runner-fuehrt-keinen-pruefcode-aus.md   Entscheidung, die spätere Features bindet (eine Datei je Entscheidung)
 ```
 
-**Architektur und Entscheidungen.** `docs/architecture.md` beschreibt das Projekt, wie es auf dem Standard-Branch ist: neun feste Abschnitte, etwa 300 Zeilen, Diagramme in Mermaid. Entscheidungen, die nur ein Feature betreffen, bleiben im Decision Log seines `design.md`. Was spätere Features bindet (z. B. „der Runner führt keinen Prüfcode aus“), steht in `docs/decisions/`, je Entscheidung eine Datei, benannt nach dem Feature, das sie getroffen hat, mit dem Status „in Kraft“ oder „ersetzt durch …“; ersetzte Einträge bleiben liegen. Beides schreibt der lokale Skill `/document-architecture`: beim ersten Aufruf aus Code, Designs und Dokumenten, mit Rückfragen nur zu Lücken und Widersprüchen; bei jedem weiteren Aufruf gleicht er Dokument und Entscheidungen mit dem Code ab. Er schreibt nur Dokumente, committen tust du. Für neue Projekte legt `/init` eine erste Fassung an.
+**Architektur und Entscheidungen.** `docs/architecture.md` beschreibt das Projekt, wie es auf dem Standard-Branch ist: neun feste Abschnitte, etwa 300 Zeilen, Diagramme in Mermaid. Entscheidungen, die nur ein Feature betreffen, bleiben im Decision Log seines `design.md`. Was spätere Features bindet (z. B. „der Runner führt keinen Prüfcode aus“), steht in `docs/decisions/`, je Entscheidung eine Datei, benannt nach dem Feature, das sie getroffen hat, mit dem Status „in Kraft“ oder „ersetzt durch …“; ersetzte Einträge bleiben liegen. Beides erarbeitet der lokale Skill `/document-architecture`: beim ersten Aufruf aus Code, Designs und Dokumenten, mit Rückfragen nur zu Lücken und Widersprüchen; bei jedem weiteren Aufruf gleicht er Dokument und Entscheidungen mit dem Code ab. Er schreibt nur Dokumente, committen tust du. Für neue Projekte legt `/init` eine erste Fassung an.
+
+Gibt es `docs/architecture.md`, arbeitet die Factory damit:
+- **Lesen:** Prüfung, Architektur und Umsetzung lesen das Dokument und die Entscheidungen „in Kraft“. Die Prüfung meldet einen Widerspruch der Spec dazu wie einen Widerspruch zu anderen Specs.
+- **Auswirkung:** Jedes `design.md` beginnt mit der Zeile „Auswirkung auf die Architektur“: „keine“ oder die Abschnitte, die sich ändern, und die Entscheidungen, die dazukommen oder ersetzt werden.
+- **Pflegen:** Die Umsetzung ändert das Dokument und legt neue Entscheidungen im selben Pull Request an wie den Code; der PR-Text nennt sie unter „Design auf einen Blick“. Eine Entscheidung aus dem Design, die spätere Features bindet, wird zu einer Datei unter `docs/decisions/`, benannt nach dem Feature. Bugfixes lassen das Dokument in Ruhe, außer sie ändern die Struktur.
+- **Bindend:** Lässt sich eine Spec nur gegen eine Entscheidung „in Kraft“ bauen, fragt die Factory vorher nach: Entscheidung behalten und den Ansatz ändern, oder sie ersetzen. Nach „ersetzen“ schreibt sie die neue Entscheidung und setzt die alte auf „ersetzt durch …“. Das ist die einzige Rückfrage dazu; alles andere meldet sie nur.
+
+Ohne `docs/architecture.md` baut die Factory wie bisher und legt nichts davon an.
+
+## Geteilte Bibliotheken
+
+Baut ein Projekt auf einer Bibliothek auf, die es mit anderen Projekten teilt (z. B. off-engine auf off-core), steht sie in `docs/stack.md` im Abschnitt „Geteilte Bibliotheken“: Repo, wie sie eingebunden ist, eine Platzierungsregel (was in die Bibliothek gehört) und wo ihr Überblick steht. `/init` fragt danach; bestehende Projekte ergänzen den Abschnitt von Hand. Ohne den Abschnitt ändert sich nichts.
+
+- **Spec:** `/write-spec` liest die Bibliotheken vor dem Interview, nennt dir, was es dort schon gibt, und schlägt für einen Teil, der zur Platzierungsregel passt, eine eigene Spec im Repo der Bibliothek vor. Du entscheidest; die Entscheidung steht in den Product Decisions. Die Factory baut die Spec erst, wenn die Bibliothek den Teil in einer freigegebenen Version enthält, die das Projekt einbindet; bis dahin fragt die Prüfung nach.
+- **Factory:** Sie liest, was die Bibliothek in der eingebundenen Version bietet, und baut es nie nach. In `design.md` (Abschnitt „Geteilter Code“) und im PR steht, was sie wiederverwendet hat und was sie hier gebaut hat, obwohl es zur Platzierungsregel passt (Kandidat zum Verschieben). Kann sie eine Bibliothek nicht lesen, steht das dort. Angehalten wird dafür nicht.
 
 ## Plattform-Specs
 
@@ -43,13 +58,13 @@ Details: [conventions/README.md](../../conventions/README.md).
 ## Zuordnung zu den Factory-Phasen
 
 - **Prüfung** (eigener, kurzer Lauf, baut nichts)
-  - Feature: nach den Prüfregeln (`local-skills/to-factory/check-rules.md`, dieselben wie bei der Vorprüfung in `/to-factory`): Spec vorhanden? Jedes Akzeptanzkriterium testbar? Widerspruchsfrei, Verträge zu anderen Features definiert, passend zum Stack, Voraussetzungen erfüllt, Abhängigkeiten gemergt?
+  - Feature: nach den Prüfregeln (`local-skills/to-factory/check-rules.md`, dieselben wie bei der Vorprüfung in `/to-factory`): Spec vorhanden? Jedes Akzeptanzkriterium testbar? Widerspruchsfrei (auch zu `docs/architecture.md` und den Entscheidungen in Kraft), Verträge zu anderen Features definiert, passend zum Stack, Voraussetzungen erfüllt, Abhängigkeiten gemergt?
   - Bug: Ist klar, was falsch ist und was stattdessen passieren soll?
   - Bei Freigabe: Testszenarien für die Abnahme schreiben (`/scenarios/scenarios.md`, außerhalb des Repos, der Entwickler-Agent sieht sie nie)
   - Ergebnis: **Freigegeben**, **Wartet** (baubar, sobald übergebene Abhängigkeiten gemergt sind; dann kurzer Abgleich mit dem neuen Stand und Bau ohne dein Zutun), **Rückfrage** oder **Abgelehnt** (Feature ohne Spec wird immer abgelehnt)
 - **Bau** (startet automatisch, sobald ein Platz frei ist)
   - Schritt **Architektur** → Skill `architecture` → `design.md` (Bug: reproduzieren, roter Test)
-  - Schritt **Umsetzung** → Skill `build` (Bug: Fix)
+  - Schritt **Umsetzung** → Skill `build`, einschließlich `docs/architecture.md` und neuer Entscheidungen, wenn es das Dokument gibt (Bug: Fix)
   - Schritt **Tests** → Skill `qa` → `qa-report.md`
   - Ergebnis: Pull Request → **Abnahme**
 - **Abnahme** (eigener Lauf, neuer Agent, entwickelt nichts)
