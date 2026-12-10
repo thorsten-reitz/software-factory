@@ -93,7 +93,7 @@ No agent waits for CI. The runner (`runner/ci.ts`, `ciGate`) reads the checks of
 | Mode | When | What the prompt asks |
 |---|---|---|
 | `new` | first run of a phase | the phase as described in the playbook |
-| `answer` | after a trusted comment on `question`, `rejected`, `waiting` | continue; the answer is binding |
+| `answer` | after a trusted comment on `question`, `rejected`, `waiting` | continue; the answer is binding. If the question had options (#46) and the newest trusted comment starts with a letter (`B`, `B: …`, `**B**`, `Option b`), the prompt names the chosen option's text, taken from the run summary of the question run |
 | `change-request` | trusted comment while in review | change the open PR on the same branch |
 | `retry` | lost run, or comment on `failed` | new attempt, read the hints |
 | `rework` | marker `rework` | fix the acceptance findings |

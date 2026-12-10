@@ -14,6 +14,7 @@ import { gh } from "../runner/shell.ts";
 import { redact } from "../runner/jobfiles.ts";
 import { type Config } from "../runner/config.ts";
 import { isDepBot, type TriageView } from "../runner/triage.ts";
+import { SECRET_NAME } from "../runner/report.ts";
 import { latestRelease, pipelineCalls, pipelinesView, type PipelinesView } from "./health.ts";
 
 /** Status der Factory-Issues, die einen Menschen brauchen (Label factory:<status>) */
@@ -107,7 +108,8 @@ export type ReportFields = {
   criteria?: { passed: number; total: number }; assumptions?: string[]; secrets?: string[];
 };
 export const REPORT_FIELDS = ["options", "recommend", "assessment", "assessmentReason", "criteria", "assumptions", "secrets"] as const;
-export const SECRET_NAME = /^[A-Za-z_][A-Za-z0-9_.-]{0,99}$/;
+/** Name eines Secrets: dasselbe Muster wie factory-report und der Runner (runner/report.ts) */
+export { SECRET_NAME };
 
 export function reportFields(run: any): ReportFields {
   const r = run && typeof run === "object" ? run : {};

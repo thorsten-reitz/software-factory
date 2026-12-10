@@ -2499,3 +2499,208 @@ test("Triage: ein Lauf, dessen Container verschwunden ist, gilt als verloren und
   assert.equal(readTriageState(config, "a/b", 13)?.status, "done", "andere bleiben");
   assert.equal(triagePending(config, "a/b", 12), false);
 });
+
+// ---------- Strukturierte Felder der Meldungen (#46) ----------
+
+import { chosenLetter, chosenOption, questionOptions, reportData } from "./report.ts";
+
+/** factory-report mit echtem jq (status.json). Ohne jq auf dem Rechner: null (der Test wird übersprungen). */
+function reportStatus(args: string[], phase = "check"): { code: number | null; status: any; stderr: string } | null {
+  if (spawnSync("jq", ["--version"]).status !== 0) return null;
+  const d = tmp();
+  writeFileSync(join(d, "gh"), "#!/usr/bin/env bash\ncat >/dev/null 2>&1 || true\nexit 0\n", { mode: 0o755 });
+  const env: Record<string, string> = { ...process.env as any, PATH: `${d}${process.platform === "win32" ? ";" : ":"}${process.env.PATH}`, REPO: "a/b", ISSUE: "7", PHASE: phase, FACTORY_WORK: d };
+  const r = spawnSync("bash", [REPORT, ...args], { env, encoding: "utf8" });
+  return { code: r.status, status: existsSync(join(d, "status.json")) ? JSON.parse(readFileSync(join(d, "status.json"), "utf8")) : null, stderr: r.stderr };
+}
+const OPTS = ["--option", "In OFE aus dem Ergebnis des Runners", "--option", "Metrik-Port im Runner", "--option", "Nur loggen"];
+
+test("factory-report question mit Optionen: Liste mit Buchstaben, Empfehlung markiert, auf Deutsch und Englisch", () => {
+  const de = reportComment(undefined, ["question", "Der Runner hat kein Netz.", "--question", "Wo sollen die Startzeiten erfasst werden?", ...OPTS, "--recommend", "1"]);
+  assert.equal(de.code, 0, de.stderr);
+  assert.ok(de.comment.startsWith("<!-- software-factory:question:check -->\n### ❓ Rückfrage"), de.comment);
+  assert.ok(de.comment.includes("Wo sollen die Startzeiten erfasst werden?\n\n- **A** In OFE aus dem Ergebnis des Runners (empfohlen)\n" +
+    "- **B** Metrik-Port im Runner\n- **C** Nur loggen\n\n_Antworte mit dem Buchstaben"), de.comment);
+  const en = reportComment("en", ["question", "The runner has no network.", "--question", "Where?", "--option", "In the OFE", "--option", "A metrics\nport", "--recommend", "2"], "build");
+  assert.equal(en.code, 0, en.stderr);
+  assert.ok(en.comment.startsWith("<!-- software-factory:question:build -->"), en.comment);
+  assert.ok(en.comment.includes("- **A** In the OFE\n- **B** A metrics port (recommended)\n\n_Answer with the letter, add a note if you like, or describe another solution."), en.comment);
+  // Ohne Empfehlung: Liste ohne Markierung
+  const none = reportComment("en", ["question", "x", "--question", "q", "--option", "one", "--option", "two"]);
+  assert.equal(none.code, 0, none.stderr);
+  assert.ok(none.comment.includes("- **A** one\n- **B** two\n") && !none.comment.includes("recommended"), none.comment);
+});
+
+test("factory-report: --recommend außerhalb der Optionen, weniger als zwei oder mehr als vier Optionen werden mit klarer Meldung abgewiesen", () => {
+  const cases: [string[], RegExp][] = [
+    [["--option", "nur eine"], /2 to 4 options: --option was given 1 time/],
+    [["--option", "a", "--option", "b", "--option", "c", "--option", "d", "--option", "e"], /2 to 4 options: --option was given 5 times?/],
+    [[...OPTS, "--recommend", "4"], /--recommend must be the number of one of the 3 options \(1 to 3\)/],
+    [[...OPTS, "--recommend", "0"], /1 to 3/],
+    [[...OPTS, "--recommend", "B"], /1 to 3/],
+    [["--recommend", "1"], /2 to 4 options/],
+    [["--option", "a", "--option", "   "], /must not be empty/],
+    [["--option", "a", "--option", "x".repeat(301)], /longer than 300/],
+  ];
+  for (const [extra, msg] of cases) {
+    const r = reportComment(undefined, ["question", "Befund", "--question", "Frage?", ...extra]);
+    assert.equal(r.code, 2, extra.join(" "));
+    assert.match(r.stderr, msg, extra.join(" "));
+    assert.equal(r.comment, "", "kein Kommentar");
+  }
+  // Optionen nur bei einer Rückfrage
+  const wrong = reportComment(undefined, ["approved", "ok", ...OPTS]);
+  assert.equal(wrong.code, 2);
+  assert.match(wrong.stderr, /only allowed with question/);
+});
+
+test("factory-report --secret: nur Namen; Leerzeichen, =, über 100 Zeichen werden abgewiesen, ohne den Wert zu wiederholen", () => {
+  const built = (...extra: string[]) => reportComment(undefined, ["built", "PR steht", "--pr", "https://github.com/a/b/pull/3", ...extra], "build");
+  // Ein Zeilenumbruch im Argument kommt unter Windows nicht als ein Argument bei bash an: dort ohne diesen Fall
+  for (const bad of ["MAIL API KEY", "MAIL_API_KEY=geheim123", "A".repeat(101), "1ABC", "", ...(process.platform === "win32" ? [] : ["A\nB"])]) {
+    const r = built("--secret", bad);
+    assert.equal(r.code, 2, JSON.stringify(bad));
+    assert.match(r.stderr, /--secret refused: not a secret name/);
+    if (bad) assert.ok(!r.stderr.includes(bad), "der Wert wird nicht wiederholt");
+  }
+  assert.equal(built("--secret", "MAIL_API_KEY", "--secret", "A".repeat(100), "--secret", "stripe.webhook-secret").code, 0);
+  const notBuilt = reportComment(undefined, ["accepted", "ok", "--pr", "https://github.com/a/b/pull/3", "--secret", "X"], "accept");
+  assert.equal(notBuilt.code, 2);
+  assert.match(notBuilt.stderr, /only allowed with built/);
+});
+
+test("factory-report: Einschätzung, Kriterien und Annahmen bei built, accepted und unresolved; falsche Werte abgewiesen", () => {
+  const body = join(tmp(), "report.md");
+  writeFileSync(body, "Bericht");
+  const ok = (stage: string, phase: string, ...extra: string[]) =>
+    reportComment(undefined, [stage, "Zusammenfassung", "--pr", "https://github.com/a/b/pull/3", ...(stage === "built" ? [] : ["--body-file", body]), ...extra], phase);
+  const summary = ["--assessment", "careful", "--assessment-reason", "Alles grün, aber die Zeitzone ist geraten.", "--criteria", "17/18",
+    "--assumption", "Zeitzone UTC", "--assumption", "Emoji-Satz aus dem Design-System"];
+  for (const [stage, phase] of [["built", "build"], ["accepted", "accept"], ["unresolved", "accept"]]) {
+    const r = ok(stage, phase, ...summary);
+    assert.equal(r.code, 0, `${stage}: ${r.stderr}`);
+  }
+  const refused: [string[], RegExp][] = [
+    [["--assessment", "sicher", "--assessment-reason", "x"], /safe or careful/],
+    [["--assessment", "safe"], /needs --assessment-reason/],
+    [["--assessment-reason", "x"], /safe or careful/],
+    [["--criteria", "18"], /<passed>\/<total>/],
+    [["--criteria", "19/18"], /between 0 and the total/],
+    [["--criteria", "0/0"], /total at least 1/],
+    [["--assumption", ""], /must not be empty/],
+  ];
+  for (const [extra, msg] of refused) {
+    const r = ok("built", "build", ...extra);
+    assert.equal(r.code, 2, extra.join(" "));
+    assert.match(r.stderr, msg, extra.join(" "));
+  }
+  const question = reportComment(undefined, ["question", "x", "--question", "q", "--assessment", "safe", "--assessment-reason", "r"]);
+  assert.equal(question.code, 2);
+  assert.match(question.stderr, /only allowed with built, accepted and unresolved/);
+});
+
+test("factory-report: Meldungen in der alten Form bleiben unverändert gültig", () => {
+  const q = reportComment(undefined, ["question", "Befund", "--question", "A, B oder C? Ich empfehle A."]);
+  assert.equal(q.code, 0, q.stderr);
+  assert.ok(q.comment.endsWith("A, B oder C? Ich empfehle A.\n\n_Antworte einfach hier im Issue. Die Factory macht danach automatisch weiter._\n"), q.comment);
+  assert.equal(reportComment(undefined, ["built", "PR steht", "--pr", "https://github.com/a/b/pull/3"], "build").code, 0);
+  assert.equal(reportComment(undefined, ["rejected", "Grund", "--question", "Was tun"]).code, 0);
+});
+
+test("factory-report schreibt die Felder in status.json; alte Form ohne sie (braucht jq)", (t) => {
+  const q = reportStatus(["question", "Befund", "--question", "Wo?", ...OPTS, "--recommend", "2"]);
+  if (!q) { t.skip("jq ist auf diesem Rechner nicht installiert"); return; }
+  assert.equal(q.code, 0, q.stderr);
+  assert.deepEqual(q.status.options, ["In OFE aus dem Ergebnis des Runners", "Metrik-Port im Runner", "Nur loggen"]);
+  assert.equal(q.status.recommend, 2);
+  const b = reportStatus(["built", "PR steht", "--pr", "https://github.com/a/b/pull/3", "--assessment", "safe", "--assessment-reason", "Wie spezifiziert.",
+    "--criteria", "18/18", "--assumption", "Emoji-Satz", "--assumption", "Überspringen behält Antworten", "--secret", "MAIL_API_KEY", "--secret", "MAIL_API_KEY"], "build")!;
+  assert.equal(b.code, 0, b.stderr);
+  assert.equal(b.status.assessment, "safe");
+  assert.equal(b.status.assessmentReason, "Wie spezifiziert.");
+  assert.deepEqual(b.status.criteria, { passed: 18, total: 18 });
+  assert.deepEqual(b.status.assumptions, ["Emoji-Satz", "Überspringen behält Antworten"]);
+  assert.deepEqual(b.status.secrets, ["MAIL_API_KEY"]);
+  const old = reportStatus(["built", "PR steht", "--pr", "https://github.com/a/b/pull/3"], "build")!;
+  assert.deepEqual(Object.keys(old.status).sort(), ["at", "needs", "phase", "pr", "question", "status", "step", "summary", "unresolved", "update"]);
+});
+
+test("Lauf-Zusammenfassung: Felder aus status.json oben, geprüft und ohne Zugangsdaten; Rückfrage mit Optionen und Empfehlung", async () => {
+  const { readdirSync } = await import("node:fs");
+  const summaryOf = (dataDir: string) => JSON.parse(readFileSync(join(dataDir, "runs", readdirSync(join(dataDir, "runs"))[0]), "utf8"));
+  const build = await finishRun("build", {
+    "status.json": JSON.stringify({ status: "accepting", pr: "https://x/pull/1", summary: "Gebaut mit ghp_0123456789abcdefghijABCDEF",
+      assessment: "careful", assessmentReason: "Zeitzone geraten", criteria: { passed: 17, total: 18 },
+      assumptions: ["Zeitzone UTC", "Token ghp_0123456789abcdefghijABCDEF"], secrets: ["MAIL_API_KEY", "kein Name", "MAIL_API_KEY"] }),
+    "verify.json": greenVerify(), "claude.jsonl": result(),
+  });
+  const s = summaryOf(join(build.dir, "..", ".."));
+  assert.equal(s.status, "accepting");
+  assert.equal(s.assessment, "careful");
+  assert.equal(s.assessmentReason, "Zeitzone geraten");
+  assert.deepEqual(s.criteria, { passed: 17, total: 18 });
+  assert.equal(s.assumptions.length, 2);
+  assert.deepEqual(s.secrets, ["MAIL_API_KEY"]);
+  assert.ok(!JSON.stringify(s).includes("ghp_0123"), "redact() gilt auch für die Felder und status.json");
+
+  const question = await finishRun("check", {
+    "status.json": JSON.stringify({ status: "question", question: "Wo?", options: ["OFE", "Port", "Log"], recommend: 1 }), "claude.jsonl": result(),
+  });
+  const q = summaryOf(join(question.dir, "..", ".."));
+  assert.deepEqual(q.options, ["OFE", "Port", "Log"]);
+  assert.equal(q.recommend, 1);
+  assert.equal(q.reported.question, "Wo?");
+
+  // Alte Form: keine Felder oben, reported wie bisher
+  const old = await finishRun("check", { "status.json": '{"status":"question","question":"A oder B?"}', "claude.jsonl": result() });
+  const o = summaryOf(join(old.dir, "..", ".."));
+  assert.ok(!("options" in o) && !("assessment" in o) && !("secrets" in o), JSON.stringify(o));
+  assert.equal(o.reported.question, "A oder B?");
+});
+
+test("reportData: nur gültige Werte; Empfehlung nur innerhalb der Optionen", () => {
+  assert.deepEqual(reportData({}), {});
+  assert.deepEqual(reportData({ options: ["nur eine"], recommend: 1 }), {});
+  assert.deepEqual(reportData({ options: ["a", "b"], recommend: 3 }), { options: ["a", "b"] });
+  assert.deepEqual(reportData({ assessment: "maybe", criteria: { passed: 3, total: 2 }, assumptions: [], secrets: ["a b"] }), {});
+  assert.deepEqual(reportData({ assessment: "safe", assessmentReason: "ok", criteria: { passed: 0, total: 3 } }),
+    { assessment: "safe", assessmentReason: "ok", criteria: { passed: 0, total: 3 } });
+});
+
+test("Antwort mit einem Buchstaben: B, B., **B**, (B), B) …, B: …, B und eine Notiz darunter, Option b; ein Wort wie 'A better' oder 'Bitte' nicht", () => {
+  for (const yes of ["B", "B.", "**B**", "(B)", "B) weil kürzer", "B: weil kürzer", "B – mit Notiz", "B\n\nNotiz: bitte mit Test", "Option b", "Variante B, aber …", "b",
+    "<!-- software-factory-board: alex 0123456789abcdef -->\nB\n\nmit Notiz"]) {
+    assert.equal(chosenLetter(yes, 3), 1, JSON.stringify(yes));
+  }
+  for (const no of ["A better idea: …", "Bitte noch einmal", "Bei B wäre", "D", "b wäre besser", "Ich nehme B", ""]) {
+    assert.equal(chosenLetter(no, 3), null, JSON.stringify(no));
+  }
+});
+
+test("Antwort nur 'B' auf eine Rückfrage mit Optionen: der Auftrag des nächsten Laufs nennt den Text von Option B", async () => {
+  const dataDir = tmp();
+  mkdirSync(join(dataDir, "runs"), { recursive: true });
+  writeFileSync(join(dataDir, "runs", "2026-12-10T10-00-00-000Z__a__b__7__build.json"), JSON.stringify({
+    repo: "a/b", issue: 7, phase: "build", status: "question", options: ["In OFE", "Metrik-Port im Runner", "Nur loggen"], recommend: 1,
+    reported: { status: "question", question: "Wo?" },
+  }));
+  // Ein älterer Lauf eines anderen Issues und eines anderen Repos zählt nicht
+  writeFileSync(join(dataDir, "runs", "2026-12-10T11-00-00-000Z__a__b__8__build.json"), JSON.stringify({ status: "accepting" }));
+  const questionComment = c("alex", "<!-- software-factory:question:build -->\n### ❓ Rückfrage\n\nWo?\n\n- **A** In OFE (empfohlen)\n- **B** Metrik-Port im Runner");
+  listIssues = JSON.stringify([{ ...issue([questionComment, c("alex", "B")]), labels: [{ name: "factory" }, { name: "factory:question" }] }]);
+  calls.length = 0;
+  try { await tick(cfg({ dataDir, repos: ["a/b"], maxParallel: 2 })); } finally { listIssues = "[]"; }
+  const run = calls.find((x) => x.cmd[0] === "docker" && x.cmd[1] === "run");
+  assert.ok(run?.cmd.includes("sf.mode=answer") && run.cmd.includes("PHASE=build"), run?.cmd.join(" "));
+  const prompt = readFileSync(join(dataDir, "jobs", "a__b__7", "prompt.md"), "utf8");
+  assert.ok(prompt.includes('the human chose option B, "Metrik-Port im Runner"'), prompt);
+  assert.ok(!prompt.includes("the option you recommended"), prompt);
+
+  // Freier Text statt Buchstabe, oder eine Rückfrage des Runners ohne Optionen: keine solche Zeile
+  const issueOf = (comments: any[]) => ({ ...issue(comments), labels: [{ name: "factory:question" }] }) as any;
+  assert.equal(chosenOption(cfg({ dataDir }), "a/b", issueOf([questionComment, c("alex", "Lieber ganz anders: …")])), null);
+  assert.deepEqual(chosenOption(cfg({ dataDir }), "a/b", issueOf([questionComment, c("alex", "A")])), { letter: "A", text: "In OFE", recommended: true });
+  assert.equal(chosenOption(cfg({ dataDir }), "a/b", issueOf([questionComment, c("fremd", "C")])), null, "nur berechtigte Antworten");
+  writeFileSync(join(dataDir, "runs", "2026-12-10T12-00-00-000Z__a__b__7__check.json"), JSON.stringify({ status: "waiting", reported: { status: "waiting" } }));
+  assert.equal(questionOptions(cfg({ dataDir }), "a/b", 7), null, "der neueste Lauf endete nicht mit der Rückfrage");
+});

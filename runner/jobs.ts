@@ -12,6 +12,7 @@ import { startGate } from "./ci.ts";
 import { syncBoard } from "./board.ts";
 import { type BranchCommit, checkBuild } from "./build-check.ts";
 import { buildPrompt } from "./prompt.ts";
+import { redactDeep, reportData } from "./report.ts";
 
 // ---------- Jobs ----------
 
@@ -191,13 +192,14 @@ export async function finish(cfg: Config, c: Container, reason?: string, opts: {
   const steps = c.phase === "build"
     ? stepSeconds(readJobFile(join(dir, "steps.jsonl"), 100_000), Number.isFinite(Date.parse(status.at ?? "")) ? Date.parse(status.at!) : Date.parse(c.finishedAt))
     : null;
-  // Kurze Zusammenfassung des Laufs dauerhaft festhalten: Grundlage für den Verbesserungs-Lauf
+  // Kurze Zusammenfassung des Laufs dauerhaft festhalten: Grundlage für den Verbesserungs-Lauf und das Board.
+  // Die strukturierten Felder (#46) geprüft oben, status.json als `reported`, beides ohne Zugangsdaten.
   try {
     const runsDir = join(cfg.dataDir, "runs");
     mkdirSync(runsDir, { recursive: true });
     writeFileSync(join(runsDir, `${new Date().toISOString().replace(/[:.]/g, "-")}__${c.repo.replace("/", "__")}__${c.issue}__${c.phase}.json`), JSON.stringify({
       repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode, model, effort, exitCode: c.exitCode,
-      status: metricStatus, problem, reported: status,
+      status: metricStatus, problem, ...reportData(status), reported: redactDeep(status),
       result: typeof result.result === "string" ? redact(result.result.slice(0, 4000)) : null,
       turns: result.num_turns ?? null, costUsd: result.total_cost_usd ?? null, ...(steps ? { steps } : {}), errTail, containerLog,
     }, null, 2));

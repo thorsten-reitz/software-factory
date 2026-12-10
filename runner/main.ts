@@ -29,6 +29,7 @@ import type { RebaseState } from "./issues.ts";
 import { previewLink, syncPreviews } from "./previews.ts";
 import { improveRunning, maybeImprove } from "./improve.ts";
 import { maybeTriage, syncTriage } from "./triage.ts";
+import { answerLine, chosenOption } from "./report.ts";
 
 /** Exit-Code bei Konfigurationsfehlern (EX_CONFIG). Die systemd-Unit startet den Runner danach nicht neu. */
 export const EXIT_CONFIG = 78;
@@ -324,7 +325,9 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       log("waiting:released", { repo, issue: issue.number, needs: released });
       await launch(cfg, repo, issue, phase, mode, prUrl, `Merged dependencies: ${released.map((n) => `#${n}`).join(", ")}`);
     } else {
-      await launch(cfg, repo, issue, phase, mode, prUrl);
+      // Antwort auf eine Rückfrage mit Optionen nur mit dem Buchstaben (#46): der Auftrag nennt den Text der Option
+      const choice = mode === "answer" && marker?.status === "question" ? chosenOption(cfg, repo, issue) : null;
+      await launch(cfg, repo, issue, phase, mode, prUrl, choice ? answerLine(choice) : undefined);
     }
     slots.free--;
   }

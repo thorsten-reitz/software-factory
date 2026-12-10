@@ -10,7 +10,7 @@ Agents run unattended; nobody reads the chat. A guess on an open decision produc
 
 ## Decision
 
-When a run meets an open decision it cannot resolve from the spec, the code or the documents, it ends with `factory-report question`, naming the decision and offering two or three concrete options with a recommendation. It never asks in the chat (no `AskUserQuestion`, no plan mode) and never waits. The human's answer on the issue is binding; the runner restarts the same phase with mode `answer`.
+When a run meets an open decision it cannot resolve from the spec, the code or the documents, it ends with `factory-report question`, naming the decision and offering two or three concrete options with a recommendation (since #46 as `--option` arguments with `--recommend`, shown as a lettered list). It never asks in the chat (no `AskUserQuestion`, no plan mode) and never waits. The human's answer on the issue is binding; the runner restarts the same phase with mode `answer`, and an answer of just a letter reaches the agent with the text of that option.
 
 ## Alternatives considered
 
@@ -24,5 +24,5 @@ When a run meets an open decision it cannot resolve from the spec, the code or t
 
 ## Check
 
-- `grep -n 'needs --question' image/bin/factory-report` finds the guard for `question` and `rejected`.
+- `grep -n 'needs --question' image/bin/factory-report` finds the guard for `question` and `rejected`; `grep -n 'needs 2 to 4 options' image/bin/factory-report` finds the guard for the options.
 - `git grep -n "AskUserQuestion" -- playbooks/ workflows/` finds only the prohibition in `playbooks/factory.md` (rule 2).
