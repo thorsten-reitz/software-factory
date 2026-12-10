@@ -2,7 +2,7 @@
 
 **Status:** in force
 **Date:** 2026-12-10
-**Source:** interview on 2026-12-10; `README.md` ("Sprache"), `runner/main.ts` (`languageRule`, `projectLanguage`), `runner/strings.ts`, `image/bin/factory-report`, `image/bin/factory-verify`, `image/bin/factory-screenshot`
+**Source:** interview on 2026-12-10; `README.md` ("Sprache"), `runner/prompt.ts` (`languageRule`), `runner/language.ts` (`projectLanguage`), `runner/strings.ts`, `image/bin/factory-report`, `image/bin/factory-verify`, `image/bin/factory-screenshot`
 
 ## Context
 

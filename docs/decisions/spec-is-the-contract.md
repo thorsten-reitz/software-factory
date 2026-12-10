@@ -2,7 +2,7 @@
 
 **Status:** in force
 **Date:** 2026-12-10
-**Source:** interview on 2026-12-10; fixed limit in `playbooks/improve.md`; `playbooks/factory.md` (rule 4), `image/hooks/protected-paths`, `image/hooks/factory-hook`, `runner/main.ts` (`checkBuild`)
+**Source:** interview on 2026-12-10; fixed limit in `playbooks/improve.md`; `playbooks/factory.md` (rule 4), `image/hooks/protected-paths`, `image/hooks/factory-hook`, `runner/build-check.ts` (`checkBuild`)
 
 ## Context
 
@@ -25,5 +25,5 @@ Only the human changes a `spec.md`. Agents never change it, not even an obvious 
 ## Check
 
 - `grep -n '^spec ' image/hooks/protected-paths` finds `spec     ^features/[^/]+/spec\.md$`.
-- `git grep -n "specChanged" -- runner/main.ts` finds the rejection in `checkBuild`.
+- `git grep -n "specChanged" -- runner/build-check.ts` finds the rejection in `checkBuild`.
 - `git grep -n "The spec is the contract" -- playbooks/factory.md` finds rule 4.

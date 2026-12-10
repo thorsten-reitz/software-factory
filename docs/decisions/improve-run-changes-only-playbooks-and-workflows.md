@@ -2,7 +2,7 @@
 
 **Status:** in force
 **Date:** 2026-12-10
-**Source:** interview on 2026-12-10; `playbooks/improve.md` (step 3 and limits), `runner/main.ts` (`maybeImprove`), `image/improve.sh`
+**Source:** interview on 2026-12-10; `playbooks/improve.md` (step 3 and limits), `runner/improve.ts` (`maybeImprove`), `image/improve.sh`
 
 ## Context
 
@@ -24,4 +24,4 @@ The improvement run may change only files under `playbooks/` and `workflows/` an
 ## Check
 
 - `grep -n "Erlaubt sind nur" playbooks/improve.md` finds the allowed paths; `grep -n "Keine Änderungen an" playbooks/improve.md` finds the forbidden ones.
-- `git grep -n '/data/runs:ro' -- runner/main.ts` finds the read-only mount in `maybeImprove`.
+- `git grep -n '/data/runs:ro' -- runner/improve.ts` finds the read-only mount in `maybeImprove`.

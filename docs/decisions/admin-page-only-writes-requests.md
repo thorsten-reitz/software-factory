@@ -2,7 +2,7 @@
 
 **Status:** in force
 **Date:** 2026-12-10
-**Source:** interview on 2026-12-10; `admin/main.ts` (header comment), `runner/main.ts` ("Steuerung durch die Admin-Seite")
+**Source:** interview on 2026-12-10; `admin/main.ts` (header comment), `runner/control.ts` ("Steuerung durch die Admin-Seite")
 
 ## Context
 
