@@ -22,6 +22,10 @@ let specAnswers: Record<string, any> = {};
 let waitingRuns: Record<string, any[]> = {};
 let pendingDeployments: Record<string, any[]> = {};
 let ghFails: Record<string, string> = {};
+/** Aufgezeichnete Antworten der Abfrage für den Verlauf eines Issues: "repo#nr" → repository */
+let issueAnswers: Record<string, any> = {};
+/** Neueste Veröffentlichung je Repo (gh api repos/…/releases/latest --jq .tag_name) */
+let releases: Record<string, string> = {};
 let dockerDown = false;
 const argValue = (cmd: string[], name: string) => cmd.find((a) => a.startsWith(`${name}=`))?.slice(name.length + 1);
 const streamOf = (s: string) => new Blob([s]).stream();
@@ -50,11 +54,14 @@ const streamOf = (s: string) => new Blob([s]).stream();
       const query = argValue(cmd, "query") ?? "";
       if (ghFails[repo]) { code = 1; out = ghFails[repo]; }
       else if (query.includes("closedFactory")) out = JSON.stringify({ data: { repository: graphs[repo] ?? null } });
+      else if (query.includes("LABELED_EVENT, ISSUE_COMMENT")) out = JSON.stringify({ data: { repository: issueAnswers[`${repo}#${argValue(cmd, "number")}`] ?? null } });
       else out = JSON.stringify({ data: { repository: specAnswers[repo] ?? {} } });
     }
     else if (bin === "gh" && a1 === "api") {
       const m = a2.match(/^repos\/([^/]+\/[^/]+)\/actions\/runs(?:\/(\d+)\/pending_deployments|\?status=waiting.*)$/);
-      if (m && m[2]) out = JSON.stringify(pendingDeployments[m[2]] ?? []);
+      const rel = a2.match(/^repos\/([^/]+\/[^/]+)\/releases\/latest$/);
+      if (rel) { if (releases[rel[1]]) out = releases[rel[1]] + "\n"; else { code = 1; out = "HTTP 404: Not Found"; } }
+      else if (m && m[2]) out = JSON.stringify(pendingDeployments[m[2]] ?? []);
       else if (m) out = JSON.stringify({ total_count: (waitingRuns[m[1]] ?? []).length, workflow_runs: waitingRuns[m[1]] ?? [] });
       else { code = 1; out = `unexpected gh api ${a2}`; }
     }
@@ -73,6 +80,7 @@ const {
   titleHasId, BOARD_QUERY,
 } = await import("./board.ts");
 const { ADMIN_TEXT } = await import("./strings.ts");
+const { resetReleaseCache } = await import("./health.ts");
 const { heldUntil, holdFile, stopDir } = await import("../runner/main.ts");
 
 const DOMAIN = "sf-admin.example.org";
@@ -84,7 +92,7 @@ const cfg = (extra: Partial<Config> = {}): Config => ({
 });
 const reset = () => {
   calls.length = 0; containers = {}; improveRunning = false; dockerDown = false;
-  graphs = {}; specAnswers = {}; waitingRuns = {}; pendingDeployments = {}; ghFails = {}; resetBoardCache();
+  graphs = {}; specAnswers = {}; waitingRuns = {}; pendingDeployments = {}; ghFails = {}; issueAnswers = {}; releases = {}; resetBoardCache(); resetReleaseCache();
 };
 const req = (path: string, init: RequestInit & { user?: string } = {}) => {
   const headers = new Headers(init.headers);
@@ -679,5 +687,517 @@ test("Texte der Seite: gleiche Schlüssel auf Deutsch und Englisch, alle Zustän
     for (const c of ["success", "failure", "pending"]) assert.ok(t[`checks_${c}`], c);
     for (const a of ["safe", "careful"]) assert.ok(t[`assessment_${a}`], a);
     for (const r of ["success", "failed", "unknown"]) assert.ok(t[`action_${r}`], r);
+  }
+});
+
+// ---------- Verlauf und Statistik (#50) ----------
+
+const { classify, comparePeriods, computeStats, statRows, totals } = await import("./stats.ts");
+const { buildTimeline, issueTimeline, parseIssueGraph, resetTimelineCache } = await import("./timeline.ts");
+const { issueLists } = await import("./board.ts");
+const { spawnSync } = await import("node:child_process");
+
+const at = (s: string) => Date.parse(s);
+const ev = (t: string, from: string | null, to: string, extra: Record<string, unknown> = {}) => ({ t, repo: "a/b", issue: 7, from, to, ...extra });
+const metric = (t: string, phase: string, mode: string, status: string, seconds: number, extra: Record<string, unknown> = {}) =>
+  ({ t, repo: "a/b", issue: 7, phase, mode, status, seconds, turns: 10, costUsd: 1, ...extra });
+/** Ein fertiges Issue: Prüfung, Warteschlange, Bau mit Rückfrage, Antwort, Bau, Warteschlange, Abnahme, Review bis zum Merge */
+const finishedEvents = () => [
+  ev("2026-12-08T09:02:00.000Z", null, "new"),
+  ev("2026-12-08T09:03:00.000Z", "new", "checking"),
+  ev("2026-12-08T09:07:20.000Z", "checking", "approved"),
+  ev("2026-12-08T09:18:00.000Z", "approved", "working"),
+  ev("2026-12-08T09:49:10.000Z", "working", "question"),
+  ev("2026-12-08T13:29:10.000Z", "question", "working"),
+  ev("2026-12-08T14:00:10.000Z", "working", "accepting"),
+  ev("2026-12-08T14:20:10.000Z", "accepting", "review"),
+  ev("2026-12-09T09:00:00.000Z", "review", "done"),
+];
+const finishedRuns = () => [
+  metric("2026-12-08T09:07:15.000Z", "check", "new", "approved", 240),
+  metric("2026-12-08T09:49:05.000Z", "build", "new", "question", 1860),
+  metric("2026-12-08T14:00:05.000Z", "build", "answer", "accepting", 1800),
+  metric("2026-12-08T14:20:05.000Z", "accept", "new", "review", 600),
+];
+const changesOf = (evs: any[]) => evs.map((e) => ({ at: at(e.t), to: e.to, needs: e.needs }));
+
+test("Lücken: Lauf ist Agent-Zeit, Rückfrage und Review warten auf dich, freigegeben und Arbeitsstatus ohne Lauf sind Warteschlange", () => {
+  const evs = finishedEvents();
+  const segs = classify(changesOf(evs), finishedRuns() as any, at(evs[0].t), at(evs[evs.length - 1].t));
+  assert.deepEqual(segs.map((s) => s.run ? `agent:${s.run.phase}` : `${s.category}:${s.status}`), [
+    "queued:new", "agent:check", "queued:approved", "agent:build", "you:question", "agent:build", "queued:accepting", "agent:accept", "you:review",
+  ]);
+  // Lückenlos und ohne Überlappung
+  for (let i = 1; i < segs.length; i++) assert.equal(segs[i].start, segs[i - 1].end);
+  const t = totals(segs);
+  assert.equal(t.total, at("2026-12-09T09:00:00Z") - at("2026-12-08T09:02:00Z"));
+  assert.equal(t.agent, 4595_000, "Läufe samt kurzer Takt-Lücken (unter 2 min) an ihren Rändern");
+  assert.equal(t.queued, 1295_000, "neu 1 min, freigegeben 10 min 40 s, Abnahme wartet 9 min 55 s");
+  assert.equal(t.you, 80390_000, "Rückfrage 3 h 40 min, Review bis zum Merge");
+  assert.equal(t.other, 0);
+  assert.equal(t.agent + t.you + t.queued + t.other, t.total);
+});
+
+test("Lücken: Warten mit Abhängigkeiten und pausiert sind anderes Warten, Warten ohne Abhängigkeit wartet auf dich", () => {
+  const changes = [
+    { at: at("2026-12-08T10:00:00Z"), to: "waiting", needs: [91] },
+    { at: at("2026-12-08T11:00:00Z"), to: "waiting" },
+    { at: at("2026-12-08T12:00:00Z"), to: "paused" },
+    { at: at("2026-12-08T13:00:00Z"), to: "review" },
+  ];
+  const segs = classify(changes, [], at("2026-12-08T10:00:00Z"), at("2026-12-08T14:00:00Z"));
+  assert.deepEqual(segs.map((s) => s.category), ["dependencies", "you", "paused", "you"]);
+  assert.deepEqual(segs[0].needs, [91]);
+  const t = totals(segs);
+  assert.equal(t.other, 2 * 3600_000);
+  assert.equal(t.you, 2 * 3600_000);
+  assert.equal(t.agent + t.you + t.queued + t.other, t.total);
+  assert.deepEqual(classify(changes, [], 5, 5), [], "ohne Dauer keine Abschnitte");
+});
+
+test("Verlauf aus events.jsonl: jeder Lauf mit Phase, Modus, Ergebnis, Schritten; jede Lücke benannt; Grund eines Fehlschlags", () => {
+  const evs = [...finishedEvents().slice(0, 4), ev("2026-12-08T09:49:10.000Z", "working", "failed"), ev("2026-12-08T10:30:00.000Z", "failed", "working"),
+    ev("2026-12-08T11:00:10.000Z", "working", "accepting")];
+  const runs = [...finishedRuns().slice(0, 1), metric("2026-12-08T09:49:05.000Z", "build", "new", "failed", 1860),
+    metric("2026-12-08T11:00:05.000Z", "build", "retry", "accepting", 1500)];
+  const details = [{ at: at("2026-12-08T09:49:05.040Z"), phase: "build", problem: "Pflicht-Checks nicht grün", detail: "npm test: 2 failed" }];
+  const t = buildTimeline({ repo: "a/b", issue: 7, label: "factory", events: evs as any, runs: runs as any, details, graph: null, now: at("2026-12-08T12:00:00Z") });
+  assert.equal(t.source, "events");
+  assert.equal(t.open, true);
+  const lines = t.entries.map((e: any) => e.kind === "run" ? `run:${e.phase}:${e.mode}:${e.result}` : e.kind === "gap" ? `gap:${e.category}:${e.status}` : e.kind);
+  assert.deepEqual(lines, ["start", "gap:queued:new", "run:check:new:approved", "gap:queued:approved", "run:build:new:failed", "gap:you:failed",
+    "gap:queued:working", "run:build:retry:accepting", "gap:queued:accepting"]);
+  const failed: any = t.entries.find((e: any) => e.kind === "run" && e.result === "failed");
+  assert.equal(failed.problem, "Pflicht-Checks nicht grün");
+  assert.equal(failed.detail, "npm test: 2 failed");
+  assert.equal(failed.turns, 10);
+  assert.equal(t.totals.agent + t.totals.you + t.totals.queued + t.totals.other, t.totals.total);
+  assert.equal(t.totals.total, at("2026-12-08T12:00:00Z") - at("2026-12-08T09:02:00Z"));
+});
+
+/** Antwort der Abfrage für den Verlauf: ein Issue von vor events.jsonl, Statuswechsel nur als Label-Wechsel */
+const oldIssueAnswer = () => ({
+  issue: {
+    title: "PROJ-3 Altes Issue", url: "https://github.com/a/b/issues/40", createdAt: "2026-11-01T08:00:00Z", closedAt: "2026-11-02T12:00:00Z",
+    labels: { nodes: [{ name: "factory" }, { name: "factory:done" }] },
+    timelineItems: { nodes: [
+      { __typename: "LabeledEvent", createdAt: "2026-11-01T09:00:00Z", label: { name: "factory" } },
+      { __typename: "LabeledEvent", createdAt: "2026-11-01T09:00:30Z", label: { name: "factory:new" } },
+      { __typename: "LabeledEvent", createdAt: "2026-11-01T09:01:00Z", label: { name: "factory:checking" } },
+      { __typename: "IssueComment", createdAt: "2026-11-01T09:01:05Z", url: "https://github.com/a/b/issues/40#c1", body: "<!-- software-factory:claimed -->\\nÜbernommen", author: { login: "factory-bot" } },
+      { __typename: "LabeledEvent", createdAt: "2026-11-01T09:05:00Z", label: { name: "factory:waiting" } },
+      { __typename: "IssueComment", createdAt: "2026-11-01T09:05:02Z", url: "https://github.com/a/b/issues/40#c2", body: "<!-- software-factory:waiting:check -->\\n<!-- software-factory-needs: 39 -->", author: { login: "factory-bot" } },
+      { __typename: "LabeledEvent", createdAt: "2026-11-01T15:00:00Z", label: { name: "factory:checking" } },
+      { __typename: "LabeledEvent", createdAt: "2026-11-01T15:04:00Z", label: { name: "factory:question" } },
+      { __typename: "IssueComment", createdAt: "2026-11-01T18:00:00Z", url: "https://github.com/a/b/issues/40#c3", body: "Antwort: B", author: { login: "alex" } },
+      { __typename: "LabeledEvent", createdAt: "2026-11-01T18:01:00Z", label: { name: "factory:working" } },
+      { __typename: "LabeledEvent", createdAt: "2026-11-01T18:40:00Z", label: { name: "factory:review" } },
+      { __typename: "LabeledEvent", createdAt: "2026-11-02T12:00:30Z", label: { name: "factory:done" } },
+    ] },
+  },
+  pullRequests: { nodes: [{ number: 41, url: "https://github.com/a/b/pull/41", state: "MERGED", mergedAt: "2026-11-02T12:00:00Z" }] },
+});
+
+test("Verlauf eines Issues von vor der Einführung: aus den Label-Wechseln und Kommentaren auf GitHub", async () => {
+  reset();
+  resetTimelineCache();
+  const c = cfg();
+  writeFileSync(join(c.dataDir, "metrics.jsonl"), [
+    { ...metric("2026-11-01T09:05:00.000Z", "check", "new", "waiting", 230), issue: 40 },
+    { ...metric("2026-11-01T15:04:00.000Z", "check", "dependencies-merged", "question", 230), issue: 40 },
+    { ...metric("2026-11-01T18:40:00.000Z", "build", "answer", "review", 2300), issue: 40 },
+  ].map((m) => JSON.stringify(m)).join("\n") + "\n");
+  // events.jsonl hat Zeilen, aber nicht von Anfang an für dieses Issue
+  writeFileSync(join(c.dataDir, "events.jsonl"), JSON.stringify({ t: "2026-11-02T12:00:30.000Z", repo: "a/b", issue: 40, from: "review", to: "done" }) + "\n");
+  issueAnswers["a/b#40"] = oldIssueAnswer();
+  const t = await issueTimeline(c, "a/b", 40, null, at("2026-12-10T12:00:00Z"));
+  assert.equal(t.source, "github");
+  assert.equal(t.title, "PROJ-3 Altes Issue");
+  assert.equal(t.start, "2026-11-01T09:00:00.000Z", "Übergabe: Label factory");
+  assert.equal(t.open, false);
+  assert.equal(t.links.pr, "https://github.com/a/b/pull/41");
+  assert.equal(t.links.checks, "https://github.com/a/b/pull/41/checks");
+  const gaps = t.entries.filter((e: any) => e.kind === "gap").map((e: any) => `${e.category}:${e.status}`);
+  assert.deepEqual(gaps, ["queued:new", "dependencies:waiting", "you:question", "you:review"]);
+  assert.deepEqual((t.entries.find((e: any) => e.category === "dependencies") as any).needs, [39]);
+  assert.equal(t.entries.filter((e: any) => e.kind === "run").length, 3);
+  const comments = t.entries.filter((e: any) => e.kind === "comment");
+  assert.deepEqual(comments.map((e: any) => e.login), ["alex"], "nur Kommentare von Menschen, ohne Inhalt");
+  assert.ok(!JSON.stringify(t).includes("Antwort: B"));
+  assert.equal(t.totals.agent + t.totals.you + t.totals.queued + t.totals.other, t.totals.total);
+  // GitHub nicht erreichbar: trotzdem ein Verlauf aus den Dateien, mit Hinweis
+  resetTimelineCache();
+  ghFails["a/b"] = "HTTP 502";
+  const partial = await issueTimeline(c, "a/b", 40, null, at("2026-12-10T12:00:00Z"));
+  assert.ok(partial.error?.includes("HTTP 502"));
+  assert.equal(partial.entries.filter((e: any) => e.kind === "run").length, 3);
+});
+
+test("Verlauf über /api/timeline: nur beobachtete Repos und gültige Nummern; Lauf-Zusammenfassung mit Grund aus runs/", async () => {
+  reset();
+  resetTimelineCache();
+  const c = cfg();
+  const h = createHandler(() => c);
+  for (const [q, code] of [["repo=x/y&issue=7", 400], ["repo=a/b&issue=0", 400], ["repo=a/b&issue=abc", 400]] as const) {
+    assert.equal((await h(req(`/api/timeline?${q}`, { user: "thorsten-reitz" }))).status, code, q);
+  }
+  writeFileSync(join(c.dataDir, "events.jsonl"), [ev("2026-12-08T09:02:00.000Z", null, "new"), ev("2026-12-08T09:03:00.000Z", "new", "checking"),
+    ev("2026-12-08T09:07:20.000Z", "checking", "failed")].map((e) => JSON.stringify(e)).join("\n") + "\n");
+  writeFileSync(join(c.dataDir, "metrics.jsonl"), JSON.stringify(metric("2026-12-08T09:07:15.000Z", "check", "new", "failed", 240)) + "\n");
+  mkdirSync(join(c.dataDir, "runs"));
+  writeFileSync(join(c.dataDir, "runs", "2026-12-08T09-07-15-010Z__a__b__7__check.json"), JSON.stringify({
+    repo: "a/b", issue: 7, phase: "check", status: "failed", problem: "Kein Ergebnis (status.json fehlt)",
+    result: null, errTail: "Error: GH_TOKEN=ghp_abcdefghijklmnopqrstuvwxyz0123456789 ungültig", reported: {},
+  }));
+  issueAnswers["a/b#7"] = { issue: { title: "PROJ-7 Neu", url: "https://github.com/a/b/issues/7", createdAt: "2026-12-08T09:00:00Z", closedAt: null,
+    labels: { nodes: [{ name: "factory" }, { name: "factory:failed" }] }, timelineItems: { nodes: [] } }, pullRequests: { nodes: [] } };
+  const res = await h(req("/api/timeline?repo=a/b&issue=7", { user: "thorsten-reitz" }));
+  assert.equal(res.status, 200);
+  const t = await res.json();
+  assert.equal(t.source, "events");
+  const run = t.entries.find((e: any) => e.kind === "run");
+  assert.equal(run.problem, "Kein Ergebnis (status.json fehlt)");
+  assert.ok(run.detail.includes("ungültig") && !run.detail.includes("ghp_abcdefghij"), run.detail);
+  assert.equal(t.entries[t.entries.length - 1].category, "you");
+});
+
+test("Listen In Arbeit und Fertig in den letzten 7 Tagen", () => {
+  const graph = recorded();
+  graph.factory.nodes.push(ghIssue(96, "PROJ-15 Wartet", "waiting", "2026-12-10T08:00:00Z"), ghIssue(97, "PROJ-16 Neu", "new", "2026-12-10T11:30:00Z"));
+  graph.closedFactory = { nodes: [
+    { number: 70, title: "PROJ-5 Fertig", url: "https://github.com/a/b/issues/70", closedAt: "2026-12-08T10:00:00Z", labels: { nodes: [{ name: "factory" }, { name: "factory:done" }] } },
+    { number: 71, title: "PROJ-6 Alt", url: "https://github.com/a/b/issues/71", closedAt: "2026-11-20T10:00:00Z", labels: { nodes: [{ name: "factory" }, { name: "factory:done" }] } },
+    { number: 72, title: "PROJ-7 Zu ohne Merge", url: "https://github.com/a/b/issues/72", closedAt: "2026-12-09T10:00:00Z", labels: { nodes: [{ name: "factory" }, { name: "factory:review" }] } },
+    { number: 73, title: "PROJ-8 Neuer fertig", url: "https://github.com/a/b/issues/73", closedAt: "2026-12-10T10:00:00Z", labels: { nodes: [{ name: "factory" }, { name: "factory:done" }] } },
+  ] };
+  const { progress, done } = issueLists(graph, at("2026-12-10T12:00:00Z"));
+  assert.deepEqual(progress.map((p) => `${p.number}:${p.status}`), ["96:waiting", "95:working", "97:new"], "am längsten wartend zuerst");
+  assert.deepEqual(done.map((p) => p.number), [73, 70], "neueste zuerst, nur factory:done, nur 7 Tage");
+  // Gleiche Antwort, Board-Einträge unverändert: In Arbeit zählt nicht zu "wartet auf dich"
+  const { items } = deriveRepo("a/b", { graph, specs: recordedSpecs(), waiting: recordedWaiting(), summaries: recordedRuns() }, at("2026-12-10T12:00:00Z"));
+  assert.ok(!items.some((i) => i.number === 95 || i.number === 96 || i.number === 97));
+});
+
+test("Status: In Arbeit mit laufendem Lauf (wievielter, Schritt) und den Abhängigkeiten eines wartenden Issues", async () => {
+  reset();
+  const c = cfg({ repos: ["a/b"] });
+  const graph = recorded();
+  graph.factory.nodes.push(ghIssue(96, "PROJ-15 Wartet", "waiting", "2026-12-10T08:00:00Z"));
+  graphs["a/b"] = graph;
+  containers = { "sf-a-b-95": ["a/b", 95, "build"] };
+  mkdirSync(join(c.dataDir, "jobs", "a__b__95"), { recursive: true });
+  writeFileSync(join(c.dataDir, "jobs", "a__b__95", "status.json"), JSON.stringify({ step: "tests" }));
+  writeFileSync(join(c.dataDir, "metrics.jsonl"), JSON.stringify({ ...metric("2026-12-10T08:00:00.000Z", "check", "new", "approved", 200), issue: 95 }) + "\n");
+  writeFileSync(join(c.dataDir, "events.jsonl"), JSON.stringify({ t: "2026-12-10T08:00:00.000Z", repo: "a/b", issue: 96, from: "checking", to: "waiting", needs: [95] }) + "\n");
+  const s = await status(c, "thorsten-reitz");
+  const card = s.board.repos.find((r: any) => r.repo === "a/b")!;
+  const p95 = card.progress.find((p: any) => p.number === 95)!;
+  assert.deepEqual(p95.run, { n: 2, startedAt: "2026-12-01T10:00:00Z", phase: "build" });
+  assert.equal(p95.step, "tests");
+  assert.deepEqual(card.progress.find((p: any) => p.number === 96)!.needs, [95]);
+});
+
+/** Läufe und Statuswechsel relativ zu jetzt: Ereignis-Datei seit 20 Tagen, zwei gemergte Issues in den letzten 14 Tagen */
+function statsData(dataDir: string, now: number) {
+  const d = (days: number, h = 0) => new Date(now - days * 86400000 + h * 3600000).toISOString();
+  const m = (t: string, issue: number, phase: string, mode: string, status: string, seconds: number, cost = 1, repo = "a/b") =>
+    JSON.stringify({ t, repo, issue, phase, mode, status, seconds, turns: 12, costUsd: cost, model: "opus" });
+  const e = (t: string, issue: number, from: string | null, to: string, repo = "a/b") => JSON.stringify({ t, repo, issue, from, to });
+  writeFileSync(join(dataDir, "metrics.jsonl"), [
+    m(d(25), 1, "check", "new", "question", 300), m(d(24), 1, "build", "new", "accepting", 1800, 3), m(d(24, 1), 1, "accept", "new", "review", 600),
+    m(d(10), 2, "check", "new", "approved", 240), m(d(10, 1), 2, "build", "new", "accepting", 2000, 4), m(d(10, 2), 2, "accept", "new", "working", 500),
+    m(d(10, 3), 2, "build", "rework", "accepting", 900), m(d(10, 4), 2, "accept", "new", "review", 400),
+    m(d(6), 3, "check", "new", "approved", 200), m(d(6, 1), 3, "build", "new", "failed", 700), m(d(5), 3, "build", "retry", "accepting", 1500),
+    m(d(5, 1), 3, "accept", "new", "review", 300),
+    m(d(4), 9, "check", "new", "rejected", 100, 0.5, "c/d"),
+    "kaputte Zeile",
+  ].join("\n") + "\n");
+  writeFileSync(join(dataDir, "events.jsonl"), [
+    e(d(20), 5, "review", "done"), // Issue von vor der Datei: nicht ganz erfasst
+    e(d(10, -1), 2, null, "new"), e(d(10, -0.95), 2, "new", "checking"), e(d(10, 0.02), 2, "checking", "approved"),
+    e(d(10, 0.2), 2, "approved", "working"), e(d(10, 1.02), 2, "working", "accepting"), e(d(10, 2.02), 2, "accepting", "working"),
+    e(d(10, 3.02), 2, "working", "accepting"), e(d(10, 4.02), 2, "accepting", "review"), e(d(9), 2, "review", "done"),
+    e(d(6, -1), 3, null, "new"), e(d(6, -0.9), 3, "new", "checking"), e(d(6, 0.01), 3, "checking", "approved"), e(d(6, 0.5), 3, "approved", "working"),
+    e(d(6, 1.01), 3, "working", "failed"), e(d(5, -1), 3, "failed", "working"), e(d(5, 0.01), 3, "working", "accepting"),
+    e(d(5, 1.01), 3, "accepting", "review"), e(d(3), 3, "review", "done"),
+  ].join("\n") + "\n");
+}
+const cli = (dataDir: string, args: string[]) => {
+  const r = spawnSync(process.execPath, [...process.execArgv.filter((a) => !a.startsWith("--test")), join(import.meta.dirname, "..", "scripts", "factory-stats.ts"), ...args],
+    { env: { ...process.env, FACTORY_METRICS: join(dataDir, "metrics.jsonl") }, encoding: "utf8" });
+  assert.equal(r.status, 0, r.stderr);
+  return r.stdout;
+};
+
+test("Statistik der Seite gleich der Ausgabe von factory-stats, für den Zeitraum davor und für vor/ab einem Datum", async () => {
+  reset();
+  const c = cfg();
+  const now = Date.now();
+  statsData(c.dataDir, now);
+  const { statsFor } = await import("./main.ts");
+  const prev = statsFor(c, { repo: "a/b", days: 14 }, now);
+  assert.equal(prev.current.command, "factory-stats --tage 14 --repo a/b");
+  assert.match(prev.previous.command, /^factory-stats --repo a\/b --seit \S+ --bis \S+$/);
+  for (const side of [prev.current, prev.previous]) {
+    const args = side.command.split(" ").slice(1);
+    assert.deepEqual(JSON.parse(cli(c.dataDir, [...args, "--json"])), JSON.parse(JSON.stringify(side.summary)), side.command);
+  }
+  // Die neuen Zahlen: ab dem Beginn der Ereignis-Datei; der Zeitraum davor beginnt früher und hat keine
+  assert.equal(prev.current.summary.ereignisse?.issues, 2);
+  assert.equal(prev.previous.summary.ereignisse, null);
+  const row = (rows: any[], key: string) => rows.find((r) => r.key === key);
+  assert.equal(row(prev.previous.rows, "leadMedian").text, "–");
+  assert.notEqual(row(prev.current.rows, "leadMedian").text, "–");
+  assert.equal(row(prev.current.rows, "toReview").value, 2);
+  // Die Zeile der Kommandozeile zeigt dieselben Texte
+  const text = cli(c.dataDir, ["--tage", "14", "--repo", "a/b"]);
+  assert.ok(text.includes(`Durchlaufzeit bis Merge      Median ${row(prev.current.rows, "leadMedian").text} (2 Issues)`), text);
+  assert.ok(text.includes(`davon wartet auf dich      Median ${row(prev.current.rows, "youMedian").text}`), text);
+  assert.ok(text.includes(`Laufzeit pro Aufgabe         Median ${row(prev.current.rows, "agentMedian").text}`), text);
+
+  // Vor und ab einem Datum: je 14 Tage
+  const split = new Date(now - 12 * 86400000).toISOString().slice(0, 10);
+  const byDate = statsFor(c, { days: 14, split }, now);
+  assert.equal(byDate.current.command, `factory-stats --seit ${split}T00:00:00.000Z --bis ${new Date(Date.parse(split) + 14 * 86400000).toISOString()}`);
+  for (const side of [byDate.current, byDate.previous]) {
+    assert.deepEqual(JSON.parse(cli(c.dataDir, [...side.command.split(" ").slice(1), "--json"])), JSON.parse(JSON.stringify(side.summary)), side.command);
+  }
+  assert.ok(byDate.current.summary.laeufe > 0 && byDate.previous.summary.laeufe > 0);
+  // Über die Seite: nur erlaubte Zeiträume, Repos und Daten
+  const h = createHandler(() => c);
+  const get = (q: string) => h(req(`/api/stats?${q}`, { user: "thorsten-reitz" }));
+  assert.equal((await get("days=14&repo=a/b")).status, 200);
+  assert.equal((await get(`days=30&split=${split}`)).status, 200);
+  for (const q of ["days=13", "repo=x/y", "split=gestern", "split=2026-13-45"]) assert.equal((await get(q)).status, 400, q);
+});
+
+test("Vergleichszeiträume und Kennzahlen aus Ereignissen", () => {
+  const now = at("2026-12-10T12:00:00Z");
+  const p = comparePeriods(14, null, now);
+  assert.deepEqual(p.current, { days: 14 });
+  assert.deepEqual(p.previous, { since: "2026-11-12T12:00:00.000Z", until: "2026-11-26T12:00:00.000Z" });
+  const d = comparePeriods(7, "2026-12-01", now);
+  assert.deepEqual(d, { current: { since: "2026-12-01T00:00:00.000Z", until: "2026-12-08T00:00:00.000Z" },
+    previous: { since: "2026-11-24T00:00:00.000Z", until: "2026-12-01T00:00:00.000Z" } });
+  // Durchlaufzeit und Teile eines fertigen Issues: genau die Summen der Zeitleiste
+  const s = computeStats(finishedRuns() as any, finishedEvents() as any, { since: "2026-12-08T09:02:00.000Z", until: "2026-12-10" }, now);
+  assert.equal(s.ereignisse?.issues, 1);
+  assert.equal(s.ereignisse?.durchlaufzeitMedianSek, 86280);
+  assert.equal(s.ereignisse?.wartetAufDichMedianSek, 80390);
+  assert.equal(s.ereignisse?.warteschlangeMedianSek, 1295);
+  assert.equal(statRows(s, "de").find((r) => r.key === "leadMedian")?.text, "23 h 58 min");
+  // Zeitraum beginnt vor der ersten Zeile: keine Zahl, sondern "–"
+  const early = computeStats(finishedRuns() as any, finishedEvents() as any, { since: "2026-12-01", until: "2026-12-10" }, now);
+  assert.equal(early.ereignisse, null);
+  assert.equal(statRows(early, "en").find((r) => r.key === "youMedian")?.text, "–");
+  assert.equal(computeStats(finishedRuns() as any, null, {}, now).ereignisse, null, "ohne events.jsonl");
+});
+
+test("Seite: Statistik-Abschnitt, Texte für Phasen, Modi, Ergebnisse und Kennzahlen in beiden Sprachen", async () => {
+  reset();
+  const html = await (await createHandler(() => cfg())(req("/", { user: "thorsten-reitz" }))).text();
+  assert.ok(html.includes('id="stats"') && html.includes('id="stats-repo"') && html.includes('id="stats-date"'));
+  for (const t of [ADMIN_TEXT.de, ADMIN_TEXT.en] as Record<string, string>[]) {
+    for (const m of ["new", "answer", "change-request", "retry", "rework", "resume", "dependencies-merged", "update", "reverify"]) assert.ok(t[`mode_${m}`], m);
+    for (const r of ["approved", "waiting", "question", "rejected", "failed", "accepting", "review", "working", "paused", "reverify", "unresolved"]) assert.ok(t[`result_${r}`], r);
+    for (const g of ["you", "queued", "dependencies", "paused", "other"]) assert.ok(t[`gap_${g}`], g);
+    for (const p of ["new", "checking", "approved", "working", "accepting"]) assert.ok(t[`prog_${p}`], p);
+    for (const r of statRows(computeStats([], null, {}), "de")) assert.ok(t[`stat_${r.key}`], r.key);
+  }
+});
+
+// ---------- Gesundheit: Checks, Pipelines-Version, Kapazität, Grafana (#51) ----------
+
+const {
+  capacity, checksView, compareVersions, environmentsFrom, grafanaLinks, parseDockerSize, parseSize, pipelineCalls, pipelinesView,
+  MIN_RESERVE_BYTES,
+} = await import("./health.ts");
+const { readdirSync } = await import("node:fs");
+const GiB = 1024 ** 3;
+
+const hcState = (checks: any[], extra: Record<string, unknown> = {}) => ({ healthchecks: { at: "2026-12-10T11:59:00.000Z", checks, ...extra } });
+const hcCheck = (name: string, status: string, extra: Record<string, unknown> = {}) =>
+  ({ name, slug: name, tags: "", status, lastPing: "2026-12-10T10:00:00+00:00", ...extra });
+const incidentsCfg = (extra: Partial<Config> = {}) => cfg({ repos: ["a/b", "c/d"],
+  incidents: { enabled: true, projects: { shop: "a/b", "shop-admin": "c/d", fremd: "x/nicht-beobachtet" } }, ...extra });
+
+test("Checks: Zuordnung wie beim Incident-Intake, überfällige und ausgefallene zuerst, ohne Repo unter 'nicht zugeordnet'", () => {
+  const view = checksView(incidentsCfg(), hcState([
+    hcCheck("shop-production-readyz", "up"),
+    hcCheck("shop-production-backup", "grace", { lastPing: "2026-12-09T03:00:00+00:00" }),
+    hcCheck("restore-test", "down", { tags: "prod shop" }),
+    hcCheck("shop-admin-staging-readyz", "new", { lastPing: null }),
+    hcCheck("factory-heartbeat", "up"),
+    hcCheck("fremd-production-readyz", "paused"),
+    hcCheck("shop-x", "started"),
+  ]) as any)!;
+  assert.deepEqual(view.byRepo["a/b"].map((c) => `${c.name}:${c.state}`),
+    ["restore-test:down", "shop-production-backup:late", "shop-production-readyz:up", "shop-x:up"]);
+  assert.equal(view.byRepo["a/b"].find((c) => c.state === "late")!.lastPing, "2026-12-09T03:00:00+00:00");
+  assert.deepEqual(view.byRepo["c/d"].map((c) => `${c.name}:${c.state}`), ["shop-admin-staging-readyz:never"], "längster Namensanfang");
+  assert.deepEqual(view.unassigned.map((c) => `${c.name}:${c.project}:${c.repo}`),
+    ["fremd-production-readyz:fremd:x/nicht-beobachtet", "factory-heartbeat::null"], "nicht verworfen, mit Projekt, wenn bekannt");
+  // Ohne Intake oder ohne Stand (kein HEALTHCHECKS_API_KEY beim Runner): ausgeblendet
+  assert.equal(checksView(cfg(), hcState([hcCheck("shop-x", "up")]) as any), null);
+  assert.equal(checksView(incidentsCfg(), {}), null);
+  // Quelle nicht erreichbar: letzter Stand bleibt, mit Fehler
+  const err = checksView(incidentsCfg(), hcState([hcCheck("shop-x", "down")], { error: "HTTP 503", errorAt: "2026-12-10T12:00:00Z" }) as any)!;
+  assert.equal(err.error, "HTTP 503");
+  assert.equal(err.byRepo["a/b"][0].state, "down");
+});
+
+const workflows = (files: Record<string, string>) => ({ entries: Object.entries(files).map(([name, text]) => ({ name, object: { text } })) });
+
+test("Pipelines-Version: Aufrufe aus den Workflows, Vergleich mit der neuesten Veröffentlichung, offener Renovate-PR", () => {
+  const calls = pipelineCalls(workflows({
+    "delivery.yml": "jobs:\n  delivery:\n    uses: thorsten-reitz/factory-pipelines/.github/workflows/delivery.yml@v0.4.0\n",
+    "ci.yml": "jobs:\n  ci:\n    uses: 'thorsten-reitz/factory-pipelines/.github/workflows/checks.yml@0123456789abcdef0123456789abcdef01234567' # v0.4.2\n",
+    "own.yml": "jobs:\n  x:\n    uses: actions/checkout@v4\n    steps:\n      - uses: thorsten-reitz/factory-pipelines/.github/actions/setup@main\n",
+    "README.md": "uses: thorsten-reitz/factory-pipelines/x.yml@v9",
+  }));
+  assert.deepEqual(calls.map((c) => `${c.file}:${c.ref.slice(0, 7)}:${c.version}`),
+    ["delivery.yml:v0.4.0:v0.4.0", "ci.yml:0123456:v0.4.2", "own.yml:main:null"]);
+  assert.equal(compareVersions("v0.4.0", "v0.4.2"), -1);
+  assert.equal(compareVersions("0.10.0", "v0.9.3"), 1);
+  assert.equal(compareVersions("v0.4.2", "v0.4.2"), 0);
+  assert.equal(compareVersions("v1", "v1.4.0"), 0, "Haupt-Tag folgt jeder 1.x");
+  assert.equal(compareVersions("main", "v1.0.0"), null);
+  const prs = recorded().prs.nodes;
+  const view = pipelinesView(calls, "v0.4.2", prs)!;
+  assert.deepEqual(view.versions, ["v0.4.0", "v0.4.2"]);
+  assert.equal(view.outdated, true);
+  assert.deepEqual(view.renovate, { number: 112, url: "https://github.com/a/b/pull/112", title: "Renovate: factory-pipelines v0.4.2" });
+  assert.deepEqual(view.unknown, ["main"]);
+  const current = pipelinesView(pipelineCalls(workflows({ "d.yml": "    uses: o/factory-pipelines/.github/workflows/delivery.yml@v0.4.2" })), "v0.4.2", [])!;
+  assert.equal(current.outdated, false);
+  assert.equal(current.renovate, undefined);
+  assert.equal(pipelinesView(pipelineCalls(workflows({ "d.yml": "uses: o/factory-pipelines/x.yml@v0.4.0" })), null, [])!.outdated, false, "neueste unbekannt: keine Warnung");
+  assert.equal(pipelinesView([], "v0.4.2", prs), null, "ohne Aufruf zeigt die Karte nichts");
+  assert.deepEqual(pipelineCalls(null), []);
+});
+
+test("Board über GitHub: Pipelines-Version aus derselben Abfrage, neueste Veröffentlichung höchstens einmal pro Stunde", async () => {
+  reset();
+  const graph = recorded();
+  (graph as any).workflows = workflows({ "delivery.yml": "    uses: thorsten-reitz/factory-pipelines/.github/workflows/delivery.yml@v0.4.0" });
+  graphs["a/b"] = graph;
+  graphs["c/d"] = { ...recorded(), url: "https://github.com/c/d", workflows: null };
+  releases["thorsten-reitz/factory-pipelines"] = "v0.4.2";
+  const c = cfg();
+  const first = await board(c, at("2026-12-10T12:00:00Z"));
+  const ab = first.repos.find((r) => r.repo === "a/b")!;
+  assert.equal(ab.pipelines?.latest, "v0.4.2");
+  assert.equal(ab.pipelines?.outdated, true);
+  assert.equal(ab.pipelines?.renovate?.number, 112);
+  assert.equal(first.repos.find((r) => r.repo === "c/d")!.pipelines, null);
+  const releaseCalls = () => calls.filter((x) => x.cmd[0] === "gh" && String(x.cmd[2]).endsWith("/releases/latest")).length;
+  assert.equal(releaseCalls(), 1);
+  resetBoardCache();
+  await board(c, at("2026-12-10T12:30:00Z"));
+  assert.equal(releaseCalls(), 1, "nach 30 Minuten noch aus dem Cache");
+  resetBoardCache();
+  await board(c, at("2026-12-10T13:01:00Z"));
+  assert.equal(releaseCalls(), 2, "nach einer Stunde neu");
+  // Veröffentlichung nicht abrufbar: Version ohne Vergleich, die Karte lädt
+  reset();
+  graphs["a/b"] = graph;
+  const noRelease = (await board(c, at("2026-12-10T14:00:00Z"))).repos.find((r) => r.repo === "a/b")!;
+  assert.deepEqual(noRelease.pipelines?.versions, ["v0.4.0"]);
+  assert.equal(noRelease.pipelines?.latest, null);
+  assert.equal(noRelease.error, null);
+});
+
+test("Kapazität: Budget nach den Konventionen, Zeilen und Reserve ergeben den Arbeitsspeicher, Warnungen bei Reserve und Platte", () => {
+  assert.equal(parseSize("3g"), 3 * GiB);
+  assert.equal(parseSize("1500m"), 1500 * 1024 ** 2);
+  assert.equal(parseSize("1.5GB"), 1.5 * GiB);
+  assert.equal(parseSize("768MiB"), 768 * 1024 ** 2);
+  assert.equal(parseSize("viel"), null);
+  assert.equal(parseDockerSize("38.2GB"), 38.2e9);
+  assert.equal(parseDockerSize("1.5kB"), 1500);
+  assert.equal(parseDockerSize("0B"), 0);
+  const envs = environmentsFrom([
+    { project: "omnomnomily-staging", memory: 768 * 1024 ** 2 }, { project: "omnomnomily-staging", memory: 512 * 1024 ** 2 },
+    { project: "off-engine-staging", memory: 1.3 * GiB }, { project: "factory-observability", memory: 512 * 1024 ** 2 },
+    { project: "bastel-production", memory: 0 },
+  ]);
+  assert.deepEqual(envs.map((e) => [e.name, e.unlimited]), [["omnomnomily-staging", 0], ["off-engine-staging", 0], ["bastel-production", 1]]);
+  const c = capacity({ totalBytes: 16 * GiB, maxParallel: 2, containerMemory: "3g", observability: true, previews: 1, environments: envs,
+    disk: { usedPct: 61, dataBytes: 12e9, dockerBytes: 38e9 } });
+  assert.deepEqual(c.lines.map((l) => [l.key, Math.round((l.bytes / GiB) * 100) / 100]),
+    [["agents", 6], ["observability", 1.5], ["system", 1], ["previews", 0.5], ["environments", 2.55]]);
+  assert.equal(c.lines.reduce((n, l) => n + l.bytes, 0) + c.reserveBytes, 16 * GiB);
+  assert.equal(Math.round((c.reserveBytes / GiB) * 100) / 100, 4.45);
+  assert.deepEqual(c.warnings, ["unlimited"]);
+  // Standard-Server ohne Vorschauen und Umgebungen: etwa 7,5 GB (Rechnung in conventions/README.md)
+  const std = capacity({ totalBytes: 16 * GiB, maxParallel: 2, containerMemory: "3g", observability: true, previews: 0, environments: [], disk: null });
+  assert.equal(std.reserveBytes, 7.5 * GiB);
+  // Ohne Observability-Stack keine Zeile dafür; Reserve unter 1 GB und Platte über 85 %: Warnungen
+  const small = { totalBytes: 7.5 * GiB, maxParallel: 2, containerMemory: "3g", observability: false, previews: 0, environments: [],
+    disk: { usedPct: 86, dataBytes: null, dockerBytes: null } };
+  const tight = capacity(small);
+  assert.ok(!tight.lines.some((l) => l.key === "observability"));
+  assert.ok(tight.reserveBytes < MIN_RESERVE_BYTES);
+  assert.deepEqual(tight.warnings, ["reserve", "disk"]);
+  assert.deepEqual(capacity({ ...small, totalBytes: 8 * GiB, disk: { usedPct: 85, dataBytes: null, dockerBytes: null } }).warnings, [],
+    "genau 1 GB und 85 %: noch keine Warnung");
+});
+
+test("Grafana: Links nur mit observability.domain; Projektname aus incidents.projects, sonst der Repo-Name", () => {
+  assert.equal(grafanaLinks(cfg()), null);
+  const g = grafanaLinks(incidentsCfg({ observability: { domain: "grafana.example.org" } }))!;
+  assert.equal(g.project("a/b"), "https://grafana.example.org/d/factory-projekt/projekt?var-projekt=shop");
+  assert.equal(g.project("e/off-engine"), "https://grafana.example.org/d/factory-projekt/projekt?var-projekt=off-engine");
+  assert.equal(g.host, "https://grafana.example.org/d/factory-projekt/projekt");
+  assert.equal(grafanaLinks(cfg({ observability: { domain: "evil.example/x?y" } })), null);
+});
+
+test("Status: Checks je Karte aus dem Zustand des Runners, Kapazität, Grafana; ohne Schlüssel und Stack ausgeblendet, nichts schlägt fehl", async () => {
+  reset();
+  graphs["a/b"] = recorded();
+  graphs["c/d"] = { ...recorded(), url: "https://github.com/c/d" };
+  const key = process.env.HEALTHCHECKS_API_KEY;
+  delete process.env.HEALTHCHECKS_API_KEY; // Die Seite hat keinen Schlüssel, die Checks kommen aus runner.json
+  try {
+    const plain = cfg();
+    const s0 = await status(plain, "thorsten-reitz");
+    assert.equal(s0.health.checks, null);
+    assert.equal(s0.health.grafana, null);
+    assert.ok(s0.board.repos.every((r: any) => r.checks === null && r.grafana === null));
+    assert.ok(s0.health.capacity && s0.health.capacity.lines.length >= 4, "Kapazität auch ohne Observability-Stack");
+    const c = incidentsCfg({ observability: { domain: "grafana.example.org" } });
+    writeFileSync(join(c.dataDir, "runner.json"), JSON.stringify(hcState([hcCheck("shop-production-backup", "down"), hcCheck("factory-heartbeat", "up")])));
+    const s = await status(c, "thorsten-reitz");
+    const ab = s.board.repos.find((r: any) => r.repo === "a/b")!;
+    assert.deepEqual(ab.checks!.map((x: any) => x.state), ["down"]);
+    assert.equal(s.board.repos.find((r: any) => r.repo === "c/d")!.checks!.length, 0);
+    assert.deepEqual(s.health.checks!.unassigned.map((x: any) => x.name), ["factory-heartbeat"]);
+    assert.equal(ab.grafana, "https://grafana.example.org/d/factory-projekt/projekt?var-projekt=shop");
+    assert.ok(s.health.capacity!.lines.some((l: any) => l.key === "observability"));
+    // Docker nicht erreichbar: Karte und Kapazität laden trotzdem, Umgebungen als unbekannt markiert
+    reset();
+    graphs["a/b"] = recorded();
+    dockerDown = true;
+    const { resetCapacityCache } = await import("./health.ts");
+    resetCapacityCache();
+    const down = await status(c, "thorsten-reitz");
+    assert.equal(down.health.capacity!.environmentsUnknown, true);
+    assert.ok(down.board.repos.length === 2);
+  } finally { process.env.HEALTHCHECKS_API_KEY = key; dockerDown = false; }
+});
+
+test("Die Admin-Seite liest kein Secret: kein secrets.env, kein Schlüssel von healthchecks.io oder Grafana im Code", () => {
+  for (const f of readdirSync(import.meta.dirname).filter((f) => f.endsWith(".ts") && !f.endsWith(".test.ts"))) {
+    const src = readFileSync(join(import.meta.dirname, f), "utf8");
+    for (const secret of ["secrets.env", "HEALTHCHECKS_API_KEY", "GRAFANA_TOKEN", "CLAUDE_CODE_OAUTH_TOKEN"]) {
+      assert.ok(!src.includes(secret), `${f} enthält ${secret}`);
+    }
+  }
+});
+
+test("Texte für Checks und Kapazität in beiden Sprachen", () => {
+  for (const t of [ADMIN_TEXT.de, ADMIN_TEXT.en] as Record<string, string>[]) {
+    for (const s of ["up", "late", "down", "paused", "never", "unknown"]) assert.ok(t[`check_${s}`], s);
+    for (const k of ["agents", "observability", "system", "previews", "environments", "reserve"]) assert.ok(t[`cap_${k}`], k);
   }
 });

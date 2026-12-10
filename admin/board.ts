@@ -11,9 +11,14 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { gh, redact, type Config } from "../runner/main.ts";
+import { latestRelease, pipelineCalls, pipelinesView, type PipelinesView } from "./health.ts";
 
 /** Status der Factory-Issues, die einen Menschen brauchen (Label factory:<status>) */
 export const ATTENTION = ["question", "rejected", "failed", "review", "paused"];
+/** Status der Factory-Issues in Arbeit: Liste "In Arbeit" (#50) */
+export const PROGRESS = ["new", "checking", "approved", "working", "accepting", "waiting"];
+/** So lange stehen fertige Issues in der Liste "Fertig" */
+export const DONE_DAYS = 7;
 export const ENVIRONMENTS = ["staging", "production", "release"] as const;
 /** Umgebungen, an denen ein wartender Lauf als Freigabe auf dem Board steht */
 export const APPROVAL_ENVIRONMENTS = ["production", "release"];
@@ -51,7 +56,18 @@ export type Deploy = {
   environment: string; state: DeployState; version: string | null; at: string | null; url: string | null;
   approval?: { since: string | null; url: string };
 };
-export type RepoCard = { repo: string; url: string; error: string | null; deploys: Deploy[]; items: BoardItem[] };
+/** Factory-Issue in Arbeit oder kürzlich fertig (#50): eigene, eingeklappte Listen unter den Einträgen */
+export type IssueRow = {
+  number: number; title: string; url: string; status: string; since: string | null;
+  // Live-Angaben, ergänzt in main.ts (nicht im Cache): laufender Lauf, Schritt, Abhängigkeiten
+  run?: { n: number; startedAt: string; phase: string }; step?: string; needs?: number[];
+};
+export type RepoCard = {
+  repo: string; url: string; error: string | null; deploys: Deploy[]; items: BoardItem[];
+  progress: IssueRow[]; done: IssueRow[];
+  /** factory-pipelines: aufgerufene Version, neueste, Renovate-PR (#51). null: kein Aufruf */
+  pipelines: PipelinesView | null;
+};
 
 const short = (s: unknown, max = 300) => redact(String(s ?? "")).replace(/\s+/g, " ").trim().slice(0, max);
 const isStr = (v: unknown): v is string => typeof v === "string" && v.trim() !== "";
@@ -206,6 +222,7 @@ export const BOARD_QUERY = `query($owner: String!, $name: String!, $label: Strin
     url
     defaultBranchRef { name }
     index: object(expression: "HEAD:features/INDEX.md") { ... on Blob { text } }
+    workflows: object(expression: "HEAD:.github/workflows") { ... on Tree { entries { name object { ... on Blob { text } } } } }
     factory: issues(states: OPEN, labels: [$label], first: 100) {
       nodes {
         number title url createdAt updatedAt
@@ -214,7 +231,9 @@ export const BOARD_QUERY = `query($owner: String!, $name: String!, $label: Strin
         comments(last: 5) { nodes { url createdAt } }
       }
     }
-    closedFactory: issues(states: CLOSED, labels: [$label], first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { title } }
+    closedFactory: issues(states: CLOSED, labels: [$label], first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) {
+      nodes { number title url closedAt labels(first: 20) { nodes { name } } }
+    }
     incidents: issues(states: OPEN, labels: ["incident", "deploy-failed"], first: 50) {
       nodes { number title url createdAt labels(first: 20) { nodes { name } } }
     }
@@ -341,7 +360,7 @@ export function reviewSummary(runs: RunSummary[]): ReviewSummary | undefined {
 }
 
 /** Alle Einträge und den Deploy-Stand eines Repos aus den Antworten von GitHub und den Lauf-Zusammenfassungen */
-export function deriveRepo(repo: string, input: RepoInput): { deploys: Deploy[]; items: BoardItem[] } {
+export function deriveRepo(repo: string, input: RepoInput, now = Date.now()): { deploys: Deploy[]; items: BoardItem[]; progress: IssueRow[]; done: IssueRow[] } {
   const { graph, specs, waiting, summaries } = input;
   const repoUrl = httpsUrl(graph?.url) ?? `https://github.com/${repo}`;
   const branch = isStr(graph?.defaultBranchRef?.name) ? graph.defaultBranchRef.name : "HEAD";
@@ -443,7 +462,27 @@ export function deriveRepo(repo: string, input: RepoInput): { deploys: Deploy[];
   }
 
   items.sort(bySince);
-  return { deploys, items };
+  return { deploys, items, ...issueLists(graph, now) };
+}
+
+/** Listen "In Arbeit" (Status aus PROGRESS, längste zuerst) und "Fertig in den letzten 7 Tagen" (neueste zuerst) */
+export function issueLists(graph: any, now = Date.now()): { progress: IssueRow[]; done: IssueRow[] } {
+  const progress: IssueRow[] = [];
+  for (const i of nodes(graph?.factory)) {
+    const status = statusOf(i);
+    if (!status || !PROGRESS.includes(status)) continue;
+    const labelled = nodes(i.timelineItems).filter((e) => e.label?.name === `factory:${status}`).pop()?.createdAt ?? null;
+    progress.push({ number: i.number, title: short(i.title, 200), url: i.url, status, since: labelled ?? i.updatedAt ?? i.createdAt ?? null });
+  }
+  const done: IssueRow[] = [];
+  for (const i of nodes(graph?.closedFactory)) {
+    if (statusOf(i) !== "done" || !isStr(i.closedAt) || now - Date.parse(i.closedAt) > DONE_DAYS * 86400000) continue;
+    if (!httpsUrl(i.url) || !Number.isInteger(i.number)) continue;
+    done.push({ number: i.number, title: short(i.title, 200), url: i.url, status: "done", since: i.closedAt });
+  }
+  progress.sort(bySince);
+  done.sort((a, b) => -bySince(a, b));
+  return { progress, done };
 }
 
 /** Älteste zuerst, unbekannte Wartezeit zuletzt */
@@ -493,7 +532,7 @@ async function readSpecs(repo: string, wanted: { path: string; text: boolean }[]
 }
 
 /** Karte eines Repos. Fehler bleiben auf der Karte; was trotzdem lesbar ist, erscheint. */
-export async function repoCard(cfg: Config, repo: string): Promise<RepoCard> {
+export async function repoCard(cfg: Config, repo: string, now = Date.now()): Promise<RepoCard> {
   const errors: string[] = [];
   const [owner, name] = repo.split("/");
   const [graph, waiting] = await Promise.all([
@@ -512,8 +551,11 @@ export async function repoCard(cfg: Config, repo: string): Promise<RepoCard> {
   const wantRuns = new Set<number>();
   for (const i of nodes(graph?.factory)) if (["question", "review"].includes(statusOf(i) ?? "")) wantRuns.add(i.number);
   for (const p of nodes(graph?.merged)) { const m = String(p.headRefName ?? "").match(FACTORY_BRANCH); if (m) wantRuns.add(Number(m[1])); }
-  const { deploys, items } = deriveRepo(repo, { graph, specs, waiting, summaries: runSummaries(cfg, repo, wantRuns) });
-  return { repo, url: httpsUrl(graph?.url) ?? `https://github.com/${repo}`, error: errors.length ? errors.join(" · ") : null, deploys, items };
+  const { deploys, items, progress, done } = deriveRepo(repo, { graph, specs, waiting, summaries: runSummaries(cfg, repo, wantRuns) });
+  // factory-pipelines: Aufrufe aus den Workflows (in derselben Abfrage), neueste Version höchstens stündlich
+  const calls = pipelineCalls(graph?.workflows);
+  const pipelines = calls.length ? pipelinesView(calls, await latestRelease(calls[0].repo, now), nodes(graph?.prs)) : null;
+  return { repo, url: httpsUrl(graph?.url) ?? `https://github.com/${repo}`, error: errors.length ? errors.join(" · ") : null, deploys, items, progress, done, pipelines };
 }
 
 const cache = new Map<string, { at: number; card: RepoCard }>();
@@ -524,7 +566,7 @@ export async function board(cfg: Config, now = Date.now()): Promise<{ total: num
   const cards = await Promise.all(cfg.repos.map(async (repo) => {
     const hit = cache.get(repo);
     if (hit && now - hit.at < BOARD_TTL_MS) return hit.card;
-    const card = await repoCard(cfg, repo);
+    const card = await repoCard(cfg, repo, now);
     cache.set(repo, { at: now, card });
     return card;
   }));
