@@ -14,11 +14,11 @@ What the factory provides to people, agents and project repos, and what it consu
 | `docs/architecture.md`, `docs/decisions/*.md` (status "in force" / "replaced by"), the line "Architecture impact" in `design.md` | file format in project repos | `/init`, `/document-architecture`, check, architecture and build agents | `local-skills/document-architecture/`, `workflows/starter-kit/skills/architecture/SKILL.md`, `build/SKILL.md` |
 | Section "Shared libraries" in `docs/stack.md` (repo, consumed as, placement rule, overview) | file format in project repos | `/init`, `/write-spec`, check, architecture and build agents | `local-skills/init/SKILL.md` |
 | `factory-report`, `factory-verify`, `factory-screenshot` | CLI in the job | agents | `image/bin/` |
-| Job container contract: env `REPO`, `ISSUE`, `BRANCH`, `PHASE`, `MODEL`, `WORKFLOW`, `FACTORY_LANGUAGE`, `RESUME`; mounts `/work`, `/scenarios` | container | runner | `runner/main.ts` (`launch`), `image/entrypoint.sh` |
+| Job container contract: env `REPO`, `ISSUE`, `BRANCH`, `PHASE`, `MODEL`, `WORKFLOW`, `FACTORY_LANGUAGE`, `RESUME`; mounts `/work`, `/scenarios` | container | runner | `runner/jobs.ts` (`launch`), `image/entrypoint.sh` |
 | `factory-stats`, `factory-improve`, `factory-rollout`, `factory-admin`, `factory-obs` | CLI on the server | operator | `setup.sh` |
 | Admin page: `GET /`, `/api/status`, `/api/log`, `/api/action/log`; `POST /api/action/{rollout,restart,improve}`, `/api/stop` | HTTP, behind oauth2-proxy | owner, `admin.users` | `admin/main.ts` |
-| Preview per PR in review: `https://<preview.domain>:<4000+slot>` | HTTP, basic auth | reviewers | `runner/main.ts` (`syncPreviews`) |
-| Runner log: one JSON object per line, `event` field | journald | operator, admin page | `runner/main.ts` (`log`) |
+| Preview per PR in review: `https://<preview.domain>:<4000+slot>` | HTTP, basic auth | reviewers | `runner/previews.ts` (`syncPreviews`) |
+| Runner log: one JSON object per line, `event` field | journald | operator, admin page | `runner/shell.ts` (`log`) |
 
 ## Consumed
 

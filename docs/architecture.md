@@ -50,7 +50,7 @@ An arrow means "may depend on". A dependency that is not drawn is not allowed.
 
 | Building block | Path | Responsible for | Public part | May depend on |
 |---|---|---|---|---|
-| Runner | `runner/` | Polls the issues, starts and evaluates the agent containers, sets labels, board and comments, keeps previews, the incident intake and the status in `features/INDEX.md`. Writes no code. | the exports of `runner/main.ts` marked "for the admin page", `runner/strings.ts` | Job image (container contract, `image/hooks/protected-paths`) |
+| Runner | `runner/` | Polls the issues, starts and evaluates the agent containers, sets labels, board and comments, keeps previews, the incident intake and the status in `features/INDEX.md`. Writes no code. | the exports of `runner/main.ts` (re-exported from the modules), `runner/strings.ts` | Job image (container contract, `image/hooks/protected-paths`) |
 | Job image | `image/` | The container of every agent run: Claude Code, `gh`, git, Node, Python (uv), Chromium, the platform-check tools and gitleaks; entrypoints for job, preview and improvement run; the git hooks | `factory-report`, `factory-verify`, `factory-screenshot`, `/factory/entrypoint.sh`, `preview.sh`, `improve.sh`, `/factory/hooks/` | Playbooks, Workflow skills, Conventions, Local skills (`check-rules.md` only) |
 | Admin page | `admin/` | Web page for the owner: board per repo, active runs, runner log, hold and stop requests, rollout, restart, improvement run. Changes no label, comment or container itself. | HTTP routes in `admin/main.ts` | Runner |
 | Playbooks | `playbooks/` | Fixed rules of every agent run (`factory.md`, appended to the system prompt) and of the improvement run (`improve.md`); in a project with `docs/architecture.md`, every phase reads it and the records in force | the two files | – |
@@ -58,6 +58,30 @@ An arrow means "may depend on". A dependency that is not drawn is not allowed.
 | Local skills | `local-skills/` | The human's side on their own machine: `/init`, `/write-spec`, `/to-factory`, `/document-architecture` | each `SKILL.md`; `to-factory/check-rules.md` is shared with the server check | Conventions |
 | Conventions | `conventions/` | How factory projects are operated; templates for `docs/operations.md` and `.factory/delivery.json`; platform specs PROJ-1 to PROJ-7 | `README.md`, `templates/`, `specs/` | – |
 | Server setup | `setup.sh`, `scripts/`, `deploy/`, `ops/` | Installs and operates the server: systemd units, commands `factory-*`, binding repos, observability stack, admin infrastructure (oauth2-proxy, Caddy site), `factory-stats` | the commands and scripts | Runner, Admin page, Job image |
+
+**Runner modules.** `runner/main.ts` is the entry point (`bun run runner/main.ts`); the rest is split by responsibility. No module imports `main.ts`, and there are no import cycles.
+
+| Module | Responsible for |
+|---|---|
+| `main.ts` | Start-up (config, job image, login, board, `runner.json`, exit code 78) and the main loop: `tick`, `tickRepo` (what comes next for each issue), `lostJob`; re-exports the earlier public API for the admin page and the tests |
+| `config.ts` | `Config`, `loadConfig`, shared types (`Issue`, `Comment`, `Container`, `Phase`, `Mode`), `CONFIG_PATH`, `FACTORY_DIR` |
+| `shell.ts` | Log lines (`log`) and external commands (`run`, `gh`, `docker`) |
+| `jobfiles.ts` | Reading and writing files in job folders without following links, the container user, `redact` |
+| `limit.ts` | Usage limit of Claude Code: reading the reset time, the lock `limit.json` |
+| `control.ts` | Requests of the admin page (`hold.json`, `stop/`) and the runner state `runner.json` |
+| `events.ts` | Status changes per issue (`events.jsonl`) |
+| `language.ts` | Texts in the factory and project language, project language cache |
+| `issues.ts` | Status labels, comments, markers, trusted comments, issue state `state/`, factory login |
+| `dependencies.ts` | Waiting for other issues (status `waiting`) |
+| `feature-index.ts` | Status in `features/INDEX.md` after the merge (direct commit or docs PR) |
+| `board.ts` | GitHub Projects board: columns, field `Step`, cards |
+| `prompt.ts` | The assignment to the agent (`prompt.md`) and the language rule |
+| `jobs.ts` | Job containers: project image, `launch`, `finish` (evaluation, `runs/`, `metrics.jsonl`, end status) |
+| `build-check.ts` | Check after a build: `verify.json`, protected paths, merge commits, commits of others; review update reason |
+| `previews.ts` | Previews per PR and the Caddy configuration |
+| `improve.ts` | Improvement run |
+| `incidents.ts` | Incident intake (healthchecks.io, Grafana) and heartbeat |
+| `strings.ts` | All fixed texts in `de` and `en` |
 
 **Rules:**
 - The runner never writes code and never runs project code on the host; everything a project brings (install, checks, app) runs in a container.
@@ -110,7 +134,7 @@ stateDiagram-v2
   done --> [*]
 ```
 
-**Legend.** "agent" means `factory-report` inside the job container; "runner" means `runner/main.ts`. A human comment counts only from the factory's own login or `allowedUsers` (section 6). The runner also sets `failed` when a run ends without a valid end status, the CLI fails, the job times out (`jobTimeoutMinutes`), the admin page stops it, a run is lost twice, the usage limit hit five times, or the build check fails (`verify.json` not green on the pushed commit, spec or scanner exception changed). Rejected and waiting always return to the check phase; question, failed and paused to the phase in the last marker.
+**Legend.** "agent" means `factory-report` inside the job container; "runner" means the modules in `runner/` (loop in `runner/main.ts`). A human comment counts only from the factory's own login or `allowedUsers` (section 6). The runner also sets `failed` when a run ends without a valid end status, the CLI fails, the job times out (`jobTimeoutMinutes`), the admin page stops it, a run is lost twice, the usage limit hit five times, or the build check fails (`verify.json` not green on the pushed commit, spec or scanner exception changed). Rejected and waiting always return to the check phase; question, failed and paused to the phase in the last marker.
 
 | Status label | Board column | Meaning |
 |---|---|---|
@@ -150,7 +174,7 @@ Other labels: `factory` (hand-over, set by the human or `/to-factory`), `inciden
 
 ### 3.2 One agent run
 
-The runner starts a container for one issue and one phase, the agent works and reports, the runner evaluates and cleans up. Files: `runner/main.ts` (`tick`, `tickRepo`, `launch`, `finish`, `checkBuild`), `image/entrypoint.sh`, `image/bin/factory-report`, `image/bin/factory-verify`.
+The runner starts a container for one issue and one phase, the agent works and reports, the runner evaluates and cleans up. Files: `runner/main.ts` (`tick`, `tickRepo`), `runner/jobs.ts` (`launch`, `finish`), `runner/build-check.ts` (`checkBuild`), `image/entrypoint.sh`, `image/bin/factory-report`, `image/bin/factory-verify`.
 
 ```mermaid
 sequenceDiagram
@@ -172,7 +196,7 @@ sequenceDiagram
 
 ### 3.3 From spec to merge
 
-The human's side: a spec is written and checked locally, handed over, and merged by the human. Files: `local-skills/write-spec/`, `local-skills/to-factory/`, `runner/main.ts` (`tickRepo`, `syncIndex`).
+The human's side: a spec is written and checked locally, handed over, and merged by the human. Files: `local-skills/write-spec/`, `local-skills/to-factory/`, `runner/main.ts` (`tickRepo`), `runner/feature-index.ts` (`syncIndex`).
 
 ```mermaid
 sequenceDiagram
@@ -195,7 +219,7 @@ Where the project has them, `/write-spec` reads the shared libraries from `docs/
 
 ### 3.4 Admin requests
 
-The admin page never acts on GitHub or containers itself; it leaves a request, the runner acts on its next tick. Files: `admin/main.ts` (`startAction`, `requestStop`, `requestImprove`), `runner/main.ts` (`tick`, `heldUntil`, `stopRequests`, `maybeImprove`).
+The admin page never acts on GitHub or containers itself; it leaves a request, the runner acts on its next tick. Files: `admin/main.ts` (`startAction`, `requestStop`, `requestImprove`), `runner/main.ts` (`tick`), `runner/control.ts` (`heldUntil`, `stopRequests`), `runner/improve.ts` (`maybeImprove`).
 
 ```mermaid
 sequenceDiagram
@@ -313,10 +337,9 @@ The six records from `spec-is-the-contract` to `factory-branches-are-rebased` ar
 
 | Debt or risk | Where | Why accepted | Since |
 |---|---|---|---|
-| The runner is one file of about 1,900 lines | `runner/main.ts` | splitting is planned in #55 | 2026-12-10 |
-| Label colours and descriptions exist twice; a new status needs both places, and the script writes German descriptions in any factory language | `scripts/add-repo.sh`, `runner/main.ts` (`LABEL_COLORS`), `runner/strings.ts` | the shell script cannot read the TypeScript tables; the runner creates any label the script misses | 2026-12-10 |
+| Label colours and descriptions exist twice; a new status needs both places, and the script writes German descriptions in any factory language | `scripts/add-repo.sh`, `runner/issues.ts` (`LABEL_COLORS`), `runner/strings.ts` | the shell script cannot read the TypeScript tables; the runner creates any label the script misses | 2026-12-10 |
 | A lost acceptance run is restarted without limit; check and build hand over to the human after one lost retry | `runner/main.ts` (`tickRepo`, `lostJob`) | not addressed yet | 2026-12-10 |
-| Issue title and body reach the agent unfiltered, also after the author edits them once the label is set | `runner/main.ts` (`buildPrompt`) | only people with triage rights can set the label, and the factory repos are private | 2026-12-10 |
-| Job containers have unrestricted outbound network | `runner/main.ts` (`launch`) | builds need package registries, an allow-list would break stacks; non-root user, memory and process limits, no Docker socket | 2026-12-10 |
-| Every container with GitHub access gets the full scope of the server's `gh` login, not only the issue's repo | `runner/main.ts` (`launch`, `syncPreviews`, `maybeImprove`) | one login keeps the setup simple; separation via a dedicated GitHub account or a fine-grained token (README) | 2026-12-10 |
+| Issue title and body reach the agent unfiltered, also after the author edits them once the label is set | `runner/prompt.ts` (`buildPrompt`) | only people with triage rights can set the label, and the factory repos are private | 2026-12-10 |
+| Job containers have unrestricted outbound network | `runner/jobs.ts` (`launch`) | builds need package registries, an allow-list would break stacks; non-root user, memory and process limits, no Docker socket | 2026-12-10 |
+| Every container with GitHub access gets the full scope of the server's `gh` login, not only the issue's repo | `runner/jobs.ts` (`launch`), `runner/previews.ts` (`syncPreviews`), `runner/improve.ts` (`maybeImprove`) | one login keeps the setup simple; separation via a dedicated GitHub account or a fine-grained token (README) | 2026-12-10 |
 | `runs/` and `metrics.jsonl` are not backed up; a server loss deletes the run history | data folder | not built yet | 2026-12-10 |
