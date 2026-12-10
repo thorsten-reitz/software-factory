@@ -19,11 +19,20 @@
 ## Edge Cases
 - EC-1: Was passiert, wenn …?
 
-## Technische Anforderungen (optional)
-- _z. B. Daten bleiben im Browser, kein Login_
+## Last und Grenzen
+- **Erwartete Last:** _z. B. bis 5.000 Rezepte pro Haushalt, Bilder bis 10 MB, 20 Nutzer gleichzeitig, +1.000 Rezepte pro Jahr_
+- **Grenzen:** _z. B. die Liste öffnet in 1 s bei 5.000 Rezepten (AK-7)_
+- _Oder stattdessen: nicht relevant, weil …_
+
+## Technische Vorgaben
+- _Keine. Nur technische Entscheidungen, die der Nutzer festgelegt hat, jeweils mit Grund, z. B. „Importe laufen in einem eigenen Prozess, weil eine kaputte Datei die App nicht anhalten darf“_
 
 ## Offene Fragen
 - [ ] _Frage_
 
 ## Product Decisions
-- _Entscheidung_: _Begründung_ (YYYY-MM-DD)
+- **_Entscheidung_** (YYYY-MM-DD): _Begründung_
+  - Verworfen: _Option_, weil _Begründung_
+
+## Akzeptierte Kostentreiber
+- _AK-14 „Ergebnisse aktualisieren sich live für alle Mitglieder“ (dominant): behalten, weil die Mitglieder gemeinsam in Echtzeit planen (YYYY-MM-DD)_

@@ -20,15 +20,18 @@ Read everything **as it is on the default branch**. That is what the factory bui
 ## Check
 
 1. **Testable.** Every acceptance criterion and edge case can be tested as written: a clear starting point, action and expected result. One unclear criterion → question. Many, or the core of the feature → rejected.
+   A criterion that states a **limit** (response time, memory, storage, throughput, cost) names the figure, the volume it must hold at and how it is measured. The Given/When part can supply the volume and what is measured ("Given a component does not respond, when `/health` is requested, then it answers within 5 s"). Figure, volume or measurement missing → question that proposes the missing parts, e.g. the volume from the spec's "Load and limits" ("Last und Grenzen").
 2. **Consistent within the spec.** Criteria don't contradict each other or the edge cases. Examples, tables and numbers agree with the criteria: a count the spec states ("43 cases") matches what it lists; values in an example satisfy the spec's own rules. Contradiction → question if one decision resolves it, otherwise rejected.
 3. **Consistent with the rest.** No contradiction with the existing code, other specs, `design.md` files or the PRD. Same outcomes as 2.
 4. **Contracts with other features.** Wherever the spec relies on another feature (data it reads, an API or function it calls, events, a UI entry point), what it uses must be defined: in this spec, or in the other feature's spec or `design.md`, or in its merged code. Undefined → question that names the missing contract and offers 2–3 concrete options.
-5. **Stack.** It fits `docs/stack.md`. A new service that isn't planned there (database, login, payment, queue …) → rejected.
+5. **Stack.** It fits `docs/stack.md`: the criteria and the section "Technical Constraints" ("Technische Vorgaben"; in older specs "Technical Requirements" / "Technische Anforderungen"). A new service that isn't planned there (database, login, payment, queue …) → rejected.
 6. **Dependencies.** Every feature the spec needs is on the default branch. Sources: the spec's "Dependencies" section, the build order in `features/INDEX.md`, and what the criteria imply. For each one that is not merged yet:
    - handed over to the factory, meaning an issue with label `factory` whose title starts with its PROJ-ID (`gh issue list --label factory --state all --search "PROJ-8 in:title" --json number,title,state,labels`), and not closed without a merge → **waiting**, naming those issues;
    - not handed over (no such issue, or closed without a merge) → question: hand it over first and reply with its issue number, or say where it already exists.
 7. **Keys and signed artifacts.** If the spec implies committing private keys, PEM blocks, signed artifacts (JWS, certificates) or tokens, e.g. as test fixtures: fine if they can be generated at test time (say so in the result). If the spec demands them as committed files → question: the secret scan will block them.
 8. **Platform specs only** (the header has `**Typ:** Plattform` or `**Type:** Platform`): every item under **Voraussetzungen (Mensch)** / **Prerequisites (human)** is ticked (`- [x]`) on the default branch or confirmed by the human in an issue comment. Nobody can verify these items from the repo. Any open item → question that lists the open items.
+
+Older specs and platform specs may lack the sections "Load and limits", "Technical Constraints" and "Accepted cost drivers" ("Last und Grenzen", "Technische Vorgaben", "Akzeptierte Kostentreiber"). A missing section is not a finding. Accepted cost drivers are the human's decision: not a finding either.
 
 ## Decide
 
