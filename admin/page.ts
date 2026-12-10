@@ -126,6 +126,7 @@ table.cap tr.sum td { border-top: 1px solid var(--line); font-weight: 600; }
 details.list > summary { color: var(--muted); font-size: 13px; }
 .issue-row { display: flex; flex-wrap: wrap; gap: 2px 10px; align-items: baseline; padding: 2px 0 2px 14px; font-size: 14px; }
 .issue-row .state { color: var(--muted); font-size: 13px; }
+details.deps .issue-row { color: var(--muted); font-size: 13px; }
 .timeline { margin: 4px 0 8px 14px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); font-size: 13px; }
 .timeline .tl-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; font-weight: 600; }
 .tl-line { display: grid; grid-template-columns: 7.5em 12em 6em 1fr; gap: 2px 10px; align-items: baseline; padding: 1px 0; }
@@ -470,6 +471,22 @@ function listNode(c, kind) {
     el("summary", {}, fmt(kind === "progress" ? "progressList" : "doneList", { n: list.length })),
     list.map((p) => issueRow(c.repo, p, kind === "done")));
 }
+// ---------- Abhängigkeits-Updates von Bots (#79): eine eingeklappte, gedämpfte Zeile pro Karte ----------
+function depRow(d) {
+  const what = d.level === "unknown" || !d.to ? d.title : d.dependency + " " + (d.from ? d.from + " → " : "→ ") + d.to;
+  return el("div", { class: "issue-row" },
+    el("a", { href: d.url }, "#" + d.number), el("span", {}, what),
+    el("span", { class: "state" }, [T["level_" + d.level] ?? d.level, fmt("ago", { duration: since(d.since) }),
+      checksText(d.checks) ?? T.depNoChecks, d.draft ? T.draft : null].filter(Boolean).join(" · ")));
+}
+function depsNode(c) {
+  const list = c.deps;
+  if (!list || !list.length) return null;
+  const key = c.repo + ":deps";
+  return el("details", { class: "list deps", open: openLists.has(key) || undefined,
+    ontoggle: (ev) => { if (ev.target.open) openLists.add(key); else openLists.delete(key); } },
+    el("summary", {}, fmt("depsList", { n: list.length })), list.map(depRow));
+}
 function itemNode(repo, i) {
   const node = i.kind === "review" && i.summary ? reviewNode(repo, i) : itemRow(i);
   if (!FACTORY_KINDS.has(i.kind) || !i.number) return node;
@@ -541,7 +558,7 @@ function cardNode(c) {
     healthNodes(c, empty),
     c.error ? el("p", { class: "bad muted" }, fmt("repoError", { error: c.error })) : null,
     empty ? null : el("div", { class: "items" }, c.items.map((i) => itemNode(c.repo, i))),
-    listNode(c, "progress"), listNode(c, "done"));
+    listNode(c, "progress"), listNode(c, "done"), depsNode(c));
 }
 function renderBoard(s) {
   const b = s.board;

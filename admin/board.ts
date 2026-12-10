@@ -66,9 +66,19 @@ export type IssueRow = {
   /** Der Runner wartet auf CI (CI-Gate offen, #59) */
   ci?: boolean;
 };
+/** Stufe einer Abhängigkeits-Aktualisierung, aus den Versionen im Titel (#79) */
+export type DepLevel = "patch" | "minor" | "major" | "unknown";
+/** PR eines Dependency-Bots (Dependabot, Renovate): eigene, eingeklappte Gruppe, zählt nicht als "braucht dich" (#79) */
+export type DepUpdate = {
+  number: number; url: string; title: string; since: string | null; checks: Checks; level: DepLevel;
+  /** Nur bei bekannter Stufe: was aktualisiert wird, von (Renovate nennt oft nur das Ziel) und nach welcher Version */
+  dependency?: string; from?: string; to?: string; draft?: boolean;
+};
 export type RepoCard = {
   repo: string; url: string; error: string | null; deploys: Deploy[]; items: BoardItem[];
   progress: IssueRow[]; done: IssueRow[];
+  /** Abhängigkeits-Updates von Bots, älteste zuerst (#79). Nicht in items, nicht in der Zahl, nicht in der Reihenfolge. */
+  deps: DepUpdate[];
   /** factory-pipelines: aufgerufene Version, neueste, Renovate-PR (#51). null: kein Aufruf */
   pipelines: PipelinesView | null;
 };
@@ -244,6 +254,7 @@ export const BOARD_QUERY = `query($owner: String!, $name: String!, $label: Strin
     prs: pullRequests(states: OPEN, first: 50, orderBy: {field: CREATED_AT, direction: ASC}) {
       nodes {
         number title url createdAt isDraft headRefName author { login } mergeable mergeStateStatus
+        labels(first: 10) { nodes { name } }
         commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 1) {
           checkRunCount checkRunCountsByState { state count } statusContextCount statusContextCountsByState { state count } } } } } }
       }
@@ -340,6 +351,65 @@ export function deploysOf(graph: any, waiting: WaitingRun[]): { deploys: Deploy[
   return { deploys, lastGreen };
 }
 
+// ---------- Abhängigkeits-Updates von Bots (#79) ----------
+
+/** Dependabot oder Renovate, in jeder Schreibweise des Logins (dependabot[bot], app/dependabot, renovate[bot], …) */
+export const isDepBot = (login: unknown) => /dependabot|renovate/i.test(String(login ?? ""));
+/**
+ * Als Sicherheits-Update markiert: ein Label mit "security" bzw. "vulnerab" im Namen, oder der Bot sagt es im Titel
+ * (Renovate hängt "[SECURITY]" an). Den Text des PRs liest die Abfrage nicht.
+ */
+export const isSecurityUpdate = (p: any) =>
+  labelNames(p).some((n) => /security|vulnerab/i.test(n)) || /\[security\]/i.test(String(p?.title ?? ""));
+const DIGEST = /^(sha256:)?[0-9a-f]{7,64}$/i;
+const LEVELS: DepLevel[] = ["major", "minor", "patch"];
+
+/** Stufe zwischen zwei Versionen: erste abweichende Stelle von major.minor.patch. Digests, Unlesbares, Gleiches: unknown. */
+export function depLevel(from: string, to: string): DepLevel {
+  if ([from, to].some((v) => DIGEST.test(v) && /[a-f]/i.test(v))) return "unknown";
+  const num = (v: string) => v.replace(/^v/i, "").match(/^(\d+)(?:\.(\d+))?(?:\.(\d+))?/);
+  const a = num(from), b = num(to);
+  if (!a || !b) return "unknown";
+  for (let i = 1; i <= 3; i++) if (Number(a[i] ?? 0) !== Number(b[i] ?? 0)) return LEVELS[i - 1];
+  return "unknown";
+}
+
+/**
+ * Abhängigkeit, Versionen und Stufe aus dem Titel eines Bot-PRs. Versteht "bump X from 1.2.3 to 1.2.4" mit Präfix
+ * (build(deps): …) und Zusätzen ("in /web", "in the maven group") sowie Renovates "update X to v5" (nur die Hauptversion:
+ * bei Renovate ein Major-Update). Gruppen ohne Versionen, Digests und Unlesbares: { level: "unknown" }.
+ */
+export function parseDepTitle(title: string): { level: DepLevel; dependency?: string; from?: string; to?: string } {
+  const t = String(title ?? "").trim().replace(/^[a-z]+(\([^)]*\))?!?:\s*/i, "").replace(/`/g, "");
+  const name = t.match(/^(?:bump|update|upgrade)\s+(?:dependency\s+)?(\S+)/i)?.[1];
+  if (!name || /^(the|all)$/i.test(name)) return { level: "unknown" };
+  const clean = (v: string) => v.replace(/[,.;:]+$/, "");
+  const ft = t.match(/\bfrom\s+(\S+)\s+to\s+(\S+)/i);
+  if (ft) {
+    const from = clean(ft[1]), to = clean(ft[2]);
+    const level = depLevel(from, to);
+    return level === "unknown" ? { level } : { level, dependency: name, from, to };
+  }
+  const to = t.replace(/\s*\[security\]\s*$/i, "").match(/\bto\s+(\S+)$/i)?.[1];
+  return to && /^v?\d+$/i.test(clean(to)) ? { level: "major", dependency: name, to: clean(to) } : { level: "unknown" };
+}
+
+/** Ein offener PR als Abhängigkeits-Update der Gruppe, oder null, wenn er ein normaler Eintrag bleibt */
+export function depUpdateOf(p: any): DepUpdate | null {
+  const branch = String(p?.headRefName ?? "");
+  if (!isDepBot(p?.author?.login) || branch.startsWith("factory/") || isSecurityUpdate(p)) return null;
+  // Renovate-PRs für factory-pipelines (#68) tragen Upgrade-Schritte: bleiben normale Einträge
+  if (/factory-pipelines/i.test(`${p?.title ?? ""} ${branch}`)) return null;
+  if (!httpsUrl(p?.url) || !Number.isInteger(p?.number)) return null;
+  const parsed = parseDepTitle(String(p.title ?? ""));
+  return {
+    number: p.number, url: p.url, title: short(p.title, 200), since: p.createdAt ?? null, checks: checksOf(p), level: parsed.level,
+    ...(parsed.dependency ? { dependency: short(parsed.dependency, 120) } : {}),
+    ...(parsed.from ? { from: short(parsed.from, 60) } : {}), ...(parsed.to ? { to: short(parsed.to, 60) } : {}),
+    ...(p.isDraft ? { draft: true } : {}),
+  };
+}
+
 const FACTORY_BRANCH = /^factory\/(\d+)$/;
 const statusOf = (i: any) => labelNames(i).find((n) => n.startsWith("factory:"))?.slice("factory:".length);
 const before = (a: string | null, b: string | null) => (a ?? "") < (b ?? "");
@@ -364,7 +434,7 @@ export function reviewSummary(runs: RunSummary[]): ReviewSummary | undefined {
 }
 
 /** Alle Einträge und den Deploy-Stand eines Repos aus den Antworten von GitHub und den Lauf-Zusammenfassungen */
-export function deriveRepo(repo: string, input: RepoInput, now = Date.now()): { deploys: Deploy[]; items: BoardItem[]; progress: IssueRow[]; done: IssueRow[] } {
+export function deriveRepo(repo: string, input: RepoInput, now = Date.now()): { deploys: Deploy[]; items: BoardItem[]; deps: DepUpdate[]; progress: IssueRow[]; done: IssueRow[] } {
   const { graph, specs, waiting, summaries } = input;
   const repoUrl = httpsUrl(graph?.url) ?? `https://github.com/${repo}`;
   const branch = isStr(graph?.defaultBranchRef?.name) ? graph.defaultBranchRef.name : "HEAD";
@@ -424,10 +494,13 @@ export function deriveRepo(repo: string, input: RepoInput, now = Date.now()): { 
     items.push({ kind: "incident", since: i.createdAt ?? null, title: short(i.title, 200), url: i.url, number: i.number, label });
   }
 
-  // Andere offene PRs: alles außer den PRs der Factory zu offenen Factory-Issues
+  // Andere offene PRs: alles außer den PRs der Factory zu offenen Factory-Issues. Updates von Dependency-Bots in die Gruppe.
+  const deps: DepUpdate[] = [];
   for (const p of prs) {
     const m = String(p.headRefName ?? "").match(FACTORY_BRANCH);
     if (m && openFactoryNumbers.has(Number(m[1]))) continue;
+    const dep = depUpdateOf(p);
+    if (dep) { deps.push(dep); continue; }
     items.push({ kind: "pr", since: p.createdAt ?? null, title: short(p.title, 200), url: p.url, number: p.number, pr: prInfo(p) });
   }
 
@@ -466,7 +539,8 @@ export function deriveRepo(repo: string, input: RepoInput, now = Date.now()): { 
   }
 
   items.sort(bySince);
-  return { deploys, items, ...issueLists(graph, now) };
+  deps.sort(bySince);
+  return { deploys, items, deps, ...issueLists(graph, now) };
 }
 
 /** Listen "In Arbeit" (Status aus PROGRESS, längste zuerst) und "Fertig in den letzten 7 Tagen" (neueste zuerst) */
@@ -555,11 +629,11 @@ export async function repoCard(cfg: Config, repo: string, now = Date.now()): Pro
   const wantRuns = new Set<number>();
   for (const i of nodes(graph?.factory)) if (["question", "review"].includes(statusOf(i) ?? "")) wantRuns.add(i.number);
   for (const p of nodes(graph?.merged)) { const m = String(p.headRefName ?? "").match(FACTORY_BRANCH); if (m) wantRuns.add(Number(m[1])); }
-  const { deploys, items, progress, done } = deriveRepo(repo, { graph, specs, waiting, summaries: runSummaries(cfg, repo, wantRuns) });
+  const { deploys, items, deps, progress, done } = deriveRepo(repo, { graph, specs, waiting, summaries: runSummaries(cfg, repo, wantRuns) });
   // factory-pipelines: Aufrufe aus den Workflows (in derselben Abfrage), neueste Version höchstens stündlich
   const calls = pipelineCalls(graph?.workflows);
   const pipelines = calls.length ? pipelinesView(calls, await latestRelease(calls[0].repo, now), nodes(graph?.prs)) : null;
-  return { repo, url: httpsUrl(graph?.url) ?? `https://github.com/${repo}`, error: errors.length ? errors.join(" · ") : null, deploys, items, progress, done, pipelines };
+  return { repo, url: httpsUrl(graph?.url) ?? `https://github.com/${repo}`, error: errors.length ? errors.join(" · ") : null, deploys, items, deps, progress, done, pipelines };
 }
 
 const cache = new Map<string, { at: number; card: RepoCard }>();
