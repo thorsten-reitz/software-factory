@@ -2,6 +2,9 @@
 
 **Spec:** [spec.md](spec.md)
 
+**Auswirkung auf die Architektur:** keine / Bausteine: …; Daten und Zustand: …; Entscheidungen: neu `docs/decisions/<ID>-<slug>.md`, ersetzt `docs/decisions/<Datei>`
+<!-- Nur wenn docs/architecture.md existiert; sonst die Zeile darüber löschen. -->
+
 ## A) Komponenten
 ```
 Seite
@@ -50,3 +53,5 @@ Bei der Last aus der Spec (oder angenommen: …):
 
 ## Decision Log
 - **Entscheidung:** … | **Einfachere Alternative:** … | **Warum nicht ausreichend:** … (YYYY-MM-DD)
+<!-- Eine Entscheidung, die spätere Features bindet, endet mit: → Eintrag docs/decisions/<ID>-<slug>.md (nur wenn docs/architecture.md existiert) -->
+

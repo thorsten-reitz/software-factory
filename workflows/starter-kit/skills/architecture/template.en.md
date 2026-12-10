@@ -2,6 +2,9 @@
 
 **Spec:** [spec.md](spec.md)
 
+**Architecture impact:** none / Building blocks: …; Data and state: …; records: new `docs/decisions/<ID>-<slug>.md`, replaces `docs/decisions/<file>`
+<!-- Only if docs/architecture.md exists; otherwise delete the line above. -->
+
 ## A) Components
 ```
 Page
@@ -50,3 +53,5 @@ At the load from the spec (or assumed: …):
 
 ## Decision Log
 - **Decision:** … | **Simpler alternative:** … | **Why not enough:** … (YYYY-MM-DD)
+<!-- A decision that binds later features ends with: → record docs/decisions/<ID>-<slug>.md (only if docs/architecture.md exists) -->
+
