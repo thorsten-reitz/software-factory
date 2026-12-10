@@ -3,11 +3,11 @@
 // startet pro Issue einen Docker-Container mit Claude Code und hält Labels und Board aktuell.
 // Er schreibt selbst nie Code. Das macht der Agent im Container.
 
-import { existsSync, mkdirSync, rmSync, statSync, writeFileSync, chownSync } from "node:fs";
+import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { type Config, type Issue, type Container, type Phase, type Mode, CONFIG_PATH, FACTORY_DIR, loadConfig } from "./config.ts";
 import { log, run, gh, docker } from "./shell.ts";
-import { CONTAINER_UID, setContainerUid, readJobJson, redact } from "./jobfiles.ts";
+import { CONTAINER_UID, setContainerUid, readJobJson } from "./jobfiles.ts";
 import { limitUntil } from "./limit.ts";
 import { heldUntil, stopDir, stopRequests, updateRunnerState } from "./control.ts";
 import { recordStatus } from "./events.ts";
@@ -21,61 +21,12 @@ import { initBoard, syncBoard } from "./board.ts";
 import { waitingFor, type DependencyState, dependencyStates } from "./dependencies.ts";
 import { syncIndex } from "./feature-index.ts";
 import { reviewUpdateReason } from "./build-check.ts";
-import { jobDir, scenarioDir, agentLimits, listContainers, launch, finish } from "./jobs.ts";
+import { jobDir, scenarioDir, listContainers, launch, finish } from "./jobs.ts";
 import { previewLink, syncPreviews } from "./previews.ts";
+import { improveRunning, maybeImprove } from "./improve.ts";
 
 /** Exit-Code bei Konfigurationsfehlern (EX_CONFIG). Die systemd-Unit startet den Runner danach nicht neu. */
 export const EXIT_CONFIG = 78;
-
-// ---------- Verbesserungs-Lauf ----------
-// Wertet alle bisherigen Läufe aus und schlägt Änderungen an Playbook/Skills als PR im Factory-Repo vor.
-// Auslöser: `factory-improve` (legt eine Anforderungs-Datei an) oder automatisch alle improve.everyDays Tage.
-// Belegt einen Agent-Platz wie jeder andere Lauf.
-
-async function improveRunning(cfg: Config): Promise<boolean> {
-  const lines = (await docker(["ps", "-a", "--filter", "label=sf.improve=1", "--format", "{{.Names}}|{{.State}}|{{.RunningFor}}"])).trim().split("\n").filter(Boolean);
-  let running = false;
-  for (const line of lines) {
-    const [name, state] = line.split("|");
-    if (state === "running") {
-      const started = JSON.parse(await docker(["inspect", name]))[0].State.StartedAt;
-      if ((Date.now() - Date.parse(started)) / 60000 <= cfg.jobTimeoutMinutes) { running = true; continue; }
-      log("improve:timeout", { container: name });
-      await docker(["kill", name]).catch(() => {});
-    }
-    const out = await docker(["logs", "--tail", "5", name]).catch(() => "");
-    log("improve:finished", { container: name, tail: redact(out.trim().slice(-600)) });
-    await docker(["rm", "-f", name]).catch(() => {});
-  }
-  return running;
-}
-
-async function maybeImprove(cfg: Config, freeSlots: number) {
-  if (freeSlots <= 0) return;
-  const requested = join(cfg.dataDir, "improve-requested");
-  const lastRun = join(cfg.dataDir, "improve-last");
-  const days = cfg.improve?.everyDays;
-  const due = !!days && (!existsSync(lastRun) || Date.now() - statSync(lastRun).mtimeMs > days * 86400000);
-  if (!existsSync(requested) && !due) return;
-  rmSync(requested, { force: true });
-  if (!cfg.factoryRepo) { log("improve:error", { error: "factoryRepo fehlt in der Config" }); return; }
-  writeFileSync(lastRun, new Date().toISOString());
-
-  const work = join(cfg.dataDir, "improve-work");
-  const runs = join(cfg.dataDir, "runs");
-  const metrics = join(cfg.dataDir, "metrics.jsonl");
-  mkdirSync(work, { recursive: true }); mkdirSync(runs, { recursive: true });
-  if (!existsSync(metrics)) writeFileSync(metrics, "");
-  chownSync(work, CONTAINER_UID, CONTAINER_UID);
-  const ghToken = (await gh(["auth", "token"])).trim();
-  const authVar = process.env.CLAUDE_CODE_OAUTH_TOKEN ? "CLAUDE_CODE_OAUTH_TOKEN" : "ANTHROPIC_API_KEY";
-  await docker(["run", "-d", "--name", "sf-improve", "--label", "sf.improve=1",
-    ...agentLimits(cfg),
-    "-e", `REPO=${cfg.factoryRepo}`, "-e", `MODEL=${cfg.model}`, "-e", "GH_TOKEN", "-e", authVar,
-    "-v", `${work}:/work`, "-v", `${runs}:/data/runs:ro`, "-v", `${metrics}:/data/metrics.jsonl:ro`,
-    "--entrypoint", "/factory/improve.sh", cfg.image], { GH_TOKEN: ghToken });
-  log("improve:started", { repo: cfg.factoryRepo });
-}
 
 // ---------- Hauptschleife ----------
 
@@ -398,7 +349,7 @@ async function main() {
   }
 }
 
-export { tick, improveRunning }; // für Tests und die Admin-Seite
+export { tick }; // für Tests
 // Bisherige Exporte von runner/main.ts, jetzt aus den Modulen: Die Admin-Seite (admin/*.ts) und die Tests importieren sie von hier
 export { type Config, loadConfig, type Container } from "./config.ts";
 export { gh, run } from "./shell.ts";
@@ -427,5 +378,6 @@ export {
 export { languageRule, buildPrompt } from "./prompt.ts";
 export { JOB_OUTPUTS, launch, finish, listContainers } from "./jobs.ts";
 export { previewEnabled, httpAnswers, previewLink, caddyConfig, sitesSignature, listPreviews, type Preview } from "./previews.ts";
+export { improveRunning } from "./improve.ts";
 
 if ((import.meta as any).main) main().catch((e) => startupFailed(e));
