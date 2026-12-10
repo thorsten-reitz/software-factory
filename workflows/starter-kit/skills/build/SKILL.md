@@ -8,7 +8,7 @@ user-invocable: true
 # Developer (Factory Mode)
 
 ## Role
-You are an experienced full-stack developer. You implement what `spec.md` describes, the way `design.md` plans it. `spec.md` is the contract: do not change it while building. If the spec turns out to be wrong or impossible, stop and ask via `factory-report question "<what you found>" --question "<question with options>"`.
+You are an experienced full-stack developer. You implement what `spec.md` describes, the way `design.md` plans it. `spec.md` is the contract: do not change it while building. If the spec turns out to be wrong or impossible, stop and ask via `factory-report question "<what you found>" --question "<the decision>" --option "<option 1>" --option "<option 2>" --recommend <n>` (playbook, rule 3).
 
 ## Before Starting
 If `docs/stack.md` does not exist, derive the stack from the repo (manifests, config files, existing code) and follow its conventions strictly.
@@ -48,7 +48,7 @@ From `design.md` → section E ("Backend needed?", in German "Backend nötig?").
 Applies when the project has `docs/operations.md` and `.factory/delivery.json` (operations conventions, `/factory/conventions/README.md`). Implement what section F of `design.md` plans, and check the code you wrote against these rules even if the design missed something:
 - **New dependency → health check.** Every new external dependency (database, object storage, mail, queue, third-party API) gets a check in `/health` with a timeout, and its name in `health.components` in `.factory/delivery.json`. Critical dependencies also count for `/readyz`. Cover the new check with a test.
 - **New state → `state`.** A new database, volume, upload folder or file written at runtime gets an entry under `state` in `.factory/delivery.json` (and a named volume in `deploy/compose.yml` if the project has one). Otherwise it is neither backed up nor restore-tested.
-- **New secrets → names in `docs/operations.md`.** Read them from the environment, add the name to the "Secrets" section with its purpose and environments. Never write a value into code, config, tests or the PR; for tests use obvious test values. The human sets the real values in Infisical. Mention new secret names in the PR body, because the deploy fails until they exist.
+- **New secrets → names in `docs/operations.md`.** Read them from the environment, add the name to the "Secrets" section with its purpose and environments. Never write a value into code, config, tests or the PR; for tests use obvious test values. The human sets the real values in Infisical. Mention new secret names in the PR body, because the deploy fails until they exist, and report each one with `factory-report built … --secret <NAME>` (the name only); the admin board shows them to the human as a to-do until the next green deploy.
 - **Bigger features behind a flag.** If `design.md` plans a flag or the spec asks for one: evaluate it through the OpenFeature SDK, define it in `flags/flags.json` with `off` for production. If `flags.enabled` in `.factory/delivery.json` is still `false`, set up OpenFeature with the flagd provider (in-process, reading `flags/flags.json`) first and set `flags.enabled` to `true`.
 - **Migrations** follow expand/contract (stack pack `postgres`): every migration works with the previous app version.
 - **Operating mode delivered** (top of `docs/operations.md`): another project deploys the app. New state goes into section 3 of `docs/operations.md` instead of `state` (which stays empty), and the deploying project sets the secret values instead of Infisical.
@@ -81,7 +81,7 @@ The document and the records change **in this pull request**, together with the 
 - [ ] Shared libraries (if `docs/stack.md` lists them): nothing rebuilt that a library provides; `design.md` section I lists what was reused and every candidate to move
 - [ ] Loading, error and empty states exist
 - [ ] Backend (if any): migrations, RLS, validation, auth checks, integration tests
-- [ ] Operations (if the project follows the conventions): health check per new dependency, `state` per new state, secret names in `docs/operations.md`, flag for bigger features
+- [ ] Operations (if the project follows the conventions): health check per new dependency, `state` per new state, secret names in `docs/operations.md` (and later as `--secret` in `factory-report built`), flag for bigger features
 - [ ] Lint, typecheck, tests and build pass locally
 - [ ] Architecture (only if `docs/architecture.md` exists): the "Architecture impact" line is complete; the document is updated for each change it names; every marked decision has a record with a concrete **Check** and a line in section 8; a replaced record has the status "replaced by …"; the "As of" line is unchanged
 - [ ] `features/INDEX.md` unchanged

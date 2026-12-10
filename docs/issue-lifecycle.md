@@ -14,7 +14,7 @@ Every status change of a factory issue, with what triggers it and who makes it. 
 
 | From | To | Trigger | Who | Marker | Next run (phase, mode) |
 |---|---|---|---|---|---|
-| no status | `new` | issue open with label `factory`, no `factory:*` label | runner | – | – |
+| no status | `new` | issue open with label `factory`, no `factory:*` label (set by a human on GitHub, by `/to-factory`, or by the runner for "hand to factory" and "hand over" on the admin board, #48) | runner | – | – |
 | `new` | `checking` | slot free | runner | `claimed` (first check only) | check, `new` |
 | `checking` | `approved` | `factory-report approved`, after writing the test scenarios | agent | `approved:check` | – |
 | `checking` | `waiting` | `factory-report waiting --needs "<n …>"`, after writing the test scenarios | agent | `waiting:check` + `software-factory-needs` | – |
@@ -59,6 +59,21 @@ Every status change of a factory issue, with what triggers it and who makes it. 
 | any | unchanged | label `factory` removed or issue closed: a running container is killed | runner | – | – |
 | `queued`, `triage`, `investigating`, `implementing`, `verifying`, `pr` | `new`, `checking`, `working`, `working`, `working`, `review` | labels of the first version | runner | – | – |
 
+## Actions from the admin board (#48)
+
+The board adds no transition of its own. Each action leads to a trigger in the table above, executed by the runner at the start of its next tick (`runner/actions.ts`, `boardActions`) and only if the issue is still in the status and at the factory comment the board showed; otherwise nothing is written and the board shows why.
+
+| Action on the board | What the runner writes | Trigger in the table above |
+|---|---|---|
+| Answer a question (option, note, or free text) | comment with the board marker; an option as `**B** – <text>` | `question` → trusted human comment (mode `answer`; the letter reaches the prompt with the option's text) |
+| Request a change (review) | comment with the board marker | `review` → trusted human comment and an open PR (mode `change-request`) |
+| Retry (failed), hint optional | comment with the board marker | `failed` → trusted human comment (mode `retry`) |
+| Confirm a prerequisite (to-do of a platform spec whose issue is `question`) | comment "prerequisite done: …" on that issue | `question` → trusted human comment (check, mode `answer`) |
+| Hand an incident to the factory | label `factory` | no status → `new` |
+| Hand over a spec | new issue `<ID>: <name>` with `Spec: …` and label `factory` | no status → `new` |
+
+A board comment counts as the human comment of the login its marker names, if the factory's own login wrote it and that login is trusted (`runner/issues.ts`, `speakerOf`).
+
 ## End statuses the runner accepts
 
 | Phase | `status.json` must say |
@@ -93,7 +108,7 @@ No agent waits for CI. The runner (`runner/ci.ts`, `ciGate`) reads the checks of
 | Mode | When | What the prompt asks |
 |---|---|---|
 | `new` | first run of a phase | the phase as described in the playbook |
-| `answer` | after a trusted comment on `question`, `rejected`, `waiting` | continue; the answer is binding |
+| `answer` | after a trusted comment on `question`, `rejected`, `waiting` | continue; the answer is binding. If the question had options (#46) and the newest trusted comment starts with a letter (`B`, `B: …`, `**B**`, `Option b`), the prompt names the chosen option's text, taken from the run summary of the question run |
 | `change-request` | trusted comment while in review | change the open PR on the same branch |
 | `retry` | lost run, or comment on `failed` | new attempt, read the hints |
 | `rework` | marker `rework` | fix the acceptance findings |

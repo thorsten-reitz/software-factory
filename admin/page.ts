@@ -116,6 +116,13 @@ details.review[open] > summary .what::after { content: " ▾"; }
 .summary-card div { margin: 2px 0; overflow-wrap: anywhere; }
 .summary-card .indent { padding-left: 14px; }
 .item .tl-toggle, .issue-row .tl-toggle { font-size: 12px; padding: 0 6px; margin-left: 6px; }
+.act { margin: 2px 0 6px calc(14em + 20px); font-size: 13px; }
+.act-form { display: grid; gap: 4px; max-width: 46em; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
+.act-form label.opt { display: block; overflow-wrap: anywhere; }
+.act-form textarea { width: 100%; min-height: 3.2em; font: inherit; box-sizing: border-box; }
+.act-form .row { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; }
+.act-state { overflow-wrap: anywhere; }
+.act-notes { font-size: 13px; margin: 4px 0 0 14px; }
 details.list { margin: 6px 0 0; }
 .health { font-size: 13px; margin: 2px 0; overflow-wrap: anywhere; }
 .health .check { margin-right: 10px; white-space: nowrap; }
@@ -152,6 +159,7 @@ table.stats td.indent { padding-left: 16px; }
   .item .kind { grid-column: 2; justify-self: start; }
   .item .what, .item .more { grid-column: 1 / -1; }
   .summary-card { margin-left: 0; }
+  .act { margin-left: 0; }
 }
 `;
 
@@ -194,8 +202,8 @@ async function post(path, payload) {
   });
   let data = {};
   try { data = await res.json(); } catch {}
-  if (res.status === 403) { alert(T.csrf); return null; }
-  if (!res.ok) { alert(fmt("actionError", { error: data.error ?? res.status })); return null; }
+  if (res.status === 403 && data.error !== "not-trusted") { alert(T.csrf); return null; }
+  if (!res.ok) { alert(fmt("actionError", { error: T["error_" + data.error] ?? data.error ?? res.status })); return null; }
   return data;
 }
 
@@ -328,7 +336,7 @@ function itemRow(i, tag) {
     el("span", { class: "pill kind " + (KIND_CLASS[i.kind] ?? "") }, kindText(i)),
     el("span", { class: "what" }, itemWhat(i)),
     more ? el("span", { class: "more" }, more) : null,
-    i.question ? questionNode(i.question) : null);
+    i.question && !canAnswer(i) ? questionNode(i.question) : null);
 }
 function summaryCard(i) {
   const s = i.summary, pr = i.pr;
@@ -524,12 +532,99 @@ function depsNode(c) {
     } }, T.triageAll)) : null,
     list.map((d) => depRow(c, d)));
 }
+// ---------- Aktionen auf dem Board (#48) ----------
+// Die Seite schreibt nur eine Anfrage (POST /api/board); der Runner führt sie aus und schreibt mit seinem Login nach
+// GitHub. Mergen, Deploys freigeben, Issues schließen und Specs ändern gibt es hier nicht: dafür die Links nach GitHub.
+/** Entwürfe und offene Formulare überstehen das Neuladen alle 5 s */
+const drafts = new Map();
+const draftOf = (key) => { if (!drafts.has(key)) drafts.set(key, { open: false, option: "", text: "" }); return drafts.get(key); };
+const canAct = () => !!(last && last.can && last.can.act);
+/** Das Antwort-Formular zeigt die Optionen selbst; solange eine Antwort gesendet ist, zeigt die Zeile sie als Text */
+const canAnswer = (i) => canAct() && i.kind === "question" && !!i.comment && !(i.act && i.act.status === "queued");
+async function sendAction(key, payload) {
+  const r = await post("/api/board", payload);
+  if (!r) { load(); return; }
+  drafts.delete(key);
+  if (r.already) alert(r.already === "done" ? T.actAlreadyDone : T.actAlreadyQueued);
+  load();
+}
+function actStateNode(a) {
+  if (!a) return null;
+  if (a.status === "queued") return el("div", { class: "act-state muted" }, T.act_queued);
+  if (a.status === "done") return el("div", { class: "act-state ok" }, fmt("actDone_" + a.action, { login: a.login }), " · " + time(a.at) + " ",
+    a.url ? el("a", { href: a.url }, T.actLink) : null);
+  const code = a.reason ? a.reason.code : "";
+  return el("div", { class: "act-state bad" }, T["act_" + a.status] ?? a.status, ": ", T["actReason_" + code] ?? code,
+    a.reason && a.reason.detail ? " (" + a.reason.detail + ")" : "");
+}
+function textArea(d, placeholder) {
+  return el("textarea", { maxlength: "2000", placeholder, oninput: (ev) => { d.text = ev.target.value; } }, d.text);
+}
+/** Antwort auf eine Rückfrage: Option wählen (falls es welche gibt), Notiz, oder freier Text */
+function answerForm(repo, i) {
+  const key = repo + "#" + i.number + ":answer";
+  const d = draftOf(key);
+  const q = i.question;
+  const opts = q ? q.options : [];
+  const send = () => {
+    if (!d.option && !d.text.trim()) { alert(T.actEmpty); return; }
+    sendAction(key, { action: "answer", repo, issue: i.number, status: "question", comment: i.comment, option: d.option || undefined, text: d.text.trim() || undefined });
+  };
+  return el("div", { class: "act-form" },
+    q && q.text ? el("div", {}, q.text) : null,
+    opts.map((o, n) => {
+      const letter = "ABCD".charAt(n);
+      return el("label", { class: "opt" }, el("input", { type: "radio", name: key, value: letter, checked: d.option === letter || undefined,
+        onchange: () => { d.option = letter; } }), " ", el("b", {}, letter), " " + o + (q.recommend === n + 1 ? " " + T.recommended : ""));
+    }),
+    textArea(d, opts.length ? T.act_noteOrOther : T.act_answerText),
+    el("div", { class: "row" }, el("button", { type: "button", class: "primary", onclick: send }, T.act_sendAnswer),
+      opts.length && d.option ? el("button", { type: "button", onclick: () => { d.option = ""; load(); } }, T.act_clearOption) : null));
+}
+/** Änderungswunsch (Review) und neuer Versuch (Fehlschlag): Knopf, dann Text */
+function textForm(repo, i, action, status, required) {
+  const key = repo + "#" + i.number + ":" + action;
+  const d = draftOf(key);
+  if (!d.open) return el("button", { type: "button", onclick: () => { d.open = true; load(); } }, T["act_" + action]);
+  const send = () => {
+    if (required && !d.text.trim()) { alert(T.actEmptyText); return; }
+    sendAction(key, { action, repo, issue: i.number, status, comment: i.comment, text: d.text.trim() || undefined });
+  };
+  return el("div", { class: "act-form" }, textArea(d, T["act_" + action + "Text"]),
+    el("div", { class: "row" }, el("button", { type: "button", class: "primary", onclick: send }, T.act_send),
+      el("button", { type: "button", onclick: () => { drafts.delete(key); load(); } }, T.act_cancel)));
+}
+const confirmButton = (label, question, payload) => el("button", { type: "button", onclick: () => {
+  if (confirm(question)) sendAction(payload.repo + ":" + payload.action + ":" + (payload.issue ?? payload.spec), payload);
+} }, label);
+/** Steuerelemente und Stand einer Aktion an einem Eintrag. Ohne Recht (can.act) nur der Stand, keine Knöpfe. */
+function actNode(repo, i) {
+  let control = null;
+  const pending = i.act && i.act.status === "queued";
+  if (canAct() && !pending) {
+    if (i.kind === "question" && i.comment) control = answerForm(repo, i);
+    else if (i.kind === "review" && i.comment && i.pr) control = textForm(repo, i, "change", "review", true);
+    else if (i.kind === "failed" && i.comment) control = textForm(repo, i, "retry", "failed", false);
+    else if (i.kind === "incident" && i.number && !i.handed) control = confirmButton(T.act_incident, fmt("confirmIncident", { n: i.number }), { action: "incident", repo, issue: i.number });
+    else if (i.kind === "todo" && i.issue && !i.secret) control = confirmButton(T.act_confirm, fmt("confirmTodo", { item: i.title, n: i.issue.number }),
+      { action: "confirm", repo, issue: i.issue.number, status: "question", comment: i.issue.comment, spec: i.spec, item: i.title });
+    else if (i.kind === "spec" && i.spec) control = confirmButton(T.act_handover, fmt("confirmHandover", { spec: i.spec }), { action: "handover", repo, spec: i.spec });
+  }
+  const state = actStateNode(i.act);
+  return control || state ? el("div", { class: "act" }, state, control) : null;
+}
+/** Ergebnisse von Aktionen, deren Eintrag das Board nicht mehr zeigt */
+function actNotesNode(c) {
+  if (!c.actions || !c.actions.length) return null;
+  return el("div", { class: "act-notes" }, c.actions.map((n) => el("div", {}, fmt("actNote", { action: T["actName_" + n.action] ?? n.action, target: n.target }), " ", actStateNode(n.view))));
+}
 function itemNode(repo, i) {
   const node = i.kind === "review" && i.summary ? reviewNode(repo, i) : itemRow(i);
-  if (!FACTORY_KINDS.has(i.kind) || !i.number) return node;
+  const act = actNode(repo, i);
+  if (!FACTORY_KINDS.has(i.kind) || !i.number) return act ? [node, act] : node;
   const what = node.querySelector(".what");
   if (what) what.append(timelineButton(repo, i.number));
-  return [node, timelineNode(repo, i.number)];
+  return [node, act, timelineNode(repo, i.number)];
 }
 // ---------- Gesundheit (#51) ----------
 const CHECK_CLASS = { up: "ok", late: "warn", down: "bad", paused: "muted", never: "muted", unknown: "warn" };
@@ -595,12 +690,15 @@ function cardNode(c) {
     healthNodes(c, empty),
     c.error ? el("p", { class: "bad muted" }, fmt("repoError", { error: c.error })) : null,
     empty ? null : el("div", { class: "items" }, c.items.map((i) => itemNode(c.repo, i))),
-    listNode(c, "progress"), listNode(c, "done"), depsNode(c));
+    actNotesNode(c), listNode(c, "progress"), listNode(c, "done"), depsNode(c));
 }
 function renderBoard(s) {
   const b = s.board;
   document.getElementById("needs").textContent = fmt("needsYou", { n: b.total });
   document.title = (b.total ? "(" + b.total + ") " : "") + T.title;
+  // Während jemand in einem Formular des Boards schreibt, nicht neu aufbauen (Fokus und Cursor blieben sonst nicht)
+  const f = document.activeElement;
+  if (f && f.closest && f.closest("#board .act-form") && (f.tagName === "TEXTAREA" || f.tagName === "INPUT")) return;
   fill("board", b.repos.length ? b.repos.map(cardNode) : el("p", { class: "muted" }, T.noRepos), unassignedNode(s.health));
 }
 

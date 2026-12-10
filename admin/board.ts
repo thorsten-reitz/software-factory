@@ -14,6 +14,9 @@ import { gh } from "../runner/shell.ts";
 import { redact } from "../runner/jobfiles.ts";
 import { type Config } from "../runner/config.ts";
 import { isDepBot, type TriageView } from "../runner/triage.ts";
+import { SECRET_NAME } from "../runner/report.ts";
+import { type IndexRow, parseIndex, specPath, titleHasId } from "../runner/feature-index.ts";
+import type { ActionView, BoardAction } from "../runner/actions.ts";
 import { latestRelease, pipelineCalls, pipelinesView, type PipelinesView } from "./health.ts";
 
 /** Status der Factory-Issues, die einen Menschen brauchen (Label factory:<status>) */
@@ -51,9 +54,19 @@ export type BoardItem = {
   preview?: string;
   environment?: string;
   label?: string;
+  /** Incident, das schon das Label der Factory trägt: übergeben, kein Knopf "An die Factory übergeben" (#48) */
+  handed?: boolean;
   spec?: string;
   secret?: { name: string; environments: string[] };
+  /** Kommentar der Factory, auf den eine Aktion vom Board antwortet (#48): Rückfrage, Review, Fehlschlag */
+  comment?: string;
+  /** To-do einer Plattform-Spec: das Factory-Issue der Spec, das mit einer Rückfrage auf den Menschen wartet (#48) */
+  issue?: { number: number; url: string; comment: string };
+  /** Aktion vom Board (#48): gesendet, ausgeführt, abgewiesen. Live in main.ts ergänzt, nicht im Cache. */
+  act?: ActionView;
 };
+/** Ergebnis einer Aktion, deren Eintrag das Board nicht mehr zeigt (z. B. übergebene Spec, weitergegangenes Issue) */
+export type ActionNote = { action: BoardAction; target: string; view: ActionView };
 export type DeployState = "ok" | "failed" | "running" | "waiting" | "unknown";
 export type Deploy = {
   environment: string; state: DeployState; version: string | null; at: string | null; url: string | null;
@@ -86,6 +99,8 @@ export type RepoCard = {
   deps: DepUpdate[];
   /** factory-pipelines: aufgerufene Version, neueste, Renovate-PR (#51). null: kein Aufruf */
   pipelines: PipelinesView | null;
+  /** Aktionen vom Board, deren Eintrag nicht mehr da ist (#48). Live in main.ts ergänzt. */
+  actions?: ActionNote[];
 };
 
 const short = (s: unknown, max = 300) => redact(String(s ?? "")).replace(/\s+/g, " ").trim().slice(0, max);
@@ -107,7 +122,8 @@ export type ReportFields = {
   criteria?: { passed: number; total: number }; assumptions?: string[]; secrets?: string[];
 };
 export const REPORT_FIELDS = ["options", "recommend", "assessment", "assessmentReason", "criteria", "assumptions", "secrets"] as const;
-export const SECRET_NAME = /^[A-Za-z_][A-Za-z0-9_.-]{0,99}$/;
+/** Name eines Secrets: dasselbe Muster wie factory-report und der Runner (runner/report.ts) */
+export { SECRET_NAME };
 
 export function reportFields(run: any): ReportFields {
   const r = run && typeof run === "object" ? run : {};
@@ -169,50 +185,8 @@ export function runSummaries(cfg: Config, repo: string, issues: Set<number>, per
 }
 
 // ---------- features/INDEX.md und Specs ----------
-
-export type IndexRow = { id: string; name: string; type: string; status: string; folder: string | null };
-const TABLE_RULE = /^\s*\|?\s*:?-{3,}/;
-const cellText = (s: string) => s.trim().replace(/^\[([^\]]*)\]\([^)]*\)$/, "$1").replace(/`/g, "").trim();
-
-/** Spec-Datei aus der Spalte Ordner/Folder, z. B. features/PROJ-3-x/ → features/PROJ-3-x/spec.md. Unsicheres: null. */
-export function specPath(cell: string): string | null {
-  let f = cell.trim().replace(/^\[([^\]]*)\]\(([^)]*)\)$/, "$2").replace(/`/g, "").trim().replace(/^\.\//, "");
-  if (!f) return null;
-  if (!f.startsWith("features/")) f = `features/${f}`;
-  if (!f.endsWith(".md")) f = `${f.replace(/\/+$/, "")}/spec.md`;
-  return /^[A-Za-z0-9._\/-]+$/.test(f) && !f.includes("..") ? f : null;
-}
-
-/** Zeilen der Tabellen in INDEX.md. Spalten über die Kopfzeile (ID zuerst, Status, Typ/Type, Ordner/Folder, Feature). */
-export function parseIndex(text: string): IndexRow[] {
-  const rows: IndexRow[] = [];
-  const lines = text.split(/\r?\n/);
-  let cols: { status: number; type: number; folder: number; name: number } | null = null;
-  for (let i = 0; i < lines.length; i++) {
-    const line = lines[i];
-    if (!line.trim().startsWith("|")) { cols = null; continue; }
-    const parts = line.split(/(?<!\\)\|/);
-    if (!cols) {
-      if (!TABLE_RULE.test(lines[i + 1] ?? "")) continue;
-      const head = parts.map((p) => p.trim().toLowerCase());
-      cols = {
-        status: head.indexOf("status"), type: head.findIndex((h) => h === "type" || h === "typ"),
-        folder: head.findIndex((h) => h === "folder" || h === "ordner"), name: head.indexOf("feature"),
-      };
-      i++; // Trennzeile
-      continue;
-    }
-    const id = cellText(parts[1] ?? "");
-    if (!/^[A-Za-z][A-Za-z0-9]*-\d+$/.test(id) || cols.status < 0) continue;
-    rows.push({
-      id, status: cellText(parts[cols.status] ?? ""),
-      name: cols.name > 0 ? cellText(parts[cols.name] ?? "") : "",
-      type: cols.type > 0 ? cellText(parts[cols.type] ?? "") : "",
-      folder: cols.folder > 0 ? specPath(parts[cols.folder] ?? "") : null,
-    });
-  }
-  return rows;
-}
+// Tabellen von INDEX.md, Spec-Pfade und Feature-IDs in Titeln liest der Runner genauso (runner/feature-index.ts)
+export { type IndexRow, parseIndex, specPath, titleHasId };
 
 const isPlatform = (r: IndexRow) => /^(platform|plattform)$/i.test(r.type);
 const isFinal = (r: IndexRow) => INDEX_FINAL.has(r.status.toLowerCase());
@@ -230,10 +204,6 @@ export function openPrerequisites(spec: string): string[] {
   return out;
 }
 
-/** Hat die Factory ein Issue, dessen Titel mit der Feature-ID beginnt? (PROJ-2 passt nicht zu "PROJ-27 …") */
-export const titleHasId = (title: string, id: string) =>
-  title.trim().toLowerCase().startsWith(id.toLowerCase()) && !/^\d/.test(title.trim().slice(id.length));
-
 // ---------- GitHub ----------
 
 export const BOARD_QUERY = `query($owner: String!, $name: String!, $label: String!) {
@@ -247,7 +217,7 @@ export const BOARD_QUERY = `query($owner: String!, $name: String!, $label: Strin
         number title url createdAt updatedAt
         labels(first: 20) { nodes { name } }
         timelineItems(itemTypes: [LABELED_EVENT], last: 10) { nodes { ... on LabeledEvent { createdAt label { name } } } }
-        comments(last: 5) { nodes { url createdAt } }
+        comments(last: 20) { nodes { url createdAt viewerDidAuthor } }
       }
     }
     closedFactory: issues(states: CLOSED, labels: [$label], first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) {
@@ -417,6 +387,19 @@ export function depUpdateOf(p: any): DepUpdate | null {
 
 const FACTORY_BRANCH = /^factory\/(\d+)$/;
 const statusOf = (i: any) => labelNames(i).find((n) => n.startsWith("factory:"))?.slice("factory:".length);
+
+/**
+ * Seit wann ein Factory-Issue seinen Status hat, und der Kommentar der Factory dazu: Er folgt gleich auf den Wechsel des
+ * Labels. Gemeint ist der erste Kommentar des Logins der Seite (derselbe gh-Login wie der Runner) ab dem Wechsel; Kommentare
+ * danach (auch die vom Board) ändern ihn nicht. Er ist der Zustand, auf den eine Aktion vom Board antwortet (#48).
+ */
+function statusComment(i: any, status: string): { labelled: string | null; comment: any } {
+  const labelled = nodes(i.timelineItems).filter((e) => e.label?.name === `factory:${status}`).pop()?.createdAt ?? null;
+  const comment = labelled
+    ? nodes(i.comments).find((c) => c.viewerDidAuthor !== false && Date.parse(c.createdAt) >= Date.parse(labelled) - 5_000) ?? null
+    : null;
+  return { labelled, comment };
+}
 const before = (a: string | null, b: string | null) => (a ?? "") < (b ?? "");
 
 /** Review-Zusammenfassung aus den Läufen eines Issues (neueste zuerst). Ohne Felder aus #46: undefined (eine Zeile). */
@@ -460,11 +443,11 @@ export function deriveRepo(repo: string, input: RepoInput, now = Date.now()): { 
   for (const i of openFactory) {
     const status = statusOf(i);
     if (!status || !ATTENTION.includes(status)) continue;
-    const labelled = nodes(i.timelineItems).filter((e) => e.label?.name === `factory:${status}`).pop()?.createdAt ?? null;
+    const { labelled, comment: cmt } = statusComment(i, status);
     const since = labelled ?? i.updatedAt ?? i.createdAt ?? null;
     // Der Kommentar der Factory folgt gleich auf den Wechsel des Labels: dorthin verlinken
-    const cmt = labelled ? nodes(i.comments).find((c) => Date.parse(c.createdAt) >= Date.parse(labelled) - 5_000) : null;
     const item: BoardItem = { kind: status as Kind, since, title: short(i.title, 200), url: httpsUrl(cmt?.url) ?? i.url, number: i.number };
+    if (httpsUrl(cmt?.url)) item.comment = cmt.url;
     const runs = summaries.get(i.number) ?? [];
     if (status === "question") {
       const q = runs.find((r) => r.fields.status === "question")?.fields;
@@ -496,7 +479,8 @@ export function deriveRepo(repo: string, input: RepoInput, now = Date.now()): { 
     const label = labelNames(i).find((n) => INCIDENT_LABELS.includes(n));
     if (!label) continue;
     listed.add(i.number);
-    items.push({ kind: "incident", since: i.createdAt ?? null, title: short(i.title, 200), url: i.url, number: i.number, label });
+    items.push({ kind: "incident", since: i.createdAt ?? null, title: short(i.title, 200), url: i.url, number: i.number, label,
+      ...(openFactoryNumbers.has(i.number) ? { handed: true } : {}) });
   }
 
   // Andere offene PRs: alles außer den PRs der Factory zu offenen Factory-Issues. Updates von Dependency-Bots in die Gruppe.
@@ -509,13 +493,17 @@ export function deriveRepo(repo: string, input: RepoInput, now = Date.now()): { 
     items.push({ kind: "pr", since: p.createdAt ?? null, title: short(p.title, 200), url: p.url, number: p.number, pr: prInfo(p) });
   }
 
-  // To-dos aus Plattform-Specs, die nicht fertig sind
+  // To-dos aus Plattform-Specs, die nicht fertig sind. Wartet das Factory-Issue der Spec mit einer Rückfrage auf den
+  // Menschen, lässt sich eine Voraussetzung dort bestätigen (#48).
   const rows = isStr(graph?.index?.text) ? parseIndex(graph.index.text) : [];
   for (const r of rows) {
     if (!isPlatform(r) || isFinal(r) || !r.folder) continue;
     const f = specs[r.folder];
     if (!f?.text) continue;
-    for (const p of openPrerequisites(f.text)) items.push({ kind: "todo", since: f.changedAt, title: p, url: blob(r.folder), spec: r.id });
+    const waitingIssue = openFactory.find((i) => statusOf(i) === "question" && titleHasId(String(i.title ?? ""), r.id) && httpsUrl(i.url));
+    const wc = waitingIssue ? statusComment(waitingIssue, "question").comment : null;
+    const issue = waitingIssue && httpsUrl(wc?.url) ? { number: waitingIssue.number, url: waitingIssue.url, comment: wc.url } : undefined;
+    for (const p of openPrerequisites(f.text)) items.push({ kind: "todo", since: f.changedAt, title: p, url: blob(r.folder), spec: r.id, ...(issue ? { issue } : {}) });
   }
 
   // To-dos aus Secret-Namen gemergter Builds: je Umgebung bis zu deren nächstem grünen Deploy

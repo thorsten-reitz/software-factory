@@ -4,33 +4,52 @@
 #
 # Phase "check":      factory-report checking  "<what you are checking>"
 #                     factory-report approved  "<result of the check>"
-#                     factory-report question  "<what you found>" --question "<question with options>"
+#                     factory-report question  "<what you found>" --question "<the decision>" --option "<A>" --option "<B>" [--option …] [--recommend <n>]
+#                                          (2 to 4 options, lettered A, B, C … in the comment; --recommend: number of the recommended one.
+#                                          Without --option the question carries its options as text, as before.)
 #                     factory-report rejected  "<reason>" --question "<what the human has to do>"
 #                     factory-report waiting   "<result of the check>" --needs "<issue numbers, e.g. 12 15>"   (buildable once they are merged)
 # Phase "build":      factory-report architecture | implementing | verifying  "<what you are doing>"
-#                     factory-report built     "<summary>" --pr <url> [--body-file <file>]   (PR open, acceptance follows)
+#                     factory-report built     "<summary>" --pr <url> [--body-file <file>] [review summary] [--secret <NAME> …]   (PR open, acceptance follows)
 #                     factory-report updated   "<summary>" --pr <url>   (update run only: branch rebased and verified; review follows once CI is green)
-#                     factory-report question  "..." --question "..."
-# Phase "acceptance": factory-report accepted  "<summary>" --pr <url> --body-file <acceptance report>
+#                     factory-report question  "..." --question "..." --option "..." --option "..." [--recommend <n>]
+# Phase "acceptance": factory-report accepted  "<summary>" --pr <url> --body-file <acceptance report> [review summary]
 #                     (if the default branch has moved since the build, this reports "accepted, updating the branch"
 #                     instead of review, and the runner starts a short update run before the review)
 # The CI gate (#59): accepted, unresolved and updated do not set factory:review. The label keeps the running status and the
 # marker says the run is done (passed:accept, unresolved:accept, updated:build); the runner sets review once the checks of
 # the pull request are green, or returns the issue to the build when they are red. Nobody waits for CI inside a run.
 #                     factory-report rework    "<summary of findings>" --body-file <findings>
-#                     factory-report unresolved "<summary>" --pr <url> --body-file <report>   (last round only: failed, the human decides)
+#                     factory-report unresolved "<summary>" --pr <url> --body-file <report> [review summary]   (last round only: failed, the human decides)
 # Always:             factory-report failed    "<reason>"
+#
+# Review summary (#46), with built, accepted and unresolved; it says the same as the PR body:
+#   --assessment safe|careful --assessment-reason "<1-2 sentences>"   --criteria <passed>/<total>   --assumption "<text>" (once each)
+# New secrets (#46), with built only: --secret <NAME>, once per new secret name the change needs. Names only, never a value.
+# These fields go into status.json; the runner copies them into the run summary under runs/ (admin board).
 set -euo pipefail
 
 STAGE="${1:-}"; SUMMARY="${2:-}"
 shift 2 || true
 QUESTION=""; PR_URL=""; BODY_FILE=""; NEEDS=""
+# Structured report data (#46): question options, review summary, names of new secrets
+OPTIONS=(); RECOMMEND=""; ASSESSMENT=""; ASSESSMENT_REASON=""; CRITERIA=""; ASSUMPTIONS=(); SECRETS=()
+# One line without leading and trailing blanks (list items in the comment and in status.json)
+oneline() { printf '%s' "$1" | tr -s '\r\n\t ' ' ' | sed 's/^ //; s/ $//'; }
 while [ $# -gt 0 ]; do
+  case "$1" in --*) [ $# -ge 2 ] || { echo "$1 needs a value" >&2; exit 2; } ;; esac
   case "$1" in
     --question) QUESTION="$2"; shift 2 ;;
     --pr) PR_URL="$2"; shift 2 ;;
     --body-file) BODY_FILE="$2"; shift 2 ;;
     --needs) NEEDS="$2"; shift 2 ;;
+    --option) OPTIONS+=("$(oneline "$2")"); shift 2 ;;
+    --recommend) RECOMMEND="$2"; shift 2 ;;
+    --assessment) ASSESSMENT="$2"; shift 2 ;;
+    --assessment-reason) ASSESSMENT_REASON="$(oneline "$2")"; shift 2 ;;
+    --criteria) CRITERIA="$2"; shift 2 ;;
+    --assumption) ASSUMPTIONS+=("$(oneline "$2")"); shift 2 ;;
+    --secret) SECRETS+=("$2"); shift 2 ;;
     *) echo "Unknown option: $1" >&2; exit 2 ;;
   esac
 done
@@ -60,6 +79,52 @@ if [ "$STAGE" = "waiting" ]; then
   printf '%s' "$NEEDS" | grep -Eq '^[0-9]+( [0-9]+)*$' || { echo 'waiting needs --needs with issue numbers, e.g. --needs "12 15"' >&2; exit 2; }
 fi
 { [ "$STAGE" = "rework" ] || [ "$STAGE" = "unresolved" ]; } && { [ -n "$BODY_FILE" ] && [ -f "$BODY_FILE" ] || { echo "$STAGE needs --body-file with the findings" >&2; exit 2; }; }
+
+# Question options (#46): 2 to 4, one short line each; the recommendation is one of them
+NOPT=${#OPTIONS[@]}
+if [ "$NOPT" -gt 0 ] || [ -n "$RECOMMEND" ]; then
+  [ "$STAGE" = "question" ] || { echo "--option and --recommend are only allowed with question" >&2; exit 2; }
+  { [ "$NOPT" -ge 2 ] && [ "$NOPT" -le 4 ]; } || { echo "question needs 2 to 4 options: --option was given $NOPT time(s)" >&2; exit 2; }
+  for O in "${OPTIONS[@]}"; do
+    [ -n "$O" ] || { echo "--option must not be empty" >&2; exit 2; }
+    [ "${#O}" -le 300 ] || { echo "--option is longer than 300 characters: keep each option to one short line, explain in the summary" >&2; exit 2; }
+  done
+  if [ -n "$RECOMMEND" ]; then
+    { [[ "$RECOMMEND" =~ ^[0-9]{1,2}$ ]] && [ "$((10#$RECOMMEND))" -ge 1 ] && [ "$((10#$RECOMMEND))" -le "$NOPT" ]; } \
+      || { echo "--recommend must be the number of one of the $NOPT options (1 to $NOPT)" >&2; exit 2; }
+    RECOMMEND=$((10#$RECOMMEND))
+  fi
+fi
+# Review summary (#46): says the same as the PR body
+if [ -n "$ASSESSMENT$ASSESSMENT_REASON$CRITERIA" ] || [ "${#ASSUMPTIONS[@]}" -gt 0 ]; then
+  case "$STAGE" in built|accepted|review|unresolved) ;;
+    *) echo "--assessment, --assessment-reason, --criteria and --assumption are only allowed with built, accepted and unresolved" >&2; exit 2 ;;
+  esac
+fi
+if [ -n "$ASSESSMENT$ASSESSMENT_REASON" ]; then
+  case "$ASSESSMENT" in safe|careful) ;; *) echo "--assessment must be safe or careful" >&2; exit 2 ;; esac
+  [ -n "$ASSESSMENT_REASON" ] || { echo "--assessment needs --assessment-reason with the reason in 1-2 sentences" >&2; exit 2; }
+  [ "${#ASSESSMENT_REASON}" -le 600 ] || { echo "--assessment-reason is longer than 600 characters: 1-2 sentences" >&2; exit 2; }
+fi
+CRIT_PASSED=""; CRIT_TOTAL=""
+if [ -n "$CRITERIA" ]; then
+  [[ "$CRITERIA" =~ ^([0-9]{1,4})/([0-9]{1,4})$ ]] || { echo "--criteria must be <passed>/<total>, e.g. --criteria 17/18" >&2; exit 2; }
+  CRIT_PASSED=$((10#${BASH_REMATCH[1]})); CRIT_TOTAL=$((10#${BASH_REMATCH[2]}))
+  { [ "$CRIT_TOTAL" -ge 1 ] && [ "$CRIT_PASSED" -le "$CRIT_TOTAL" ]; } || { echo "--criteria: passed must be between 0 and the total, the total at least 1" >&2; exit 2; }
+fi
+[ "${#ASSUMPTIONS[@]}" -le 20 ] || { echo "at most 20 --assumption" >&2; exit 2; }
+for A in "${ASSUMPTIONS[@]}"; do
+  [ -n "$A" ] || { echo "--assumption must not be empty" >&2; exit 2; }
+  [ "${#A}" -le 500 ] || { echo "--assumption is longer than 500 characters: one assumption per --assumption" >&2; exit 2; }
+done
+# Secret names (#46): names only. Something that does not look like a name is refused without repeating it (it may be a value).
+if [ "${#SECRETS[@]}" -gt 0 ]; then
+  [ "$STAGE" = "built" ] || { echo "--secret is only allowed with built" >&2; exit 2; }
+  for S in "${SECRETS[@]}"; do
+    [[ "$S" =~ ^[A-Za-z_][A-Za-z0-9_.-]{0,99}$ ]] \
+      || { echo "--secret refused: not a secret name (letters, digits and _ . - only, starting with a letter or _, at most 100 characters, no spaces, no =). Pass the name only, never a value." >&2; exit 2; }
+  done
+fi
 
 : "${REPO:?}" "${ISSUE:?}"
 PHASE="${PHASE:-build}"
@@ -110,6 +175,7 @@ case "$(printf '%s' "${FACTORY_LANGUAGE:-de}" | cut -d- -f1 | tr '[:upper:]' '[:
   de)
     T_APPROVED="### ✅ Geprüft und freigegeben"; T_APPROVED_NOTE="_Die Factory entwickelt das Feature, sobald ein Platz frei ist._"
     T_QUESTION="### ❓ Rückfrage"; T_QUESTION_NOTE="_Antworte einfach hier im Issue. Die Factory macht danach automatisch weiter._"
+    T_RECOMMENDED="(empfohlen)"; T_OPTIONS_NOTE="_Antworte mit dem Buchstaben, gern mit einer Notiz dazu, oder beschreib eine andere Lösung. Die Factory macht danach automatisch weiter._"
     T_REJECTED="### ⛔ So kann die Factory das nicht umsetzen"; T_REJECTED_NOTE="_Wenn du die Spec angepasst hast, schreib hier einen kurzen Kommentar. Dann prüft die Factory erneut._"
     T_WAITING="### ⏳ Geprüft, wartet auf Abhängigkeiten"; T_WAITING_FOR="Wartet auf:"; T_WAITING_NOTE="_Du musst nichts tun. Sobald diese Issues gemergt sind, gleicht die Factory die Spec kurz mit dem neuen Stand ab und baut dann von selbst._"
     T_BUILT="### 🔎 Pull Request erstellt, unabhängige Abnahme folgt:"
@@ -125,6 +191,7 @@ case "$(printf '%s' "${FACTORY_LANGUAGE:-de}" | cut -d- -f1 | tr '[:upper:]' '[:
   *)
     T_APPROVED="### ✅ Checked and approved"; T_APPROVED_NOTE="_The factory builds the feature as soon as a slot is free._"
     T_QUESTION="### ❓ Question"; T_QUESTION_NOTE="_Just reply here in the issue. The factory continues automatically afterwards._"
+    T_RECOMMENDED="(recommended)"; T_OPTIONS_NOTE="_Answer with the letter, add a note if you like, or describe another solution. The factory continues automatically afterwards._"
     T_REJECTED="### ⛔ The factory cannot build it like this"; T_REJECTED_NOTE="_Once you have updated the spec, write a short comment here. The factory then checks again._"
     T_WAITING="### ⏳ Checked, waiting for dependencies"; T_WAITING_FOR="Waiting for:"; T_WAITING_NOTE="_Nothing to do for you. Once these issues are merged, the factory briefly compares the spec with the new state and then builds by itself._"
     T_BUILT="### 🔎 Pull request created, independent acceptance follows:"
@@ -143,7 +210,18 @@ case "$STAGE" in
   approved)
     { echo "$MARK"; echo "$T_APPROVED"; echo; echo "$SUMMARY"; echo; echo "$T_APPROVED_NOTE"; } | comment ;;
   question)
-    { echo "$MARK"; echo "$T_QUESTION"; echo; echo "$SUMMARY"; echo; echo "$QUESTION"; echo; echo "$T_QUESTION_NOTE"; } | comment ;;
+    if [ "$NOPT" -gt 0 ]; then
+      # Lettered list with the recommendation marked (#46). An answer of just a letter reaches the next run as the option's text.
+      LETTERS=(A B C D)
+      { echo "$MARK"; echo "$T_QUESTION"; echo; echo "$SUMMARY"; echo; echo "$QUESTION"; echo
+        for I in "${!OPTIONS[@]}"; do
+          REC=""; [ "$RECOMMEND" = "$((I + 1))" ] && REC=" $T_RECOMMENDED"
+          echo "- **${LETTERS[$I]}** ${OPTIONS[$I]}$REC"
+        done
+        echo; echo "$T_OPTIONS_NOTE"; } | comment
+    else
+      { echo "$MARK"; echo "$T_QUESTION"; echo; echo "$SUMMARY"; echo; echo "$QUESTION"; echo; echo "$T_QUESTION_NOTE"; } | comment
+    fi ;;
   rejected)
     { echo "$MARK"; echo "$T_REJECTED"; echo; echo "$SUMMARY"; echo; echo "$QUESTION"; echo; echo "$T_REJECTED_NOTE"; } | comment ;;
   waiting)
@@ -177,6 +255,16 @@ case "$STAGE" in
     { echo "$MARK"; echo "$T_FAILED"; echo; echo "$SUMMARY"; echo; echo "$T_FAILED_NOTE"; } | comment ;;
 esac
 
+# JSON list of one-line texts (none: [])
+jlist() { if [ $# -eq 0 ]; then printf '[]'; else printf '%s\n' "$@" | jq -R . | jq -cs .; fi; }
+# The fields of #46 only when given: a report in the old form writes the same status.json as before
 jq -n --arg status "$STATUS" --arg step "$STEP" --arg phase "$PHASE" --arg summary "$SUMMARY" --arg question "$QUESTION" --arg pr "$PR_URL" --argjson unresolved "$UNRESOLVED" --arg needs "$NEEDS" --argjson behind "$BEHIND" \
-  '{status:$status, step:$step, phase:$phase, summary:$summary, question:$question, pr:$pr, unresolved:$unresolved, needs:($needs | split(" ") | map(select(. != "") | tonumber)), update:($behind > 0), at:(now|todate)}' > "${FACTORY_WORK:-/work}/status.json"
+  --argjson options "$(jlist "${OPTIONS[@]}")" --arg recommend "$RECOMMEND" --arg assessment "$ASSESSMENT" --arg reason "$ASSESSMENT_REASON" \
+  --arg cpassed "$CRIT_PASSED" --arg ctotal "$CRIT_TOTAL" --argjson assumptions "$(jlist "${ASSUMPTIONS[@]}")" --argjson secrets "$(jlist "${SECRETS[@]}")" \
+  '{status:$status, step:$step, phase:$phase, summary:$summary, question:$question, pr:$pr, unresolved:$unresolved, needs:($needs | split(" ") | map(select(. != "") | tonumber)), update:($behind > 0), at:(now|todate)}
+   + (if ($options | length) > 0 then {options:$options} + (if $recommend != "" then {recommend:($recommend | tonumber)} else {} end) else {} end)
+   + (if $assessment != "" then {assessment:$assessment, assessmentReason:$reason} else {} end)
+   + (if $cpassed != "" then {criteria:{passed:($cpassed | tonumber), total:($ctotal | tonumber)}} else {} end)
+   + (if ($assumptions | length) > 0 then {assumptions:$assumptions} else {} end)
+   + (if ($secrets | length) > 0 then {secrets:($secrets | unique)} else {} end)' > "${FACTORY_WORK:-/work}/status.json"
 echo "Reported: $STAGE"

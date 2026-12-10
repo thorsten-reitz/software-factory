@@ -2,10 +2,10 @@
 // Eigener Dienst (software-factory-admin), unabhängig vom Runner: Die Seite funktioniert auch, wenn der Runner steht.
 // Lauscht nur auf 127.0.0.1. Davor stehen oauth2-proxy (GitHub-Login, nur admin.users) und Caddy (HTTPS),
 // eingerichtet mit ops/admin/admin.sh. Die Seite ändert selbst keine Labels, Kommentare oder Container:
-// Sie schreibt Anfragen in den Datenordner (Haltesignal, Stopp, Verbesserungs-Lauf, Triage), den Rest erledigt der Runner.
+// Sie schreibt Anfragen in den Datenordner (Haltesignal, Stopp, Verbesserungs-Lauf, Triage, Aktionen vom Board), den Rest erledigt der Runner.
 
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { CONTAINER_NAME, heldUntil, holdFile, readRunnerState, stopDir, stopRequests } from "../runner/control.ts";
@@ -18,7 +18,12 @@ import { run } from "../runner/shell.ts";
 import { textLang } from "../runner/strings.ts";
 import { ADMIN_TEXT } from "./strings.ts";
 import { PAGE_CSS, PAGE_JS, pageHtml } from "./page.ts";
-import { ATTENTION, board, resetBoardCache, type RepoCard } from "./board.ts";
+import { ATTENTION, board, resetBoardCache, type BoardItem, type RepoCard } from "./board.ts";
+import {
+  ACTION_STATUS, BOARD_ACTIONS, MAX_TEXT, SHOW_GONE_MS, actionRequestDir, actionRequestFile, actionResults, actionView, cleanText, itemKey,
+  pendingActions, readActionResult, requestId, viewOf, type BoardAction, type RequestContent,
+} from "../runner/actions.ts";
+import { OPTION_LETTERS } from "../runner/report.ts";
 import { listTriageContainers, triagePending, triageRequestDir, triageRequestFile, triageView } from "../runner/triage.ts";
 import { comparePeriods, computeStats, statRows, statsCommand, type Lang } from "./stats.ts";
 import { ciWaiting, currentStep, eventsAll, issueTimeline, metricsOf, needsOf } from "./timeline.ts";
@@ -365,6 +370,117 @@ export async function requestTriage(cfg: Config, login: string, body: any): Prom
   return { status: requested.length ? 202 : 200, body: { requested, skipped } };
 }
 
+// ---------- Aktionen vom Board (#48) ----------
+
+/** Wer auf dem Board handeln darf: dieselben Logins wie bei der Triage (allowedUsers und der Login der Factory) */
+export const actionsAllowed = triageAllowed;
+
+/** Eintrag des Boards, auf den eine Aktion zielt, und der Zustand, den er zeigt (tokenOf in runner/actions.ts) */
+function targetOf(item: BoardItem): { key: string; token: string | null } | null {
+  switch (item.kind) {
+    case "question": case "review": case "failed": return { key: `issue-${item.number}`, token: item.comment ?? null };
+    case "incident": return { key: `issue-${item.number}`, token: `issue-${item.number}` };
+    case "todo": return item.spec && !item.secret ? { key: itemKey({ action: "confirm", spec: item.spec, item: item.title }), token: item.issue?.comment ?? null } : null;
+    case "spec": return item.spec ? { key: `spec-${item.spec}`, token: `spec-${item.spec}` } : null;
+    default: return null;
+  }
+}
+
+/**
+ * Eine Aktion vom Board anfordern: answer, change, retry, incident, confirm, handover. Nur für Logins, denen der Runner
+ * vertraut, und nur für einen Eintrag, den das Board gerade zeigt, in dem Zustand, den die Seite gezeigt hat (Status und
+ * Kommentar der Factory). Schreibt actions/requests/<id>.json; der Runner führt sie aus. Dieselbe Anfrage zweimal bewirkt
+ * nichts Neues. Mergen, Deploys freigeben, Issues schließen und Specs ändern gibt es nicht.
+ */
+export async function requestBoardAction(cfg: Config, login: string, body: any): Promise<Outcome> {
+  const action = body?.action;
+  const repo = body?.repo;
+  const target = Number.isSafeInteger(body?.issue) ? `#${body.issue}` : typeof body?.spec === "string" ? body.spec.slice(0, 40) : undefined;
+  const refused = (status: number, error: string) => {
+    log("admin:action", { login, action: BOARD_ACTIONS.includes(action) ? action : "board", repo: typeof repo === "string" ? repo.slice(0, 100) : undefined,
+      target, result: "refused", reason: error });
+    return { status, body: { error } };
+  };
+  if (!actionsAllowed(cfg, login)) return refused(403, "not-trusted");
+  if (!BOARD_ACTIONS.includes(action)) return refused(400, "bad-action");
+  if (typeof repo !== "string" || !cfg.repos.includes(repo)) return refused(400, "bad-repo");
+  if (body.text !== undefined && typeof body.text !== "string") return refused(400, "bad-text");
+  const raw = typeof body.text === "string" ? body.text.replace(/\r\n?/g, "\n").trim() : "";
+  if (raw.length > MAX_TEXT) return refused(400, "too-long");
+  const text = cleanText(raw);
+  const items = (await board(cfg)).repos.find((c) => c.repo === repo)?.items ?? [];
+  let req: RequestContent;
+  const a = action as BoardAction;
+  if (a === "answer" || a === "change" || a === "retry") {
+    const status = ACTION_STATUS[a];
+    const item = items.find((i) => i.kind === status && i.number === body.issue);
+    if (!item || !item.comment) return refused(409, "not-on-board");
+    if (body.status !== status || body.comment !== item.comment) return refused(409, "stale");
+    let option: string | undefined;
+    if (a === "answer" && body.option !== undefined && body.option !== null && body.option !== "") {
+      const i = OPTION_LETTERS.indexOf(body.option);
+      if (i < 0 || i >= (item.question?.options.length ?? 0)) return refused(400, "bad-option");
+      option = body.option;
+    }
+    if ((a === "answer" && !option && !text) || (a === "change" && !text)) return refused(400, "empty");
+    if (a === "change" && !item.pr) return refused(409, "no-pr");
+    req = { repo, action: a, issue: item.number, status, comment: item.comment, ...(option ? { option } : {}), ...(text ? { text } : {}) };
+  } else if (a === "incident") {
+    const item = items.find((i) => i.kind === "incident" && i.number === body.issue);
+    if (!item) return refused(409, "not-on-board");
+    if (item.handed) return refused(409, "already");
+    req = { repo, action: a, issue: item.number! };
+  } else if (a === "confirm") {
+    const item = items.find((i) => i.kind === "todo" && !i.secret && i.spec === body.spec && i.title === body.item);
+    if (!item) return refused(409, "not-on-board");
+    if (!item.issue || item.issue.number !== body.issue || item.issue.comment !== body.comment || body.status !== "question") return refused(409, "stale");
+    req = { repo, action: a, issue: item.issue.number, spec: item.spec!, item: item.title, status: "question", comment: item.issue.comment };
+  } else {
+    const item = items.find((i) => i.kind === "spec" && i.spec === body.spec);
+    if (!item) return refused(409, "not-on-board");
+    req = { repo, action: a, spec: item.spec! };
+  }
+  const id = requestId(req);
+  const key = itemKey(req);
+  const logged = (result: string, status: number, extra: Record<string, unknown> = {}) => {
+    log("admin:action", { login, action: a, repo, target, result, id });
+    return { status, body: { id, ...extra } };
+  };
+  // Dieselbe Anfrage noch einmal: wartet schon oder ist schon ausgeführt
+  if (existsSync(actionRequestFile(cfg, id))) return logged("already-requested", 200, { already: "queued" });
+  const prev = readActionResult(cfg, repo, key);
+  if (prev?.id === id && prev.status === "done") return logged("already-done", 200, { already: "done", ...(prev.url ? { url: prev.url } : {}) });
+  // Der Login so, wie der Runner ihn kennt (GitHub-Logins sind ohne Groß-/Kleinschreibung eindeutig)
+  const factory = readRunnerState(cfg).login;
+  const who = factory && factory.toLowerCase() === login.toLowerCase() ? factory : login;
+  mkdirSync(actionRequestDir(cfg), { recursive: true });
+  writeFileSync(actionRequestFile(cfg, id), JSON.stringify({ id, ...req, login: who, at: new Date().toISOString() }));
+  return logged("requested", 202);
+}
+
+/**
+ * Stand der Aktionen live aus dem Datenordner (nicht im Cache): am Eintrag "gesendet", ausgeführt oder abgewiesen; Ergebnisse
+ * zu Einträgen, die das Board nicht mehr zeigt (Issue weitergegangen, Spec übergeben), eine Weile unter der Karte.
+ */
+export function withActions(cfg: Config, card: RepoCard, now = Date.now()): RepoCard {
+  const pending = pendingActions(cfg);
+  const results = actionResults(cfg, card.repo);
+  if (!results.length && ![...pending.keys()].some((k) => k.startsWith(`${card.repo}|`))) return card;
+  const shown = new Set<string>();
+  const items = card.items.map((i) => {
+    const t = targetOf(i);
+    if (!t) return i;
+    shown.add(t.key);
+    const act = actionView(pending, results, card.repo, t.key, t.token, now);
+    return act ? { ...i, act } : i;
+  });
+  const actions = results
+    .filter((r) => !shown.has(r.key) && now - Date.parse(r.endedAt) < SHOW_GONE_MS)
+    .sort((a, b) => b.endedAt.localeCompare(a.endedAt))
+    .map((r) => ({ action: r.action, target: r.key.startsWith("issue-") ? `#${r.key.slice(6)}` : r.key.replace(/^(spec|todo)-/, "").replace(/-[0-9a-f]{8}$/, ""), view: viewOf(r) }));
+  return { ...card, items, ...(actions.length ? { actions } : {}) };
+}
+
 /** Triage-Stand je Update (Anfrage, Lauf, Urteil, veraltet, Fehlschlag): live aus dem Datenordner, nicht im Cache */
 export function withTriage(cfg: Config, card: RepoCard): RepoCard {
   if (!card.deps?.length) return card;
@@ -445,7 +561,7 @@ export async function status(cfg: Config, login: string) {
     runner: { ...runner, pid: state.pid ?? null, startedAt: state.startedAt ?? null, tickAt: state.tickAt ?? null, pollSeconds: cfg.pollSeconds },
     version, repos: cfg.repos, statDays: STAT_DAYS, dockerError,
     runs: active.runs.map((r) => ({ ...r, stopping: stopping.has(r.name) })), improve: active.improve, triage: active.triage,
-    board: { total: cards.total, repos: cards.repos.map((c) => withHealth(withTriage(cfg, withProgress(cfg, withPreviews(cfg, c, previews), active.runs, progressData)))) },
+    board: { total: cards.total, repos: cards.repos.map((c) => withHealth(withActions(cfg, withTriage(cfg, withProgress(cfg, withPreviews(cfg, c, previews), active.runs, progressData))))) },
     health: {
       checks: checks ? { at: checks.at, error: checks.error, errorAt: checks.errorAt, unassigned: checks.unassigned } : null,
       capacity, grafana: grafana?.host ?? null,
@@ -461,6 +577,8 @@ export async function status(cfg: Config, login: string) {
       stop: runner.health === "running",
       // Triage-Knöpfe nur für Logins, denen der Runner vertraut (#79)
       triage: triageAllowed(cfg, login),
+      // Aktionen auf dem Board (#48): dieselben Logins
+      act: actionsAllowed(cfg, login),
     },
   };
 }
@@ -599,6 +717,12 @@ export function createHandler(getConfig: () => Config) {
         let body: any = {};
         try { body = await req.json(); } catch {}
         out = await requestTriage(cfg, login, body);
+        break;
+      }
+      case "/api/board": {
+        let body: any = {};
+        try { body = await req.json(); } catch {}
+        out = await requestBoardAction(cfg, login, body);
         break;
       }
       default: return text(404, "Not found");

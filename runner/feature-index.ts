@@ -55,6 +55,55 @@ export function markIndexDone(text: string, ids: Set<string>): { text: string; c
   return { text: lines.join(eol), changed };
 }
 
+// ---------- Tabellen lesen (auch für das Board der Admin-Seite und die Übergabe vom Board, #48) ----------
+
+export type IndexRow = { id: string; name: string; type: string; status: string; folder: string | null };
+const cellText = (s: string) => s.trim().replace(/^\[([^\]]*)\]\([^)]*\)$/, "$1").replace(/`/g, "").trim();
+
+/** Spec-Datei aus der Spalte Ordner/Folder, z. B. features/PROJ-3-x/ → features/PROJ-3-x/spec.md. Unsicheres: null. */
+export function specPath(cell: string): string | null {
+  let f = cell.trim().replace(/^\[([^\]]*)\]\(([^)]*)\)$/, "$2").replace(/`/g, "").trim().replace(/^\.\//, "");
+  if (!f) return null;
+  if (!f.startsWith("features/")) f = `features/${f}`;
+  if (!f.endsWith(".md")) f = `${f.replace(/\/+$/, "")}/spec.md`;
+  return /^[A-Za-z0-9._\/-]+$/.test(f) && !f.includes("..") ? f : null;
+}
+
+/** Zeilen der Tabellen in INDEX.md. Spalten über die Kopfzeile (ID zuerst, Status, Typ/Type, Ordner/Folder, Feature). */
+export function parseIndex(text: string): IndexRow[] {
+  const rows: IndexRow[] = [];
+  const lines = text.split(/\r?\n/);
+  let cols: { status: number; type: number; folder: number; name: number } | null = null;
+  for (let i = 0; i < lines.length; i++) {
+    const line = lines[i];
+    if (!line.trim().startsWith("|")) { cols = null; continue; }
+    const parts = line.split(/(?<!\\)\|/);
+    if (!cols) {
+      if (!TABLE_RULE.test(lines[i + 1] ?? "")) continue;
+      const head = parts.map((p) => p.trim().toLowerCase());
+      cols = {
+        status: head.indexOf("status"), type: head.findIndex((h) => h === "type" || h === "typ"),
+        folder: head.findIndex((h) => h === "folder" || h === "ordner"), name: head.indexOf("feature"),
+      };
+      i++; // Trennzeile
+      continue;
+    }
+    const id = cellText(parts[1] ?? "");
+    if (!/^[A-Za-z][A-Za-z0-9]*-\d+$/.test(id) || cols.status < 0) continue;
+    rows.push({
+      id, status: cellText(parts[cols.status] ?? ""),
+      name: cols.name > 0 ? cellText(parts[cols.name] ?? "") : "",
+      type: cols.type > 0 ? cellText(parts[cols.type] ?? "") : "",
+      folder: cols.folder > 0 ? specPath(parts[cols.folder] ?? "") : null,
+    });
+  }
+  return rows;
+}
+
+/** Hat die Factory ein Issue, dessen Titel mit der Feature-ID beginnt? (PROJ-2 passt nicht zu "PROJ-27 …") */
+export const titleHasId = (title: string, id: string) =>
+  title.trim().toLowerCase().startsWith(id.toLowerCase()) && !/^\d/.test(title.trim().slice(id.length));
+
 async function readRepoFile(repo: string, path: string, ref: string): Promise<{ text: string; sha: string } | null> {
   try {
     const f = JSON.parse(await gh(["api", `repos/${repo}/contents/${path}?ref=${encodeURIComponent(ref)}`]));

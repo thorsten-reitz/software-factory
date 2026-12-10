@@ -52,7 +52,7 @@ An arrow means "may depend on". A dependency that is not drawn is not allowed.
 |---|---|---|---|---|
 | Runner | `runner/` | Polls the issues, starts and evaluates the agent containers, sets labels, board and comments, keeps previews, the incident intake and the status in `features/INDEX.md`; runs the triage of dependency updates on request. Writes no code. | the exports of `runner/main.ts` (re-exported from the modules), `runner/strings.ts` | Job image (container contract, `image/hooks/protected-paths`) |
 | Job image | `image/` | The container of every agent run: Claude Code, `gh`, git, Node, Python (uv), Chromium, the platform-check tools and gitleaks; entrypoints for job, preview, improvement and triage run; the git hooks | `factory-report`, `factory-verify`, `factory-screenshot`, `/factory/entrypoint.sh`, `preview.sh`, `improve.sh`, `triage.sh`, `/factory/hooks/` | Playbooks, Workflow skills, Conventions, Local skills (`check-rules.md` only) |
-| Admin page | `admin/` | Web page for the owner: board per repo, active runs, runner log, hold and stop requests, rollout of a version and the way back to the previous one, restart, improvement run, triage requests for dependency updates. Changes no label, comment or container itself. | HTTP routes in `admin/main.ts` | Runner |
+| Admin page | `admin/` | Web page for the owner: board per repo, active runs, runner log, hold and stop requests, rollout of a version and the way back to the previous one, restart, improvement run, triage requests for dependency updates, actions from the board (answer, request a change, retry, hand over an incident or a spec, confirm a prerequisite). Changes no label, comment or container itself. | HTTP routes in `admin/main.ts` | Runner |
 | Playbooks | `playbooks/` | Fixed rules of every agent run (`factory.md`, appended to the system prompt), of the improvement run (`improve.md`) and of the triage run (`triage.md`, its own short text, not a mode of `factory.md`); in a project with `docs/architecture.md`, every phase reads it and the records in force | the three files | – |
 | Workflow skills | `workflows/starter-kit/` | How a feature is built: `architecture → build → qa`, templates, stack packs; keeps a project's `docs/architecture.md` and decision records current in the feature PR; reuses shared libraries named in `docs/stack.md`. Exchangeable via `config.json` → `workflow` | `workflow.md`, `skills/`, `stacks/` | – |
 | Local skills | `local-skills/` | The human's side on their own machine: `/init`, `/write-spec`, `/to-factory`, `/document-architecture` | each `SKILL.md`; `to-factory/check-rules.md` is shared with the server check | Conventions |
@@ -73,21 +73,23 @@ An arrow means "may depend on". A dependency that is not drawn is not allowed.
 | `language.ts` | Texts in the factory and project language, project language cache |
 | `issues.ts` | Status labels, comments, markers, trusted comments, issue state `state/`, factory login |
 | `dependencies.ts` | Waiting for other issues (status `waiting`) |
-| `feature-index.ts` | Status in `features/INDEX.md` after the merge (direct commit or docs PR) |
+| `feature-index.ts` | Status in `features/INDEX.md` after the merge (direct commit or docs PR); reading its tables (`parseIndex`, also for the admin board and the hand-over from the board) |
 | `board.ts` | GitHub Projects board: columns, field `Step`, cards |
 | `prompt.ts` | The assignment to the agent (`prompt.md`) and the language rule |
+| `report.ts` | Structured report data (#46): validating the fields of `status.json` for the run summary (`reportData`), an answer of just a letter to a question with options (`chosenLetter`, `chosenOption`) |
 | `jobs.ts` | Job containers: project image, `launch`, `finish` (evaluation, `runs/`, `metrics.jsonl`, end status) |
 | `build-check.ts` | Check after a build: `verify.json`, protected paths, merge commits, commits of others; review update reason |
 | `ci.ts` | CI gate: required checks and checks of a PR's head commit, the gate result per commit, review / return to the build / failure at the gate, CI-wait metrics, platform-spec detection; the request to GitHub to rebase a PR in review (`REBASE` only) |
 | `previews.ts` | Previews per PR and the Caddy configuration |
 | `improve.ts` | Improvement run |
 | `triage.ts` | Triage of dependency updates (#79): request files, the inputs the runner fetches, the triage container, validation of the verdict (`parseVerdicts`), the comment, the result per pull request, metrics |
+| `actions.ts` | Actions from the admin board (#48): request files (`requestId`, `parseRequest`), the checks against the current state of the issue, the comments with the board marker, the label `factory` for an incident, the issue for a handed-over spec (`handoverIssue`), the result per board item |
 | `incidents.ts` | Incident intake (healthchecks.io, Grafana) and heartbeat |
 | `strings.ts` | All fixed texts in `de` and `en` |
 
 **Rules:**
 - The runner never writes code and never runs project code on the host; everything a project brings (install, checks, app) runs in a container. Its only writes to a project branch are asking GitHub to rebase a factory PR in review that is merely behind ([record](decisions/runner-writes-no-code.md)) and the `features/INDEX.md` status after a merge.
-- The admin page imports from the runner's modules directly (`config`, `shell`, `jobfiles`, `control`, `limit`, `jobs`, `previews`, `incidents`, `strings`, `triage`), never from `runner/main.ts`, and talks to the runner only through request files in the data folder (section 4).
+- The admin page imports from the runner's modules directly (`config`, `shell`, `jobfiles`, `control`, `limit`, `jobs`, `previews`, `incidents`, `strings`, `triage`, `report`, `actions`, `feature-index`), never from `runner/main.ts`, and talks to the runner only through request files in the data folder (section 4).
 - Two files are deliberately shared across blocks, so one rule has one source: `image/hooks/protected-paths` (read by the git hooks in the job and by the runner after a build) and `local-skills/to-factory/check-rules.md` (copied into the job's playbook and read by `/to-factory`).
 - Instructions to agents (playbooks, skills, prompt) are in English; everything people read is written in the project language (`.factory/setup.json` → `language`).
 - In project repos, the factory reads `docs/architecture.md` and records in force as binding and updates them in the same PR as the code; it never creates them where they do not exist ([record](decisions/architecture-records-bind-project-builds.md)).
@@ -156,7 +158,7 @@ stateDiagram-v2
 
 Other labels: `factory` (hand-over, set by the human or `/to-factory`), `incident` (alerts, set by the runner's intake, never handed over automatically), `deploy-failed` (set by factory-pipelines). Labels of the first version are migrated by the runner: `queued` → new, `triage` → checking, `investigating`/`implementing`/`verifying` → working, `pr` → review.
 
-**Comment markers** (`<!-- software-factory:<status>:<phase> -->`, phase `check`, `build` or `accept`); the runner reads them only from comments of its own login, and matches `approved`, `review`, `rework` and `waiting` with any phase.
+**Comment markers** (`<!-- software-factory:<status>:<phase> -->`, phase `check`, `build` or `accept`); the runner reads them only from comments of its own login, and matches `approved`, `review`, `rework` and `waiting` with any phase. A comment the runner posts for an action from the admin board (#48) starts with `<!-- software-factory-board: <login> <request id> -->` instead: it is not a status marker, and the comment counts as a human comment of the named login if that login is trusted (only when the factory's own login wrote it).
 
 | Marker | Written by | Effect |
 |---|---|---|
@@ -227,7 +229,7 @@ Where the project has them, `/write-spec` reads the shared libraries from `docs/
 
 ### 3.4 Admin requests
 
-The admin page never acts on GitHub or containers itself; it leaves a request, the runner acts on its next tick. Files: `admin/main.ts` (`startAction`, `requestStop`, `requestImprove`, `requestTriage`), `runner/main.ts` (`tick`), `runner/control.ts` (`heldUntil`, `stopRequests`), `runner/improve.ts` (`maybeImprove`), `runner/triage.ts` (`maybeTriage`).
+The admin page never acts on GitHub or containers itself; it leaves a request, the runner acts on its next tick. Files: `admin/main.ts` (`startAction`, `requestStop`, `requestImprove`, `requestTriage`, `requestBoardAction`), `runner/main.ts` (`tick`), `runner/control.ts` (`heldUntil`, `stopRequests`), `runner/improve.ts` (`maybeImprove`), `runner/triage.ts` (`maybeTriage`), `runner/actions.ts` (`boardActions`).
 
 ```mermaid
 sequenceDiagram
@@ -235,12 +237,14 @@ sequenceDiagram
   participant a as Admin page
   participant d as Data folder
   participant r as Runner
-  o->>a: stop run, rollout, restart, improvement run or triage
-  a->>d: stop/container.json, hold.json, improve-requested or triage/requests/repo__pr.json
+  o->>a: stop run, rollout, restart, improvement run, triage or an action on the board
+  a->>d: stop/container.json, hold.json, improve-requested, triage/requests/repo__pr.json or actions/requests/id.json
   a->>a: rollout or restart as a systemd-run unit, only without active runs
   r->>d: read requests on the next tick
-  r->>r: kill and fail the run, start no new runs, start sf-improve or a triage run
+  r->>r: kill and fail the run, start no new runs, start sf-improve or a triage run, post the board action
 ```
+
+**Actions from the board (#48).** A trusted login (`allowedUsers` or the factory's own) answers a question (option and note, or free text), requests a change on a PR in review, retries a failed run with a hint, hands an incident to the factory, confirms a prerequisite of a platform spec on the issue that waits for it, or hands over a spec. The page checks the login, origin and CSRF token, that the board shows the item in the state the request names (status and the URL of the factory comment it answers), and writes `actions/requests/<id>.json` (id: a hash of the content, so the same request twice is one file). At the start of its next tick, before the issues, the runner (`boardActions`) checks it again: watched repo, trusted login, content matching the id, and the issue still in that state; otherwise it does nothing and records why. It posts with its own `gh`: a comment with the board marker first and a last line naming the sender (text only through standard input, never with HTML comments), the label `factory` for an incident, or an issue for a spec in the form of `/to-factory` (title `<ID>: <name>`, first line `Spec: …`, criteria in short, label `factory`; without the local pre-check). A comment that already carries the request's id is not posted again. The result per board item is in `actions/state/`; the page shows "sent", done, or the reason. Merging, approving deploys, closing issues and editing specs have no route.
 
 ### 3.5 Triage of a dependency update
 
@@ -286,9 +290,11 @@ The data folder is `config.json` → `dataDir`, default `/var/lib/software-facto
 | Issue state `{lostRetries, resume (with model and effort of the paused run), updatedFor, noRebaseFor, ci, platform, rebased}` | `state/<repo>__<n>.json` | runner; deleted at done | runner; admin page (`ci`: "waiting for CI") | a lost run gets another automatic restart; a paused issue resumes at once; a PR in review may get one more update run; the CI wait starts again from now; the spec type is read again |
 | Job folder, mounted as `/work` | `jobs/<repo>__<n>/` | runner (`prompt.md`, `ci-failed.log`, `build-verify.json`/`.md`, copied into an acceptance of the same commit as `verify.*`), job container (`repo/`, `status.json`, `steps.jsonl`, `verify.json`, `verify.md`, `claude.jsonl`, `claude.err`, `setup.log`, `claude-session`, `claude-sessions/`, `screenshots/`); deleted at done | runner (`status.json`, `verify.json`, `claude.jsonl`, `claude.err`) | the next run clones again; a resume starts without the session; a run without `status.json` counts as failed |
 | Test scenarios | `scenarios/<repo>__<n>/scenarios.md` | check run (mounted read-write); deleted at done | acceptance run (read-only); never mounted in a build run | acceptance derives scenarios from the spec and says so |
-| Run summaries | `runs/<time>__<repo>__<n>__<phase>.json`; triage runs `runs/<time>__<repo>__triage-<prs>.json` | runner, after every run; never deleted | improvement run (read-only), admin board (questions, review summary, secrets) | board falls back to titles |
+| Run summaries: run data, `reported` (a copy of `status.json`) and, at the top, the structured fields of #46 (`options`, `recommend`, `assessment`, `assessmentReason`, `criteria`, `assumptions`, `secrets`), validated; all text through `redact()` | `runs/<time>__<repo>__<n>__<phase>.json`; triage runs `runs/<time>__<repo>__triage-<prs>.json` | runner, after every run; never deleted | improvement run (read-only), admin board (questions, review summary, secrets), runner (the options of the question an issue waits for) | board falls back to titles; an answer of just a letter reaches the agent only as the comment |
 | Metrics, one line per run (with model and effort; build runs with seconds per step), plus one line `"kind":"ci"` per CI gate result and one line `"kind":"triage"`, `"phase":"triage"` with `prs` instead of `issue` per triage run | `metrics.jsonl` | runner (append) | `factory-stats`, admin page, improvement run (read-only); triage lines only in their own section, never in the figures of issues | statistics empty |
 | Triage request `{repo, pr, login, at}` | `triage/requests/<repo>__<pr>.json` | admin page | runner: starts or refuses the triage, deletes the file | nothing requested |
+| Board action request `{id, repo, action, login, at}` plus, by action, `issue`, `spec`, `item`, `status`, `comment`, `option`, `text` (#48); `id` = first 16 hex digits of SHA-256 over the content without login and time | `actions/requests/<id>.json` | admin page | runner: checks and executes it or refuses it, deletes the file; admin page (item shows "sent") | nothing requested |
+| Board action result `{id, repo, action, key, login, requestedAt, endedAt, status (done, refused, failed), token, url, reason}` | `actions/state/<repo>__<item>.json` (`issue-<n>`, `todo-<spec>-<hash>`, `spec-<id>`); replaced by the next action on the same item | runner | admin page (feedback on the item; done only while the item shows the same state, refusals for an hour) | the item shows no feedback; GitHub has the comment |
 | Triage result per pull request `{repo, pr, status (running, done, failed), login, requestedAt, startedAt, endedAt, sha, verdict, comment, reason}` | `triage/state/<repo>__<pr>.json` | runner; replaced by the next triage of the same pull request | admin page (verdict, outdated, failure); admin page and runner (no second request while running) | board shows no verdict; the comment on the pull request stays |
 | Triage inputs, mounted read-only as `/input` | `triage/input/<repo>/` (`prompt.md`, `prs/<n>/pr.json`, `diff.patch`, `checks.json`, `failing-checks.log`, `repo/`) | runner, clone container; deleted when the run is evaluated | triage container | the run is not started |
 | Triage work folder, mounted as `/work` | `triage/work/<repo>/` (`verdict.json`, `claude.jsonl`, `claude.err`) | triage container | runner (read without following links) | the run counts as failed: no result |
@@ -326,13 +332,13 @@ Provided: the hand-over contract on GitHub (label `factory`, line `Spec: feature
 
 | Boundary | Rule | Where |
 |---|---|---|
-| Whose comments count | Only comments by the factory's login (the server's `gh` user) and `config.json` → `allowedUsers` start a run or count as an answer. Other comments reach the agent as "Comment hidden". Markers count only from the factory's login. | `isTrusted`, `isFactoryComment`, `buildPrompt` |
+| Whose comments count | Only comments by the factory's login (the server's `gh` user) and `config.json` → `allowedUsers` start a run or count as an answer. Other comments reach the agent as "Comment hidden". Markers count only from the factory's login. A board comment (#48) speaks for the login its marker names: it counts only if the factory's login wrote it and that login is trusted; the same marker in another account's comment changes nothing. | `isTrusted`, `isFactoryComment`, `boardComment`, `speakerOf`, `buildPrompt` |
 | Who hands over | Whoever can set the label `factory` (triage rights) hands the issue to the agents. Title and body reach every prompt unfiltered, as they are at that moment, whoever wrote them (section 9). | `tickRepo`, `buildPrompt` |
 | Job container | Non-root user of the image, `--memory`/`--pids-limit`, no Docker socket, no daemon. Mounts only its job folder and, in check and acceptance, its scenarios. Network: Docker's default bridge without egress limit; it reaches the internet and what the host exposes publicly, not services bound to 127.0.0.1 (section 9). | `launch`, `agentLimits` |
 | Runner as root | Reads files from job folders without following symlinks (`O_NOFOLLOW`, regular files only), writes them as the container user. | `readJobFile`, `writeJobFile` |
 | Preview container | Gets no credentials at all; the source is cloned by a separate short container; port bound to 127.0.0.1, reachable only through Caddy with basic auth. | `syncPreviews`, `image/preview.sh` |
 | Triage container | No GitHub token, only the Claude credential; standard job image, not the project image; inputs fetched by the runner and mounted read-only; Claude Code with an allow-list of tools and `Bash` denied, so nothing is installed or run; its only output is a file in a fixed form that the runner validates before it writes anything to GitHub ([record](decisions/opinion-runs-get-no-credentials.md)). | `startTriage`, `finishTriage`, `image/triage.sh` |
-| Admin page | Listens on 127.0.0.1; Caddy → oauth2-proxy (GitHub login, `admin.users`) → page, which checks the login again; every POST needs the right `Origin` and a CSRF token. A triage request additionally needs a login the runner trusts (`allowedUsers` or its own). Its unit gets no `secrets.env`. | `admin/main.ts`, `ops/admin/admin.sh`, `deploy/software-factory-admin.service` |
+| Admin page | Listens on 127.0.0.1; Caddy → oauth2-proxy (GitHub login, `admin.users`) → page, which checks the login again; every POST needs the right `Origin` and a CSRF token. A triage request or an action on the board additionally needs a login the runner trusts (`allowedUsers` or its own); the runner checks it again. Board actions never merge, approve deploys, close issues or edit files: a stolen admin session can send the factory in a wrong direction, which the PR review catches, but cannot change a default branch or production. Its unit gets no `secrets.env`. | `admin/main.ts`, `runner/actions.ts`, `ops/admin/admin.sh`, `deploy/software-factory-admin.service` |
 | Spec and secret scan | Git hooks refuse commits and pushes that change the spec or scanner exceptions or contain key material; the runner rejects the PR after the build on the same rules. | `image/hooks/`, `checkBuild` |
 
 **Secrets and who sees them:**
@@ -366,9 +372,9 @@ One Ubuntu server (tested: 24.04, 2 vCPU, 8 GB). `setup.sh` installs Docker, `gh
 | [secret-scan-always-runs](decisions/secret-scan-always-runs.md) | The secret scan always runs; only the human grants exceptions | in force |
 | [factory-branches-are-rebased](decisions/factory-branches-are-rebased.md) | Factory branches are updated by rebase, never by merge | in force |
 | [runner-writes-no-code](decisions/runner-writes-no-code.md) | The runner orchestrates only; code changes happen in containers; only exception: asking GitHub to rebase a factory PR in review that is merely behind | in force |
-| [admin-page-only-writes-requests](decisions/admin-page-only-writes-requests.md) | The admin page writes requests to the data folder; the runner acts | in force |
-| [only-trusted-comments-count](decisions/only-trusted-comments-count.md) | Only comments of the factory login and `allowedUsers` count; markers only from the factory login | in force |
-| [incidents-are-handed-over-by-the-human](decisions/incidents-are-handed-over-by-the-human.md) | The incident intake never sets the label `factory` | in force |
+| [admin-page-only-writes-requests](decisions/admin-page-only-writes-requests.md) | The admin page writes requests to the data folder; the runner acts (also for actions from the board, #48) | in force |
+| [only-trusted-comments-count](decisions/only-trusted-comments-count.md) | Only comments of the factory login and `allowedUsers` count; markers only from the factory login; a board comment counts for the trusted login it names | in force |
+| [incidents-are-handed-over-by-the-human](decisions/incidents-are-handed-over-by-the-human.md) | The incident intake never sets the label `factory`; the human does, on GitHub or from the board | in force |
 | [improve-run-changes-only-playbooks-and-workflows](decisions/improve-run-changes-only-playbooks-and-workflows.md) | The improvement run changes only playbooks, workflows and check rules | in force |
 | [previews-run-without-credentials](decisions/previews-run-without-credentials.md) | Preview containers get no credentials | in force |
 | [one-file-per-shared-rule-set](decisions/one-file-per-shared-rule-set.md) | Protected paths and check rules each live in one file read by both enforcers | in force |

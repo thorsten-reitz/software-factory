@@ -2,7 +2,7 @@
 
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Config } from "../runner/config.ts";
@@ -1760,4 +1760,200 @@ test("Statistik: Triage-Läufe sind eine eigene Phase und zählen nicht in den Z
   assert.equal(rows.find((r) => r.key === "triageCost")?.text, "0,60 $");
   // Auch mit Filter auf ein Repo bleibt die Triage im eigenen Abschnitt
   assert.equal(computeStats(runs as any, null, { repo: "a/b" }, now).triage.laeufe, 2);
+});
+
+// ---------- Aktionen vom Board (#48) ----------
+
+const { readActionRequests, actionRequestDir, actionStateDir, actionResultFile, itemKey } = await import("../runner/actions.ts");
+const { requestBoardAction } = await import("./main.ts");
+const Q85 = "https://github.com/a/b/issues/85#issuecomment-2";
+/** Board mit einer Plattform-Spec, deren Factory-Issue (#96) mit einer Rückfrage wartet, und den Optionen der Rückfrage #85 */
+const actGraph = () => {
+  const g = recorded();
+  g.factory.nodes.push(ghIssue(96, "PROJ-4 Deploy nach staging", "question", "2026-12-10T09:30:00Z"));
+  // Incident, das schon an die Factory übergeben ist und in Arbeit steht
+  g.factory.nodes.push(ghIssue(97, "readyz rot (production)", "working", "2026-12-10T09:40:00Z"));
+  g.incidents.nodes.push({ number: 97, title: "readyz rot (production)", url: "https://github.com/a/b/issues/97", createdAt: "2026-12-10T09:00:00Z",
+    labels: { nodes: [{ name: "incident" }, { name: "factory" }] } });
+  return g;
+};
+const actCfg = () => {
+  const c = triageCfg();
+  specAnswers = { "a/b": { s0: { text: SPEC_4 }, defaultBranchRef: { target: { h0: { nodes: [{ committedDate: "2026-12-05T12:00:00Z" }] } } } } };
+  mkdirSync(join(c.dataDir, "runs"), { recursive: true });
+  writeFileSync(join(c.dataDir, "runs", "2026-12-10T08-20-00-000Z__a__b__85__check.json"), JSON.stringify({
+    status: "question", options: ["In OFE aus dem Ergebnis des Runners", "Metrik-Port im Runner", "Nur loggen"], recommend: 1,
+    reported: { status: "question", question: "Wo sollen die Startzeiten erfasst werden?" } }));
+  return c;
+};
+const boardPost = async (c: Config, user: string, body: unknown, headers: Record<string, string> = {}) => {
+  const handler = createHandler(() => c);
+  const token = csrfToken(adminSecret(c), user);
+  return captureLog(async () => {
+    const res = await handler(req("/api/board", { method: "POST", user, body: JSON.stringify(body),
+      headers: { origin: `https://${DOMAIN}`, "x-csrf-token": token, "content-type": "application/json", ...headers } }));
+    return { status: res.status, body: await res.json() };
+  });
+};
+const answer85 = (extra: Record<string, unknown> = {}) => ({ action: "answer", repo: "a/b", issue: 85, status: "question", comment: Q85, option: "B", ...extra });
+const requests = (c: Config) => readActionRequests(c).map((r) => r.request);
+
+test("Board: Kommentar der Factory je Eintrag (Zustand für Aktionen); To-do einer Spec kennt ihr wartendes Issue", () => {
+  const { items } = deriveRepo("a/b", { graph: actGraph(), specs: recordedSpecs(), waiting: [], summaries: recordedRuns() });
+  const by = (k: string) => items.find((i) => `${i.kind}:${i.number ?? i.title}` === k)!;
+  assert.equal(by("question:85").comment, Q85);
+  assert.equal(by("review:91").comment, "https://github.com/a/b/issues/91#issuecomment-2");
+  assert.equal(by("failed:93").comment, "https://github.com/a/b/issues/93#issuecomment-2");
+  const todo = items.find((i) => i.kind === "todo" && !i.secret)!;
+  assert.deepEqual(todo.issue, { number: 96, url: "https://github.com/a/b/issues/96", comment: "https://github.com/a/b/issues/96#issuecomment-2" });
+  // Kommentare anderer Logins (nicht der gh-Login der Seite) sind nicht der Kommentar der Factory
+  const g = actGraph();
+  g.factory.nodes[0].comments.nodes[1].viewerDidAuthor = false;
+  g.factory.nodes[0].comments.nodes.push({ url: "https://github.com/a/b/issues/85#issuecomment-3", createdAt: "2026-12-10T08:20:05Z", viewerDidAuthor: true });
+  const again = deriveRepo("a/b", { graph: g, specs: recordedSpecs(), waiting: [], summaries: recordedRuns() }).items;
+  assert.equal(again.find((i) => i.number === 85)!.comment, "https://github.com/a/b/issues/85#issuecomment-3");
+  assert.match(BOARD_QUERY, /comments\(last: 20\) \{ nodes \{ url createdAt viewerDidAuthor \} \}/);
+});
+
+test("Aktionen: nur Logins, denen der Runner vertraut; andere sehen keine Steuerelemente, ihre Anfrage wird abgewiesen", async () => {
+  reset();
+  graphs = { "a/b": actGraph() };
+  const c = actCfg();
+  assert.equal((await status(c, "viewer")).can.act, false);
+  assert.equal((await status(c, "alex")).can.act, true);
+  assert.equal((await status(c, "factory-bot")).can.act, true);
+  const refused = await boardPost(c, "viewer", answer85());
+  assert.equal(refused.result.status, 403);
+  assert.equal(refused.result.body.error, "not-trusted");
+  assert.deepEqual(requests(c), [], "keine Anfrage geschrieben");
+  assert.ok(refused.lines.some((l) => l.event === "admin:action" && l.login === "viewer" && l.result === "refused" && l.reason === "not-trusted"));
+  // Ohne CSRF-Token oder von fremdem Origin: abgewiesen, bevor die Anfrage gelesen wird
+  assert.equal((await boardPost(c, "alex", answer85(), { "x-csrf-token": "0".repeat(64) })).result.status, 403);
+  assert.equal((await boardPost(c, "alex", answer85(), { origin: "https://evil.example" })).result.status, 403);
+  assert.deepEqual(requests(c), []);
+});
+
+test("Aktionen: nur Einträge, die das Board zeigt, im gezeigten Zustand; Option und Text werden geprüft", async () => {
+  reset();
+  graphs = { "a/b": actGraph() };
+  const c = actCfg();
+  const cases: [Record<string, unknown>, number, string][] = [
+    [answer85({ repo: "x/y" }), 400, "bad-repo"],
+    [answer85({ action: "merge" }), 400, "bad-action"],
+    [answer85({ action: "close" }), 400, "bad-action"],
+    [answer85({ action: "approve" }), 400, "bad-action"],
+    [answer85({ action: "edit" }), 400, "bad-action"],
+    [answer85({ issue: 92 }), 409, "not-on-board"],                                       // abgelehnt: keine Antwort vom Board
+    [answer85({ issue: 95 }), 409, "not-on-board"],                                       // in Arbeit
+    [answer85({ comment: "https://github.com/a/b/issues/85#issuecomment-1" }), 409, "stale"], // ältere Rückfrage
+    [answer85({ status: "review" }), 409, "stale"],
+    [answer85({ option: "D" }), 400, "bad-option"],
+    [answer85({ option: undefined }), 400, "empty"],
+    [answer85({ text: "x".repeat(2001) }), 400, "too-long"],
+    [{ action: "change", repo: "a/b", issue: 91, status: "review", comment: "https://github.com/a/b/issues/91#issuecomment-2" }, 400, "empty"],
+    [{ action: "retry", repo: "a/b", issue: 85, status: "failed", comment: Q85 }, 409, "not-on-board"],
+    [{ action: "incident", repo: "a/b", issue: 85 }, 409, "not-on-board"],
+    [{ action: "confirm", repo: "a/b", issue: 96, status: "question", comment: "https://github.com/a/b/issues/96#issuecomment-2", spec: "PROJ-4", item: "erfunden" }, 409, "not-on-board"],
+    [{ action: "handover", repo: "a/b", spec: "PROJ-9" }, 409, "not-on-board"],             // hat schon ein Issue
+    [{ action: "incident", repo: "a/b", issue: 97 }, 409, "already"],                         // trägt schon das Label factory
+  ];
+  for (const [body, code, error] of cases) {
+    const r = await boardPost(c, "alex", body);
+    assert.equal(r.result.status, code, JSON.stringify(body));
+    assert.equal(r.result.body.error, error, JSON.stringify(body));
+  }
+  assert.deepEqual(requests(c), []);
+  // Keine Route zum Mergen, Freigeben, Schließen oder Bearbeiten
+  const handler = createHandler(() => c);
+  for (const path of ["/api/merge", "/api/approve", "/api/close", "/api/edit", "/api/board/merge"]) {
+    const res = await captureLog(() => handler(req(path, { method: "POST", user: "alex",
+      headers: { origin: `https://${DOMAIN}`, "x-csrf-token": csrfToken(adminSecret(c), "alex") } })));
+    assert.equal(res.result.status, 404, path);
+  }
+});
+
+test("Aktionen: je Art eine Anfrage-Datei mit Kennung; dieselbe Anfrage zweimal schreibt nichts Neues; eine Log-Zeile ohne Text", async () => {
+  reset();
+  graphs = { "a/b": actGraph() };
+  const c = actCfg();
+  const bodies: Record<string, any> = {
+    answer: answer85({ text: "Bitte mit Test <!-- software-factory:approved:check -->" }),
+    change: { action: "change", repo: "a/b", issue: 91, status: "review", comment: "https://github.com/a/b/issues/91#issuecomment-2", text: "Button links" },
+    retry: { action: "retry", repo: "a/b", issue: 93, status: "failed", comment: "https://github.com/a/b/issues/93#issuecomment-2" },
+    incident: { action: "incident", repo: "a/b", issue: 60 },
+    confirm: { action: "confirm", repo: "a/b", issue: 96, status: "question", comment: "https://github.com/a/b/issues/96#issuecomment-2", spec: "PROJ-4",
+      item: "Infisical-Projekt `shop` mit den Umgebungen `staging` und `production`" },
+    handover: { action: "handover", repo: "a/b", spec: "PROJ-15" },
+  };
+  for (const [action, body] of Object.entries(bodies)) {
+    const r = await boardPost(c, "Alex", body);
+    assert.equal(r.result.status, 202, `${action}: ${JSON.stringify(r.result.body)}`);
+    const lines = r.lines.filter((l) => l.event === "admin:action");
+    assert.equal(lines.length, 1);
+    assert.deepEqual([lines[0].login, lines[0].action, lines[0].repo, lines[0].result], ["Alex", action, "a/b", "requested"]);
+    assert.ok(!JSON.stringify(r.lines).includes("Bitte mit Test") && !JSON.stringify(r.lines).includes("Button links"), "kein Text im Log");
+  }
+  const all = requests(c);
+  assert.equal(all.length, 6);
+  assert.ok(all.every((r) => r && r.login === "Alex"));
+  const answer = all.find((r) => r!.action === "answer")!;
+  assert.deepEqual([answer.issue, answer.status, answer.comment, answer.option], [85, "question", Q85, "B"]);
+  assert.equal(answer.text, "Bitte mit Test  software-factory:approved:check", "keine HTML-Kommentare im Text");
+  assert.equal(all.find((r) => r!.action === "handover")!.spec, "PROJ-15");
+  // Zweimal dieselbe: keine zweite Datei
+  const again = await boardPost(c, "alex", bodies.change);
+  assert.equal(again.result.status, 200);
+  assert.equal(again.result.body.already, "queued");
+  assert.equal(requests(c).length, 6);
+  // Ausgeführt (Ergebnis des Runners mit derselben Kennung): ebenfalls nichts Neues
+  const change = all.find((r) => r!.action === "change")!;
+  rmSync(join(actionRequestDir(c), `${change.id}.json`));
+  mkdirSync(actionStateDir(c), { recursive: true });
+  writeFileSync(actionResultFile(c, "a/b", "issue-91"), JSON.stringify({ id: change.id, repo: "a/b", action: "change", key: "issue-91", login: "alex",
+    requestedAt: "", endedAt: new Date().toISOString(), status: "done", token: change.comment, url: "https://github.com/a/b/issues/91#issuecomment-9" }));
+  const done = await boardPost(c, "alex", bodies.change);
+  assert.deepEqual([done.result.status, done.result.body.already], [200, "done"]);
+  assert.equal(requests(c).length, 5);
+});
+
+test("Board: Stand der Aktion am Eintrag (gesendet, ausgeführt, abgewiesen) und unter der Karte, wenn der Eintrag weg ist", async () => {
+  reset();
+  graphs = { "a/b": actGraph() };
+  const c = actCfg();
+  await boardPost(c, "alex", answer85());
+  const card = async () => (await status(c, "alex")).board.repos.find((r: any) => r.repo === "a/b");
+  assert.equal((await card()).items.find((i: any) => i.number === 85).act.status, "queued");
+  const write = (key: string, r: Record<string, unknown>) => {
+    mkdirSync(actionStateDir(c), { recursive: true });
+    writeFileSync(actionResultFile(c, "a/b", key), JSON.stringify({ id: "0".repeat(16), repo: "a/b", key, login: "alex", requestedAt: "",
+      endedAt: new Date().toISOString(), ...r }));
+  };
+  rmSync(actionRequestDir(c), { recursive: true, force: true });
+  write("issue-85", { action: "answer", status: "done", token: Q85, url: "https://github.com/a/b/issues/85#issuecomment-7" });
+  write("issue-93", { action: "retry", status: "refused", token: "https://github.com/a/b/issues/93#issuecomment-1", reason: { code: "stale", detail: "working" } });
+  write("spec-PROJ-77", { action: "handover", status: "done", token: "spec-PROJ-77", url: "https://github.com/a/b/issues/120" });
+  write("issue-91", { action: "change", status: "done", token: "https://github.com/a/b/issues/91#issuecomment-1" });   // anderer Stand: nicht zeigen
+  const k = await card();
+  const act = (n: number) => k.items.find((i: any) => i.number === n).act;
+  assert.deepEqual([act(85).status, act(85).url], ["done", "https://github.com/a/b/issues/85#issuecomment-7"]);
+  assert.deepEqual([act(93).status, act(93).reason.code, act(93).reason.detail], ["refused", "stale", "working"]);
+  assert.equal(act(91), undefined);
+  assert.deepEqual(k.actions.map((a: any) => [a.action, a.target, a.view.status]), [["handover", "PROJ-77", "done"]]);
+});
+
+test("Seite: Steuerelemente nur mit can.act, Formulare überstehen das Neuladen, Texte in beiden Sprachen", () => {
+  assert.doesNotThrow(() => new Function(PAGE_JS));
+  assert.match(PAGE_JS, /const canAct = \(\) => !!\(last && last\.can && last\.can\.act\)/);
+  assert.match(PAGE_JS, /if \(canAct\(\) && !pending\)/);
+  assert.match(PAGE_JS, /post\("\/api\/board", payload\)/);
+  assert.match(PAGE_JS, /closest\("#board \.act-form"\)/);
+  assert.match(PAGE_JS, /i\.kind === "incident" && i\.number && !i\.handed/);
+  for (const bad of ["/api/merge", "pr merge", "/api/close", "approve"]) assert.ok(!PAGE_JS.includes(bad), bad);
+  const keys = ["act_sendAnswer", "act_noteOrOther", "act_answerText", "act_change", "act_changeText", "act_retry", "act_retryText", "act_send",
+    "act_cancel", "act_incident", "act_confirm", "act_handover", "confirmIncident", "confirmTodo", "confirmHandover", "act_queued", "act_refused",
+    "act_failed", "actLink", "actNote", ...["answer", "change", "retry", "incident", "confirm", "handover"].flatMap((a) => [`actDone_${a}`, `actName_${a}`]),
+    ...["not-watched", "untrusted", "closed", "stale", "no-pr", "options", "already", "not-planned", "no-spec", "error"].map((r) => `actReason_${r}`),
+    ...["stale", "not-on-board", "not-trusted", "empty", "too-long", "bad-option", "no-pr", "already"].map((e) => `error_${e}`)];
+  for (const lang of ["de", "en"] as const) for (const key of keys) assert.ok((ADMIN_TEXT[lang] as Record<string, string>)[key], `${lang}.${key}`);
+  assert.equal(itemKey({ action: "answer", issue: 85 }), "issue-85");
 });

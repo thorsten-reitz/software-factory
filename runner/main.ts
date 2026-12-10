@@ -29,6 +29,8 @@ import type { RebaseState } from "./issues.ts";
 import { previewLink, syncPreviews } from "./previews.ts";
 import { improveRunning, maybeImprove } from "./improve.ts";
 import { maybeTriage, syncTriage } from "./triage.ts";
+import { answerLine, chosenOption } from "./report.ts";
+import { boardActions } from "./actions.ts";
 
 /** Exit-Code bei Konfigurationsfehlern (EX_CONFIG). Die systemd-Unit startet den Runner danach nicht neu. */
 export const EXIT_CONFIG = 78;
@@ -324,7 +326,9 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       log("waiting:released", { repo, issue: issue.number, needs: released });
       await launch(cfg, repo, issue, phase, mode, prUrl, `Merged dependencies: ${released.map((n) => `#${n}`).join(", ")}`);
     } else {
-      await launch(cfg, repo, issue, phase, mode, prUrl);
+      // Antwort auf eine Rückfrage mit Optionen nur mit dem Buchstaben (#46): der Auftrag nennt den Text der Option
+      const choice = mode === "answer" && marker?.status === "question" ? chosenOption(cfg, repo, issue) : null;
+      await launch(cfg, repo, issue, phase, mode, prUrl, choice ? answerLine(choice) : undefined);
     }
     slots.free--;
   }
@@ -370,6 +374,10 @@ async function tick(cfg: Config) {
   const limited = Date.now() < limitUntil(cfg);
   const held = heldUntil(cfg) > 0;
   const slots = { free: limited || held ? 0 : cfg.maxParallel - containers.length - (improving ? 1 : 0) - (triage?.running ?? 0) };
+
+  // Aktionen vom Board der Admin-Seite (#48): vor den Issues, damit z. B. eine Antwort im selben Durchlauf weiterführt.
+  // Auch bei Nutzungslimit oder Haltesignal: Sie schreiben nur Kommentare und Labels, sie starten keinen Lauf.
+  await boardActions(cfg).catch((e) => log("board:error", { error: String(e).slice(0, 500) }));
 
   // Ein fehlerhaftes Repo darf die anderen nicht blockieren
   let allRepos = true;

@@ -85,6 +85,29 @@ export const isFactoryComment = (c: Comment) => !!FACTORY_LOGIN && loginOf(c) ==
 export const isTrusted = (cfg: Config, login: string) =>
   !!login && (login === FACTORY_LOGIN || (cfg.allowedUsers ?? []).some((u) => u.toLowerCase() === login.toLowerCase()));
 
+// ---------- Kommentare für Aktionen vom Board der Admin-Seite (#48) ----------
+// Der Runner schreibt sie mit seinem Login für einen Menschen, der auf dem Board gehandelt hat. Ganz vorn steht der
+// Marker <!-- software-factory-board: <login> <anfrage> -->. Er ist kein Status-Marker (anderes Präfix: isFactoryComment
+// gilt nicht) und zählt nur in Kommentaren vom Login der Factory. Ein solcher Kommentar spricht für den genannten Login:
+// Er zählt als Antwort eines Menschen genau dann, wenn diesem Login vertraut wird. Ein Marker in einem Kommentar eines
+// anderen Accounts ändert nichts: Der Kommentar zählt wie jeder andere dieses Accounts.
+
+export const BOARD_MARK = "<!-- software-factory-board:";
+/** GitHub-Login (Buchstaben, Ziffern, Bindestrich, höchstens 39 Zeichen) */
+export const GITHUB_LOGIN = /^[A-Za-z0-9](?:[A-Za-z0-9-]{0,38})$/;
+/** Kennung einer Anfrage vom Board (runner/actions.ts → requestId) */
+export const REQUEST_ID = /^[0-9a-f]{16}$/;
+export const boardMarker = (login: string, id: string) => `${BOARD_MARK} ${login} ${id} -->`;
+const BOARD_MARKER_RE = /^<!-- software-factory-board: ([A-Za-z0-9][A-Za-z0-9-]{0,38}) ([0-9a-f]{16}) -->/;
+/** Login und Anfrage eines Board-Kommentars, nur wenn der Runner ihn geschrieben hat (Login der Factory, Marker vorn) */
+export function boardComment(c: Comment): { login: string; id: string } | null {
+  if (!FACTORY_LOGIN || loginOf(c) !== FACTORY_LOGIN) return null;
+  const m = c.body.match(BOARD_MARKER_RE);
+  return m ? { login: m[1], id: m[2] } : null;
+}
+/** Für wen ein Kommentar spricht: bei einem Board-Kommentar der Login, der ihn geschickt hat, sonst der Autor */
+export const speakerOf = (c: Comment) => boardComment(c)?.login ?? loginOf(c);
+
 /** Kommentar des Incident-Intakes (Alarm vorbei, doppelt): kein Status der Factory und keine Antwort eines Menschen. */
 export const isIntakeComment = (c: Comment) => c.body.includes(`${MARK}incident:`);
 
@@ -108,11 +131,19 @@ export function reworksSinceApproval(issue: Issue): number {
   return n;
 }
 
-/** Kommentare berechtigter Menschen nach dem letzten Kommentar der Factory. */
+/** Letzter Kommentar der Factory mit Status-Marker (ohne die des Incident-Intakes) */
+export function lastFactoryComment(issue: Issue): Comment | null {
+  for (let i = issue.comments.length - 1; i >= 0; i--) {
+    if (isFactoryComment(issue.comments[i]) && !isIntakeComment(issue.comments[i])) return issue.comments[i];
+  }
+  return null;
+}
+
+/** Kommentare berechtigter Menschen nach dem letzten Kommentar der Factory. Board-Kommentare zählen für ihren Absender. */
 export function humanCommentsSinceFactory(cfg: Config, issue: Issue): Comment[] {
   let last = -1;
   issue.comments.forEach((c, i) => { if (isFactoryComment(c) && !isIntakeComment(c)) last = i; });
-  return issue.comments.slice(last + 1).filter((c) => !c.body.includes(MARK) && isTrusted(cfg, loginOf(c)));
+  return issue.comments.slice(last + 1).filter((c) => !c.body.includes(MARK) && isTrusted(cfg, speakerOf(c)));
 }
 
 export async function findPr(repo: string, n: number, state: "open" | "merged" | "all") {

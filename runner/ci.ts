@@ -14,7 +14,7 @@ import { join } from "node:path";
 import type { Config, Issue } from "./config.ts";
 import { log, gh } from "./shell.ts";
 import { redact } from "./jobfiles.ts";
-import { MARK, getState, setState, setStage, comment, isFactoryComment, isTrusted, loginOf, type CiState } from "./issues.ts";
+import { MARK, getState, setState, setStage, comment, isFactoryComment, isTrusted, speakerOf, type CiState } from "./issues.ts";
 import { syncBoard } from "./board.ts";
 import { texts, projectLanguage } from "./language.ts";
 
@@ -219,7 +219,7 @@ export function specPath(cfg: Config, issue: Issue): string | null {
   const re = /^\s*Spec:\s*`?(features\/[^\s`]+\/spec\.md)`?/m;
   let path = issue.body?.match(re)?.[1] ?? null;
   for (const c of issue.comments) {
-    if (!isFactoryComment(c) && !isTrusted(cfg, loginOf(c))) continue;
+    if (!isFactoryComment(c) && !isTrusted(cfg, speakerOf(c))) continue;
     const m = c.body.match(re);
     if (m) path = m[1];
   }
