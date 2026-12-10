@@ -20,6 +20,7 @@ import { incidentIntake, heartbeat } from "./incidents.ts";
 import { ensureBoard, syncBoard } from "./board.ts";
 import { waitingFor, type DependencyState, dependencyStates } from "./dependencies.ts";
 import { syncIndex } from "./feature-index.ts";
+import { pipelinesPass } from "./pipelines.ts";
 import { branchRules, isOwnRebase, reviewUpdateReason } from "./build-check.ts";
 import { jobDir, scenarioDir, listContainers, launch, finish, reusableVerify } from "./jobs.ts";
 import {
@@ -391,6 +392,9 @@ async function tick(cfg: Config) {
     try { await tickRepo(cfg, repo, containers, slots); }
     catch (e) { allRepos = false; log("repo:error", { repo, error: String(e) }); }
   }
+
+  // Bump-PRs für neue Veröffentlichungen von factory-pipelines (#68): höchstens einmal pro Stunde, ohne Lauf und ohne Platz
+  await pipelinesPass(cfg).catch((e) => log("pipelines:error", { error: String(e).slice(0, 500) }));
 
   // Vorschauen abgehängter Repos beenden (#49): Ihr Repo bekommt keinen Durchlauf mehr, der sie aufräumt
   await pruneDetachedPreviews(cfg).catch((e) => log("preview:error", { error: String(e).slice(0, 500) }));

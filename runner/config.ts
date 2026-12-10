@@ -42,6 +42,11 @@ export type Config = {
   project?: { owner: string; number: number };
   /** Factory-Repo, in dem der Verbesserungs-Lauf Vorschläge als Pull Request öffnet */
   factoryRepo?: string;
+  /**
+   * Repo der wiederverwendbaren CI/CD-Workflows (#68). Der Runner öffnet für jede neue Veröffentlichung Bump-PRs in den
+   * beobachteten Repos und im Factory-Repo (runner/pipelines.ts). Standard: thorsten-reitz/factory-pipelines. Leer: aus.
+   */
+  pipelinesRepo?: string;
   /** Verbesserungs-Lauf automatisch alle X Tage (zusätzlich zu `factory-improve`). Standard: aus */
   improve?: { everyDays?: number };
   /** Vorschau pro PR mit Passwortschutz (Nutzer "factory"). Mit domain über HTTPS, sonst http://<host>:<4000+slot> */

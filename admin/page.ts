@@ -641,7 +641,7 @@ function pipelinesNode(p) {
   const latest = p.latest ? (p.outdated ? fmt("pipelinesLatest", { latest: p.latest }) : T.pipelinesCurrent) : T.pipelinesLatestUnknown;
   return el("div", { class: "health" + (p.outdated ? " warn" : "") }, fmt("pipelines", { versions: p.versions.join(", ") || "–" }), " · ", latest,
     p.unknown ? el("span", { class: "muted" }, " · " + fmt("pipelinesRefs", { refs: p.unknown.join(", ") })) : null,
-    p.renovate ? [" · ", el("a", { href: p.renovate.url }, fmt("renovatePr", { n: p.renovate.number }))] : null);
+    p.bump ? [" · ", el("a", { href: p.bump.url }, fmt("bumpPr", { n: p.bump.number }))] : null);
 }
 /** Checks und Pipelines-Version. Eingeklappte Karten (nichts offen) zeigen sie nur, wenn etwas nicht stimmt. */
 function healthNodes(c, empty) {

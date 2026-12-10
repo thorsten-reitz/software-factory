@@ -89,6 +89,33 @@ export type IncidentInfo = {
 const refs = (numbers: number[]) => numbers.map((n) => `#${n}`).join(", ");
 /** Ein gemergtes Feature: ID aus INDEX.md und das Issue der Factory */
 export type IndexFeature = { id: string; issue: number };
+/** Angaben für den Bump-PR von factory-pipelines (#68, runner/pipelines.ts) */
+export type BumpInfo = {
+  pipelinesRepo: string; from: string[]; to: string; releaseUrl: string;
+  /** Je Veröffentlichung seit der aufgerufenen Version, die älteste zuerst: "none", die Checkliste, oder null (keine genannt) */
+  steps: { tag: string; url: string; steps: "none" | string | null }[];
+  files: string[]; skipped: { path: string; line: number; ref: string }[];
+};
+
+type BumpWords = {
+  intro: (repo: string, from: string, to: string, url: string) => string;
+  files: string; more: string; noMore: string; steps: string; none: string; noSection: string; release: string;
+  skipped: string; footer: string;
+};
+/** Text des Bump-PRs für factory-pipelines (#68): Versionen, Link, Upgrade-Schritte je Veröffentlichung (die neueste zuletzt) */
+function bumpBody(i: BumpInfo, w: BumpWords): string {
+  const from = i.from.map((v) => `\`${v}\``).join(", ");
+  const parts = [w.intro(i.pipelinesRepo, from, `\`${i.to}\``, i.releaseUrl), "", w.files, ...i.files.map((f) => `- \`${f}\``), ""];
+  const more = i.steps.some((s) => s.steps !== null && s.steps !== "none");
+  parts.push(more ? w.more : w.noMore, "", `### ${w.steps}`, "");
+  for (const s of i.steps) {
+    parts.push(`**${s.tag}**${s.url ? ` ([${w.release}](${s.url}))` : ""}`, "");
+    parts.push(s.steps === "none" ? w.none : s.steps === null ? w.noSection : s.steps, "");
+  }
+  if (i.skipped.length) parts.push(w.skipped, ...i.skipped.map((k) => `- \`${k.path}\` (${k.line}): \`@${k.ref}\``), "");
+  parts.push(`_${w.footer}_`);
+  return parts.join("\n");
+}
 const featureList = (features: IndexFeature[]) => features.map((f) => `- ${f.id} (#${f.issue})`).join("\n");
 /** Für den Commit-Titel: bis drei IDs ausgeschrieben, sonst die Anzahl */
 const featureIds = (features: IndexFeature[], many: (n: number) => string) =>
@@ -134,6 +161,8 @@ type ProjectText = {
   indexCommit: (features: IndexFeature[]) => string;
   /** Docs-PR dafür, wenn der Standard-Branch keine direkten Commits erlaubt */
   indexPr: (features: IndexFeature[]) => { title: string; body: string };
+  /** Bump-PR für eine neue Veröffentlichung von factory-pipelines (#68): Titel, Text und Commit-Nachricht */
+  pipelinesBump: (info: BumpInfo) => { title: string; body: string; commit: string };
   preview: (link: string) => string;
   noVerify: string;
   notPushed: (branch: string) => string;
@@ -247,6 +276,20 @@ export const TEXT: Record<Lang, ProjectText> = {
         `Er ändert nur Status-Zellen. Die Factory hält ihn auf dem neuesten Stand und nimmt weitere fertige Features auf; merge ihn, wann es passt.\n\n` +
         `${featureList(features)}`,
     }),
+    pipelinesBump: (i) => ({
+      title: `ci: factory-pipelines auf ${i.to}`,
+      commit: `ci: factory-pipelines auf ${i.to}\n\nDie Factory setzt jeden Verweis auf ${i.pipelinesRepo} (${i.from.join(", ")}) auf ${i.to}. Sonst ändert sich nichts.`,
+      body: bumpBody(i, {
+        intro: (repo, from, to, url) => `Die Factory hebt die Version von [${repo}](https://github.com/${repo}) an: ${from} → **${to}** ([Veröffentlichung](${url})).`,
+        files: "Geändert sind nur die Verweise auf die Version (Workflow-Aufrufe und Schema-URLs):",
+        more: "> [!WARNING]\n> **Dieses Projekt braucht mehr als diese Änderung.** Die Veröffentlichung nennt Upgrade-Schritte (unten). Erledige sie auf diesem Branch, bevor du mergst.",
+        noMore: "Die Veröffentlichung nennt keine Schritte, die das Projekt außer dieser Änderung braucht.",
+        steps: "Upgrade-Schritte", none: "keine", release: "Release Notes",
+        noSection: "_Diese Veröffentlichung nennt keine Upgrade-Schritte (sie ist älter als der Abschnitt). Im Zweifel die Release Notes lesen._",
+        skipped: "Nicht angefasst (SHA, Branch oder wandernder Haupt-Tag; bitte selbst prüfen):",
+        footer: "Die Factory merged nicht. Die CI des Projekts läuft an diesem PR; Review und Merge machst du. Kommt vor dem Merge eine neuere Version, bringt die Factory diesen PR auf den neuen Stand. Schließt du ihn, öffnet sie für diese Version keinen neuen.",
+      }),
+    }),
     preview: (link) =>
       `### 🔍 Vorschau zum Durchklicken\n\n${link}\n\nLogin: \`factory\` · Passwort: steht in \`/etc/software-factory/config.json\` auf dem Server.\n\n` +
       `_Die Vorschau läuft jetzt. Nach jedem neuen Stand startet sie neu (1–2 Minuten). Nach Merge oder Schließen des PRs wird sie entfernt._`,
@@ -351,6 +394,20 @@ export const TEXT: Record<Lang, ProjectText> = {
         `This repository does not allow it to write to the default branch directly, hence this pull request. ` +
         `It changes status cells only. The factory keeps it up to date and adds further finished features; merge it whenever it suits you.\n\n` +
         `${featureList(features)}`,
+    }),
+    pipelinesBump: (i) => ({
+      title: `ci: factory-pipelines to ${i.to}`,
+      commit: `ci: factory-pipelines to ${i.to}\n\nThe factory sets every reference to ${i.pipelinesRepo} (${i.from.join(", ")}) to ${i.to}. Nothing else changes.`,
+      body: bumpBody(i, {
+        intro: (repo, from, to, url) => `The factory bumps [${repo}](https://github.com/${repo}): ${from} → **${to}** ([release](${url})).`,
+        files: "Only the references to the version change (workflow calls and schema URLs):",
+        more: "> [!WARNING]\n> **This project needs more than this change.** The release names upgrade steps (below). Do them on this branch before you merge.",
+        noMore: "The release names no steps the project needs besides this change.",
+        steps: "Upgrade steps", none: "none", release: "release notes",
+        noSection: "_This release names no upgrade steps (it predates the section). When in doubt, read the release notes._",
+        skipped: "Not touched (SHA, branch or moving major tag; please check yourself):",
+        footer: "The factory does not merge. The project's CI runs on this pull request; you review and merge. If a newer version comes out before the merge, the factory updates this pull request. If you close it, it opens none again for this version.",
+      }),
     }),
     preview: (link) =>
       `### 🔍 Preview to click through\n\n${link}\n\nLogin: \`factory\` · Password: in \`/etc/software-factory/config.json\` on the server.\n\n` +

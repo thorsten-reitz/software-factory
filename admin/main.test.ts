@@ -1185,14 +1185,24 @@ test("Pipelines-Version: Aufrufe aus den Workflows, Vergleich mit der neuesten V
   const view = pipelinesView(calls, "v0.4.2", prs)!;
   assert.deepEqual(view.versions, ["v0.4.0", "v0.4.2"]);
   assert.equal(view.outdated, true);
-  assert.deepEqual(view.renovate, { number: 112, url: "https://github.com/a/b/pull/112", title: "Renovate: factory-pipelines v0.4.2" });
+  assert.deepEqual(view.bump, { number: 112, url: "https://github.com/a/b/pull/112", title: "Renovate: factory-pipelines v0.4.2" });
   assert.deepEqual(view.unknown, ["main"]);
   const current = pipelinesView(pipelineCalls(workflows({ "d.yml": "    uses: o/factory-pipelines/.github/workflows/delivery.yml@v0.4.2" })), "v0.4.2", [])!;
   assert.equal(current.outdated, false);
-  assert.equal(current.renovate, undefined);
+  assert.equal(current.bump, undefined);
   assert.equal(pipelinesView(pipelineCalls(workflows({ "d.yml": "uses: o/factory-pipelines/x.yml@v0.4.0" })), null, [])!.outdated, false, "neueste unbekannt: keine Warnung");
   assert.equal(pipelinesView([], "v0.4.2", prs), null, "ohne Aufruf zeigt die Karte nichts");
   assert.deepEqual(pipelineCalls(null), []);
+});
+
+test("Bump-PR der Factory (#68): ein normaler PR-Eintrag, kein Issue-PR, keine Abhängigkeitsgruppe; die Pipelines-Zeile verlinkt ihn", () => {
+  const graph = recorded();
+  graph.prs.nodes.push(ghPr(120, "factory/pipelines-v9.9.9", "ci: factory-pipelines to v9.9.9", "2026-12-10T11:40:00Z", "PENDING", { author: { login: "owner" } }));
+  const { items, deps } = derive({ graph });
+  assert.ok(items.some((i: any) => i.kind === "pr" && i.number === 120));
+  assert.ok(!deps.some((d) => d.number === 120));
+  const view = pipelinesView(pipelineCalls(workflows({ "d.yml": "uses: thorsten-reitz/factory-pipelines/x.yml@v0.4.0" })), "v9.9.9", graph.prs.nodes)!;
+  assert.equal(view.bump?.number, 120, "der Bump der Factory vor dem von Renovate");
 });
 
 test("Board über GitHub: Pipelines-Version aus derselben Abfrage, neueste Veröffentlichung höchstens einmal pro Stunde", async () => {
@@ -1207,7 +1217,7 @@ test("Board über GitHub: Pipelines-Version aus derselben Abfrage, neueste Verö
   const ab = first.repos.find((r) => r.repo === "a/b")!;
   assert.equal(ab.pipelines?.latest, "v0.4.2");
   assert.equal(ab.pipelines?.outdated, true);
-  assert.equal(ab.pipelines?.renovate?.number, 112);
+  assert.equal(ab.pipelines?.bump?.number, 112);
   assert.equal(first.repos.find((r) => r.repo === "c/d")!.pipelines, null);
   const releaseCalls = () => calls.filter((x) => x.cmd[0] === "gh" && String(x.cmd[2]).endsWith("/releases/latest")).length;
   assert.equal(releaseCalls(), 1);
