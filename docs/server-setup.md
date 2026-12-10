@@ -1,4 +1,4 @@
-# Software Factory auf einem VPS (Beispiel hier: Hostinger) einrichten
+# Software Factory auf einem eigenen Server einrichten
 
 Schritt für Schritt vom leeren Server bis zum ersten Pull Request, den die Factory für dich entwickelt.
 
@@ -6,7 +6,7 @@ Schritt für Schritt vom leeren Server bis zum ersten Pull Request, den die Fact
 
 **Du brauchst:**
 
-- einen VPS (empfohlen: 2 CPU-Kerne und 8 GB RAM)
+- einen Server mit Ubuntu 24.04 (VPS oder eigene Maschine; empfohlen: 2 CPU-Kerne und 8 GB RAM)
 - ein Claude-Abo (Pro, Max, Team oder Enterprise) **oder** einen Anthropic-API-Key
 - einen GitHub-Account
 - auf deinem Rechner: [Claude Code](https://code.claude.com), `git` und die [GitHub CLI](https://cli.github.com) (`gh`)
@@ -15,11 +15,11 @@ Schritt für Schritt vom leeren Server bis zum ersten Pull Request, den die Fact
 
 ## 1. Den Server bereitstellen
 
- Du kannst einen beliebigen Ubuntu-24.04-Server nehmen. Die Anleitung ist auf Hostinger getestet; dort ist Claude Code durch die Vorlage schon installiert.
+Du kannst einen beliebigen Server mit Ubuntu 24.04 nehmen, bei einem Hoster deiner Wahl oder im eigenen Netz. Claude Code muss auf dem Server nicht installiert sein: Die Agents laufen in Containern, deren Image Claude Code mitbringt. Für die HTTPS-Vorschau und die Admin-Seite (Schritte 6b und 6d) braucht der Server eine öffentliche IP-Adresse und eine Domain, deren DNS-Einträge du setzen kannst.
 
 ## 2. Mit dem Server verbinden
 
-Die IP-Adresse deines Servers findest du beispielsweise im hPanel in der Übersicht deines VPS. Öffne auf deinem Rechner ein Terminal:
+Die IP-Adresse deines Servers findest du in der Verwaltungsoberfläche deines Hosters. Öffne auf deinem Rechner ein Terminal:
 
 ```bash
 ssh root@DEINE-SERVER-IP
@@ -28,7 +28,7 @@ ssh root@DEINE-SERVER-IP
 - Beim ersten Mal fragt das Terminal, ob du dem Server vertraust. Bestätige mit `yes`.
 - Dann gibst du das Root-Passwort ein. Beim Tippen siehst du nichts, das ist normal. Hast du einen SSH-Key hinterlegt, fragt dein Rechner stattdessen nach dessen Passphrase (oder gar nicht, wenn er sie gespeichert hat).
 
-Kein Terminal zur Hand? Im hPanel gibt es auch ein **Browser-Terminal**, damit geht alles Folgende direkt im Browser.
+Kein Terminal zur Hand? Viele Hoster bieten ein **Browser-Terminal** an, damit geht alles Folgende direkt im Browser.
 
 Alle Befehle in den Schritten 3 bis 6 führst du **auf dem Server** aus, **als root**. Meldest du dich mit einem eigenen Benutzer an, wechselst du zuerst mit `sudo -i` in eine Root-Shell (zurück mit `exit`). Ein vorangestelltes `sudo` reicht bei den Befehlen mit `>` und `&&` nicht: Es gilt nur für den ersten Befehl, Umleitung und `mv` laufen dann ohne Root-Rechte.
 
@@ -37,7 +37,7 @@ Alle Befehle in den Schritten 3 bis 6 führst du **auf dem Server** aus, **als r
 ## 3. Die Factory installieren
 
 ```bash
-git clone https://github.com/AlexPEClub/software-factory.git /opt/software-factory
+git clone https://github.com/thorsten-reitz/software-factory.git /opt/software-factory
 cd /opt/software-factory
 ./setup.sh
 ```
@@ -46,7 +46,7 @@ Das Skript installiert Docker, die GitHub CLI und Bun, legt die Konfiguration un
 
 Installiert wird die **neueste Veröffentlichung** (Tag `vX.Y.Z`, Abschnitt 11b): Das Skript checkt sie aus und lädt ihr Job-Image aus der Registry. Gibt es noch keine Veröffentlichung, nimmt es den Stand von `main` und baut das Image auf dem Server; das sagt es dann. Ist das Image nicht ladbar (privat, Registry nicht erreichbar), baut es dasselbe Image auf dem Server. `./setup.sh --main` installiert immer `main`.
 
-> **Tipp:** Willst du später die Verbesserungs-Vorschläge der Factory nutzen (Schritt 11), forke das Repo vorher auf GitHub und klone deinen Fork statt `AlexPEClub/software-factory`. Die Factory erkennt das automatisch.
+> **Verbesserungs-Vorschläge (Schritt 11):** Die Factory öffnet sie als Pull Request in dem Repo, aus dem der Server installiert wurde, wenn es dem GitHub-Login des Servers gehört. Gehört es einem anderen Account, forke es vorher und klone deinen Fork.
 
 Am Ende listet es auf, was noch fehlt. Das sind die nächsten drei Schritte. Du kannst `./setup.sh` jederzeit erneut ausführen; schon Installiertes wird übersprungen.
 
@@ -105,9 +105,9 @@ Noch hat die Factory kein Projekt. Bis du in Schritt 8 eins anbindest, meldet si
 
 ## 6b. Vorschau mit HTTPS (empfohlen)
 
-Für jeden fertigen Pull Request startet die Factory eine Vorschau der App, mit Passwort geschützt. Damit das Passwort verschlüsselt übertragen wird und der Link auch auf dem Handy ohne Warnung aufgeht, braucht die Vorschau eine Domain. Bei Jahresplänen von Hostinger ist eine Domain gratis dabei; eine Subdomain einer vorhandenen Domain reicht aber auch.
+Für jeden fertigen Pull Request startet die Factory eine Vorschau der App, mit Passwort geschützt. Damit das Passwort verschlüsselt übertragen wird und der Link auch auf dem Handy ohne Warnung aufgeht, braucht die Vorschau eine Domain. Eine Subdomain einer vorhandenen Domain reicht.
 
-1. Leg bei deinem Domain-Anbieter einen **A-Eintrag** an: z. B. `vorschau.deine-domain.de` → IP deines Servers. Bei Hostinger geht das im hPanel unter **Domains → DNS**.
+1. Leg bei deinem Domain-Anbieter einen **A-Eintrag** an: z. B. `vorschau.deine-domain.de` → IP deines Servers.
 2. Trag die Subdomain auf dem Server ein und starte die Factory neu:
 
    ```bash
@@ -150,7 +150,7 @@ Für Projekte, die die Factory bis in staging und production bringt (Betriebskon
 - **Incident-Intake:** Der Runner fragt bei jedem Durchlauf healthchecks.io und Grafana nach aktiven Alarmen und öffnet je Alarm genau ein Issue mit Label `incident` im Repo des Projekts. Ist der Alarm vorbei, kommentiert und schließt er es.
 - **Heartbeat der Factory:** Der Runner meldet sich nach jedem Durchlauf bei healthchecks.io. Fällt der Server aus, schreibt dir healthchecks.io eine E-Mail. Ein Issue kann ein ausgefallener Server nicht mehr anlegen.
 
-> **Arbeitsspeicher:** Der Stack braucht bis zu 1,4 GB. Auf dem KVM 2 (8 GB) reicht das neben zwei Agent-Läufen (je 3 GB) und einer Vorschau nicht. Setz dann `maxParallel` auf `1` oder nimm einen größeren Server (KVM 4).
+> **Arbeitsspeicher:** Der Stack braucht bis zu 1,4 GB. Auf einem Server mit 8 GB reicht das neben zwei Agent-Läufen (je 3 GB) und einer Vorschau nicht. Setz dann `maxParallel` auf `1` oder nimm einen Server mit 16 GB.
 
 ### Observability-Stack
 
@@ -220,7 +220,7 @@ Der Runner pingt nach jedem Durchlauf, auch wenn einzelne Repos Fehler melden. B
 
 ## 6d. Admin-Seite (optional)
 
-Eine Status-Seite im Browser (auch am Handy): Läuft der Runner, welche Version und Läufe, pro Repo der Deploy-Stand und alles, was auf dich wartet (Board, siehe unten), das Log live. Dazu die Knöpfe **Rollout** (neueste Veröffentlichung), **Zurück zu vX.Y.Z** (vorige Version, Abschnitt 11b), **Runner neu starten** (alle drei nur, solange kein Lauf aktiv ist, auch kein Triage-Lauf), **Verbesserungs-Lauf starten**, **einzelnen Lauf stoppen**, **Triage** für Abhängigkeits-Updates **Aktionen auf dem Board** (antworten, Änderung wünschen, erneut versuchen, Incident oder Spec übergeben, Voraussetzung bestätigen; siehe unten) und **Repos** anbinden, reparieren, pausieren und abhängen, mit einer Checkliste der Einrichtung an jeder Karte (siehe unten). Zugang nur mit deinem GitHub-Login. Die Seite läuft als eigener Dienst und funktioniert auch, wenn der Runner steht.
+Eine Status-Seite im Browser (auch am Handy): Läuft der Runner, welche Version und Läufe, pro Repo der Deploy-Stand und alles, was auf dich wartet (Board, siehe unten), das Log live. Dazu die Knöpfe **Rollout** (neueste Veröffentlichung), **Zurück zu vX.Y.Z** (vorige Version, Abschnitt 11b), **Runner neu starten** (alle drei nur, solange kein Lauf aktiv ist, auch kein Triage-Lauf), **Verbesserungs-Lauf starten**, **einzelnen Lauf stoppen**, **Triage** für Abhängigkeits-Updates, **Aktionen auf dem Board** (antworten, Änderung wünschen, erneut versuchen, Incident oder Spec übergeben, Voraussetzung bestätigen; siehe unten) und **Repos** anbinden, reparieren, pausieren und abhängen, mit einer Checkliste der Einrichtung an jeder Karte (siehe unten). Zugang nur mit deinem GitHub-Login. Die Seite läuft als eigener Dienst und funktioniert auch, wenn der Runner steht.
 
 Voraussetzung: Die Vorschau läuft mit HTTPS (Schritt 6b, `preview.domain`), denn deren Caddy liefert auch die Admin-Seite aus.
 
@@ -336,10 +336,10 @@ Die Kachel **Server-Kapazität** rechnet wie `conventions/README.md`: Arbeitsspe
 
 Ab hier arbeitest du **auf deinem Rechner**. Die Specs schreibst du lokal mit Claude Code; die Factory bekommt nur das fertige Ergebnis.
 
-Klone das Factory-Repo auch lokal und installiere die drei lokalen Skills:
+Klone das Factory-Repo auch lokal und installiere die lokalen Skills:
 
 ```bash
-git clone https://github.com/AlexPEClub/software-factory.git
+git clone https://github.com/thorsten-reitz/software-factory.git
 cd software-factory
 ./scripts/install-local-skills.sh
 ```
@@ -357,6 +357,7 @@ Danach hast du in jedem Projekt diese Befehle in Claude Code (eine laufende Clau
 - `/init`: richtet ein Projekt ein (Produktbeschreibung, Stack, Design, Feature-Liste)
 - `/write-spec`: erarbeitet mit dir im Interview die Spezifikation für ein Feature
 - `/to-factory`: übergibt eine fertige Spec als GitHub Issue an die Factory
+- `/document-architecture`: hält im Projekt fest, wie es gebaut ist (`docs/architecture.md`), und prüft das Dokument später gegen den Code
 
 Die Skills sind Verknüpfungen auf diesen Ordner. Updates holst du dir mit `git pull` darin. **Verschieb oder lösch den Ordner danach nicht**, sonst findet Claude Code die Skills nicht mehr. Hast du ihn doch verschoben, führ `./scripts/install-local-skills.sh` am neuen Ort einfach noch einmal aus.
 
@@ -482,7 +483,7 @@ Hast du einen Verbesserungs-PR gemergt, veröffentlichst du eine neue Version un
 factory-rollout
 ```
 
-> Damit Verbesserungs-PRs bei dir landen, brauchst du eine eigene Kopie: Hast du auf dem Server deinen Fork geklont (Tipp in Schritt 3), trägt `add-repo.sh` ihn automatisch als `factoryRepo` ein. Sonst kannst du ihn später in `/etc/software-factory/config.json` eintragen.
+> Wohin Verbesserungs-PRs gehen, steht in `factoryRepo` in `/etc/software-factory/config.json`. Gehört das geklonte Repo dem GitHub-Login des Servers (Hinweis in Schritt 3), trägt `add-repo.sh` es automatisch ein; sonst trägst du es dort selbst ein.
 
 ## 11b. Veröffentlichungen, Rollout und Weg zurück
 
@@ -490,7 +491,7 @@ Die Factory hat Versionen: Tags `vX.Y.Z` mit Notizen auf GitHub und einem fertig
 
 **Eine Version veröffentlichen.** Auf GitHub im Factory-Repo: **Actions → release → Run workflow**, Branch `main`, Version z. B. `v1.3.0` (höher als die letzte). Der Workflow
 
-1. führt die Tests aus (`node --test runner/main.test.ts admin/main.test.ts`),
+1. führt die Tests aus (`node --test runner/main.test.ts admin/main.test.ts scripts/pipelines-version.test.ts`),
 2. baut das Job-Image aus `image/Dockerfile` und veröffentlicht es als `ghcr.io/<besitzer>/<repo>/job:v1.3.0`,
 3. legt den Tag auf genau diesem Commit an und eine GitHub-Veröffentlichung mit erzeugten Notizen (die PRs seit der letzten Version).
 
@@ -580,7 +581,7 @@ Die Konfiguration liegt in `/etc/software-factory/config.json`. Die wichtigsten 
 
 Nach Änderungen: `systemctl restart software-factory`.
 
-Der Standard `maxParallel: 2` passt zum KVM 2: zwei Läufe mit je bis zu 3 GB plus eine Vorschau. Mehr Parallelität braucht mehr Arbeitsspeicher und verbraucht vor allem schneller deine Claude-Limits. Mit einem Pro-Abo ist `1` die sicherere Wahl.
+Der Standard `maxParallel: 2` passt zu einem Server mit 8 GB: zwei Läufe mit je bis zu 3 GB plus eine Vorschau. Mehr Parallelität braucht mehr Arbeitsspeicher und verbraucht vor allem schneller deine Claude-Limits. Mit einem Pro-Abo ist `1` die sicherere Wahl.
 
 ## 13. Absichern
 
@@ -593,8 +594,8 @@ Der Standard `maxParallel: 2` passt zum KVM 2: zwei Läufe mit je bis zu 3 GB pl
   ufw enable
   ```
 
-  Alternativ geht das auch über die Firewall im hPanel.
-- **SSH-Key statt Passwort:** Hinterlege im hPanel deinen SSH-Key und schalte danach die Passwort-Anmeldung ab.
+  Alternativ geht das auch über eine Firewall deines Hosters, falls er eine anbietet.
+- **SSH-Key statt Passwort:** Hinterlege deinen SSH-Key (`ssh-copy-id root@DEINE-SERVER-IP` oder in der Oberfläche deines Hosters) und schalte danach die Passwort-Anmeldung ab.
 - **Zugangsdaten:** Token und Vorschau-Passwort liegen nur in `/etc/software-factory/` (nur für root lesbar). Teil diese Dateien nie und häng sie nie an ein Issue.
 - **Wer darf mitreden:** Die Factory nimmt Antworten und Änderungswünsche nur von dir an (und von Personen unter `allowedUsers`). Kommentare anderer ignoriert sie und zeigt sie dem Agent nicht. Aufgaben einstellen kann jeder, der im Repo Labels setzen darf. Bind trotzdem zuerst private Repos an.
 - **Freigabe für production:** `add-repo.sh` trägt den Besitzer des Repos als Pflicht-Prüfer der Umgebung `production` ein. Läuft die Factory auf dem Server unter deinem eigenen GitHub-Login, könnte ein Agent mit diesem Token Deploys theoretisch selbst freigeben. Sicherer ist ein eigener GitHub-Account für die Factory (dann `allowedUsers` mit deinem Login). In privaten Repos ohne GitHub Pro/Team legt `add-repo.sh` production ohne Pflicht-Freigabe an und sagt das; starte production-Deploys dann nur von Hand.

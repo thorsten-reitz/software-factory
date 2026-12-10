@@ -221,7 +221,7 @@ Für alle drei Stufen gibt es Vorlagen in `factory-pipelines`. `/init` empfiehlt
 | **k3s + Helm + Argo CD** | viele Dienste (ab etwa 6–8), mehrere Knoten, Selbstheilung oder Skalierung nötig, Jobs/Operatoren aus dem Kubernetes-Ökosystem, oder Kunde verlangt Kubernetes | GitOps: Pipeline schreibt den Digest je Umgebung, Argo CD synchronisiert | keine (Rolling Update) |
 | **Verwaltetes Kubernetes** (nur dokumentiert) | Hochverfügbarkeit über Zonen, Compliance- oder Kundenvorgabe | wie k3s, Cluster vom Anbieter | keine |
 
-Weitere Kriterien für `/init`: verfügbare Kapazität (der Factory-Server ist ein KVM 4 mit 16 GB, Agent-Läufe brauchen bis zu 2 × 3 GB), Betriebserfahrung im Team, Kosten. Im Zweifel die einfachere Stufe, ein späterer Wechsel ist durch das gleiche Image und dieselbe `delivery.json` überschaubar.
+Weitere Kriterien für `/init`: verfügbare Kapazität (der Factory-Server hat z. B. 16 GB, Agent-Läufe brauchen bis zu 2 × 3 GB), Betriebserfahrung im Team, Kosten. Im Zweifel die einfachere Stufe, ein späterer Wechsel ist durch das gleiche Image und dieselbe `delivery.json` überschaubar.
 
 k3s läuft immer auf eigenen Hosts, nicht auf dem Factory-Server.
 

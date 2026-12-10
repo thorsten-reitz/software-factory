@@ -18,7 +18,7 @@
 #   /etc/software-factory/secrets.env → ADMIN_OAUTH_CLIENT_SECRET (Client-Secret der GitHub OAuth App),
 #                                       ADMIN_COOKIE_SECRET (legt install an)
 # Voraussetzungen: DNS-Eintrag für admin.domain auf diesen Server, Vorschau mit HTTPS (preview.domain),
-# damit die Factory Caddy betreibt. Anleitung: docs/hostinger-vps-setup.md, Abschnitt "Admin-Seite".
+# damit die Factory Caddy betreibt. Anleitung: docs/server-setup.md, Abschnitt "Admin-Seite".
 set -euo pipefail
 DIR=$(cd "$(dirname "$0")" && pwd)
 FACTORY_DIR=$(cd "$DIR/../.." && pwd)

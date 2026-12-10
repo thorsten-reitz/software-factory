@@ -97,7 +97,7 @@ frei = RAM des Servers
      − Summe der Speicherlimits der Umgebungen, die dort schon laufen
 ```
 
-Beim Standard-Server (KVM 4, 16 GB, `maxParallel: 2`, ohne Vorschauen und ohne andere Umgebungen) bleiben etwa **7,5 GB**. Eine Umgebung braucht die Summe der Speicherlimits aus `deploy/compose.yml` (Vorlage: App 768 MB + Postgres 512 MB ≈ 1,3 GB). Passt eine Umgebung nur mit weniger als 1 GB Reserve, gehört sie auf eine eigene VM.
+Bei einem Factory-Server mit 16 GB (`maxParallel: 2`, ohne Vorschauen und ohne andere Umgebungen) bleiben etwa **7,5 GB**. Eine Umgebung braucht die Summe der Speicherlimits aus `deploy/compose.yml` (Vorlage: App 768 MB + Postgres 512 MB ≈ 1,3 GB). Passt eine Umgebung nur mit weniger als 1 GB Reserve, gehört sie auf eine eigene VM.
 
 ## Zustand, Backup und Restore
 

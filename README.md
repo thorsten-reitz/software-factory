@@ -1,40 +1,40 @@
-# Software Factory (Supports DE and EN, main documentation currently in German)
+# Software Factory
 
-Eine Software Factory mit Claude Code, die rund um die Uhr auf einem eigenen Server läuft.
+A software factory built on Claude Code that runs around the clock on your own server. It works in German and English projects.
 
-**Du entscheidest, was gebaut wird. Die Factory baut es.**
+**You decide what gets built. The factory builds it.**
 
-1. Du startest ein Factory-Projekt, frisch oder mit einem bestehenden Repository
-2. Du schreibst lokal mit Claude Code die Spec (`/write-spec`), prüfst sie und pushst sie.
-3. Du übergibst sie mit `/to-factory` an die Factory. Das legt ein GitHub Issue mit Label `factory` an, das auf die Spec zeigt.
-4. Ein Agent auf deinem Server prüft die Spec und schreibt Testszenarien. Ein zweiter Agent entwickelt: Architektur, Umsetzung, Tests, Pull Request mit Belegen (Checks, Screenshots, getroffene Annahmen). Ein dritter, unabhängiger Agent nimmt das Ergebnis mit den Testszenarien ab, die der Entwickler nie gesehen hat. Ist etwas unklar, fragt die Factory im Issue nach und macht weiter, sobald du antwortest.
-5. Du prüfst den Pull Request und mergst. **Gemergt wird immer von dir.**
+1. You start a factory project, either fresh or from an existing repository.
+2. You write the spec locally with Claude Code (`/write-spec`), review it and push it.
+3. You hand it to the factory with `/to-factory`. This creates a GitHub issue labelled `factory` that points to the spec.
+4. An agent on your server checks the spec and writes test scenarios. A second agent develops: architecture, implementation, tests, and a pull request with evidence (checks, screenshots, assumptions made). A third, independent agent accepts the result against the test scenarios, which the developer never saw. If anything is unclear, the factory asks on the issue and continues as soon as you answer.
+5. You review the pull request and merge it. **Merging is always done by you.**
 
-Bugs gehen auch ohne Spec: Issue mit Label `factory` anlegen und beschreiben, was falsch ist und was du erwartest.
+Bugs work without a spec: open an issue labelled `factory` and describe what is wrong and what you expect.
 
-**Status (Label `factory:<status>`, auf der Admin-Seite und, falls eingerichtet, auf dem GitHub-Board):** Neu → In Prüfung → Rückfrage / Abgelehnt / Wartet → Freigegeben → In Arbeit (Architektur · Umsetzung · Tests) → Abnahme → Review → Fertig, bei technischen Fehlern Fehlgeschlagen, beim Nutzungslimit von Claude Code Pausiert (danach setzt die Factory von selbst fort). **Wartet** heißt: Die Spec braucht übergebene, noch nicht gemergte Features; sobald sie gemergt sind, baut die Factory von selbst. Aufeinander aufbauende Features lassen sich so auf einmal übergeben. **Review:** Den Branch hält die Factory selbst aktuell (per Rebase); bitte nicht den Standard-Branch in Factory-Branches mergen. Ist ein PR im Review nur veraltet, bittet der Runner GitHub um den Rebase (wie „Update with rebase“ auf der PR-Seite), ohne Agent-Lauf und ohne Kommentar; grüne Pflicht-Checks gelten dann als Prüfung des neuen Stands. Nur bei einem Konflikt, bei roter CI danach oder in Repos ohne Pflicht-Checks startet ein Agent-Lauf. Wer welchen Status wann setzt: [Lebenslauf eines Issues](docs/architecture.md#31-the-life-of-an-issue).
+**Status** (label `factory:<status>`, shown on the admin page and, if configured, on the GitHub board): New → Checking → Question / Rejected / Waiting → Approved → In progress (architecture · implementation · tests) → Acceptance → Review → Done; on technical errors Failed; when the Claude Code usage limit is reached Paused (the factory resumes on its own afterwards). **Waiting** means the spec needs features that were handed over but are not merged yet; once they are merged, the factory builds on its own, so features that build on each other can be handed over at once. **Review:** The factory keeps the branch up to date itself (by rebase); please do not merge the default branch into factory branches. If a PR in review is merely out of date, the runner asks GitHub for the rebase (like "Update with rebase" on the PR page), without an agent run and without a comment; green required checks then count as the check of the new state. An agent run starts only on a conflict, on red CI afterwards, or in repos without required checks. Who sets which status when: [life of an issue](docs/architecture.md#31-the-life-of-an-issue).
 
-## So funktioniert es
+## How it works
 
-Ein Runner auf deinem Server prüft jede Minute die Issues mit Label `factory` und startet pro Issue und Phase einen eigenen Docker-Container mit Claude Code, Playbook und Workflow-Skills. Prüfung, Entwicklung und Abnahme sind getrennte Läufe: Neue Issues werden sofort geprüft, entwickelt wird, sobald ein Platz frei ist. Ergebnis ist ein Pull Request mit Belegen, den du reviewst und mergst. Ist etwas unklar, fragt die Factory im Issue nach.
+A runner on your server polls the issues labelled `factory` every minute and starts a separate Docker container with Claude Code, playbook and workflow skills for each issue and phase. Checking, development and acceptance are separate runs: new issues are checked immediately, development starts as soon as a slot is free. The result is a pull request with evidence, which you review and merge. If something is unclear, the factory asks on the issue.
 
-**CI wartet der Runner ab, nicht der Agent.** Der Bau meldet „gebaut“, sobald `factory-verify` auf dem gepushten Commit grün ist; die Abnahme startet sofort und läuft parallel zur CI des Pull Requests. Der Runner beobachtet die Checks des Head-Commits (die Pflicht-Checks des Repos, ohne solche alle Checks des PRs, ganz ohne Checks gilt das als bestanden) und setzt **Review** erst, wenn die Abnahme bestanden hat und die Checks grün sind. Bis dahin steht das Issue weiter auf Abnahme mit dem Schritt „Wartet auf CI“; einen Platz belegt das Warten nicht. **CI rot:** Eine laufende Abnahme wird angehalten, die Factory kommentiert die roten Checks mit Links und startet einen Bau-Lauf, der das Log bekommt und den Fehler behebt; danach läuft die Abnahme erneut. Das höchstens zweimal je Freigabe, beim dritten Mal entscheidest du. **CI ohne Ergebnis** nach `ciWaitMinutes` (Standard 60 Minuten): fehlgeschlagen, ein Kommentar startet einen neuen Versuch. **Plattform-Specs** behalten die alte Reihenfolge: Ihre Abnahme liest den CI-Lauf als Beleg und startet deshalb erst, wenn die Checks ein Ergebnis haben.
+**The runner waits for CI, not the agent.** The build reports "built" as soon as `factory-verify` is green on the pushed commit; acceptance starts immediately and runs in parallel with the pull request's CI. The runner watches the checks of the head commit (the repo's required checks; without any, all checks of the PR; with no checks at all, it counts as passed) and sets **Review** only once acceptance has passed and the checks are green. Until then the issue stays in Acceptance with the step "Waiting for CI"; waiting does not occupy a slot. **CI red:** a running acceptance is stopped, the factory comments the red checks with links and starts a build run that receives the log and fixes the error; acceptance then runs again. This happens at most twice per approval; the third time, you decide. **CI without a result** after `ciWaitMinutes` (default 60 minutes): failed; a comment starts a new attempt. **Platform specs** keep the old order: their acceptance reads the CI run as evidence and therefore starts only once the checks have a result.
 
-Wie die Teile zusammenspielen, beschreibt das **[Architekturdokument](docs/architecture.md)** (auf Englisch): die Bausteine (Runner, Job-Image mit Werkzeugen und Git-Hooks, Admin-Seite, Playbooks, Workflow-Skills, lokale Skills, Betriebskonventionen und das Repo factory-pipelines), den Lebenslauf eines Issues mit allen Status und Kommentar-Markern, den Datenordner `/var/lib/software-factory` und die Vertrauensgrenzen. Die Regeln, an die sich jede Änderung an der Factory hält, stehen je als Entscheidung in [docs/decisions/](docs/decisions/).
+How the parts fit together is described in the **[architecture document](docs/architecture.md)**: the building blocks (runner, job image with tools and git hooks, admin page, playbooks, workflow skills, local skills, operations conventions and the factory-pipelines repo), the life of an issue with all statuses and comment markers, the data folder `/var/lib/software-factory`, and the trust boundaries. The rules every change to the factory follows are recorded as decisions in [docs/decisions/](docs/decisions/).
 
-Zum Einstieg in die einzelnen Teile:
-- **Workflow:** [workflows/starter-kit/workflow.md](workflows/starter-kit/workflow.md), Standard ist der Workflow aus dem [AI Coding Starter Kit](https://github.com/AlexPEClub/ai-coding-starter-kit) (`architecture → build → qa`), austauschbar; Stack-Packs unter `workflows/starter-kit/stacks/`.
-- **Betrieb der Projekte:** [conventions/README.md](conventions/README.md), Pipelines im Repo [factory-pipelines](https://github.com/thorsten-reitz/factory-pipelines) in der Version aus [`conventions/pipelines-version`](conventions/pipelines-version), der einzigen Stelle, die sie nennt: Eine neue Version ist ein PR, der diese eine Zeile ändert.
-- **Lokale Skills** (`local-skills/`): `init`, `write-spec`, `to-factory`, `document-architecture`; einmal pro Rechner installieren mit `./scripts/install-local-skills.sh`.
-- **Projekt-Vorlage:** [factory-template](https://github.com/AlexPEClub/factory-template), neues Projekt mit `./scripts/new-project.sh mein-projekt`.
+Entry points to the individual parts:
+- **Workflow:** [workflows/starter-kit/workflow.md](workflows/starter-kit/workflow.md) (`architecture → build → qa`), exchangeable; stack packs in `workflows/starter-kit/stacks/` (Next.js, Supabase, Postgres, Java/Maven).
+- **Project operations:** [conventions/README.md](conventions/README.md); pipelines live in the [factory-pipelines](https://github.com/thorsten-reitz/factory-pipelines) repo, in the version given in [`conventions/pipelines-version`](conventions/pipelines-version), the only place that names it: a new version is a PR changing that one line.
+- **Local skills** (`local-skills/`): `init`, `write-spec`, `to-factory`, `document-architecture`; install once per machine with `./scripts/install-local-skills.sh`.
+- **Project template:** [factory-template](https://github.com/thorsten-reitz/factory-template); create a new project with `./scripts/new-project.sh my-project` (another template via `FACTORY_TEMPLATE`).
 
-## Voraussetzungen
+## Requirements
 
-- Ein Linux-Server mit Ubuntu 24.04, mindestens 2 vCPU und 8 GB RAM
-- Ein Claude-Abo (Pro, Max, Team oder Enterprise) **oder** ein Anthropic-API-Key
-- Ein GitHub-Account
+- A Linux server with Ubuntu 24.04, at least 2 vCPU and 8 GB RAM, with any hosting provider or on your own hardware
+- A Claude subscription (Pro, Max, Team or Enterprise) **or** an Anthropic API key
+- A GitHub account
 
-## Schnellstart
+## Quick start
 
 ```bash
 git clone https://github.com/thorsten-reitz/software-factory.git /opt/software-factory
@@ -42,52 +42,54 @@ cd /opt/software-factory
 ./setup.sh
 ```
 
-Danach:
-1. **Claude-Login:** auf deinem Rechner `claude setup-token` ausführen und den Token als `CLAUDE_CODE_OAUTH_TOKEN=...` in `/etc/software-factory/secrets.env` eintragen
-2. **GitHub-Login** auf dem Server: `gh auth login -s workflow` (ein GitHub-Board ist optional, dafür zusätzlich `-s project`)
-3. **Factory starten:** `systemctl restart software-factory`
-4. **Auf deinem Rechner:** `./scripts/install-local-skills.sh`, dann `FACTORY_SERVER=root@DEINE-IP ./scripts/new-project.sh mein-projekt`. Legt das Repo aus der Vorlage an und bindet es samt Labels an die Factory an (mit einem GitHub-Board, wenn eins eingetragen ist). Ein bestehendes Repo bindest du stattdessen auf der Admin-Seite an (dieselben Schritte, mit Checkliste der Einrichtung, Pausieren und Abhängen) oder auf dem Server mit `./scripts/add-repo.sh dein-name/dein-repo`; `/document-architecture` hält dann im Projekt fest, wie es gebaut ist.
-5. Im Projekt: Briefing in `docs/briefing.md` → `/init` (legt auch Betrieb und Plattform-Specs an) → Plattform-Specs mit `/to-factory` übergeben → pro Produkt-Feature `/write-spec` → `/to-factory`
+Then:
+1. **Claude login:** run `claude setup-token` on your own machine and put the token as `CLAUDE_CODE_OAUTH_TOKEN=...` into `/etc/software-factory/secrets.env`
+2. **GitHub login** on the server: `gh auth login -s workflow` (a GitHub board is optional; for one, add `-s project`)
+3. **Start the factory:** `systemctl restart software-factory`
+4. **On your machine:** `./scripts/install-local-skills.sh`, then `FACTORY_SERVER=root@YOUR-IP ./scripts/new-project.sh my-project`. This creates the repo from the template and binds it, labels included, to the factory (with a GitHub board, if one is configured). An existing repo is bound on the admin page instead (same steps, with a setup checklist, pause and detach) or on the server with `./scripts/add-repo.sh your-name/your-repo`; `/document-architecture` then records in the project how it is built.
+5. In the project: briefing in `docs/briefing.md` → `/init` (also sets up operations and platform specs) → hand over the platform specs with `/to-factory` → per product feature `/write-spec` → `/to-factory`
 
-Die ausführliche Schritt-für-Schritt-Anleitung (inkl. Server bei Hostinger): [docs/hostinger-vps-setup.md](docs/hostinger-vps-setup.md).
+The detailed step-by-step guide (in German): [docs/server-setup.md](docs/server-setup.md).
 
-**GitHub-Board (optional):** Die Factory braucht kein GitHub-Projects-Board. Der Status steht in den Labels `factory:<status>`, und die Admin-Seite zeigt mehr als die Spalten eines Boards: was auf dich wartet, Deploy-Stand, Zeitleiste, Gesundheit. Ist in der Config `project` eingetragen, hält der Runner das Board weiter aktuell; ist es mit dem Login der Factory nicht erreichbar, meldet er das einmal im Log und auf der Admin-Seite und arbeitet ohne Board weiter. `add-repo.sh` legt ein Board nur mit `--new-board` an.
+**GitHub board (optional):** The factory does not need a GitHub Projects board. Status lives in the `factory:<status>` labels, and the admin page shows more than a board's columns: what is waiting for you, deploy state, timeline, health. If `project` is set in the config, the runner keeps the board up to date; if the factory's login cannot reach it, the runner reports this once in the log and on the admin page and continues without a board. `add-repo.sh` creates a board only with `--new-board`.
 
-**Betrieb der Projekte (optional):** `add-repo.sh` legt im Projekt-Repo auch die GitHub-Umgebungen `staging` und `production` und die Labels `incident` und `deploy-failed` an. Mit `observability.domain` in der Config richtet `setup.sh` Grafana, Loki und Prometheus auf dem Server ein ([ops/observability](ops/observability/README.md)). Mit `incidents.enabled` öffnet der Runner für Alarme von healthchecks.io und Grafana je ein Issue mit Label `incident` und schließt es nach der Erholung; diese Issues bekommen nie automatisch das Label `factory`, an die Factory übergibst du sie selbst, indem du es setzt. Anleitung: Schritt 6c in der Server-Anleitung.
+**Project operations (optional):** `add-repo.sh` also creates the GitHub environments `staging` and `production` and the labels `incident` and `deploy-failed` in the project repo. With `observability.domain` in the config, `setup.sh` sets up Grafana, Loki and Prometheus on the server ([ops/observability](ops/observability/README.md)). With `incidents.enabled`, the runner opens one issue labelled `incident` per alert from healthchecks.io and Grafana and closes it after recovery; these issues never get the `factory` label automatically, you hand them to the factory yourself by setting it. Guide: step 6c of the server guide.
 
-## Messen und verbessern
+## Measure and improve
 
-Jeder Lauf wird mit Dauer, Schritten und Ergebnis in `/var/lib/software-factory/metrics.jsonl` festgehalten, ein Bau-Lauf zusätzlich mit der Zeit je Schritt (Architektur, Umsetzung, Tests), dazu je Commit die Wartezeit auf CI vom Push bis zum Ergebnis. Auswertung auf dem Server:
-
-```bash
-factory-stats            # alles
-factory-stats --tage 7   # letzte Woche
-```
-
-Weil jede Aufgabe denselben Ablauf durchläuft, siehst du so, ob eine Änderung am Playbook, an den Skills oder am Modell etwas bringt: Laufzeit pro Aufgabe, Anteil Rückfragen, wie oft die Abnahme beim ersten Mal besteht, Zeit je Bau-Schritt und wie lange auf CI gewartet wird. Modell und Aufwand lassen sich je Phase einstellen (`models` in der Config) und mit `factory-stats --modell <phase>=<modell>` vergleichen: [Server-Anleitung, Einstellungen](docs/hostinger-vps-setup.md#12-einstellungen).
-
-## Versionen und Rollout
-
-Die Factory hat Versionen (`vX.Y.Z`). Eine Veröffentlichung entsteht mit dem Workflow `release`, den du von Hand mit der Version startest: Tests, Job-Image nach `ghcr.io/<besitzer>/<repo>/job:<version>`, Tag und Notizen. Sind die Tests rot oder scheitert der Build, entsteht nichts davon.
-
-Auf dem Server:
+Every run is recorded with duration, steps and result in `/var/lib/software-factory/metrics.jsonl`; a build run also with the time per step (architecture, implementation, tests), plus, per commit, the CI wait from push to result. Analysis on the server:
 
 ```bash
-factory-rollout              # neueste Veröffentlichung
-factory-rollout vX.Y.Z       # genau diese Version
-factory-rollout --previous   # zurück zur Version, die vorher lief
-factory-rollout --main       # wie früher: main holen und das Job-Image auf dem Server bauen
+factory-stats            # everything
+factory-stats --tage 7   # last week
 ```
 
-Ein Rollout lädt das Job-Image aus der Registry, statt es zu bauen. Die Admin-Seite zeigt die laufende und die neueste Version mit den Notizen dazwischen und bietet den Rollout und den Weg zurück zur vorigen Version an, beides nur, wenn kein Agent-Lauf aktiv ist. Was der Weg zurück nicht rückgängig macht (z. B. ein neues Dateiformat im Datenordner), steht in den Notizen unter „Not reversible“. Einzelheiten und der Umstieg eines bestehenden Servers: [docs/hostinger-vps-setup.md](docs/hostinger-vps-setup.md), Abschnitt 11b.
+Because every task goes through the same process, this shows whether a change to the playbook, the skills or the model makes a difference: run time per task, share of questions, how often acceptance passes the first time, time per build step and how long CI took. Model and effort can be set per phase (`models` in the config) and compared with `factory-stats --modell <phase>=<model>`: [server guide, settings](docs/server-setup.md#12-einstellungen).
 
-## Das Ziel-Repo
+`factory-improve` (or the button on the admin page) starts an improvement run: an agent evaluates metrics, questions, acceptance findings and change requests, and proposes changes to playbooks and skills as a pull request to this repo (`factoryRepo` in the config).
 
-Die Factory liest `.factory/setup.json` im Ziel-Repo:
+## Versions and rollout
+
+The factory has versions (`vX.Y.Z`). A release is made with the `release` workflow, started by hand with the version: tests, job image to `ghcr.io/<owner>/<repo>/job:<version>`, tag and notes. If the tests are red or the build fails, none of these is created.
+
+On the server:
+
+```bash
+factory-rollout              # newest release
+factory-rollout vX.Y.Z       # exactly this version
+factory-rollout --previous   # back to the version that ran before
+factory-rollout --main       # fetch main and build the job image on the server
+```
+
+A rollout pulls the job image from the registry instead of building it. The admin page shows the running and the newest version with the notes in between and offers the rollout and the way back to the previous version, both only while no agent run is active. What the way back does not undo (e.g. a new file format in the data folder) is listed in the notes under "Not reversible". Details and migrating an existing server: [docs/server-setup.md](docs/server-setup.md), section 11b.
+
+## The target repo
+
+The factory reads `.factory/setup.json` in the target repo:
 
 ```json
 {
-  "language": "de",
+  "language": "en",
   "install": "npm ci",
   "dev": "npm run dev -- -p $PORT",
   "checks": {
@@ -99,45 +101,51 @@ Die Factory liest `.factory/setup.json` im Ziel-Repo:
 }
 ```
 
-`/init` legt sie passend zum Stack an, einschließlich der Plattform-Checks (Schema von `.factory/delivery.json`, `actionlint`, später `docker compose config` usw.; Liste in [conventions/README.md](conventions/README.md#plattform-checks-in-factorysetupjson)). Die Betriebsschalter stehen getrennt davon in `.factory/delivery.json`. Braucht dein Stack eine andere Laufzeit als Node oder Python, ergänzt `/init` eine `.factory/Dockerfile`, die auf dem Factory-Image aufbaut.
+`/init` creates it to match the stack, including the platform checks (schema of `.factory/delivery.json`, `actionlint`, later `docker compose config` etc.; list in [conventions/README.md](conventions/README.md#plattform-checks-in-factorysetupjson)). The operations switches are kept separately in `.factory/delivery.json`. If your stack needs a runtime other than Node or Python, `/init` adds a `.factory/Dockerfile` that builds on the factory image.
 
-## Sprache
+## Language
 
-Jedes Projekt hat eine **Projektsprache**, in der die Factory alles schreibt, was Menschen lesen: Dokumente, Specs, Kommentare in Issues, Pull Requests und den Text der Commit-Nachrichten. `/init` erkennt die Sprache des Briefings und fragt zuerst, ob die Factory sie verwenden soll oder eine andere. Die Antwort steht als BCP-47-Code in `.factory/setup.json`:
+Every project has a **project language** in which the factory writes everything people read: documents, specs, comments on issues, pull requests and the text of commit messages. `/init` detects the language of the briefing and first asks whether the factory should use it or another one. The answer is stored as a BCP 47 code in `.factory/setup.json`:
 
 ```json
 { "language": "en", "install": "npm ci", "checks": { "test": "npm test" } }
 ```
 
-- **Deutsch und Englisch** sind vollständig unterstützt: Die festen Texte der Factory (Status-Kommentare, Check-Tabelle) und die Vorlagen (`template.de.md`, `template.en.md`) gibt es in beiden Sprachen.
-- **Andere Sprachen** (z. B. `fr`, `pt-BR`): Die Agents schreiben in dieser Sprache und übersetzen die englischen Vorlagen, die festen Status-Kommentare der Factory erscheinen auf Englisch.
-- **Immer Englisch:** Bezeichner im Code, Code-Kommentare und die Präfixe der Commit-Nachrichten (`feat(PROJ-3):`).
-- **IDs:** Akzeptanzkriterien heißen in deutschen Specs `AK-1`, sonst `AC-1`, Edge Cases überall `EC-1`.
-- **Ohne Angabe** gilt Deutsch. Bestehende Projekte verhalten sich also wie bisher.
-- Die **Sprache der App-Oberfläche** ist davon unabhängig. `/init` fragt sie getrennt ab und hält sie in `docs/PRD.md` fest.
+- **German and English** are fully supported: the factory's fixed texts (status comments, check table) and the templates (`template.de.md`, `template.en.md`) exist in both languages.
+- **Other languages** (e.g. `fr`, `pt-BR`): the agents write in that language and translate the English templates; the factory's fixed status comments appear in English.
+- **Always English:** identifiers in code, code comments and the prefixes of commit messages (`feat(PROJ-3):`).
+- **IDs:** acceptance criteria are called `AK-1` in German specs, `AC-1` otherwise; edge cases are `EC-1` everywhere.
+- **Without a setting**, German applies.
+- The **language of the app's UI** is independent of this. `/init` asks for it separately and records it in `docs/PRD.md`.
 
-Die Anweisungen an die Agents (Playbook, Skills, Prompt) sind auf Englisch, damit nichts die Ausgabe in eine Sprache zieht. Die **Factory-Sprache** (`language` in `/etc/software-factory/config.json`, `de` oder `en`) gilt für die Admin-Seite, die Spalten des GitHub-Boards (falls eingerichtet) und Hinweise auf dem Server. Die Projekt-Vorlage [factory-template](https://github.com/AlexPEClub/factory-template) ist deutsch; für andere Projektsprachen übersetzt `/init` ihre Überschriften beim Ausfüllen. Wer viele englische Projekte anlegt, kann eine eigene englische Vorlage pflegen und mit `FACTORY_TEMPLATE` an `new-project.sh` übergeben.
+The instructions to the agents (playbook, skills, prompt) are in English so that nothing pulls the output towards one language. The **factory language** (`language` in `/etc/software-factory/config.json`, `de` or `en`) applies to the admin page, the columns of the GitHub board (if configured) and messages on the server. The project template [factory-template](https://github.com/thorsten-reitz/factory-template) is in German; for other project languages, `/init` translates its headings while filling them in. If you create many English projects, you can maintain your own English template and pass it to `new-project.sh` with `FACTORY_TEMPLATE`.
 
-## Claude-Abo: was ist erlaubt?
+Most of the remaining documentation (server guide, operations conventions, admin page) is in German; the architecture document and the decision records are in English.
 
-Die Factory startet die **unveränderte, offizielle Claude Code CLI** auf deinem eigenen Server. Angemeldet wird mit deinem eigenen Abo über `claude setup-token`, den Weg, den Anthropic für Skripte und CI dokumentiert ([Authentication](https://code.claude.com/docs/en/authentication)). Das Repo speichert oder teilt keine fremden Logins.
+## Claude subscription: what is allowed?
 
-- Abo-Limits gelten für die Factory und deine normale Claude-Nutzung zusammen. Starte mit `maxParallel: 1–2`.
-- Für Teams oder wenn du die Factory als Dienst für andere betreibst: `ANTHROPIC_API_KEY` verwenden ([Legal and Compliance](https://code.claude.com/docs/en/legal-and-compliance)).
-- Stand: November 2026. Anthropic kann die Regeln ändern, prüf die verlinkte Doku.
+The factory runs the **unmodified, official Claude Code CLI** on your own server. It signs in with your own subscription via `claude setup-token`, the route Anthropic documents for scripts and CI ([Authentication](https://code.claude.com/docs/en/authentication)). The repo does not store or share anyone else's logins.
 
-## Sicherheit und Grenzen (Version 0.1)
+- Subscription limits apply to the factory and your normal Claude use combined. Start with `maxParallel: 1–2`.
+- For teams, or if you run the factory as a service for others: use `ANTHROPIC_API_KEY` ([Legal and Compliance](https://code.claude.com/docs/en/legal-and-compliance)).
+- As of November 2026. Anthropic may change the rules; check the linked documentation.
 
-- Jeder Lauf hat einen eigenen Container mit Speicher- und Prozesslimit. Standard: zwei Agent-Läufe gleichzeitig (`maxParallel: 2`), passend zu 8 GB RAM.
-- Antworten und Änderungswünsche nimmt die Factory nur von dir an (plus `allowedUsers`). Fremde Kommentare sieht der Agent nicht.
-- Ein Bau zählt nur, wenn `factory-verify` auf genau dem gepushten Commit grün ist und die Spec unverändert bleibt. Besteht die Abnahme nach zwei Runden nicht, landet der PR mit „Abnahme nicht bestanden“ (bzw. „Acceptance failed“) bei dir, nie als bestanden.
-- Vorschauen laufen ohne Zugangsdaten, mit Passwort und mit Domain über HTTPS.
-- Die Agents arbeiten mit deinem GitHub-Login. Für mehr Trennung: eigener GitHub-Account für die Factory oder ein Fine-grained Token, der nur deine Factory-Repos erreicht.
-- Getestet: Ubuntu 24.04 auf Hostinger KVM 2, Next.js-Projekte. Weitere Stacks sind vorgesehen, aber noch nicht erprobt.
-- Alle Vertrauensgrenzen, Zugangsdaten und bekannten Risiken: [Architekturdokument, Abschnitte 6 und 9](docs/architecture.md#security-and-trust-boundaries).
+## Security and limits
 
-Tests für Runner, Admin-Seite und die Version von factory-pipelines: `node --test runner/main.test.ts admin/main.test.ts scripts/pipelines-version.test.ts` (Node 22.6+, ohne GitHub, Docker und systemd).
+- Every run has its own container with memory and process limits. Default: two agent runs at the same time (`maxParallel: 2`), suited to 8 GB RAM.
+- The factory accepts answers and change requests only from you (plus `allowedUsers`). The agent never sees other people's comments.
+- A build counts only if `factory-verify` is green on exactly the pushed commit and the spec stays unchanged. If acceptance does not pass after two rounds, the PR reaches you marked "Acceptance failed" (or "Abnahme nicht bestanden"), never as passed.
+- Previews run without credentials, behind a password, and over HTTPS with a domain.
+- The agents work with your GitHub login. For more separation: a separate GitHub account for the factory, or a fine-grained token that only reaches your factory repos.
+- Tested: Ubuntu 24.04 on a VPS with 2 vCPU and 8 GB, Next.js projects. The other stack packs exist but have seen less use.
+- All trust boundaries, credentials and known risks: [architecture document, sections 6 and 9](docs/architecture.md#security-and-trust-boundaries).
 
-## Lizenz
+Tests for the runner, the admin page and the factory-pipelines version: `node --test runner/main.test.ts admin/main.test.ts scripts/pipelines-version.test.ts` (Node 22.6+, no GitHub, Docker or systemd needed).
+
+## Credits
+
+This project started as a fork of [AlexPEClub/software-factory](https://github.com/AlexPEClub/software-factory) by Alex Sprogis, whose default workflow comes from his [AI Coding Starter Kit](https://github.com/AlexPEClub/ai-coding-starter-kit). It has since been developed independently; nothing is synced with the original. The project template [factory-template](https://github.com/thorsten-reitz/factory-template) is likewise a fork of [AlexPEClub/factory-template](https://github.com/AlexPEClub/factory-template).
+
+## License
 
 MIT
