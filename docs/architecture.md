@@ -1,6 +1,6 @@
 # Architecture: Software Factory
 
-**As of:** commit `719b9a8` on `main`, 2026-12-10
+**As of:** commit `4d1f9e4` on `main`, 2026-12-10
 
 This document describes the system as it is on the default branch, not plans. It stays at about 300 lines; a topic that needs more room gets its own file under `docs/` and a link. Decisions that bind later features are in [decisions/](decisions/); decisions of a single feature are in its `design.md`. Maintained with `/document-architecture`: running it again checks this document against the code.
 
@@ -53,8 +53,8 @@ An arrow means "may depend on". A dependency that is not drawn is not allowed.
 | Runner | `runner/` | Polls the issues, starts and evaluates the agent containers, sets labels, board and comments, keeps previews, the incident intake and the status in `features/INDEX.md`. Writes no code. | the exports of `runner/main.ts` marked "for the admin page", `runner/strings.ts` | Job image (container contract, `image/hooks/protected-paths`) |
 | Job image | `image/` | The container of every agent run: Claude Code, `gh`, git, Node, Python (uv), Chromium, the platform-check tools and gitleaks; entrypoints for job, preview and improvement run; the git hooks | `factory-report`, `factory-verify`, `factory-screenshot`, `/factory/entrypoint.sh`, `preview.sh`, `improve.sh`, `/factory/hooks/` | Playbooks, Workflow skills, Conventions, Local skills (`check-rules.md` only) |
 | Admin page | `admin/` | Web page for the owner: board per repo, active runs, runner log, hold and stop requests, rollout, restart, improvement run. Changes no label, comment or container itself. | HTTP routes in `admin/main.ts` | Runner |
-| Playbooks | `playbooks/` | Fixed rules of every agent run (`factory.md`, appended to the system prompt) and of the improvement run (`improve.md`) | the two files | – |
-| Workflow skills | `workflows/starter-kit/` | How a feature is built: `architecture → build → qa`, templates, stack packs; exchangeable via `config.json` → `workflow` | `workflow.md`, `skills/`, `stacks/` | – |
+| Playbooks | `playbooks/` | Fixed rules of every agent run (`factory.md`, appended to the system prompt) and of the improvement run (`improve.md`); in a project with `docs/architecture.md`, every phase reads it and the records in force | the two files | – |
+| Workflow skills | `workflows/starter-kit/` | How a feature is built: `architecture → build → qa`, templates, stack packs; keeps a project's `docs/architecture.md` and decision records current in the feature PR; reuses shared libraries named in `docs/stack.md`. Exchangeable via `config.json` → `workflow` | `workflow.md`, `skills/`, `stacks/` | – |
 | Local skills | `local-skills/` | The human's side on their own machine: `/init`, `/write-spec`, `/to-factory`, `/document-architecture` | each `SKILL.md`; `to-factory/check-rules.md` is shared with the server check | Conventions |
 | Conventions | `conventions/` | How factory projects are operated; templates for `docs/operations.md` and `.factory/delivery.json`; platform specs PROJ-1 to PROJ-7 | `README.md`, `templates/`, `specs/` | – |
 | Server setup | `setup.sh`, `scripts/`, `deploy/`, `ops/` | Installs and operates the server: systemd units, commands `factory-*`, binding repos, observability stack, admin infrastructure (oauth2-proxy, Caddy site), `factory-stats` | the commands and scripts | Runner, Admin page, Job image |
@@ -64,6 +64,7 @@ An arrow means "may depend on". A dependency that is not drawn is not allowed.
 - The admin page uses only the exports of `runner/main.ts` and `runner/strings.ts`, and talks to the runner only through request files in the data folder (section 4).
 - Two files are deliberately shared across blocks, so one rule has one source: `image/hooks/protected-paths` (read by the git hooks in the job and by the runner after a build) and `local-skills/to-factory/check-rules.md` (copied into the job's playbook and read by `/to-factory`).
 - Instructions to agents (playbooks, skills, prompt) are in English; everything people read is written in the project language (`.factory/setup.json` → `language`).
+- In project repos, the factory reads `docs/architecture.md` and records in force as binding and updates them in the same PR as the code; it never creates them where they do not exist ([record](decisions/architecture-records-bind-project-builds.md)).
 - `factory-pipelines` is a separate repo: the factory and its agents only copy its templates at a pinned version; no block here depends on its code.
 
 ## 3. Key flows
@@ -188,6 +189,8 @@ sequenceDiagram
   r->>g: factory:done, features/INDEX.md status Done
 ```
 
+Where the project has them, `/write-spec` reads the shared libraries from `docs/stack.md` first, the check compares the spec with `docs/architecture.md` and the records in force, and the build PR carries the document updates and new records together with the code.
+
 `features/INDEX.md` is set to `Done` by a direct commit with `[skip ci]`, or, where branch rules forbid that, through one docs PR on `factory/index-status` that the runner keeps current.
 
 ### 3.4 Admin requests
@@ -242,7 +245,7 @@ Backup and restore: the data folder is not backed up. GitHub holds everything ne
 
 ## 5. Interfaces
 
-Provided: the hand-over contract on GitHub (label `factory`, line `Spec: features/<folder>/spec.md`), the status labels and comment markers of section 3.1, the file format `.factory/setup.json` in project repos, the tools `factory-report`, `factory-verify` and `factory-screenshot` for agents, the commands `factory-*` on the server, the admin page's HTTP API and a preview per PR. Consumed: GitHub through `gh`, Docker, the Claude Code CLI, healthchecks.io and Grafana (read-only), systemd and journald, Caddy and oauth2-proxy, Bun, and the templates of factory-pipelines. Both lists with kinds and definitions: [interfaces.md](interfaces.md).
+Provided: the hand-over contract on GitHub (label `factory`, line `Spec: features/<folder>/spec.md`), the status labels and comment markers of section 3.1, the file formats in project repos (`.factory/setup.json`, `docs/architecture.md` with `docs/decisions/`, the "Shared libraries" section of `docs/stack.md`), the tools `factory-report`, `factory-verify` and `factory-screenshot` for agents, the commands `factory-*` on the server, the admin page's HTTP API and a preview per PR. Consumed: GitHub through `gh`, Docker, the Claude Code CLI, healthchecks.io and Grafana (read-only), systemd and journald, Caddy and oauth2-proxy, Bun, the templates of factory-pipelines, and shared-library repos at the version a project uses. Both lists with kinds and definitions: [interfaces.md](interfaces.md).
 
 ## 6. Cross-cutting
 
@@ -286,6 +289,8 @@ One Ubuntu server (tested: 24.04, 2 vCPU, 8 GB). `setup.sh` installs Docker, `gh
 
 | Record | Decision | Status |
 |---|---|---|
+| [architecture-records-bind-project-builds](decisions/architecture-records-bind-project-builds.md) | In projects with `docs/architecture.md`, records in force bind; only the human replaces one; the build updates the document in its PR | in force |
+| [shared-libraries-are-reused-not-rebuilt](decisions/shared-libraries-are-reused-not-rebuilt.md) | Agents never rebuild what a shared library provides; placement across repos is the human's decision | in force |
 | [spec-is-the-contract](decisions/spec-is-the-contract.md) | The spec is the contract; only the human changes `spec.md` | in force |
 | [factory-never-merges](decisions/factory-never-merges.md) | The factory never merges, enables auto-merge or pushes to a default branch | in force |
 | [acceptance-stays-independent](decisions/acceptance-stays-independent.md) | Acceptance is a separate run; test scenarios live outside the repo and never reach the build | in force |
@@ -302,7 +307,7 @@ One Ubuntu server (tested: 24.04, 2 vCPU, 8 GB). `setup.sh` installs Docker, `gh
 | [factory-prs-leave-index-alone](decisions/factory-prs-leave-index-alone.md) | Factory PRs never edit `features/INDEX.md`; the runner sets Done after the merge | in force |
 | [output-in-the-project-language](decisions/output-in-the-project-language.md) | Output in the project language, instructions to agents in English | in force |
 
-The first six are the fixed limits of the improvement run ([playbooks/improve.md](../playbooks/improve.md)). Operations choices of factory projects: [conventions/README.md](../conventions/README.md) and [proposals/betriebskonventionen.md](proposals/betriebskonventionen.md).
+The six records from `spec-is-the-contract` to `factory-branches-are-rebased` are the fixed limits of the improvement run ([playbooks/improve.md](../playbooks/improve.md)). Operations choices of factory projects: [conventions/README.md](../conventions/README.md) and [proposals/betriebskonventionen.md](proposals/betriebskonventionen.md).
 
 ## 9. Known debt
 

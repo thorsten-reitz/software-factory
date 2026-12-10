@@ -1,6 +1,6 @@
 # Interfaces
 
-**As of:** commit `719b9a8` on `main`, 2026-12-10
+**As of:** commit `4d1f9e4` on `main`, 2026-12-10
 
 What the factory provides to people, agents and project repos, and what it consumes. Part of [architecture.md, section 5](architecture.md#5-interfaces).
 
@@ -11,6 +11,8 @@ What the factory provides to people, agents and project repos, and what it consu
 | Label `factory` and the line `Spec: features/<folder>/spec.md` | GitHub contract | humans, `/to-factory` | `local-skills/to-factory/SKILL.md`, `playbooks/factory.md` |
 | Status labels, comment markers, branch `factory/<n>` | GitHub contract | humans, admin board, improvement run | [architecture.md, section 3.1](architecture.md#31-the-life-of-an-issue), `image/bin/factory-report` |
 | `.factory/setup.json` (`language`, `install`, `dev`, `checks`, `preview`, `docs`), `.factory/Dockerfile` | file format in project repos | `/init`, project owners | `README.md`, `image/bin/factory-verify`, `image/preview.sh` |
+| `docs/architecture.md`, `docs/decisions/*.md` (status "in force" / "replaced by"), the line "Architecture impact" in `design.md` | file format in project repos | `/init`, `/document-architecture`, check, architecture and build agents | `local-skills/document-architecture/`, `workflows/starter-kit/skills/architecture/SKILL.md`, `build/SKILL.md` |
+| Section "Shared libraries" in `docs/stack.md` (repo, consumed as, placement rule, overview) | file format in project repos | `/init`, `/write-spec`, check, architecture and build agents | `local-skills/init/SKILL.md` |
 | `factory-report`, `factory-verify`, `factory-screenshot` | CLI in the job | agents | `image/bin/` |
 | Job container contract: env `REPO`, `ISSUE`, `BRANCH`, `PHASE`, `MODEL`, `WORKFLOW`, `FACTORY_LANGUAGE`, `RESUME`; mounts `/work`, `/scenarios` | container | runner | `runner/main.ts` (`launch`), `image/entrypoint.sh` |
 | `factory-stats`, `factory-improve`, `factory-rollout`, `factory-admin`, `factory-obs` | CLI on the server | operator | `setup.sh` |
@@ -30,4 +32,5 @@ What the factory provides to people, agents and project repos, and what it consu
 | systemd, journald (`systemctl`, `systemd-run`, `journalctl`) | service | admin page | runner health, actions, log stream |
 | Caddy (`caddy:2-alpine`), oauth2-proxy | containers | runner, `ops/admin/admin.sh` | HTTPS and basic auth for previews and admin page |
 | Bun | runtime | runner, admin page, `factory-stats` | TypeScript without a build step |
+| Shared-library repos, read at the tag of the version a project consumes (`gh api`), or the installed package | GitHub repos | `/write-spec`, architecture and build agents | what a library already provides |
 | factory-pipelines templates at a pinned tag | GitHub repo | build agents, `/init` | CI/CD files in projects |
