@@ -1,6 +1,6 @@
 ---
 name: init
-description: Initialize a new Software Factory project. Reads docs/briefing.md, interviews the user, writes PRD, stack decision, operations decisions, design system and feature map, generates the platform specs, then scaffolds the chosen stack and fills .factory/setup.json and .factory/delivery.json. Run once at the very start.
+description: Initialize a new Software Factory project. Reads docs/briefing.md, interviews the user, writes PRD, stack decision, operations decisions, design system, feature map and a first architecture document, generates the platform specs, then scaffolds the chosen stack and fills .factory/setup.json and .factory/delivery.json. Run once at the very start.
 argument-hint: "optional: what you want to build"
 user-invocable: true
 ---
@@ -118,6 +118,16 @@ Write them in the project language. The project template may contain German head
    Update the next free ID. Status values stay in English in every language: `Roadmap` (no spec yet), `Planned` (spec written), `Done` (merged; the factory sets it on the default branch after the merge). The progress in between is shown on the board, not in `INDEX.md`. Keep the column header `Status` (the factory finds the column by it) and the feature ID in the first column.
    - Project setup (installing the framework, creating a database project, environment variables) is **not a feature**. You do it in the next step. **Exception:** the platform specs are features of type Platform, because the factory builds them like any other spec.
    - Login/accounts **are** a feature with real user stories, usually the first product feature if needed.
+7. **`docs/architecture.md`**: the first version of the architecture document, from the stack decision, the operations decisions and the feature map. Template: `$FACTORY_REPO/local-skills/document-architecture/template.de.md` (German) or `template.en.md` (every other language, translated). Read `$FACTORY_REPO/local-skills/document-architecture/SKILL.md` for what each section holds; its interview and decision records are not part of `/init`. Keep all nine sections and fill only what is decided now:
+   - **As of:** `/init` (project setup) and today's date instead of a commit; the first run of `/document-architecture` after code exists checks it against the code.
+   - 1 Context: from the PRD (what, who uses it) and the neighbouring systems the briefing or the interview named; with operating mode **delivered**, the deploying project.
+   - 2 Building blocks: the planned ones from the stack decision and the feature map (e.g. web app, API, database access, background jobs), each marked `(geplant)` / `(planned)`, with the dependency rules the stack implies. Name paths only where the stack's generator fixes them.
+   - 4 Data and state: the state from the Operations section, marked as planned.
+   - 5 Interfaces: as far as known, marked as planned (the API other repos use, consumed services such as mail or login providers).
+   - 6 Cross-cutting: what `docs/stack.md` and `docs/operations.md` already fix (tests, logging, secrets, configuration).
+   - 7 Deployment: the pointer to `docs/operations.md`.
+   - 3 Key flows, 8 Decisions, 9 Known debt: one line each saying there is nothing yet (section 8 also links `stack.md` and `operations.md`, which hold the decisions of `/init`).
+   Keep it short; it grows with the code.
 
 ## Set Up the Project Skeleton
 After the documents are approved:
@@ -179,6 +189,7 @@ After the documents are approved:
 - [ ] Operations section done, `docs/operations.md` written and approved
 - [ ] Platform specs in `features/PROJ-*/spec.md`, placeholders replaced, approved
 - [ ] `features/INDEX.md` with platform specs (type Platform), product features, build order, next free ID
+- [ ] `docs/architecture.md` first version: all nine sections, planned entries marked, approved
 - [ ] Stack scaffolded, test framework with one green test
 - [ ] `.factory/setup.json` filled incl. platform checks `delivery-config` and `workflows`, all checks pass locally
 - [ ] `.factory/delivery.json` valid against the schema, `environments` only `test`
@@ -188,12 +199,12 @@ After the documents are approved:
 - [ ] Checklist of human steps given to the user
 
 ## Handoff
-Tell the user, in their language: the project is set up and the platform specs are written. Next step is `/to-factory PROJ-1` (conventions check), then hand over PROJ-2 to PROJ-7 in the build order as their prerequisites are done. Product features start with `/write-spec PROJ-8` and can go to the factory once PROJ-2 is done. Operating mode delivered: PROJ-2 and PROJ-3, product features from PROJ-4; not a service: PROJ-2, product features from PROJ-3.
+Tell the user, in their language: the project is set up and the platform specs are written. Next step is `/to-factory PROJ-1` (conventions check), then hand over PROJ-2 to PROJ-7 in the build order as their prerequisites are done. Product features start with `/write-spec PROJ-8` and can go to the factory once PROJ-2 is done. Operating mode delivered: PROJ-2 and PROJ-3, product features from PROJ-4; not a service: PROJ-2, product features from PROJ-3. Once the first features are merged, `/document-architecture` checks `docs/architecture.md` against the code and lifts decisions that bind later features into `docs/decisions/`.
 
 ## Git Commit
 Prefix in English, text in the project language, e.g.:
 ```
-chore: Projekt initialisiert (PRD, Stack, Betrieb, Design-System, Feature-Karte, Plattform-Specs, Grundgerüst)
-chore: Project initialized (PRD, stack, operations, design system, feature map, platform specs, skeleton)
+chore: Projekt initialisiert (PRD, Stack, Betrieb, Design-System, Feature-Karte, Architektur, Plattform-Specs, Grundgerüst)
+chore: Project initialized (PRD, stack, operations, design system, feature map, architecture, platform specs, skeleton)
 ```
 Push to the default branch after the user confirms.
