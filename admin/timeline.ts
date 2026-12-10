@@ -67,6 +67,8 @@ export type Entry =
   | { kind: "run"; at: string; ms: number; phase: string; mode: string; result: string; turns: number | null; summary?: string; question?: string; problem?: string; detail?: string }
   | { kind: "gap"; at: string; ms: number; category: Category; status: string | null; needs?: number[] }
   | { kind: "comment"; at: string; login: string; url: string | null }
+  /** Ergebnis des CI-Gates für einen Commit (#59); rebase: der Commit ist der Rebase, um den der Runner GitHub gebeten hat (#60) */
+  | { kind: "ci"; at: string; result: string; sha: string; rebase?: boolean }
   | { kind: "end"; at: string };
 
 export type Timeline = {
@@ -163,8 +165,13 @@ export function buildTimeline(input: {
     if (c.marked || start === null || at < start || at > end) continue;
     entries.push({ kind: "comment", at: c.at, login: short(c.login, 60), url: httpsUrl(c.url) });
   }
+  for (const w of runs.filter((r) => r.kind === "ci")) {
+    const at = Date.parse(w.t);
+    if (start === null || !(at >= start && at <= end)) continue;
+    entries.push({ kind: "ci", at: w.t, result: short(w.result, 20), sha: short(w.sha, 12), ...((w as any).rebase ? { rebase: true } : {}) });
+  }
   if (!open) entries.push({ kind: "end", at: iso(end) });
-  const order = { start: 0, comment: 1, gap: 2, run: 2, end: 3 } as const;
+  const order = { start: 0, comment: 1, ci: 1, gap: 2, run: 2, end: 3 } as const;
   entries.sort((a, b) => Date.parse(a.at) - Date.parse(b.at) || order[a.kind] - order[b.kind]);
   const pr = graph?.prs.find((p) => p.state === "OPEN") ?? graph?.prs.find((p) => p.mergedAt) ?? graph?.prs[0];
   return {

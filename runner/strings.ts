@@ -126,6 +126,8 @@ type ProjectText = {
   ciRedFinal: (checks: string[], max: number) => string;
   /** CI-Gate ohne Ergebnis nach `minutes`: Kommentar zum Fehlschlag. `pending`: Namen der offenen Checks */
   ciTimeout: (minutes: number, pending: string[]) => string;
+  /** Der Stand nach dem Rebase durch GitHub verletzt eine Regel der Factory (#60) */
+  rebaseRejected: (reason: string) => string;
   /** Abnahme bestanden bzw. Update fertig und CI grün (oder keine Checks): jetzt Review */
   ciGreen: (pr: string, noChecks: boolean) => string;
   /** Commit, der den Status gemergter Features in features/INDEX.md auf Done setzt */
@@ -202,6 +204,9 @@ export const TEXT: Record<Lang, ProjectText> = {
       `### ⚠️ CI ohne Ergebnis\n\nDie Checks des Pull Requests haben nach ${minutes} Minuten kein Ergebnis` +
       (pending.length ? ` (noch offen: ${pending.map((p) => `\`${p}\``).join(", ")})` : "") +
       `.\n\n_Hängt CI oder läuft es nicht an, schreib einen Kommentar: Dann versucht die Factory es erneut._`,
+    rebaseRejected: (reason) =>
+      `### ⚠️ Der Branch nach dem Rebase durch GitHub verletzt eine Regel der Factory\n\n**Grund:** ${reason}\n\n` +
+      `_Schreib einen Kommentar mit einem Hinweis, dann versucht die Factory es erneut._`,
     ciGreen: (pr, noChecks) =>
       `### 👀 ${noChecks ? "Keine CI-Checks am Pull Request" : "CI ist grün"}, bereit zum Review: ${pr}\n\n` +
       `_Review und Merge machst du. Änderungswünsche einfach hier ins Issue schreiben. Den Branch hält die Factory selbst aktuell (per Rebase); bitte nicht den Standard-Branch hineinmergen._`,
@@ -287,6 +292,9 @@ export const TEXT: Record<Lang, ProjectText> = {
       `### ⚠️ CI without a result\n\nThe checks of the pull request have no result after ${minutes} minutes` +
       (pending.length ? ` (still open: ${pending.map((p) => `\`${p}\``).join(", ")})` : "") +
       `.\n\n_If CI is stuck or does not start, write a comment and the factory will try again._`,
+    rebaseRejected: (reason) =>
+      `### ⚠️ The branch breaks a factory rule after GitHub's rebase\n\n**Reason:** ${reason}\n\n` +
+      `_Write a comment with a hint and the factory will try again._`,
     ciGreen: (pr, noChecks) =>
       `### 👀 ${noChecks ? "No CI checks on the pull request" : "CI is green"}, ready for review: ${pr}\n\n` +
       `_Review and merge are yours. Just write change requests here in the issue. The factory keeps the branch up to date itself (by rebasing); please do not merge the default branch into it._`,

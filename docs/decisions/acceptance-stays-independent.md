@@ -24,6 +24,7 @@ A developer agent that knows the tests builds towards them. A tester that built 
 - A new phase or mode must not mount the scenario folder into a build container, and build skills must not refer to it.
 - Acceptance costs a full extra run per round.
 - When scenarios are missing, the acceptance derives its own from the spec and says so in its report.
+- The acceptance may reuse the build's `factory-verify` result when it is for exactly the commit it tests (the runner compares the SHA of the copy it kept after the build check, #60); it says so in its report. It still tests every scenario itself, and it does not judge CI, which the runner gates (#59).
 
 ## Check
 

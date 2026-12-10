@@ -313,6 +313,8 @@ const openPrs: Record<string, any> = {};
 /** CI des Head-Commits (#59): Pflicht-Checks aus Rulesets und Branch-Schutz, Check-Runs, Commit-Status, Job-Logs */
 const ci: { rules: string[]; classic: string[]; runs: any[]; statuses: any[]; logs: Record<string, string> } = { rules: [], classic: [], runs: [], statuses: [], logs: {} };
 const resetCi = () => { ci.rules = []; ci.classic = []; ci.runs = []; ci.statuses = []; ci.logs = {}; };
+/** Antwort von GitHub auf den erbetenen Rebase (Head laut Antwort; GitHub kann ihn auch später ausführen) */
+let rebaseReplyHead = "";
 /** Inhalt von Dateien auf dem Standard-Branch (gh api -H Accept: raw repos/a/b/contents/<pfad>) */
 const rawFiles: Record<string, string> = {};
 /** Laufende Factory-Container (docker ps/inspect): Name → [repo, issue, phase] */
@@ -370,7 +372,9 @@ const ALL_STATUS_LABELS =["new", "checking", "question", "rejected", "waiting", 
       out = (String(cmd[2]) === "repos/a/b/compare/main...factory/7" ? mergeShas : sinceCompare) + "\n";
     }
     if (cmd[0] === "docker" && cmd[1] === "logs") out = containerLog;
-    if (cmd[0] === "gh" && cmd[1] === "api") {
+    if (cmd[0] === "gh" && cmd[1] === "api" && cmd[2] === "graphql" && cmd.some((x) => String(x).includes("updatePullRequestBranch"))) {
+      out = rebaseReplyHead + "\n";
+    } else if (cmd[0] === "gh" && cmd[1] === "api") {
       const path = String(cmd.find((x) => x.startsWith("repos/")) ?? "");
       if (/\/rules\/branches\//.test(path)) out = ci.rules.join("\n");
       else if (/^repos\/[^/]+\/[^/]+\/branches\//.test(path)) out = ci.classic.join("\n");
@@ -1751,19 +1755,23 @@ test("CI-Gate: ohne Pflicht-Checks zählen alle Checks; ganz ohne Checks besteht
 });
 
 /** Ein Durchlauf mit Issue 7, offenem PR #8 (Head HEAD) und dem CI-Stand aus `ci` */
-async function tickGate(o: { labels: string[]; comments?: any[]; dataDir?: string; running?: string; extra?: Partial<Config>; body?: string }) {
+async function tickGate(o: { labels: string[]; comments?: any[]; dataDir?: string; running?: string; extra?: Partial<Config>; body?: string; pr?: Record<string, string> }) {
   const dataDir = o.dataDir ?? tmp();
   listIssues = JSON.stringify([{ ...issue(o.comments ?? []), body: o.body ?? "Spec: features/PROJ-2-ci/spec.md", labels: o.labels.map((name) => ({ name })) }]);
-  openPrs["a/b:factory/7"] = { url: "https://x/pull/8", number: 8, headRefOid: HEAD, baseRefName: "main", mergeable: "MERGEABLE", mergeStateStatus: "CLEAN" };
+  openPrs["a/b:factory/7"] = { id: "PR_kw8", url: "https://x/pull/8", number: 8, headRefOid: HEAD, baseRefName: "main", mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", ...(o.pr ?? {}) };
   if (o.running) runningContainers = { "sf-a-b-7": ["a/b", 7, o.running] };
   calls.length = 0;
   const config = cfg({ dataDir, repos: ["a/b"], maxParallel: 2, ...(o.extra ?? {}) });
+  const logged: any[] = [];
+  const realLog = console.log;
+  console.log = (line: unknown) => { try { logged.push(JSON.parse(String(line))); } catch {} };
   try { await tick(config); }
-  finally { listIssues = "[]"; delete openPrs["a/b:factory/7"]; runningContainers = {}; }
+  finally { console.log = realLog; listIssues = "[]"; delete openPrs["a/b:factory/7"]; runningContainers = {}; }
   const state = (() => { try { return JSON.parse(readFileSync(join(dataDir, "state", "a__b__7.json"), "utf8")); } catch { return {}; } })();
   const metrics = existsSync(join(dataDir, "metrics.jsonl")) ? readFileSync(join(dataDir, "metrics.jsonl"), "utf8").trim().split("\n").map((l) => JSON.parse(l)) : [];
   return {
-    dataDir, state, metrics,
+    dataDir, state, metrics, logged,
+    rebase: calls.find((x) => x.cmd[2] === "graphql" && x.cmd.some((y) => y.includes("updatePullRequestBranch"))),
     run: calls.find((x) => x.cmd[0] === "docker" && x.cmd[1] === "run"),
     killed: calls.some((x) => x.cmd[0] === "docker" && x.cmd[1] === "kill"),
     labels: calls.filter((x) => x.cmd[1] === "issue" && x.cmd[2] === "edit").map((x) => x.cmd.join(" ")),
@@ -1935,4 +1943,144 @@ test("Kein Lauf wartet auf CI: Playbook und Prompts verlangen kein Warten auf Ch
       assert.ok(!/wait for the required checks|--watch/i.test(prompt), `${phase}/${mode}`);
     }
   }
+});
+
+// ---------- PRs im Review: GitHub rebased, ein Agent nur bei Konflikten (#60) ----------
+
+import { REBASE_MUTATION } from "./ci.ts";
+
+const OLD = "old0000000000000000000000000000000000001";
+const REVIEW = ["factory", "factory:review"];
+const reviewed = [...passed, c("alex", "<!-- software-factory:review:accept -->\n### 👀 CI ist grün")];
+const behind = { headRefOid: OLD, mergeStateStatus: "BEHIND" };
+
+test("Rebase durch GitHub: die Methode steht fest auf REBASE, ein Merge ist nicht möglich", () => {
+  assert.match(REBASE_MUTATION, /updatePullRequestBranch\(input: \{[^}]*updateMethod: REBASE\b/);
+  assert.ok(!/MERGE/.test(REBASE_MUTATION));
+  assert.ok(!/\$method|\$updateMethod/.test(REBASE_MUTATION), "die Methode ist keine Variable");
+});
+
+test("PR im Review veraltet, Repo mit Pflicht-Checks: GitHub rebased, kein Agent, kein Kommentar; grüne Pflicht-Checks genügen", async () => {
+  resetCi();
+  ci.rules = ["test"];
+  try {
+    const asked = await tickGate({ labels: REVIEW, comments: reviewed, pr: behind });
+    const q = asked.rebase?.cmd ?? [];
+    assert.ok(q.some((x) => x.includes("updateMethod: REBASE")) && q.includes("id=PR_kw8") && q.includes(`head=${OLD}`), q.join(" "));
+    assert.ok(!q.some((x) => /MERGE/.test(x)));
+    assert.equal(asked.run, undefined);
+    assert.deepEqual(asked.posted, []);
+    assert.equal(asked.state.updatedFor, headSha);
+    assert.equal(asked.state.rebased.from, OLD);
+    // Gleicher Stand von main: kein zweiter Rebase
+    const again = await tickGate({ labels: REVIEW, comments: reviewed, pr: behind, dataDir: asked.dataDir });
+    assert.equal(again.rebase, undefined);
+    // GitHub hat rebased: neuer Head mit nur Commits der Factory → eigener Stand, wartet auf CI, keine Zeile "Push anderer"
+    sinceCompare = "ahead\n1111111\talex (Software Factory)\tfeat(PROJ-3): Login";
+    ci.runs = [{ name: "test", status: "in_progress", conclusion: null, id: 71 }];
+    const waiting = await tickGate({ labels: REVIEW, comments: reviewed, dataDir: asked.dataDir });
+    assert.equal(waiting.state.rebased.sha, HEAD);
+    assert.equal(waiting.state.ci.sha, HEAD);
+    assert.equal(waiting.state.ci.rebase, true);
+    assert.equal(waiting.run, undefined);
+    assert.deepEqual(waiting.posted, []);
+    assert.deepEqual(waiting.labels, []);
+    assert.equal(waiting.logged.filter((l) => l.event === "review:rebased").length, 1, "eine Zeile je Rebase");
+    assert.ok(!waiting.logged.some((l) => l.event === "build:reverify" || l.event === "review:rebase-foreign"));
+    // Pflicht-Checks grün: bleibt im Review, ohne Kommentar; der Rebase gilt als geprüft
+    ci.runs = [{ name: "test", status: "completed", conclusion: "success", id: 71 }];
+    const green = await tickGate({ labels: REVIEW, comments: reviewed, dataDir: asked.dataDir });
+    assert.deepEqual(green.posted, []);
+    assert.deepEqual(green.labels, []);
+    assert.equal(green.run, undefined);
+    assert.equal(green.state.rebased.verified, true);
+    assert.ok(green.metrics.some((m) => m.kind === "ci" && m.result === "green" && m.rebase === true), JSON.stringify(green.metrics));
+    assert.ok(!green.logged.some((l) => l.event === "review:rebased"), "keine weitere Zeile");
+  } finally { resetCi(); sinceCompare = ""; }
+});
+
+test("Nach dem Rebase rot: Agent-Lauf mit dem Log; Konflikt, Repo ohne Pflicht-Checks oder abgelehnter Rebase: Update-Lauf wie bisher", async () => {
+  resetCi();
+  ci.rules = ["test"];
+  try {
+    const asked = await tickGate({ labels: REVIEW, comments: reviewed, pr: behind });
+    sinceCompare = "ahead\n1111111\talex (Software Factory)\tfeat";
+    ci.runs = [{ name: "test", status: "completed", conclusion: "failure", id: 81, url: "https://github.com/a/b/actions/runs/9/job/81" }];
+    const red = await tickGate({ labels: REVIEW, comments: reviewed, dataDir: asked.dataDir });
+    assert.ok(red.labels.some((l) => l.includes("--add-label factory:working")), red.labels.join("\n"));
+    assert.ok(red.posted.some((t) => t.startsWith("<!-- software-factory:cifailed:build -->") && t.includes("[test]")), red.posted.join("\n"));
+    // Konflikt: Update-Lauf des Agents, kein Rebase durch GitHub
+    const conflict = await tickGate({ labels: REVIEW, comments: reviewed, pr: { headRefOid: OLD, mergeable: "CONFLICTING", mergeStateStatus: "DIRTY" } });
+    assert.equal(conflict.rebase, undefined);
+    assert.ok(conflict.run?.cmd.includes("sf.mode=update"), conflict.run?.cmd.join(" "));
+    // GitHub lehnt den Rebase ab: Update-Lauf des Agents
+    failWith = (cmd) => cmd[2] === "graphql" && cmd.some((x) => x.includes("updatePullRequestBranch")) ? "GraphQL: merge conflict between base and head" : null;
+    const refused = await tickGate({ labels: REVIEW, comments: reviewed, pr: behind });
+    failWith = () => null;
+    assert.ok(refused.rebase && refused.run?.cmd.includes("sf.mode=update"), refused.run?.cmd.join(" "));
+    // Ohne Pflicht-Checks: wie bisher
+    resetCi();
+    const plain = await tickGate({ labels: REVIEW, comments: reviewed, pr: behind });
+    assert.equal(plain.rebase, undefined);
+    assert.ok(plain.run?.cmd.includes("sf.mode=update"), plain.run?.cmd.join(" "));
+    assert.ok(plain.posted.some((t) => t.startsWith("<!-- software-factory:update:review -->")));
+  } finally { resetCi(); sinceCompare = ""; failWith = () => null; }
+});
+
+test("Rebase durch GitHub: Spec, Merge-Commits und Ausnahmen vom Secret-Scan gelten auch für den neuen Stand; fremde Pushes zählen nicht als eigener Rebase", async () => {
+  resetCi();
+  ci.rules = ["test"];
+  try {
+    const asked = await tickGate({ labels: REVIEW, comments: reviewed, pr: behind });
+    sinceCompare = "ahead\n1111111\talex (Software Factory)\tfeat";
+    prFiles = "src/app/page.tsx\nfeatures/PROJ-3-login/spec.md\n";
+    const spec = await tickGate({ labels: REVIEW, comments: reviewed, dataDir: asked.dataDir });
+    prFiles = "src/app/page.tsx\n";
+    assert.ok(spec.labels.some((l) => l.includes("--add-label factory:failed")), spec.labels.join("\n"));
+    assert.ok(spec.posted.some((t) => t.startsWith("<!-- software-factory:failed:build -->\n### ⚠️ Der Branch nach dem Rebase durch GitHub verletzt eine Regel") && t.includes("spec.md")), spec.posted.join("\n"));
+    for (const [files, patch, merges, what] of [
+      ["src/a.ts\n.gitleaksignore\n", prPatch, "", ".gitleaksignore"],
+      ["src/a.ts\n", "+++ b/src/K.java\n+x(); // gitleaks:allow\n", "", "gitleaks:allow"],
+      ["src/a.ts\n", prPatch, "1234567\talex (Software Factory)\tMerge main", "Merge-Commits"],
+    ] as const) {
+      const d = (await tickGate({ labels: REVIEW, comments: reviewed, pr: behind })).dataDir;
+      const [f0, p0] = [prFiles, prPatch];
+      prFiles = files; prPatch = patch; mergeShas = merges;
+      try {
+        const r = await tickGate({ labels: REVIEW, comments: reviewed, dataDir: d });
+        assert.ok(r.posted.some((t) => t.startsWith("<!-- software-factory:failed:build -->") && t.includes(what)), `${what}: ${r.posted.join("\n")}`);
+      } finally { prFiles = f0; prPatch = p0; mergeShas = ""; }
+    }
+    // Jemand anderes hat gepusht: kein eigener Rebase, kein Gate dafür
+    const d2 = (await tickGate({ labels: REVIEW, comments: reviewed, pr: behind })).dataDir;
+    sinceCompare = "ahead\n2222222\tThorsten Reitz\tfix: Tippfehler";
+    const foreign = await tickGate({ labels: REVIEW, comments: reviewed, dataDir: d2 });
+    assert.equal(foreign.state.rebased, undefined);
+    assert.ok(foreign.logged.some((l) => l.event === "review:rebase-foreign"));
+  } finally { resetCi(); sinceCompare = ""; prFiles = "src/app/page.tsx\n"; }
+});
+
+test("Abnahme übernimmt die Prüfung des Baus für denselben Commit, für einen anderen nicht", async () => {
+  resetCi();
+  ci.rules = ["test"]; ci.runs = [{ name: "test", status: "queued", conclusion: null, id: 91 }];
+  try {
+    const dataDir = tmp();
+    const dir = join(dataDir, "jobs", "a__b__7");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "build-verify.json"), JSON.stringify({ sha: HEAD, ok: true, results: [{ name: "secret-scan", exit: 0 }] }));
+    writeFileSync(join(dir, "build-verify.md"), "**Checks auf Commit `head000`**");
+    const same = await tickGate({ labels: ACCEPTING, comments: built, dataDir });
+    assert.ok(same.run?.cmd.includes("PHASE=accept"));
+    const prompt = readFileSync(join(dir, "prompt.md"), "utf8");
+    assert.ok(prompt.includes("factory-verify was green on exactly this commit (head000)") && prompt.includes("Do not run factory-verify again"), prompt);
+    assert.equal(JSON.parse(readFileSync(join(dir, "verify.json"), "utf8")).sha, HEAD);
+    // Anderer Commit: normal prüfen
+    writeFileSync(join(dir, "build-verify.json"), JSON.stringify({ sha: "anders", ok: true, results: [] }));
+    await tickGate({ labels: ACCEPTING, comments: built, dataDir });
+    assert.ok(!readFileSync(join(dir, "prompt.md"), "utf8").includes("Do not run factory-verify again"));
+    assert.ok(!existsSync(join(dir, "verify.json")));
+    // Der Bau legt die Kopie an
+    const r = await finishBuild();
+    assert.equal(JSON.parse(readFileSync(join(r.dir, "build-verify.json"), "utf8")).sha, headSha);
+  } finally { resetCi(); }
 });

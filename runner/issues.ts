@@ -34,14 +34,22 @@ export const setFactoryLogin = (login: string) => { FACTORY_LOGIN = login; };
 /** platform: die Spec des Issues ist eine Plattform-Spec (Abnahme erst, wenn das Gate ein Ergebnis hat) */
 export type CiState = {
   sha: string; since: string; result?: "green" | "red" | "none" | "timeout"; at?: string;
+  /** Der Commit ist der eigene Rebase des Runners (#60) */
+  rebase?: boolean;
   failing?: { name: string; state: string; url: string | null; app?: string; id?: number; summary?: string }[]; pending?: string[];
 };
+/** rebased: PR im Review, den GitHub auf Bitte des Runners rebased (#60): alter Head, Stand des Standard-Branches,
+ *  Zeitpunkt; `sha` der neue Head, sobald er als eigener Rebase erkannt ist; `verified`: Pflicht-Checks darauf grün */
+/** noRebaseFor: Stand des Standard-Branches, für den der GitHub-Rebase nicht ging: dafür der Update-Lauf des Agents */
+export type RebaseState = { from: string; base: string; at: string; sha?: string; verified?: boolean };
 export type IssueState = {
   lostRetries?: number; resume?: { at: string; phase: Phase; count: number }; updatedFor?: string; ci?: CiState; platform?: boolean;
+  rebased?: RebaseState; noRebaseFor?: string;
 };
 /** Was nach einem beendeten Lauf vom Zustand bleibt: Update-Stand, CI-Gate, Art der Spec */
 export const keptState = (s: IssueState): IssueState => ({
-  ...(s.updatedFor ? { updatedFor: s.updatedFor } : {}), ...(s.ci ? { ci: s.ci } : {}), ...(typeof s.platform === "boolean" ? { platform: s.platform } : {}),
+  ...(s.updatedFor ? { updatedFor: s.updatedFor } : {}), ...(s.noRebaseFor ? { noRebaseFor: s.noRebaseFor } : {}),
+  ...(s.ci ? { ci: s.ci } : {}), ...(typeof s.platform === "boolean" ? { platform: s.platform } : {}),
 });
 export const stateFile = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "state", `${repo.replace("/", "__")}__${n}.json`);
 export function getState(cfg: Config, repo: string, n: number): IssueState {

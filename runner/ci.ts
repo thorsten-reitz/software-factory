@@ -150,16 +150,34 @@ export function recordCiWait(cfg: Config, repo: string, issue: number, ci: CiSta
     mkdirSync(cfg.dataDir, { recursive: true });
     const seconds = Math.max(0, Math.round((at - Date.parse(ci.since)) / 1000));
     appendFileSync(join(cfg.dataDir, "metrics.jsonl"), JSON.stringify({
-      t: new Date(at).toISOString(), kind: "ci", repo, issue, sha: ci.sha.slice(0, 7), result, seconds, checks,
+      t: new Date(at).toISOString(), kind: "ci", repo, issue, sha: ci.sha.slice(0, 7), result, seconds, checks, ...(ci.rebase ? { rebase: true } : {}),
     }) + "\n");
   } catch (e) { log("metrics:error", { error: String(e) }); }
 }
 
 /** Beginn der Wartezeit für einen neuen Head-Commit (der Bau hat gepusht oder der Runner hat rebased) */
-export function startGate(cfg: Config, repo: string, issue: number, sha: string, since = new Date().toISOString()) {
+export function startGate(cfg: Config, repo: string, issue: number, sha: string, since = new Date().toISOString(), opts: { rebase?: boolean } = {}) {
   const s = getState(cfg, repo, issue);
-  setState(cfg, repo, issue, { ...s, ci: { sha, since } });
+  setState(cfg, repo, issue, { ...s, ci: { sha, since, ...(opts.rebase ? { rebase: true } : {}) } });
 }
+
+// ---------- Rebase eines PRs im Review durch GitHub (#60) ----------
+
+/**
+ * Bittet GitHub, den Branch eines PRs auf seine Basis zu rebasen ("Update with rebase" auf der PR-Seite). Die Methode
+ * steht fest im Text: Ohne updateMethod würde GitHub mergen, und diese Funktion darf nie einen Merge auslösen.
+ * expectedHeadOid: nur, wenn der Branch noch auf dem gesehenen Stand ist. Rückgabe: Head laut Antwort (kann noch der alte
+ * sein, wenn GitHub den Rebase später ausführt). Konflikt oder fehlende Rechte: Fehler.
+ */
+export const REBASE_MUTATION = "mutation($id: ID!, $head: GitObjectID!) { updatePullRequestBranch(input: {pullRequestId: $id, expectedHeadOid: $head, updateMethod: REBASE}) { pullRequest { headRefOid } } }";
+export async function requestRebase(pr: { id: string; headRefOid: string }): Promise<string> {
+  if (!/updateMethod: REBASE\b/.test(REBASE_MUTATION) || /MERGE/.test(REBASE_MUTATION)) throw new Error("rebase mutation must use REBASE");
+  return (await gh(["api", "graphql", "-f", `query=${REBASE_MUTATION}`, "-f", `id=${pr.id}`, "-f", `head=${pr.headRefOid}`,
+    "--jq", ".data.updatePullRequestBranch.pullRequest.headRefOid"])).trim();
+}
+
+/** So lange wartet der Runner, bis GitHub den erbetenen Rebase ausgeführt hat; danach übernimmt ein Update-Lauf */
+export const REBASE_WAIT_MS = 10 * 60_000;
 
 /**
  * Das Gate für den Head-Commit eines PRs. Ein Ergebnis (grün, rot, keine Checks, Zeit abgelaufen) wird einmal festgehalten

@@ -406,6 +406,8 @@ function entryNode(e) {
     case "start": return el("div", { class: "tl-line" }, when, el("span", {}, T.tl_start));
     case "end": return el("div", { class: "tl-line" }, when, el("span", { class: "ok" }, T.tl_end));
     case "comment": return el("div", { class: "tl-line" }, when, el("span", { class: "muted full" }, e.url ? el("a", { href: e.url }, fmt("tl_comment", { login: e.login })) : fmt("tl_comment", { login: e.login })));
+    case "ci": return el("div", { class: "tl-line" }, when, el("span", { class: e.result === "red" || e.result === "timeout" ? "bad" : "muted full" },
+      fmt("tl_ci", { result: T["ci_" + e.result] ?? e.result, sha: e.sha }) + (e.rebase ? " · " + T.tl_rebase : "")));
     case "gap": return el("div", { class: "tl-line" }, when, el("span", { class: e.category === "you" ? "tl-you" : "" }, T["gap_" + e.category] ?? e.category),
       el("span", { class: "len" }, span(e.ms)), el("span", { class: "rest muted" }, gapText(e)));
     case "run": {

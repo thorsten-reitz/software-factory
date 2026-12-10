@@ -74,8 +74,23 @@ async function commitsSince(repo: string, from: string, to: string): Promise<Bra
   }
 }
 
+/**
+ * Ist `head` der Rebase, um den der Runner GitHub gebeten hat (#60)? Gegenüber dem Standard-Branch liegen auf dem Branch
+ * nur Commits der Factory (GitHub behält beim Rebase den Autor). Sonst hat jemand anders gepusht. Fehler: nein.
+ */
+export async function isOwnRebase(repo: string, base: string, head: string): Promise<boolean> {
+  try {
+    const out = (await gh(["api", `repos/${repo}/compare/${base}...${head}`, "--jq", `.status, (.commits[] | ${COMMIT_JQ})`])).split("\n");
+    const commits = parseCommits(out.slice(1));
+    return ["ahead", "diverged"].includes(out[0]?.trim() ?? "") && commits.length > 0 && commits.every(isFactoryCommit);
+  } catch (e) {
+    log("review:rebase-compare-error", { repo, base, head, error: String(e) });
+    return false;
+  }
+}
+
 /** Ergebnis der Prüfung nach einem Bau: null (in Ordnung), ein Grund für den Fehlschlag, oder erneut prüfen (Commits anderer) */
-type BuildCheck = string | null | { reverify: BranchCommit[] };
+export type BuildCheck = string | null | { reverify: BranchCommit[] };
 
 /**
  * Nach einem Bau-Lauf: Checks grün auf genau dem gepushten Stand, Spec und Secret-Scan-Ausnahmen unverändert, keine
@@ -96,6 +111,14 @@ export async function checkBuild(repo: string, issue: number, dir: string, t: Re
     if (since?.length && since.every((c) => !isFactoryCommit(c))) return { reverify: since };
     return t.shaMismatch(String(verify.sha).slice(0, 7), head.slice(0, 7));
   }
+  return branchRules(repo, issue, t, prUrl);
+}
+
+/**
+ * Die Regeln für jeden Stand des Factory-Branches, auch den eigenen Rebase des Runners (#60): keine Merge-Commits
+ * (die anderer: erneut prüfen), der PR ändert weder Spec noch Ausnahmen vom Secret-Scan.
+ */
+export async function branchRules(repo: string, issue: number, t: ReturnType<typeof texts>, prUrl?: string): Promise<BuildCheck> {
   const merges = await mergeCommitsOnBranch(repo, `factory/${issue}`);
   if (merges?.length) return merges.every((m) => !isFactoryCommit(m)) ? { reverify: merges } : t.mergeCommits(merges.map((m) => m.sha));
   if (prUrl) {

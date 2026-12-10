@@ -19,6 +19,19 @@ const containerName = (repo: string, n: number) => `sf-${repo.replace(/[^a-zA-Z0
 export const jobDir = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "jobs", `${repo.replace("/", "__")}__${n}`);
 /** Dateien, die ein Lauf im Job-Ordner hinterlässt und die der Runner auswertet. Der Klon (repo/) bleibt. */
 export const JOB_OUTPUTS = ["status.json", "verify.json", "verify.md", "claude.jsonl", "claude.err", "setup.log", "steps.jsonl", "ci-failed.log"];
+/** Prüfergebnis des letzten bestandenen Baus (Kopie von verify.json und verify.md): Die Abnahme übernimmt es für genau
+ *  diesen Commit, statt factory-verify noch einmal laufen zu lassen (#60). Bleibt beim Aufräumen der Ausgaben erhalten. */
+export const BUILD_VERIFY = { json: "build-verify.json", md: "build-verify.md" };
+/** Die Dateien für die Abnahme, wenn der Bau genau `head` geprüft hat; sonst null */
+export function reusableVerify(cfg: Config, repo: string, n: number, head: string | undefined): Record<string, string> | null {
+  if (!head) return null;
+  const dir = jobDir(cfg, repo, n);
+  const json = readJobFile(join(dir, BUILD_VERIFY.json), 200_000);
+  let v: any = null;
+  try { v = JSON.parse(json ?? ""); } catch {}
+  if (!v || v.ok !== true || v.sha !== head) return null;
+  return { "verify.json": json!, "verify.md": readJobFile(join(dir, BUILD_VERIFY.md), 200_000) ?? "" };
+}
 export const scenarioDir = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "scenarios", `${repo.replace("/", "__")}__${n}`);
 export const agentLimits = (cfg: Config) => ["--memory", cfg.containerMemory, "--memory-swap", cfg.containerMemory, "--pids-limit", "4096", "--shm-size", "1g"];
 
@@ -195,7 +208,14 @@ export async function finish(cfg: Config, c: Container, reason?: string, opts: {
     // Gebaut und geprüft: ab jetzt wartet der Runner auf die Checks genau dieses Commits (#59)
     const verified = c.phase === "build" && !reverify && (status.status === "accepting" || status.status === "review")
       ? readJobJson(join(dir, "verify.json")) : null;
-    if (verified?.sha) startGate(cfg, c.repo, c.issue, String(verified.sha), Number.isFinite(Date.parse(verified.at)) ? verified.at : undefined);
+    if (verified?.sha) {
+      startGate(cfg, c.repo, c.issue, String(verified.sha), Number.isFinite(Date.parse(verified.at)) ? verified.at : undefined);
+      // Für die Abnahme desselben Commits aufheben (#60)
+      try {
+        writeJobFile(join(dir, BUILD_VERIFY.json), readJobFile(join(dir, "verify.json"), 200_000) ?? "");
+        writeJobFile(join(dir, BUILD_VERIFY.md), readJobFile(join(dir, "verify.md"), 200_000) ?? "");
+      } catch (e) { log("verify:copy-error", { repo: c.repo, issue: c.issue, error: String(e) }); }
+    }
     if (reverify) {
       // Statt Abnahme: erst ein Lauf, der rebased und erneut prüft (Modus reverify, über den Marker beim nächsten Durchlauf)
       const issue = JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo, "--json", "number,title,body,url,labels,comments"]));

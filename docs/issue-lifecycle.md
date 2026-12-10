@@ -41,7 +41,11 @@ Every status change of a factory issue, with what triggers it and who makes it. 
 | `accepting` or `review` after a build run | `working` | build check: the pushed head or merge commits on the branch come only from others (not "(Software Factory)") | runner | `reverify:build` | build, `reverify` |
 | `review` | `done` | PR from `factory/<n>` merged (also when the issue is already closed); job folder, scenarios and state file are deleted, `features/INDEX.md` is synced | runner | – | – |
 | `review` | `working` | trusted human comment and an open PR | runner | – | build, `change-request` |
-| `review` | `working` | open PR conflicts or is `BEHIND`, once per SHA of the default branch | runner | `update:review` | build, `update` |
+| `review` | `review` | open PR is `BEHIND` (no conflict) and the default branch has required checks, once per SHA of the default branch: the runner asks GitHub to rebase (`updatePullRequestBranch`, `REBASE`); no comment, log line `review:rebased` | runner | – | – (CI gate on the rebased commit, board step "waiting for CI") |
+| `review` after the runner's rebase | `review` | the new head has only factory commits, passes the branch rules and the required checks are green: counts as verified | runner | – | – |
+| `review` after the runner's rebase | `working` | CI gate red (counts as a CI return) | runner | `cifailed:build` | build, `ci-failed` |
+| `review` after the runner's rebase | `failed` | the rebased commit breaks a branch rule (spec, merge commits, secret-scan exception), or the gate has no result after `ciWaitMinutes`, or it is red a third time | runner | `failed:build` | – |
+| `review` | `working` | open PR conflicts, or is `BEHIND` and the repo has no required checks, GitHub refused the rebase or did not do it within 10 minutes; once per SHA of the default branch | runner | `update:review` | build, `update` |
 | `question` | running status of the phase | trusted human comment | runner | – | phase of the last marker (default check), `answer` |
 | `rejected` | `checking` | trusted human comment | runner | – | check, `answer` |
 | `failed` | running status of the phase | trusted human comment | runner | – | phase of the last marker (default build), `retry` |
@@ -80,6 +84,8 @@ No agent waits for CI. The runner (`runner/ci.ts`, `ciGate`) reads the checks of
 - **Results:** green (all relevant checks success, neutral or skipped), red (one relevant check failed, even while others still run), pending, none (no checks), timeout (pending longer than `ciWaitMinutes`). A result is kept per commit in `state/<repo>__<n>.json` → `ci` and written once to `metrics.jsonl` (`"kind":"ci"`, seconds from the push to the result; the push time is the earlier of `verify.json` and the first check's start).
 - **Review** only with a passed run (marker `passed`, `unresolved` or `updated`) and a green or empty gate. Until then the board field `Step` shows "waiting for CI"; no slot is held.
 - **Platform specs** (`**Type:** Platform` in the spec named by the issue's `Spec:` line): the acceptance starts only when the gate has a result, because it reads the CI run as evidence.
+- **The runner's own rebase (#60):** after GitHub rebased a PR in review, the new head counts as the runner's own if the commits on the branch (compare with the default branch) are all by the factory; the state file keeps it as `rebased`. Green required checks replace `factory-verify` for exactly that commit. Commits pushed by others in between are not taken as the rebase.
+- **Acceptance reuse (#60):** after a build passes, the runner keeps a copy of `verify.json` and `verify.md` (`build-verify.*` in the job folder). If it is for the PR's head when the acceptance starts, the acceptance gets it and does not run `factory-verify` again.
 - **Issues from before the gate:** `review` stays `review`; `accepting` without a passed marker gets its acceptance as before and then the gate; update, rework and reverify markers start their runs as before, which no longer wait for CI. Old `review:build` markers from `updated` keep resetting the round count.
 
 ## Run modes
