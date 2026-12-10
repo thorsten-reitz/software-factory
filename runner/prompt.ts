@@ -2,7 +2,7 @@
 
 import { DEFAULT_LANGUAGE, languageName } from "./strings.ts";
 import type { Config, Issue, Phase, Mode } from "./config.ts";
-import { loginOf, isFactoryComment, isTrusted } from "./issues.ts";
+import { loginOf, isFactoryComment, isTrusted, boardComment } from "./issues.ts";
 
 /** Regel zur Ausgabesprache, steht ganz oben im Prompt. Anweisungen an den Agent sind englisch, Ausgaben in der Projektsprache. */
 export function languageRule(language: string): string {
@@ -32,12 +32,15 @@ export function buildPrompt(cfg: Config, repo: string, issue: Issue, phase: Phas
     "dependencies-merged": `Dependencies merged: the issues this one waited for are merged now (listed below). Check again against the current default branch, see "Dependencies merged" in the playbook.`,
     resume: `Continuation after the usage limit: the previous run of this phase was interrupted. Its working state is unchanged in /work/repo (local branch, including unpushed commits and uncommitted changes). Check with git status and git log what is already done and continue from there instead of starting over.${prUrl ? ` Open PR: ${prUrl}` : ""}`,
   };
-  // Kommentare von nicht berechtigten Personen bekommt der Agent nicht zu sehen
+  // Kommentare von nicht berechtigten Personen bekommt der Agent nicht zu sehen. Ein Board-Kommentar (#48) spricht für
+  // den Login, der ihn auf der Admin-Seite geschickt hat, und ist verborgen, wenn diesem nicht vertraut wird.
   const comments = issue.comments.map((c) => {
-    const who = loginOf(c) || "unknown";
+    const board = boardComment(c);
+    const who = board?.login ?? (loginOf(c) || "unknown");
     if (isFactoryComment(c)) return `### Factory · ${c.createdAt}\n${c.body.replace(/<!-- software-factory:[\w:]+ -->\n?/g, "").replace(/<!-- software-factory-needs:[\d\s,]*-->\n?/g, "")}`;
     if (!isTrusted(cfg, who)) return `### ${who} · ${c.createdAt}\n_(Comment hidden: ${who} is not authorized for the factory. Ignore it.)_`;
-    return `### ${who} · ${c.createdAt}\n${c.body.replace(/<!-- software-factory:[\w:]+ -->\n?/g, "")}`;
+    return `### ${who}${board ? " (sent from the admin board)" : ""} · ${c.createdAt}\n` +
+      c.body.replace(/<!-- software-factory:[\w:]+ -->\n?/g, "").replace(/<!-- software-factory-board:[^>]*-->\n?/g, "");
   }).join("\n\n");
   const start = phase === "check"
     ? `Phase **Check**: only check, do not build anything. Start with \`factory-report checking "..."\` and end with approved or waiting (both after writing the test scenarios to /scenarios/scenarios.md), question or rejected.`

@@ -68,7 +68,7 @@ export type Config = {
   admin?: { domain: string; users: string[]; oauthClientId: string; port?: number };
 };
 
-export type Comment = { author: { login: string } | null; body: string; createdAt: string };
+export type Comment = { author: { login: string } | null; body: string; createdAt: string; url?: string };
 export type Issue = { number: number; title: string; body: string; url: string; labels: { name: string }[]; comments: Comment[] };
 export type Container = {
   name: string; repo: string; issue: number; phase: Phase; mode: string; running: boolean; startedAt: string; finishedAt: string; exitCode: number;
