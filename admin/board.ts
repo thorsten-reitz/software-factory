@@ -13,6 +13,7 @@ import { join } from "node:path";
 import { gh } from "../runner/shell.ts";
 import { redact } from "../runner/jobfiles.ts";
 import { type Config } from "../runner/config.ts";
+import { isDepBot, type TriageView } from "../runner/triage.ts";
 import { latestRelease, pipelineCalls, pipelinesView, type PipelinesView } from "./health.ts";
 
 /** Status der Factory-Issues, die einen Menschen brauchen (Label factory:<status>) */
@@ -73,6 +74,10 @@ export type DepUpdate = {
   number: number; url: string; title: string; since: string | null; checks: Checks; level: DepLevel;
   /** Nur bei bekannter Stufe: was aktualisiert wird, von (Renovate nennt oft nur das Ziel) und nach welcher Version */
   dependency?: string; from?: string; to?: string; draft?: boolean;
+  /** Head-Commit: Ein Urteil über einen anderen Commit ist veraltet */
+  head?: string;
+  /** Triage (#79): Anfrage, Lauf, Urteil oder Fehlschlag. Live in main.ts ergänzt, nicht im Cache. */
+  triage?: TriageView;
 };
 export type RepoCard = {
   repo: string; url: string; error: string | null; deploys: Deploy[]; items: BoardItem[];
@@ -253,7 +258,7 @@ export const BOARD_QUERY = `query($owner: String!, $name: String!, $label: Strin
     }
     prs: pullRequests(states: OPEN, first: 50, orderBy: {field: CREATED_AT, direction: ASC}) {
       nodes {
-        number title url createdAt isDraft headRefName author { login } mergeable mergeStateStatus
+        number title url createdAt isDraft headRefName headRefOid author { login } mergeable mergeStateStatus
         labels(first: 10) { nodes { name } }
         commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 1) {
           checkRunCount checkRunCountsByState { state count } statusContextCount statusContextCountsByState { state count } } } } } }
@@ -353,8 +358,8 @@ export function deploysOf(graph: any, waiting: WaitingRun[]): { deploys: Deploy[
 
 // ---------- Abhängigkeits-Updates von Bots (#79) ----------
 
-/** Dependabot oder Renovate, in jeder Schreibweise des Logins (dependabot[bot], app/dependabot, renovate[bot], …) */
-export const isDepBot = (login: unknown) => /dependabot|renovate/i.test(String(login ?? ""));
+/** Dependabot oder Renovate (eine Quelle mit dem Runner, der eine Triage-Anfrage noch einmal prüft) */
+export { isDepBot };
 /**
  * Als Sicherheits-Update markiert: ein Label mit "security" bzw. "vulnerab" im Namen, oder der Bot sagt es im Titel
  * (Renovate hängt "[SECURITY]" an). Den Text des PRs liest die Abfrage nicht.
@@ -406,7 +411,7 @@ export function depUpdateOf(p: any): DepUpdate | null {
     number: p.number, url: p.url, title: short(p.title, 200), since: p.createdAt ?? null, checks: checksOf(p), level: parsed.level,
     ...(parsed.dependency ? { dependency: short(parsed.dependency, 120) } : {}),
     ...(parsed.from ? { from: short(parsed.from, 60) } : {}), ...(parsed.to ? { to: short(parsed.to, 60) } : {}),
-    ...(p.isDraft ? { draft: true } : {}),
+    ...(p.isDraft ? { draft: true } : {}), ...(/^[0-9a-f]{40}$/.test(String(p.headRefOid ?? "")) ? { head: p.headRefOid } : {}),
   };
 }
 

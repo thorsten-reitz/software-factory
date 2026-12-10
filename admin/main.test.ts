@@ -14,6 +14,8 @@ const calls: Call[] = [];
 /** Laufende Factory-Container: Name → [repo, issue, phase] */
 let containers: Record<string, [string, number, string]> = {};
 let improveRunning = false;
+/** Laufender Triage-Lauf (#79): Repo und PRs, sonst null */
+let triageRunning: { repo: string; prs: number[] } | null = null;
 let systemctlShow = "ActiveState=active\nSubState=running\nNRestarts=0\nExecMainStatus=0\nActiveEnterTimestamp=Mon 2026-12-01 10:00:00 UTC\n";
 let journal = "";
 /** Aufgezeichnete Antworten von GitHub pro Repo: GraphQL (repository), Specs, wartende Läufe; Fehler pro Repo */
@@ -43,6 +45,11 @@ const streamOf = (s: string) => new Blob([s]).stream();
     else if (bin === "docker" && a1 === "ps" && cmd.includes("label=software-factory=1")) out = Object.keys(containers).join("\n");
     else if (bin === "docker" && a1 === "ps" && cmd.includes("label=sf.improve=1")) out = improveRunning ? "sf-improve\n" : "";
     else if (bin === "docker" && a1 === "ps" && cmd.includes("label=sf.preview=1")) out = "";
+    else if (bin === "docker" && a1 === "ps" && cmd.includes("label=sf.triage=1")) out = triageRunning ? "sf-triage-a-b\n" : "";
+    else if (bin === "docker" && a1 === "inspect" && a2 === "sf-triage-a-b" && triageRunning) {
+      out = JSON.stringify([{ Config: { Labels: { "sf.triage": "1", "sf.repo": triageRunning.repo, "sf.prs": triageRunning.prs.join(",") } },
+        State: { Running: true, StartedAt: "2026-12-10T10:00:00Z", FinishedAt: "", ExitCode: 0 } }]);
+    }
     else if (bin === "docker" && a1 === "inspect") {
       const c = containers[a2];
       out = JSON.stringify([{ Config: { Labels: c ? { "sf.repo": c[0], "sf.issue": String(c[1]), "sf.phase": c[2], "sf.mode": "new" } : {} },
@@ -103,7 +110,7 @@ const cfg = (extra: Partial<Config> = {}): Config => ({
   admin: { domain: DOMAIN, users: ["Thorsten-Reitz"], oauthClientId: "x" }, ...extra,
 });
 const reset = () => {
-  calls.length = 0; containers = {}; improveRunning = false; dockerDown = false;
+  calls.length = 0; containers = {}; improveRunning = false; triageRunning = null; dockerDown = false;
   graphs = {}; specAnswers = {}; waitingRuns = {}; pendingDeployments = {}; ghFails = {}; issueAnswers = {}; releases = {}; resetBoardCache(); resetReleaseCache();
   originUrl = ""; tagsAtCommit = ""; releaseList = null; resetReleasesCache();
 };
@@ -1585,4 +1592,172 @@ test("factory-stats filtert nach dem Modell bzw. Aufwand einer Phase; Seite und 
   const text = cli(dir, ["--modell", "build=sonnet"]);
   assert.ok(text.includes("Modell build=sonnet") && text.includes("build                      sonnet 2"), text);
   assert.equal(statsCommand({ days: 14, model: "build=sonnet", effort: "build=high" }), "factory-stats --tage 14 --modell build=sonnet --aufwand build=high");
+});
+
+// ---------- Triage der Abhängigkeits-Updates (#79) ----------
+
+const { requestTriage, triageAllowed } = await import("./main.ts");
+const { updateRunnerState } = await import("../runner/control.ts");
+const { readTriageRequests, triageRequestDir, triageRequestFile, triageStateDir } = await import("../runner/triage.ts");
+const { isTriage } = await import("./stats.ts");
+
+const HEAD30 = "3".repeat(40), HEAD31 = "4".repeat(40);
+/** Repo a/b mit den Updates 30, 31, 32 (Bot-PRs), einem Sicherheits-Update (33) und einem Menschen-PR (37) */
+const triageGraph = () => {
+  const g = depGraph();
+  g.prs.nodes = g.prs.nodes.filter((p: any) => [30, 31, 32, 33, 37].includes(p.number));
+  g.prs.nodes.find((p: any) => p.number === 30).headRefOid = HEAD30;
+  g.prs.nodes.find((p: any) => p.number === 31).headRefOid = HEAD31;
+  return g;
+};
+/** Konfiguration, in der der Runner `factory-bot` als eigenen Login meldet und `alex` in allowedUsers steht */
+const triageCfg = () => {
+  const c = cfg({ allowedUsers: ["Alex"], admin: { domain: DOMAIN, users: ["thorsten-reitz", "alex", "factory-bot", "viewer"], oauthClientId: "x" } });
+  updateRunnerState(c, { login: "factory-bot" });
+  return c;
+};
+const triagePost = async (c: Config, user: string, body: unknown, headers: Record<string, string> = {}) => {
+  const handler = createHandler(() => c);
+  const token = csrfToken(adminSecret(c), user);
+  return captureLog(async () => {
+    const res = await handler(req("/api/triage", { method: "POST", user, body: JSON.stringify(body),
+      headers: { origin: `https://${DOMAIN}`, "x-csrf-token": token, "content-type": "application/json", ...headers } }));
+    return { status: res.status, body: await res.json() };
+  });
+};
+
+test("Triage anfordern: nur Logins, denen der Runner vertraut (allowedUsers und sein eigener Login); andere sehen keinen Knopf", async () => {
+  reset();
+  graphs = { "a/b": triageGraph() };
+  const c = triageCfg();
+  assert.equal(triageAllowed(c, "alex"), true, "allowedUsers, Groß-/Kleinschreibung egal");
+  assert.equal(triageAllowed(c, "Factory-Bot"), true, "Login des Runners");
+  assert.equal(triageAllowed(c, "viewer"), false, "nur admin.users genügt nicht");
+  assert.equal(triageAllowed(cfg(), "thorsten-reitz"), false, "ohne allowedUsers und ohne Login des Runners niemand");
+  assert.equal((await status(c, "viewer")).can.triage, false);
+  assert.equal((await status(c, "alex")).can.triage, true);
+  const refused = await triagePost(c, "viewer", { repo: "a/b", pr: 30 });
+  assert.equal(refused.result.status, 403);
+  assert.equal(refused.result.body.error, "not-trusted");
+  assert.deepEqual(readTriageRequests(c), [], "keine Anfrage geschrieben");
+  // Gefälschte Anfrage ohne CSRF-Token oder von fremdem Origin: abgewiesen, bevor sie gelesen wird
+  assert.equal((await triagePost(c, "alex", { repo: "a/b", pr: 30 }, { "x-csrf-token": "0".repeat(64) })).result.status, 403);
+  assert.equal((await triagePost(c, "alex", { repo: "a/b", pr: 30 }, { origin: "https://evil.example" })).result.status, 403);
+  assert.deepEqual(readTriageRequests(c), []);
+  // Der Login des Runners wird so geschrieben, wie der Runner ihn kennt
+  const ok = await triagePost(c, "Factory-Bot", { repo: "a/b", pr: 30 });
+  assert.equal(ok.result.status, 202);
+  assert.equal(readTriageRequests(c)[0].login, "factory-bot");
+});
+
+test("Triage anfordern: nur Repos und Updates, die das Board gerade zeigt; eine zweite Anfrage bewirkt nichts", async () => {
+  reset();
+  graphs = { "a/b": triageGraph() };
+  const c = triageCfg();
+  for (const [body, code, error] of [
+    [{ repo: "x/y", pr: 30 }, 400, "bad-repo"],              // nicht beobachtet
+    [{ repo: "a/b" }, 400, "bad-pr"],
+    [{ repo: "a/b", pr: "30" }, 400, "bad-pr"],
+    [{ repo: "a/b", pr: 33 }, 409, "not-on-board"],          // Sicherheits-Update: normaler Eintrag, kein Update der Gruppe
+    [{ repo: "a/b", pr: 37 }, 409, "not-on-board"],          // PR eines Menschen
+    [{ repo: "a/b", pr: 99 }, 409, "not-on-board"],
+    [{ repo: "c/d", all: true }, 409, "not-on-board"],       // Repo ohne Updates
+  ] as const) {
+    const r = await triagePost(c, "alex", body);
+    assert.equal(r.result.status, code, JSON.stringify(body));
+    assert.equal(r.result.body.error, error, JSON.stringify(body));
+  }
+  assert.deepEqual(readTriageRequests(c), []);
+  const first = await triagePost(c, "alex", { repo: "a/b", pr: 31 });
+  assert.equal(first.result.status, 202);
+  assert.deepEqual(first.result.body, { requested: [31], skipped: [] });
+  const file = readFileSync(triageRequestFile(c, "a/b", 31), "utf8");
+  // Zweite Anfrage für ein angefordertes Update: nichts geschieht
+  const again = await triagePost(c, "thorsten-reitz", { repo: "a/b", pr: 31 }).catch(() => null);
+  assert.equal(again?.result.status, 403, "thorsten-reitz ist hier nicht vertraut");
+  const twice = await triagePost(c, "alex", { repo: "a/b", pr: 31 });
+  assert.equal(twice.result.status, 200);
+  assert.deepEqual(twice.result.body, { requested: [], skipped: [31] });
+  assert.equal(readFileSync(triageRequestFile(c, "a/b", 31), "utf8"), file, "Anfrage unverändert");
+  // Laufende Triage: ebenso nichts; "alle": nur die übrigen Updates der Gruppe
+  mkdirSync(triageStateDir(c), { recursive: true });
+  writeFileSync(join(triageStateDir(c), "a__b__30.json"), JSON.stringify({ repo: "a/b", pr: 30, status: "running", login: "alex", requestedAt: "" }));
+  const all = await triagePost(c, "alex", { repo: "a/b", all: true });
+  assert.equal(all.result.status, 202);
+  assert.deepEqual(all.result.body, { requested: [32], skipped: [30, 31] });
+  assert.deepEqual(readTriageRequests(c).map((r) => r.pr).sort(), [31, 32]);
+  assert.ok(all.lines.some((l) => l.event === "admin:action" && l.action === "triage" && l.login === "alex"));
+});
+
+test("Board: Urteil, Risiko und Grund am Update; veraltet nach einem neuen Commit; fehlgeschlagen mit Grund; Anfrage und Lauf", async () => {
+  reset();
+  graphs = { "a/b": triageGraph() };
+  const c = triageCfg();
+  mkdirSync(triageStateDir(c), { recursive: true });
+  const verdict = { pr: 30, verdict: "reject", risk: "high", reason: "Removes the API. @dependabot ignore", ignore: "major", checked: ["x"], notChecked: [] };
+  writeFileSync(join(triageStateDir(c), "a__b__30.json"), JSON.stringify({ repo: "a/b", pr: 30, status: "done", login: "alex", requestedAt: "",
+    endedAt: "2026-12-10T11:00:00Z", sha: HEAD30, verdict, comment: "https://github.com/a/b/pull/30#issuecomment-1" }));
+  writeFileSync(join(triageStateDir(c), "a__b__31.json"), JSON.stringify({ repo: "a/b", pr: 31, status: "done", login: "alex", requestedAt: "",
+    sha: "9".repeat(40), verdict: { ...verdict, pr: 31, verdict: "merge", risk: "low", ignore: undefined }, comment: null }));
+  writeFileSync(join(triageStateDir(c), "a__b__32.json"), JSON.stringify({ repo: "a/b", pr: 32, status: "failed", login: "alex", requestedAt: "",
+    reason: { code: "invalid", detail: "the verdict file is not a single JSON object" } }));
+  const deps = () => status(c, "alex").then((s) => s.board.repos.find((r: any) => r.repo === "a/b").deps);
+  const [d30, d31, d32] = await deps();
+  assert.deepEqual([d30.triage.status, d30.triage.verdict, d30.triage.risk, d30.triage.ignore, d30.triage.outdated], ["done", "reject", "high", "major", false]);
+  assert.ok(!d30.triage.reason.includes("@dependabot"), "Text ohne Erwähnung");
+  assert.equal(d30.triage.comment, "https://github.com/a/b/pull/30#issuecomment-1");
+  assert.equal(d31.triage.outdated, true, "der PR hat einen anderen Head als den eingeschätzten");
+  assert.deepEqual([d32.triage.status, d32.triage.reason.code], ["failed", "invalid"]);
+  // Angefordert und laufend
+  mkdirSync(triageRequestDir(c), { recursive: true });
+  writeFileSync(triageRequestFile(c, "a/b", 32), JSON.stringify({ repo: "a/b", pr: 32, login: "alex", at: "2026-12-10T12:00:00Z" }));
+  writeFileSync(join(triageStateDir(c), "a__b__30.json"), JSON.stringify({ repo: "a/b", pr: 30, status: "running", login: "alex", requestedAt: "", startedAt: "2026-12-10T12:01:00Z" }));
+  const [r30, , r32] = await deps();
+  assert.equal(r30.triage.status, "running");
+  assert.equal(r32.triage.status, "queued");
+});
+
+test("Triage-Lauf zählt als aktiver Lauf: kein Rollout währenddessen, er steht in der Liste der Läufe", async () => {
+  reset();
+  triageRunning = { repo: "a/b", prs: [30, 31] };
+  const c = cfg();
+  const s = await status(c, "thorsten-reitz");
+  assert.deepEqual(s.triage.map((t: any) => [t.repo, t.prs]), [["a/b", [30, 31]]]);
+  assert.equal(s.can.rollout, false);
+  const { result } = await captureLog(() => startAction(c, "restart", "thorsten-reitz"));
+  assert.equal(result.status, 409);
+  assert.equal(result.body.error, "runs-active");
+});
+
+test("Seite: Triage-Knöpfe nur mit can.triage, Urteil und Fehlschlag am Update, Texte in beiden Sprachen", () => {
+  assert.match(PAGE_JS, /last && last\.can\.triage && !pending\(d\)/);
+  assert.match(PAGE_JS, /last && last\.can\.triage && open\.length > 1/);
+  assert.match(PAGE_JS, /post\("\/api\/triage"/);
+  assert.match(PAGE_JS, /T\.triageOutdated/);
+  const keys = ["triage", "triageAll", "confirmTriageAll", "triageRequested", "triageAlready", "triageRun", "triage_queued", "triage_running",
+    "triage_failed", "triageOutdated", "triageComment", "verdict_merge", "verdict_reject", "verdict_delay", "risk_low", "risk_medium", "risk_high",
+    "ignore_version", "ignore_major", "delayUntil", "stat_triageRuns", "stat_triagePrs", "stat_triageFailed", "stat_triageCost",
+    ...["invalid", "no-result", "cli", "timeout", "comment", "inputs", "start", "lost", "not-watched", "untrusted", "not-open", "not-dependency"].map((k) => `triageReason_${k}`)];
+  for (const lang of ["de", "en"] as const) for (const k of keys) assert.ok((ADMIN_TEXT[lang] as Record<string, string>)[k], `${lang}.${k}`);
+});
+
+test("Statistik: Triage-Läufe sind eine eigene Phase und zählen nicht in den Zahlen der Issues", () => {
+  const now = Date.parse("2026-12-10T12:00:00Z");
+  const runs = [
+    { t: "2026-12-10T10:00:00Z", repo: "a/b", issue: 7, phase: "build", status: "accepting", seconds: 600, turns: 10, costUsd: 2, model: "opus" },
+    { t: "2026-12-10T11:00:00Z", kind: "triage", phase: "triage", repo: "a/b", prs: [30, 31], status: "done", seconds: 300, turns: 5, costUsd: 0.5, model: "sonnet", effort: "low" },
+    { t: "2026-12-10T11:30:00Z", kind: "triage", phase: "triage", repo: "a/b", prs: [32], status: "failed", seconds: 60, turns: 1, costUsd: 0.1, model: "sonnet" },
+  ];
+  assert.ok(isTriage(runs[1] as any) && !isTriage(runs[0] as any));
+  const s = computeStats(runs as any, null, {}, now);
+  assert.equal(s.laeufe, 1, "nur der Lauf des Issues");
+  assert.equal(s.fehlgeschlagen, 0, "die fehlgeschlagene Triage zählt nicht als fehlgeschlagener Lauf");
+  assert.equal(s.kostenGegenwertUsd, 2);
+  assert.deepEqual(Object.keys(s.modelle), ["build"]);
+  assert.deepEqual(s.triage, { laeufe: 2, prs: 3, fehlgeschlagen: 1, kostenGegenwertUsd: 0.6, modelle: { "sonnet/low": 1, sonnet: 1 } });
+  const rows = statRows(s, "de");
+  assert.equal(rows.find((r) => r.key === "triageRuns")?.text, "2");
+  assert.equal(rows.find((r) => r.key === "triageCost")?.text, "0,60 $");
+  // Auch mit Filter auf ein Repo bleibt die Triage im eigenen Abschnitt
+  assert.equal(computeStats(runs as any, null, { repo: "a/b" }, now).triage.laeufe, 2);
 });

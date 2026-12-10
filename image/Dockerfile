@@ -69,18 +69,21 @@ COPY image/bin/ /usr/local/bin/
 COPY image/entrypoint.sh /factory/entrypoint.sh
 COPY image/preview.sh /factory/preview.sh
 COPY image/improve.sh /factory/improve.sh
+COPY image/triage.sh /factory/triage.sh
 COPY playbooks/factory.md /factory/playbook.md
 # Prüfregeln: dieselbe Datei nutzt /to-factory für die Vorprüfung vor der Übergabe. Sie gehören ans Ende des Playbooks.
 COPY local-skills/to-factory/check-rules.md /factory/check-rules.md
 RUN printf '\n\n' >> /factory/playbook.md && cat /factory/check-rules.md >> /factory/playbook.md
 COPY playbooks/improve.md /factory/improve.md
+# Triage von Abhängigkeits-Updates (#79): eigenes kurzes Playbook, nicht ein Modus von factory.md
+COPY playbooks/triage.md /factory/triage.md
 COPY workflows/ /factory/workflows/
 COPY conventions/ /factory/conventions/
 # Git-Hooks als Leitplanken beim Commit und Push (Spec, Ausnahmen vom Secret-Scan, gitleaks). Ein Skript für alle
 # Hook-Namen: Es prüft bei pre-commit und pre-push und ruft danach den gleichnamigen Hook des Repos auf (husky, git-lfs).
 # entrypoint.sh schaltet den Ordner für die Git-Aufrufe des Agents ein.
 COPY image/hooks/ /factory/hooks/
-RUN chmod +x /usr/local/bin/factory-* /factory/entrypoint.sh /factory/preview.sh /factory/improve.sh /factory/hooks/factory-hook \
+RUN chmod +x /usr/local/bin/factory-* /factory/entrypoint.sh /factory/preview.sh /factory/improve.sh /factory/triage.sh /factory/hooks/factory-hook \
  && cd /factory/hooks \
  && for h in applypatch-msg pre-applypatch post-applypatch pre-commit pre-merge-commit prepare-commit-msg commit-msg \
              post-commit pre-rebase post-checkout post-merge pre-push pre-auto-gc post-rewrite; do ln -s factory-hook "$h"; done

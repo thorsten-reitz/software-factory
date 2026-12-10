@@ -127,6 +127,9 @@ details.list > summary { color: var(--muted); font-size: 13px; }
 .issue-row { display: flex; flex-wrap: wrap; gap: 2px 10px; align-items: baseline; padding: 2px 0 2px 14px; font-size: 14px; }
 .issue-row .state { color: var(--muted); font-size: 13px; }
 details.deps .issue-row { color: var(--muted); font-size: 13px; }
+details.deps .triage-row { padding-left: 28px; color: var(--fg); }
+details.deps .triage .reason { overflow-wrap: anywhere; }
+details.deps .triage.outdated { opacity: 0.75; }
 .timeline { margin: 4px 0 8px 14px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); font-size: 13px; }
 .timeline .tl-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; font-weight: 600; }
 .tl-line { display: grid; grid-template-columns: 7.5em 12em 6em 1fr; gap: 2px 10px; align-items: baseline; padding: 1px 0; }
@@ -270,6 +273,8 @@ function renderRuns(s) {
           if (await post("/api/stop", { name: r.name })) load();
         } }, T.stop)));
   if (s.improve) items.push(el("li", {}, T.improveRun, s.improve.startedAt ? el("span", { class: "muted" }, " · " + fmt("runningFor", { duration: duration(s.improve.startedAt) })) : null));
+  for (const t of s.triage ?? []) items.push(el("li", {}, fmt("triageRun", { repo: t.repo }), " · ", t.prs.map((n) => "#" + n).join(", "), " · ",
+    el("span", { class: "muted" }, fmt("runningFor", { duration: duration(t.startedAt) }))));
   fill("runs",
     s.dockerError ? el("p", { class: "banner bad" }, fmt("dockerError", { error: s.dockerError })) : null,
     items.length ? el("ul", {}, items) : el("p", { class: "muted" }, T.noRuns));
@@ -472,20 +477,52 @@ function listNode(c, kind) {
     list.map((p) => issueRow(c.repo, p, kind === "done")));
 }
 // ---------- Abhängigkeits-Updates von Bots (#79): eine eingeklappte, gedämpfte Zeile pro Karte ----------
-function depRow(d) {
+const VERDICT_CLASS = { merge: "ok", reject: "bad", delay: "warn" };
+const pending = (d) => d.triage && (d.triage.status === "queued" || d.triage.status === "running");
+/** Triage anfordern (#79): ein Update oder alle eines Repos. Die Seite schreibt nur die Anfrage. */
+async function requestTriage(repo, payload) {
+  const r = await post("/api/triage", { repo, ...payload });
+  if (!r) return;
+  alert(r.requested && r.requested.length ? fmt("triageRequested", { prs: r.requested.map((n) => "#" + n).join(", ") }) : T.triageAlready);
+  load();
+}
+/** Urteil, Risiko und Grund; veraltet bei einem neueren Commit; fehlgeschlagen mit Grund aus der Lauf-Zusammenfassung */
+function triageNode(t) {
+  if (!t) return null;
+  if (t.status === "queued" || t.status === "running") return el("span", { class: "muted" }, T["triage_" + t.status]);
+  if (t.status === "failed") return el("div", { class: "triage" }, el("span", { class: "bad" }, T.triage_failed), ": ",
+    T["triageReason_" + t.reason.code] ?? t.reason.code, t.reason.detail ? " (" + t.reason.detail + ")" : "",
+    t.outdated ? el("span", { class: "muted" }, " · " + T.triageOutdated) : null);
+  return el("div", { class: "triage" + (t.outdated ? " outdated" : "") },
+    el("b", { class: t.outdated ? "muted" : VERDICT_CLASS[t.verdict] ?? "" }, T["verdict_" + t.verdict] ?? t.verdict),
+    " · ", T["risk_" + t.risk] ?? t.risk,
+    t.ignore ? " · " + (T["ignore_" + t.ignore] ?? t.ignore) : "", t.until ? " · " + fmt("delayUntil", { until: t.until }) : "",
+    t.outdated ? el("span", { class: "warn" }, " · " + T.triageOutdated) : null,
+    el("div", { class: "reason" }, t.reason, " ", t.comment ? el("a", { href: t.comment }, T.triageComment) : null));
+}
+function depRow(c, d) {
   const what = d.level === "unknown" || !d.to ? d.title : d.dependency + " " + (d.from ? d.from + " → " : "→ ") + d.to;
-  return el("div", { class: "issue-row" },
+  return [el("div", { class: "issue-row" },
     el("a", { href: d.url }, "#" + d.number), el("span", {}, what),
     el("span", { class: "state" }, [T["level_" + d.level] ?? d.level, fmt("ago", { duration: since(d.since) }),
-      checksText(d.checks) ?? T.depNoChecks, d.draft ? T.draft : null].filter(Boolean).join(" · ")));
+      checksText(d.checks) ?? T.depNoChecks, d.draft ? T.draft : null].filter(Boolean).join(" · ")),
+    last && last.can.triage && !pending(d)
+      ? el("button", { type: "button", class: "tl-toggle", onclick: () => requestTriage(c.repo, { pr: d.number }) }, T.triage) : null,
+    d.triage && pending(d) ? triageNode(d.triage) : null),
+    d.triage && !pending(d) ? el("div", { class: "issue-row triage-row" }, triageNode(d.triage)) : null];
 }
 function depsNode(c) {
   const list = c.deps;
   if (!list || !list.length) return null;
   const key = c.repo + ":deps";
+  const open = list.filter((d) => !pending(d));
   return el("details", { class: "list deps", open: openLists.has(key) || undefined,
     ontoggle: (ev) => { if (ev.target.open) openLists.add(key); else openLists.delete(key); } },
-    el("summary", {}, fmt("depsList", { n: list.length })), list.map(depRow));
+    el("summary", {}, fmt("depsList", { n: list.length })),
+    last && last.can.triage && open.length > 1 ? el("div", { class: "issue-row" }, el("button", { type: "button", onclick: () => {
+      if (confirm(fmt("confirmTriageAll", { n: open.length, repo: c.repo }))) requestTriage(c.repo, { all: true });
+    } }, T.triageAll)) : null,
+    list.map((d) => depRow(c, d)));
 }
 function itemNode(repo, i) {
   const node = i.kind === "review" && i.summary ? reviewNode(repo, i) : itemRow(i);

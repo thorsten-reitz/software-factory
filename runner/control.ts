@@ -36,6 +36,8 @@ export function stopRequests(cfg: Config): Map<string, { login: string }> {
 /** Zustand des laufenden Runners für die Admin-Seite: Version, Start, letzter Durchlauf, letztes Lebenszeichen */
 export type RunnerState = {
   pid?: number; version?: string | null; startedAt?: string; tickAt?: string;
+  /** GitHub-Login der Factory (gh des Runners). Ihm und allowedUsers vertraut der Runner Antworten und Triage-Anfragen an. */
+  login?: string;
   heartbeat?: { at: string; ok: boolean };
   /** Alle Checks von healthchecks.io beim letzten Abruf des Incident-Intakes (für die Admin-Seite, die keinen Schlüssel hat) */
   healthchecks?: { at?: string; checks: HealthcheckState[]; error?: string; errorAt?: string };

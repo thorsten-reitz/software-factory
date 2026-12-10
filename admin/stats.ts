@@ -9,8 +9,9 @@
 // (Zeilen "kind":"ci" in metrics.jsonl, #59): dann Warten auf CI;
 // Warten mit Abhängigkeiten und pausiert (Nutzungslimit) sind anderes Warten. Die Teile ergeben die Summe.
 //
-// metrics.jsonl hat zwei Arten von Zeilen: Läufe (ohne "kind", eine je Agent-Lauf, bei Bau-Läufen mit "steps": Sekunden je
-// Schritt) und Wartezeiten auf CI ("kind":"ci", eine je Commit und Ergebnis des Gates, "seconds" vom Push bis zum Ergebnis).
+// metrics.jsonl hat drei Arten von Zeilen: Läufe (ohne "kind", eine je Agent-Lauf, bei Bau-Läufen mit "steps": Sekunden je
+// Schritt), Wartezeiten auf CI ("kind":"ci", eine je Commit und Ergebnis des Gates, "seconds" vom Push bis zum Ergebnis) und
+// Triage-Läufe ("kind":"triage", Phase "triage", #79): Sie gehören zu keinem Issue und zählen nur in ihrem eigenen Abschnitt.
 
 import { readFileSync } from "node:fs";
 
@@ -22,13 +23,17 @@ export type MetricRun = {
   effort?: string | null;
   /** Bau-Läufe: Sekunden je Schritt (architecture, implementing, verifying) */
   steps?: Record<string, number>;
-  /** "ci": Wartezeit auf CI statt eines Laufs (dann result, sha, checks statt Phase und Ergebnis) */
+  /** "ci": Wartezeit auf CI statt eines Laufs (dann result, sha, checks statt Phase und Ergebnis); "triage": Triage-Lauf */
   kind?: string; result?: string; sha?: string; checks?: string;
+  /** Triage-Läufe: die eingeschätzten Pull Requests (statt issue) */
+  prs?: number[];
 };
 /** Ein Agent-Lauf (keine Wartezeit auf CI) */
 export const isRun = (r: MetricRun) => !r.kind;
 /** Eine Wartezeit auf CI */
 export const isCiWait = (r: MetricRun) => r.kind === "ci";
+/** Ein Triage-Lauf für Abhängigkeits-Updates (#79): eigene Phase, nicht in den Zahlen der Issues */
+export const isTriage = (r: MetricRun) => r.kind === "triage";
 export type StatusEvent = { t: string; repo: string; issue: number; from: string | null; to: string; needs?: number[] };
 
 /** JSON-Zeilen einer Datei; kaputte Zeilen fallen weg. Fehlt die Datei: null. */
@@ -217,6 +222,8 @@ export type Summary = {
   ci: { commits: number; medianSek: number | null; schnittSek: number | null; rot: number; ohneErgebnis: number };
   /** Zeit je Schritt der Bau-Läufe (aus den Meldungen von factory-report), Median über die Läufe mit diesem Schritt */
   schritte: Record<string, { laeufe: number; medianSek: number }>;
+  /** Triage von Abhängigkeits-Updates (#79): eigene Läufe, nicht in laeufe, fehlgeschlagen oder kostenGegenwertUsd */
+  triage: { laeufe: number; prs: number; fehlgeschlagen: number; kostenGegenwertUsd: number; modelle: Record<string, number> };
   ereignisse: EventFigures;
 };
 
@@ -244,6 +251,7 @@ export function computeStats(allRuns: MetricRun[], events: StatusEvent[] | null,
   // Abnahme: beim ersten Versuch bestanden?
   const firstAccept = [...tasks.values()].map((rs) => rs.find((r) => r.phase === "accept")).filter(Boolean) as MetricRun[];
   const firstPass = firstAccept.filter((r) => r.status === "review").length;
+  const triage = lines.filter(isTriage);
   return {
     laeufe: runs.length,
     aufgabenBisReview: finished.length,
@@ -265,6 +273,11 @@ export function computeStats(allRuns: MetricRun[], events: StatusEvent[] | null,
       rot: ciLines.filter((w) => w.result === "red").length, ohneErgebnis: ciLines.filter((w) => w.result === "timeout").length,
     },
     schritte,
+    triage: {
+      laeufe: triage.length, prs: sum(triage.map((r) => (Array.isArray(r.prs) ? r.prs.length : 0))),
+      fehlgeschlagen: triage.filter((r) => r.status === "failed").length, kostenGegenwertUsd: sum(triage.map((r) => r.costUsd ?? 0)),
+      modelle: triage.reduce((m, r) => { const k = `${r.model ?? "?"}${r.effort ? `/${r.effort}` : ""}`; m[k] = (m[k] ?? 0) + 1; return m; }, {} as Record<string, number>),
+    },
     ereignisse: eventFigures(allRuns, events, f, now),
   };
 }
@@ -380,5 +393,9 @@ export function statRows(s: Summary, lang: Lang = "de"): StatRow[] {
     count("unresolved", s.abnahme.nichtBestandenMensch, true),
     count("failed", s.fehlgeschlagen),
     row("cost", s.kostenGegenwertUsd, fmtUsd(s.kostenGegenwertUsd, lang)),
+    count("triageRuns", s.triage.laeufe),
+    count("triagePrs", s.triage.prs, true),
+    count("triageFailed", s.triage.fehlgeschlagen, true),
+    row("triageCost", s.triage.kostenGegenwertUsd, fmtUsd(s.triage.kostenGegenwertUsd, lang), true),
   ];
 }

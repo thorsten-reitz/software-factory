@@ -8,7 +8,7 @@ Every status change of a factory issue, with what triggers it and who makes it. 
 
 - **The runner** sets the running status when it starts a run (`launch`: `checking`, `working` or `accepting`), and every status that follows from something outside a run: a merge, a human comment, a lost or stopped run, the usage limit, a failed build check, and the CI gate (`review` only through the gate, see below).
 - **The agent** sets the end status of its run with `factory-report`, which swaps the label, writes a comment with a marker and writes `/work/status.json`. The runner reads `status.json` when the container has ended and accepts only the end statuses of the phase (below); anything else fails the run.
-- A run starts only when a slot is free (`maxParallel`, shared by all phases, repos and the improvement run), no usage-limit lock (`limit.json`) and no hold signal (`hold.json`) is active. Otherwise the issue keeps its status and is picked up on a later tick, oldest issue first.
+- A run starts only when a slot is free (`maxParallel`, shared by all phases, repos, the improvement run and triage runs), no usage-limit lock (`limit.json`) and no hold signal (`hold.json`) is active. Otherwise the issue keeps its status and is picked up on a later tick, oldest issue first. Issues always go first: a triage run takes only a slot no issue used in the same tick (see "Runs outside the life cycle").
 
 ## Transitions
 
@@ -104,3 +104,10 @@ No agent waits for CI. The runner (`runner/ci.ts`, `ciGate`) reads the checks of
 | `resume` | after the usage limit | continue with the same working state and Claude session |
 
 Acceptance rounds: `maxReworks` (default 2) returns are counted since the last `approved` or `review` marker; the round after the last return may only report `accepted` or `unresolved`. CI returns: at most 2 `cifailed` markers since the last `approved` marker; the third red gate goes to the human as `failed`.
+
+## Runs outside the life cycle
+
+Two kinds of agent run belong to no issue and never change a status, label, board field, marker on an issue or state file under `state/`:
+
+- **Improvement run** (`runner/improve.ts`): requested with `factory-improve` or on the admin page, or every `improve.everyDays`; ends in a pull request or an issue in the factory repo.
+- **Triage run** (#79, `runner/triage.ts`, [architecture.md, section 3.5](architecture.md#35-triage-of-a-dependency-update)): judges pull requests of Dependabot and Renovate on request from the admin page. It sits after the issues in the runner's tick: `tick` first gives every repo's issues their turn (`tickRepo`), then the improvement run, and only then starts a triage run with a slot that is still free, at most one per repo. If a repo failed in that tick, no triage run starts. While it runs it holds its slot like any run, so an issue that becomes ready during a triage waits for the next free slot. Its result is a comment with the marker `triage:<sha>` on the dependency pull request, written by the runner, and `triage/state/<repo>__<pr>.json`; its metrics line has `"kind":"triage"` and is left out of every figure about issues (`factory-stats`, admin statistics, timelines).

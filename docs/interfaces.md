@@ -10,13 +10,16 @@ What the factory provides to people, agents and project repos, and what it consu
 |---|---|---|---|
 | Label `factory` and the line `Spec: features/<folder>/spec.md` | GitHub contract | humans, `/to-factory` | `local-skills/to-factory/SKILL.md`, `playbooks/factory.md` |
 | Status labels, comment markers, branch `factory/<n>` | GitHub contract | humans, admin board, improvement run | [architecture.md, section 3.1](architecture.md#31-the-life-of-an-issue), `image/bin/factory-report` |
+| Triage comment on a dependency pull request: marker `<!-- software-factory:triage:<sha> -->`, verdict, risk, reason, checked and not checked, in the project language; advice only | GitHub contract | humans | `runner/triage.ts` (`triageComment`), `runner/strings.ts` (`triage`) |
 | `.factory/setup.json` (`language`, `install`, `dev`, `checks`, `preview`, `docs`), `.factory/Dockerfile` | file format in project repos | `/init`, project owners | `README.md`, `image/bin/factory-verify`, `image/preview.sh` |
 | `docs/architecture.md`, `docs/decisions/*.md` (status "in force" / "replaced by"), the line "Architecture impact" in `design.md` | file format in project repos | `/init`, `/document-architecture`, check, architecture and build agents | `local-skills/document-architecture/`, `workflows/starter-kit/skills/architecture/SKILL.md`, `build/SKILL.md` |
 | Section "Shared libraries" in `docs/stack.md` (repo, consumed as, placement rule, overview) | file format in project repos | `/init`, `/write-spec`, check, architecture and build agents | `local-skills/init/SKILL.md` |
 | `factory-report`, `factory-verify`, `factory-screenshot` | CLI in the job | agents | `image/bin/` |
 | Job container contract: env `REPO`, `ISSUE`, `BRANCH`, `PHASE`, `MODEL`, `EFFORT` (optional, `claude --effort`), `WORKFLOW`, `FACTORY_LANGUAGE`, `RESUME`; mounts `/work` (in mode `ci-failed` with `ci-failed.log`), `/scenarios` | container | runner | `runner/jobs.ts` (`launch`), `image/entrypoint.sh` |
+| Triage container contract: entrypoint `/factory/triage.sh`; env `REPO`, `MODEL`, `EFFORT` (optional), `FACTORY_LANGUAGE` and the Claude credential, no GitHub token; mounts `/input` read-only (`prompt.md`, `prs/<n>/pr.json`, `diff.patch`, `checks.json`, `failing-checks.log`, `repo/`) and `/work`; output `/work/verdict.json` in the fixed form of `playbooks/triage.md` | container | runner | `runner/triage.ts` (`startTriage`, `parseVerdicts`), `image/triage.sh` |
 | `factory-stats` (`--tage`, `--repo`, `--seit`, `--bis`, `--modell <phase>=<model>`, `--aufwand <phase>=<effort>`, `--json`), `factory-improve`, `factory-rollout`, `factory-admin`, `factory-obs` | CLI on the server | operator | `setup.sh`, `scripts/factory-stats.ts` |
-| Admin page: `GET /`, `/api/status`, `/api/log`, `/api/action/log`; `POST /api/action/{rollout,restart,improve}`, `/api/stop` | HTTP, behind oauth2-proxy | owner, `admin.users` | `admin/main.ts` |
+| Admin page: `GET /`, `/api/status`, `/api/log`, `/api/action/log`; `POST /api/action/{rollout,restart,improve}`, `/api/stop`, `/api/triage` (`{repo, pr}` or `{repo, all: true}`; only logins the runner trusts) | HTTP, behind oauth2-proxy | owner, `admin.users` | `admin/main.ts` |
+| Request files in the data folder: `hold.json`, `stop/<container>.json`, `improve-requested`, `triage/requests/<repo>__<pr>.json` | files | admin page → runner | [architecture.md, section 4](architecture.md#4-data-and-state) |
 | Preview per PR in review: `https://<preview.domain>:<4000+slot>` | HTTP, basic auth | reviewers | `runner/previews.ts` (`syncPreviews`) |
 | Runner log: one JSON object per line, `event` field | journald | operator, admin page | `runner/shell.ts` (`log`) |
 
@@ -24,9 +27,9 @@ What the factory provides to people, agents and project repos, and what it consu
 
 | Interface | Kind | Used by | What for |
 |---|---|---|---|
-| GitHub REST, GraphQL and Projects via `gh` (root's login) | API | runner, admin page, job containers | issues, labels, comments, PRs, board, contents; for the CI gate: branch rules and protection, check runs, commit statuses, job logs (read-only) |
+| GitHub REST, GraphQL and Projects via `gh` (root's login) | API | runner, admin page, job containers (not triage containers) | issues, labels, comments, PRs, board, contents; for the CI gate: branch rules and protection, check runs, commit statuses, job logs (read-only); for the triage: pull request, diff, check runs and job logs of its head (read), one comment per verdict (write) |
 | Docker Engine (`docker` CLI) | service | runner, admin page (read) | job, preview, improvement and Caddy containers |
-| Claude Code CLI (`claude -p`, stream-json, `--model`, `--effort`) | program | job and improvement containers; runner reads `claude --help` of the job image at start-up when `models` sets an effort | the agents |
+| Claude Code CLI (`claude -p`, stream-json, `--model`, `--effort`; in the triage container `--allowedTools`, `--disallowedTools`) | program | job, improvement and triage containers; runner reads `claude --help` of the job image at start-up when `models` sets an effort | the agents |
 | healthchecks.io API v3 (read-only key), heartbeat URL | API | runner | incident intake, watchdog of the runner |
 | Grafana Alertmanager API | API | runner | incident intake |
 | systemd, journald (`systemctl`, `systemd-run`, `journalctl`) | service | admin page | runner health, actions, log stream |

@@ -28,6 +28,7 @@ import {
 import type { RebaseState } from "./issues.ts";
 import { previewLink, syncPreviews } from "./previews.ts";
 import { improveRunning, maybeImprove } from "./improve.ts";
+import { maybeTriage, syncTriage } from "./triage.ts";
 
 /** Exit-Code bei Konfigurationsfehlern (EX_CONFIG). Die systemd-Unit startet den Runner danach nicht neu. */
 export const EXIT_CONFIG = 78;
@@ -362,19 +363,25 @@ async function tick(cfg: Config) {
   for (const name of stops.keys()) rmSync(join(stopDir(cfg), `${name}.json`), { force: true });
   containers = (await listContainers()).filter((c) => c.running);
   const improving = await improveRunning(cfg);
+  // Triage-Läufe (#79): beendete auswerten; laufende belegen Plätze wie jeder andere Lauf
+  const triage = await syncTriage(cfg).catch((e) => { log("triage:error", { error: String(e).slice(0, 500) }); return null; });
   // Nutzungslimit oder Haltesignal der Admin-Seite: keine neuen Läufe und keine Fortsetzungen.
   // Laufende Jobs, Labels und Board werden weiter gepflegt.
   const limited = Date.now() < limitUntil(cfg);
   const held = heldUntil(cfg) > 0;
-  const slots = { free: limited || held ? 0 : cfg.maxParallel - containers.length - (improving ? 1 : 0) };
+  const slots = { free: limited || held ? 0 : cfg.maxParallel - containers.length - (improving ? 1 : 0) - (triage?.running ?? 0) };
 
   // Ein fehlerhaftes Repo darf die anderen nicht blockieren
+  let allRepos = true;
   for (const repo of cfg.repos) {
     try { await tickRepo(cfg, repo, containers, slots); }
-    catch (e) { log("repo:error", { repo, error: String(e) }); }
+    catch (e) { allRepos = false; log("repo:error", { repo, error: String(e) }); }
   }
 
-  await maybeImprove(cfg, slots.free).catch((e) => log("improve:error", { error: String(e) }));
+  if (await maybeImprove(cfg, slots.free).catch((e) => { log("improve:error", { error: String(e) }); return false; })) slots.free--;
+  // Triage nur mit Plätzen, die in diesem Durchlauf kein Issue gebraucht hat: Jedes Issue, das einen Platz wollte, hat
+  // ihn oben bekommen, solange einer frei war. Brach ein Repo ab, ist das nicht sicher: dann in diesem Durchlauf keine.
+  if (triage && allRepos) await maybeTriage(cfg, slots, triage.repos).catch((e) => log("triage:error", { error: String(e).slice(0, 500) }));
 
   // Erst das Lebenszeichen, dann die Alarme: Nach einem Neustart steht der eigene Check sonst noch auf "down"
   await heartbeat(cfg);
@@ -436,7 +443,7 @@ export async function imageEfforts(image: string): Promise<string[] | null> {
  * Rückgabe: die Aufwand-Werte, gegen die später neu gelesene Konfigurationen geprüft werden.
  */
 export async function checkModelConfig(cfg: Config): Promise<string[]> {
-  const fix = `models in ${CONFIG_PATH}: Phasen check, build, accept, update; Felder model, effort (${EFFORTS.join(", ")})`;
+  const fix = `models in ${CONFIG_PATH}: Phasen check, build, accept, update, triage; Felder model, effort (${EFFORTS.join(", ")})`;
   const errors = modelConfigErrors(cfg);
   if (errors.length) throw new ConfigError(`Konfiguration: ${errors.join("; ")}`, fix);
   const wanted = Object.values(cfg.models ?? {}).map((e) => e?.effort).filter((x): x is string => !!x);
@@ -495,7 +502,8 @@ async function main() {
   setFactoryLogin((await gh(["api", "user", "--jq", ".login"])).trim());
   await initBoard(cfg);
   const version = await factoryVersion();
-  updateRunnerState(cfg, { pid: process.pid, version, startedAt: new Date().toISOString(), tickAt: undefined });
+  // login: der Login der Factory, dem der Runner wie allowedUsers vertraut (die Admin-Seite zeigt ihm die Triage, #79)
+  updateRunnerState(cfg, { pid: process.pid, version, startedAt: new Date().toISOString(), tickAt: undefined, login: FACTORY_LOGIN });
   log("runner:started", {
     version, image: { name: cfg.image, created: image.created },
     login: FACTORY_LOGIN, allowedUsers: cfg.allowedUsers ?? [],

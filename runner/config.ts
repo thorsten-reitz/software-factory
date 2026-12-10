@@ -17,7 +17,8 @@ export type Config = {
   /**
    * Modell und Aufwand (reasoning effort) je Phase (#61). Jeder Eintrag und jedes Feld ist optional; was fehlt, kommt aus
    * `model` und dem Standard-Aufwand von Claude Code. `update`: kurze Läufe, die nur den Branch aktualisieren (Modus
-   * update und reverify). Unbekannte Phase oder ungültiger Aufwand: Konfigurationsfehler beim Start (Exit-Code 78).
+   * update und reverify). `triage`: Einschätzung von Abhängigkeits-Updates (#79). Unbekannte Phase oder ungültiger
+   * Aufwand: Konfigurationsfehler beim Start (Exit-Code 78).
    */
   models?: Partial<Record<ModelPhase, { model?: string; effort?: string }>>;
   workflow: string;
@@ -75,9 +76,9 @@ export type Container = {
   model?: string; effort?: string;
 };
 export type Phase = "check" | "build" | "accept";
-/** Schlüssel in `models`: die drei Phasen und die kurzen Update-Läufe */
-export type ModelPhase = Phase | "update";
-export const MODEL_PHASES: ModelPhase[] = ["check", "build", "accept", "update"];
+/** Schlüssel in `models`: die drei Phasen, die kurzen Update-Läufe und die Triage von Abhängigkeits-Updates (#79) */
+export type ModelPhase = Phase | "update" | "triage";
+export const MODEL_PHASES: ModelPhase[] = ["check", "build", "accept", "update", "triage"];
 /** Werte von `claude --effort` (Claude Code CLI-Referenz: low, medium, high, xhigh, max) */
 export const EFFORTS = ["low", "medium", "high", "xhigh", "max"];
 const MODEL_NAME = /^[A-Za-z0-9][A-Za-z0-9._:\[\]-]{0,99}$/;
@@ -104,7 +105,11 @@ export function modelConfigErrors(cfg: Pick<Config, "model" | "models">, efforts
 export const modelPhaseOf = (phase: Phase, mode: string): ModelPhase => (phase === "build" && (mode === "update" || mode === "reverify") ? "update" : phase);
 /** Modell und Aufwand eines Laufs. Ohne Eintrag: `model` und kein Aufwand (Standard von Claude Code). */
 export function runModel(cfg: Pick<Config, "model" | "models">, phase: Phase, mode: string): { model: string; effort?: string } {
-  const entry = cfg.models?.[modelPhaseOf(phase, mode)];
+  return modelOf(cfg, modelPhaseOf(phase, mode));
+}
+/** Modell und Aufwand eines Eintrags von `models`; was fehlt, kommt aus `model` bzw. dem Standard von Claude Code */
+export function modelOf(cfg: Pick<Config, "model" | "models">, key: ModelPhase): { model: string; effort?: string } {
+  const entry = cfg.models?.[key];
   return { model: entry?.model || cfg.model, ...(entry?.effort ? { effort: entry.effort } : {}) };
 }
 export type Mode = "new" | "answer" | "change-request" | "retry" | "rework" | "resume" | "dependencies-merged" | "update" | "reverify" | "ci-failed";

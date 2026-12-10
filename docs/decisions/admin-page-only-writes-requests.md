@@ -10,7 +10,7 @@ The admin page is reachable from the internet (behind oauth2-proxy) and must kee
 
 ## Decision
 
-The admin page never changes labels, comments, pull requests or containers. It writes requests into the data folder (`hold.json`, `stop/<container>.json`, `improve-requested`); the runner acts on them on its next tick. Rollout and restart run as separate `systemd-run` units, only when no agent run is active, under a hold signal. The page reads GitHub only, and its unit gets no `secrets.env`.
+The admin page never changes labels, comments, pull requests or containers. It writes requests into the data folder (`hold.json`, `stop/<container>.json`, `improve-requested`, `triage/requests/<repo>__<pr>.json` since #79); the runner acts on them on its next tick and checks them again. Rollout and restart run as separate `systemd-run` units, only when no agent run is active, under a hold signal. The page reads GitHub only, and its unit gets no `secrets.env`.
 
 ## Alternatives considered
 
@@ -24,4 +24,4 @@ The admin page never changes labels, comments, pull requests or containers. It w
 ## Check
 
 - `git grep -nE 'issue", "(edit|comment|close|create)|"pr", "(comment|merge|create)|label", "create|"(kill|rm)"' -- admin/main.ts admin/board.ts admin/page.ts` finds nothing.
-- `git grep -n "writeFileSync(" -- admin/main.ts admin/board.ts` finds only `admin/secret`, `admin/action.json`, `hold.json`, `improve-requested` and `stop/<container>.json`.
+- `git grep -n "writeFileSync(" -- admin/main.ts admin/board.ts` finds only `admin/secret`, `admin/action.json`, `hold.json`, `improve-requested`, `stop/<container>.json` and `triage/requests/<repo>__<pr>.json` (`triageRequestFile`).

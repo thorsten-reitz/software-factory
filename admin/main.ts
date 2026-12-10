@@ -2,7 +2,7 @@
 // Eigener Dienst (software-factory-admin), unabhängig vom Runner: Die Seite funktioniert auch, wenn der Runner steht.
 // Lauscht nur auf 127.0.0.1. Davor stehen oauth2-proxy (GitHub-Login, nur admin.users) und Caddy (HTTPS),
 // eingerichtet mit ops/admin/admin.sh. Die Seite ändert selbst keine Labels, Kommentare oder Container:
-// Sie schreibt Anfragen in den Datenordner (Haltesignal, Stopp, Verbesserungs-Lauf), den Rest erledigt der Runner.
+// Sie schreibt Anfragen in den Datenordner (Haltesignal, Stopp, Verbesserungs-Lauf, Triage), den Rest erledigt der Runner.
 
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -19,6 +19,7 @@ import { textLang } from "../runner/strings.ts";
 import { ADMIN_TEXT } from "./strings.ts";
 import { PAGE_CSS, PAGE_JS, pageHtml } from "./page.ts";
 import { ATTENTION, board, resetBoardCache, type RepoCard } from "./board.ts";
+import { listTriageContainers, triagePending, triageRequestDir, triageRequestFile, triageView } from "../runner/triage.ts";
 import { comparePeriods, computeStats, statRows, statsCommand, type Lang } from "./stats.ts";
 import { ciWaiting, currentStep, eventsAll, issueTimeline, metricsOf, needsOf } from "./timeline.ts";
 import { checksView, grafanaLinks, serverCapacity } from "./health.ts";
@@ -161,8 +162,10 @@ async function versionInfo(cfg: Config) {
 
 export type Run = { name: string; repo: string; issue: number; phase: string; mode: string; startedAt: string; url: string };
 
-/** Laufende Agent-Läufe: Issue-Läufe aus den Containern der Factory, dazu der Verbesserungs-Lauf */
-export async function activeRuns(): Promise<{ runs: Run[]; improve: { startedAt: string } | null }> {
+export type TriageRun = { name: string; repo: string; prs: number[]; startedAt: string };
+
+/** Laufende Agent-Läufe: Issue-Läufe aus den Containern der Factory, dazu der Verbesserungs-Lauf und Triage-Läufe (#79) */
+export async function activeRuns(): Promise<{ runs: Run[]; improve: { startedAt: string } | null; triage: TriageRun[] }> {
   const runs = (await listContainers()).filter((c) => c.running).map((c) => ({
     name: c.name, repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode, startedAt: c.startedAt,
     url: `https://github.com/${c.repo}/issues/${c.issue}`,
@@ -174,7 +177,9 @@ export async function activeRuns(): Promise<{ runs: Run[]; improve: { startedAt:
     try { improve = { startedAt: JSON.parse(await run(["docker", "inspect", improveName]))[0].State.StartedAt }; }
     catch { improve = { startedAt: "" }; }
   }
-  return { runs, improve };
+  const triage = (await listTriageContainers()).filter((c) => c.running)
+    .map((c) => ({ name: c.name, repo: c.repo, prs: c.prs, startedAt: c.startedAt }));
+  return { runs, improve, triage };
 }
 
 
@@ -266,11 +271,11 @@ export async function startAction(cfg: Config, kind: ActionKind, login: string, 
     rmSync(holdFile(cfg), { force: true });
     return { status: 503, body: { error: "docker", detail: redact(String(e)).slice(0, 300) } };
   }
-  const { runs, improve } = active;
-  if (runs.length || improve) {
+  const { runs, improve, triage } = active;
+  if (runs.length || improve || triage.length) {
     rmSync(holdFile(cfg), { force: true });
-    log("admin:action", { login, action: kind, result: "refused", runs: runs.map((r) => r.name), ...versions });
-    return { status: 409, body: { error: "runs-active", runs, improve } };
+    log("admin:action", { login, action: kind, result: "refused", runs: [...runs, ...triage].map((r) => r.name), ...versions });
+    return { status: 409, body: { error: "runs-active", runs, improve, triage } };
   }
   const id = `${now}`;
   const unit = `sf-admin-${kind}-${id}`;
@@ -310,6 +315,60 @@ export async function requestStop(cfg: Config, login: string, name: unknown, hea
   writeFileSync(join(stopDir(cfg), `${name}.json`), JSON.stringify({ login, at: new Date().toISOString() }));
   log("admin:action", { login, action: "stop", target: `${target.repo}#${target.issue}`, container: name, result: "requested" });
   return { status: 202, body: {} };
+}
+
+// ---------- Triage von Abhängigkeits-Updates (#79) ----------
+
+/**
+ * Darf dieser Login eine Triage anfordern? Nur wem der Runner Antworten anvertraut: `allowedUsers` und sein eigener
+ * Login (aus runner.json). Andere sehen keinen Knopf, und ihre Anfrage wird abgewiesen; der Runner prüft noch einmal.
+ */
+export function triageAllowed(cfg: Config, login: string): boolean {
+  const l = login.toLowerCase();
+  const factory = readRunnerState(cfg).login;
+  return (cfg.allowedUsers ?? []).some((u) => u.toLowerCase() === l) || (!!factory && factory.toLowerCase() === l);
+}
+
+/**
+ * Triage anfordern: für einen PR (`{repo, pr}`) oder alle Updates eines Repos (`{repo, all: true}`). Nur Repos und PRs,
+ * die das Board gerade als Abhängigkeits-Update zeigt. Je PR eine Datei triage/requests/<owner>__<name>__<pr>.json
+ * mit {repo, pr, login, at}; liegt schon eine oder läuft die Triage des PRs, bewirkt die Anfrage für ihn nichts.
+ */
+export async function requestTriage(cfg: Config, login: string, body: any): Promise<Outcome> {
+  if (!triageAllowed(cfg, login)) {
+    log("admin:action", { login, action: "triage", result: "refused", reason: "not-trusted" });
+    return { status: 403, body: { error: "not-trusted" } };
+  }
+  const repo = body?.repo;
+  if (typeof repo !== "string" || !cfg.repos.includes(repo)) return { status: 400, body: { error: "bad-repo" } };
+  const all = body?.all === true;
+  const pr = body?.pr;
+  if (!all && (!Number.isSafeInteger(pr) || pr <= 0)) return { status: 400, body: { error: "bad-pr" } };
+  const card = (await board(cfg)).repos.find((c) => c.repo === repo);
+  const shown = (card?.deps ?? []).map((d) => d.number);
+  const targets = all ? shown : shown.includes(pr) ? [pr as number] : [];
+  if (!targets.length) {
+    log("admin:action", { login, action: "triage", repo, pr: all ? "all" : pr, result: "refused", reason: "not-on-board" });
+    return { status: 409, body: { error: "not-on-board" } };
+  }
+  // Der Login so, wie der Runner ihn kennt (GitHub-Logins sind ohne Groß-/Kleinschreibung eindeutig)
+  const factory = readRunnerState(cfg).login;
+  const who = factory && factory.toLowerCase() === login.toLowerCase() ? factory : login;
+  const requested: number[] = [], skipped: number[] = [];
+  mkdirSync(triageRequestDir(cfg), { recursive: true });
+  for (const n of targets) {
+    if (triagePending(cfg, repo, n)) { skipped.push(n); continue; }
+    writeFileSync(triageRequestFile(cfg, repo, n), JSON.stringify({ repo, pr: n, login: who, at: new Date().toISOString() }));
+    requested.push(n);
+  }
+  log("admin:action", { login, action: "triage", repo, requested, skipped, result: requested.length ? "requested" : "already-requested" });
+  return { status: requested.length ? 202 : 200, body: { requested, skipped } };
+}
+
+/** Triage-Stand je Update (Anfrage, Lauf, Urteil, veraltet, Fehlschlag): live aus dem Datenordner, nicht im Cache */
+export function withTriage(cfg: Config, card: RepoCard): RepoCard {
+  if (!card.deps?.length) return card;
+  return { ...card, deps: card.deps.map((d) => { const t = triageView(cfg, card.repo, d.number, d.head); return t ? { ...d, triage: t } : d; }) };
 }
 
 // ---------- Status für die Seite ----------
@@ -368,7 +427,7 @@ export async function status(cfg: Config, login: string) {
     activeRuns().catch((e) => { dockerError = redact(String(e)).slice(0, 300); return null; }),
     board(cfg), listPreviews().catch(() => []), reconcileAction(cfg),
   ]);
-  const active = maybeActive ?? { runs: [], improve: null };
+  const active = maybeActive ?? { runs: [], improve: null, triage: [] };
   const state = readRunnerState(cfg);
   // Gesundheit (#51): Checks aus dem Zustand des Runners, Kapazität lokal, Links nach Grafana
   const checks = checksView(cfg, state);
@@ -376,7 +435,7 @@ export async function status(cfg: Config, login: string) {
   const capacity = await serverCapacity(cfg, previews.filter((p) => p.running).length).catch(() => null);
   const withHealth = (c: RepoCard) => ({ ...c, checks: checks ? checks.byRepo[c.repo] ?? [] : null, grafana: grafana?.project(c.repo) ?? null });
   // Ohne Docker lässt sich nicht prüfen, ob Läufe aktiv sind: dann keine Aktion
-  const idle = !!maybeActive && active.runs.length === 0 && !active.improve;
+  const idle = !!maybeActive && active.runs.length === 0 && !active.improve && active.triage.length === 0;
   const busy = !!action && !action.result;
   const stopping = new Set(stopRequests(cfg).keys());
   // Nur lesen, wenn eine Karte Issues in Arbeit hat
@@ -385,8 +444,8 @@ export async function status(cfg: Config, login: string) {
     login, language: textLang(cfg.language),
     runner: { ...runner, pid: state.pid ?? null, startedAt: state.startedAt ?? null, tickAt: state.tickAt ?? null, pollSeconds: cfg.pollSeconds },
     version, repos: cfg.repos, statDays: STAT_DAYS, dockerError,
-    runs: active.runs.map((r) => ({ ...r, stopping: stopping.has(r.name) })), improve: active.improve,
-    board: { total: cards.total, repos: cards.repos.map((c) => withHealth(withProgress(cfg, withPreviews(cfg, c, previews), active.runs, progressData))) },
+    runs: active.runs.map((r) => ({ ...r, stopping: stopping.has(r.name) })), improve: active.improve, triage: active.triage,
+    board: { total: cards.total, repos: cards.repos.map((c) => withHealth(withTriage(cfg, withProgress(cfg, withPreviews(cfg, c, previews), active.runs, progressData)))) },
     health: {
       checks: checks ? { at: checks.at, error: checks.error, errorAt: checks.errorAt, unassigned: checks.unassigned } : null,
       capacity, grafana: grafana?.host ?? null,
@@ -400,6 +459,8 @@ export async function status(cfg: Config, login: string) {
     can: {
       rollout: idle && !busy, back: idle && !busy && !!version.back, restart: idle && !busy, improve: !!cfg.factoryRepo,
       stop: runner.health === "running",
+      // Triage-Knöpfe nur für Logins, denen der Runner vertraut (#79)
+      triage: triageAllowed(cfg, login),
     },
   };
 }
@@ -532,6 +593,12 @@ export function createHandler(getConfig: () => Config) {
         let body: any = {};
         try { body = await req.json(); } catch {}
         out = await requestStop(cfg, login, body?.name, (await runnerUnit()).health);
+        break;
+      }
+      case "/api/triage": {
+        let body: any = {};
+        try { body = await req.json(); } catch {}
+        out = await requestTriage(cfg, login, body);
         break;
       }
       default: return text(404, "Not found");
