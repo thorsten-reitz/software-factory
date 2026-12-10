@@ -12,6 +12,8 @@ import {
 } from "./config.ts";
 import { log, run, gh, docker } from "./shell.ts";
 import { CONTAINER_UID, setContainerUid, readJobFile, writeJobFile, readJobJson, redact } from "./jobfiles.ts";
+import { MAX_RESUMES, limitResumeAt, limitUntil, setLimitUntil } from "./limit.ts";
+import { heldUntil, stopDir, stopRequests, type HealthcheckState, readRunnerState, updateRunnerState } from "./control.ts";
 
 /** Exit-Code bei Konfigurationsfehlern (EX_CONFIG). Die systemd-Unit startet den Runner danach nicht neu. */
 export const EXIT_CONFIG = 78;
@@ -38,131 +40,6 @@ const LEGACY: Record<string, string> = {
 /** GitHub-Login, unter dem die Factory kommentiert. Nur Marker dieses Logins zählen als Factory-Zustand. */
 let FACTORY_LOGIN = "";
 export const setFactoryLogin = (login: string) => { FACTORY_LOGIN = login; };
-
-// ---------- Nutzungslimit von Claude Code ----------
-// Übernommen aus dem Fork AndrewSteel/software-factory (Commit e16739e), angepasst.
-
-/** So oft setzt die Factory einen Lauf nach dem Nutzungslimit fort, danach entscheidet der Mensch. */
-const MAX_RESUMES = 5;
-const RESUME_BUFFER_MS = 5 * 60_000;
-const MONTHS = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"];
-
-/** Ortszeit in Zeitzone `tz` → UTC-Millisekunden. Unbekannte Zeitzone: als UTC gelesen. */
-function zonedToUtc(y: number, mo: number, d: number, h: number, mi: number, tz: string): number {
-  const guess = Date.UTC(y, mo, d, h, mi);
-  try {
-    const parts = Object.fromEntries(new Intl.DateTimeFormat("en-US", {
-      timeZone: tz, hourCycle: "h23", year: "numeric", month: "numeric", day: "numeric", hour: "numeric", minute: "numeric",
-    }).formatToParts(new Date(guess)).map((p) => [p.type, p.value]));
-    const asZoned = Date.UTC(+parts.year, +parts.month - 1, +parts.day, +parts.hour, +parts.minute);
-    return guess - (asZoned - guess);
-  } catch { return guess; }
-}
-
-/** Heutiges Datum in Zeitzone `tz`. */
-function todayIn(now: Date, tz: string): [number, number, number] {
-  try {
-    const p = Object.fromEntries(new Intl.DateTimeFormat("en-US", { timeZone: tz, year: "numeric", month: "numeric", day: "numeric" })
-      .formatToParts(now).map((x) => [x.type, x.value]));
-    return [+p.year, +p.month - 1, +p.day];
-  } catch { return [now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate()]; }
-}
-
-/**
- * Erkennt in der letzten Ausgabe von Claude Code ein Nutzungs- oder Ausgabenlimit, z. B.
- * "You've hit your 5-hour limit · resets 1:40am (UTC)" oder
- * "You've hit your individual spend limit · ask your admin … · your 5-hour limit resets 9:30pm (UTC)",
- * und liefert den Zeitpunkt zum Fortsetzen (Reset + Puffer). Ohne lesbare Reset-Zeit: in einer Stunde. Kein Limit: null.
- */
-export function limitResumeAt(text: string, now = new Date()): Date | null {
-  if (!/hit your [\w\s-]*limit|usage limit reached/i.test(text)) return null;
-  const epoch = text.match(/limit reached\|(\d{10,13})/i);
-  if (epoch) {
-    const ms = epoch[1].length === 10 ? Number(epoch[1]) * 1000 : Number(epoch[1]);
-    return new Date(Math.max(ms, now.getTime()) + RESUME_BUFFER_MS);
-  }
-  const m = text.match(/resets\s+(?:at\s+)?(?:([A-Za-z]{3})[a-z]*\.?\s+(\d{1,2}),?\s+(?:at\s+)?)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?(?:\s*\(([^)]+)\))?/i);
-  if (!m) return new Date(now.getTime() + 60 * 60_000);
-  const tz = m[6]?.trim() || "UTC";
-  let hour = Number(m[3]) % 24;
-  const ampm = m[5]?.toLowerCase();
-  if (ampm === "pm" && hour < 12) hour += 12;
-  if (ampm === "am" && hour === 12) hour = 0;
-  const minute = Number(m[4] ?? 0);
-  let at: number;
-  const month = m[1] ? MONTHS.indexOf(m[1].toLowerCase()) : -1;
-  if (month >= 0) {
-    const [year] = todayIn(now, tz);
-    at = zonedToUtc(year, month, Number(m[2]), hour, minute, tz);
-    if (at < now.getTime() - 24 * 3600_000) at = zonedToUtc(year + 1, month, Number(m[2]), hour, minute, tz); // Jahreswechsel
-  } else {
-    const [y, mo, d] = todayIn(now, tz);
-    at = zonedToUtc(y, mo, d, hour, minute, tz);
-    if (at <= now.getTime()) at = zonedToUtc(y, mo, d + 1, hour, minute, tz);
-  }
-  return new Date(Math.max(at, now.getTime()) + RESUME_BUFFER_MS);
-}
-
-/** Globale Sperre: Das Kontingent gehört zum Abo, nicht zum Issue. Bis zu diesem Zeitpunkt startet der Runner keinen Lauf. */
-const limitFile = (cfg: Config) => join(cfg.dataDir, "limit.json");
-export function limitUntil(cfg: Config): number {
-  try { return Date.parse(JSON.parse(readFileSync(limitFile(cfg), "utf8")).until) || 0; } catch { return 0; }
-}
-function setLimitUntil(cfg: Config, at: Date) {
-  if (at.getTime() <= limitUntil(cfg)) return; // nie verkürzen
-  writeFileSync(limitFile(cfg), JSON.stringify({ until: at.toISOString() }));
-  log("limit:paused", { until: at.toISOString() });
-}
-
-// ---------- Steuerung durch die Admin-Seite (admin/main.ts) ----------
-// Die Admin-Seite schreibt nur Anfragen in den Datenordner. Labels, Kommentare und Container ändert allein der Runner.
-
-/** Haltesignal vor Rollout und Neustart: Bis `until` startet der Runner keine neuen Läufe. Läuft von selbst ab. */
-export const holdFile = (cfg: Config) => join(cfg.dataDir, "hold.json");
-export function heldUntil(cfg: Config, now = Date.now()): number {
-  try {
-    const until = Date.parse(JSON.parse(readFileSync(holdFile(cfg), "utf8")).until) || 0;
-    return until > now ? until : 0;
-  } catch { return 0; }
-}
-
-/** Container-Namen der Factory-Läufe (sf-<repo>-<issue>). Nur solche Namen werden als Stopp-Anfrage angenommen. */
-export const CONTAINER_NAME = /^sf-[a-z0-9][a-z0-9-]{0,100}$/;
-/** Stopp-Anfragen für einzelne Läufe: <dataDir>/stop/<container>.json mit dem Login, der stoppen ließ */
-export const stopDir = (cfg: Config) => join(cfg.dataDir, "stop");
-export function stopRequests(cfg: Config): Map<string, { login: string }> {
-  const result = new Map<string, { login: string }>();
-  let names: string[] = [];
-  try { names = readdirSync(stopDir(cfg)); } catch { return result; }
-  for (const f of names) {
-    const name = f.replace(/\.json$/, "");
-    if (!f.endsWith(".json") || !CONTAINER_NAME.test(name)) continue;
-    try { result.set(name, { login: String(JSON.parse(readFileSync(join(stopDir(cfg), f), "utf8")).login ?? "") }); } catch {}
-  }
-  return result;
-}
-
-/** Zustand des laufenden Runners für die Admin-Seite: Version, Start, letzter Durchlauf, letztes Lebenszeichen */
-export type RunnerState = {
-  pid?: number; version?: string | null; startedAt?: string; tickAt?: string;
-  heartbeat?: { at: string; ok: boolean };
-  /** Alle Checks von healthchecks.io beim letzten Abruf des Incident-Intakes (für die Admin-Seite, die keinen Schlüssel hat) */
-  healthchecks?: { at?: string; checks: HealthcheckState[]; error?: string; errorAt?: string };
-};
-/** Zustand eines Checks ohne Ping-URL und Schlüssel: Name, Slug, Tags für die Zuordnung, Status, letzter Ping */
-export type HealthcheckState = { name: string; slug: string; tags: string; status: string; lastPing: string | null };
-export const runnerStateFile = (cfg: Config) => join(cfg.dataDir, "runner.json");
-export function readRunnerState(cfg: Config): RunnerState {
-  try { return JSON.parse(readFileSync(runnerStateFile(cfg), "utf8")); } catch { return {}; }
-}
-function updateRunnerState(cfg: Config, patch: RunnerState) {
-  try {
-    mkdirSync(cfg.dataDir, { recursive: true });
-    writeFileSync(runnerStateFile(cfg), JSON.stringify({ ...readRunnerState(cfg), ...patch }));
-  } catch (e) {
-    log("runner:state-error", { error: String(e) });
-  }
-}
 
 // ---------- Statuswechsel (Zeitleiste und Statistik der Admin-Seite, factory-stats) ----------
 // Eine Zeile je Wechsel in events.jsonl: {"t","repo","issue","from","to"}, bei "waiting" mit "needs" (Issue-Nummern).
@@ -1824,5 +1701,10 @@ export { finish, tick, improveRunning, listContainers, listPreviews, type Previe
 export { type Config, loadConfig, type Container } from "./config.ts";
 export { gh, run } from "./shell.ts";
 export { readJobFile, writeJobFile, redact } from "./jobfiles.ts";
+export { limitResumeAt, limitUntil } from "./limit.ts";
+export {
+  holdFile, heldUntil, CONTAINER_NAME, stopDir, stopRequests, type RunnerState, type HealthcheckState, runnerStateFile,
+  readRunnerState,
+} from "./control.ts";
 
 if ((import.meta as any).main) main().catch((e) => startupFailed(e));
