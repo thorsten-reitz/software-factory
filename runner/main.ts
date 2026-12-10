@@ -3,267 +3,31 @@
 // startet pro Issue einen Docker-Container mit Claude Code und hält Labels und Board aktuell.
 // Er schreibt selbst nie Code. Das macht der Agent im Container.
 
-import { appendFileSync, existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, chownSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync, chownSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
-import { DEFAULT_LANGUAGE, languageName } from "./strings.ts";
 import {
   type Config, type Comment, type Issue, type Container, type Phase, type Mode, CONFIG_PATH, FACTORY_DIR, loadConfig,
 } from "./config.ts";
 import { log, run, gh, docker } from "./shell.ts";
-import { CONTAINER_UID, setContainerUid, readJobFile, writeJobFile, readJobJson, redact } from "./jobfiles.ts";
-import { MAX_RESUMES, limitResumeAt, limitUntil, setLimitUntil } from "./limit.ts";
+import { CONTAINER_UID, setContainerUid, readJobJson, redact } from "./jobfiles.ts";
+import { limitUntil } from "./limit.ts";
 import { heldUntil, stopDir, stopRequests, updateRunnerState } from "./control.ts";
 import { recordStatus } from "./events.ts";
 import { boardText, texts, projectLanguage } from "./language.ts";
 import {
-  MARK, LEGACY, FACTORY_LOGIN, setFactoryLogin, stateFile, getState, setState, stageOf, setStage, comment, loginOf,
-  isFactoryComment, isTrusted, lastFactoryMarker, reworksSinceApproval, humanCommentsSinceFactory, findPr, ensureStatusLabels,
+  MARK, LEGACY, FACTORY_LOGIN, setFactoryLogin, stateFile, getState, setState, stageOf, setStage, comment, isFactoryComment,
+  lastFactoryMarker, reworksSinceApproval, humanCommentsSinceFactory, findPr, ensureStatusLabels,
 } from "./issues.ts";
 import { incidentIntake, heartbeat } from "./incidents.ts";
 import { initBoard, syncBoard } from "./board.ts";
 import { waitingFor, type DependencyState, dependencyStates } from "./dependencies.ts";
 import { syncIndex } from "./feature-index.ts";
-import { reviewUpdateReason, type BranchCommit, checkBuild } from "./build-check.ts";
+import { reviewUpdateReason } from "./build-check.ts";
+import { jobDir, scenarioDir, agentLimits, listContainers, imageFor, launch, finish } from "./jobs.ts";
 
 /** Exit-Code bei Konfigurationsfehlern (EX_CONFIG). Die systemd-Unit startet den Runner danach nicht neu. */
 export const EXIT_CONFIG = 78;
-
-// ---------- Jobs ----------
-
-const containerName = (repo: string, n: number) => `sf-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}-${n}`;
-const jobDir = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "jobs", `${repo.replace("/", "__")}__${n}`);
-/** Dateien, die ein Lauf im Job-Ordner hinterlässt und die der Runner auswertet. Der Klon (repo/) bleibt. */
-export const JOB_OUTPUTS = ["status.json", "verify.json", "verify.md", "claude.jsonl", "claude.err", "setup.log"];
-const scenarioDir = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "scenarios", `${repo.replace("/", "__")}__${n}`);
-const agentLimits = (cfg: Config) => ["--memory", cfg.containerMemory, "--memory-swap", cfg.containerMemory, "--pids-limit", "4096", "--shm-size", "1g"];
-
-async function listContainers(): Promise<Container[]> {
-  const names = (await docker(["ps", "-a", "--filter", "label=software-factory=1", "--format", "{{.Names}}"])).split("\n").filter(Boolean);
-  const result: Container[] = [];
-  for (const name of names) {
-    const info = JSON.parse(await docker(["inspect", name]))[0];
-    result.push({
-      name, repo: info.Config.Labels["sf.repo"], issue: Number(info.Config.Labels["sf.issue"]),
-      phase: (info.Config.Labels["sf.phase"] ?? "build") as Phase,
-      mode: info.Config.Labels["sf.mode"] ?? "new",
-      finishedAt: info.State.FinishedAt,
-      running: info.State.Running, startedAt: info.State.StartedAt, exitCode: info.State.ExitCode,
-    });
-  }
-  return result;
-}
-
-/** Regel zur Ausgabesprache, steht ganz oben im Prompt. Anweisungen an den Agent sind englisch, Ausgaben in der Projektsprache. */
-export function languageRule(language: string): string {
-  const name = languageName(language);
-  return `**Output language: ${name} (\`${language}\`).** Write everything people read in ${name}: issue comments, ` +
-    `\`factory-report\` summaries and questions, pull request title and body, the text of commit messages, and all documents ` +
-    `you write in the repo (design.md, qa-report.md, …), even if this prompt, the issue or comments use another language. ` +
-    `Code identifiers, code comments and conventional-commit prefixes (\`feat(PROJ-3):\`) stay in English.`;
-}
-
-export function buildPrompt(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string, language = DEFAULT_LANGUAGE): string {
-  const modeText: Record<Mode, string> = {
-    new: "New run",
-    answer: "Continuation after an answer from the human (see the latest comments)",
-    "change-request": `Change request for the open PR ${prUrl ?? ""} (see the latest comments). Keep working on the same branch, do not open a new PR.`,
-    retry: "New attempt after a failure (see the latest comments for hints)",
-    rework: `Returned from acceptance: fix the findings from the latest factory comment of the acceptance (rework) on the open PR ${prUrl ?? ""}.`,
-    update: `Update: the acceptance of the PR ${prUrl ?? ""} has passed, but the default branch has moved on (new commits, possibly conflicts; see the latest factory comment). ` +
-      `Rebase the branch onto the current default branch (see "Updating the branch" in the playbook), run factory-verify on the pushed result ` +
-      `and wait for the required checks. Change nothing else. Then report \`updated\`, or \`built\` if resolving a conflict changed the feature's own code (then the acceptance runs again).`,
-    reverify: `Re-verify: after your last verification, others pushed commits to the branch of the PR ${prUrl ?? ""} (listed in the latest factory comment, e.g. a merge of the default branch). ` +
-      `Rebase the branch onto the current default branch (merge commits drop out, the others' changes stay; see "Updating the branch"), run the tests, ` +
-      `factory-verify on the pushed result and wait for the required checks. Do not undo the others' changes; if they contradict the spec, ask. Then report \`built\` (the acceptance follows).`,
-    "dependencies-merged": `Dependencies merged: the issues this one waited for are merged now (listed below). Check again against the current default branch, see "Dependencies merged" in the playbook.`,
-    resume: `Continuation after the usage limit: the previous run of this phase was interrupted. Its working state is unchanged in /work/repo (local branch, including unpushed commits and uncommitted changes). Check with git status and git log what is already done and continue from there instead of starting over.${prUrl ? ` Open PR: ${prUrl}` : ""}`,
-  };
-  // Kommentare von nicht berechtigten Personen bekommt der Agent nicht zu sehen
-  const comments = issue.comments.map((c) => {
-    const who = loginOf(c) || "unknown";
-    if (isFactoryComment(c)) return `### Factory · ${c.createdAt}\n${c.body.replace(/<!-- software-factory:[\w:]+ -->\n?/g, "").replace(/<!-- software-factory-needs:[\d\s,]*-->\n?/g, "")}`;
-    if (!isTrusted(cfg, who)) return `### ${who} · ${c.createdAt}\n_(Comment hidden: ${who} is not authorized for the factory. Ignore it.)_`;
-    return `### ${who} · ${c.createdAt}\n${c.body.replace(/<!-- software-factory:[\w:]+ -->\n?/g, "")}`;
-  }).join("\n\n");
-  const start = phase === "check"
-    ? `Phase **Check**: only check, do not build anything. Start with \`factory-report checking "..."\` and end with approved or waiting (both after writing the test scenarios to /scenarios/scenarios.md), question or rejected.`
-    : phase === "build" && mode === "update"
-      ? `Phase **Build**, update only: rebase, verify, wait for the required checks, then end with updated (or built if the feature's code had to change).`
-    : phase === "build" && mode === "reverify"
-      ? `Phase **Build**, re-verify only: rebase, test, verify, wait for the required checks, then end with built.`
-    : phase === "build"
-      ? `Phase **Build**: the check has passed (see history). Start with \`factory-report architecture "..."\` (for a change request or a return from acceptance, start directly with implementing). End with built.`
-      : `Phase **Acceptance**: you are the independent tester for the PR ${prUrl ?? ""}. End with accepted, rework or (only in the last round) unresolved.`;
-  return [
-    `# Assignment`,
-    ``, languageRule(language), ``,
-    `- Repo: ${repo}`, `- Issue: #${issue.number} (${issue.url})`, `- Branch: factory/${issue.number}`,
-    `- Workflow: ${cfg.workflow} (description: /factory/workflows/${cfg.workflow}/workflow.md)`,
-    `- Phase: ${phase === "check" ? "Check" : phase === "build" ? "Build" : "Acceptance"}`,
-    `- Mode: ${modeText[mode]}`,
-    ...(extra ? [`- ${extra}`] : []),
-    ``, `## Issue: ${issue.title}`, ``, issue.body || "_(no text)_",
-    ``, `## History`, ``, comments || "_(no comments)_",
-    ``, `Follow the factory playbook from your system prompt. ${start}`,
-  ].join("\n");
-}
-
-/** Job-Image für ein Repo: Standard-Image oder, falls das Repo .factory/Dockerfile hat, ein darauf aufbauendes eigenes. */
-async function imageFor(cfg: Config, repo: string): Promise<string> {
-  let file: { sha: string; content: string };
-  try { file = JSON.parse(await gh(["api", `repos/${repo}/contents/.factory/Dockerfile`])); } catch { return cfg.image; }
-  const base = (await docker(["image", "inspect", cfg.image, "--format", "{{.Id}}"])).trim().replace("sha256:", "").slice(0, 12);
-  const tag = `sf-job-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}:${file.sha.slice(0, 12)}-${base}`;
-  const exists = await docker(["image", "inspect", tag]).then(() => true).catch(() => false);
-  if (!exists) {
-    const dir = join(cfg.dataDir, "images", repo.replace("/", "__"));
-    mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, "Dockerfile"), Buffer.from(file.content, "base64").toString("utf8"));
-    log("image:building", { repo, tag });
-    await docker(["build", "-q", "-t", tag, dir], undefined, 45 * 60_000);
-    log("image:built", { repo, tag });
-  }
-  return tag;
-}
-
-export async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string) {
-  const name = containerName(repo, issue.number);
-  const dir = jobDir(cfg, repo, issue.number);
-  mkdirSync(dir, { recursive: true });
-  chownSync(dir, CONTAINER_UID, CONTAINER_UID);
-  // Ausgaben früherer Läufe entfernen: Sonst meldet ein Lauf, der vor Claude abbricht, den alten Fehler erneut
-  for (const f of JOB_OUTPUTS) rmSync(join(dir, f), { force: true });
-  const language = await projectLanguage(repo);
-  writeJobFile(join(dir, "prompt.md"), buildPrompt(cfg, repo, issue, phase, mode, prUrl, extra, language));
-
-  if (phase === "check" && !issue.comments.some((c) => isFactoryComment(c) && c.body.includes(`${MARK}claimed`))) {
-    await comment(repo, issue.number, "claimed", texts(language).claimed);
-  }
-  const status = phase === "check" ? "checking" : phase === "build" ? "working" : "accepting";
-  // Testszenarien liegen außerhalb des Repos: Prüfung schreibt sie, Abnahme liest sie, der Bau sieht sie nie
-  const scen = scenarioDir(cfg, repo, issue.number);
-  mkdirSync(scen, { recursive: true });
-  chownSync(scen, CONTAINER_UID, CONTAINER_UID);
-  const scenarioMount = phase === "check" ? ["-v", `${scen}:/scenarios`] : phase === "accept" ? ["-v", `${scen}:/scenarios:ro`] : [];
-  await setStage(cfg, repo, issue, status);
-  await syncBoard(cfg, issue.url, status);
-
-  const ghToken = (await gh(["auth", "token"])).trim();
-  const authVar = process.env.CLAUDE_CODE_OAUTH_TOKEN ? "CLAUDE_CODE_OAUTH_TOKEN" : "ANTHROPIC_API_KEY";
-  await docker(["rm", "-f", name]).catch(() => {});
-  await docker([
-    "run", "-d", "--name", name,
-    "--label", "software-factory=1", "--label", `sf.repo=${repo}`, "--label", `sf.issue=${issue.number}`, "--label", `sf.phase=${phase}`, "--label", `sf.mode=${mode}`,
-    ...agentLimits(cfg),
-    "-e", `REPO=${repo}`, "-e", `ISSUE=${issue.number}`, "-e", `BRANCH=factory/${issue.number}`,
-    "-e", `MODEL=${cfg.model}`, "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`, "-e", `FACTORY_LANGUAGE=${language}`,
-    ...(mode === "resume" ? ["-e", "RESUME=1"] : []),
-    "-e", "GH_TOKEN", "-e", authVar, // Werte kommen aus der Umgebung, nicht aus der Kommandozeile
-    "-v", `${dir}:/work`, ...scenarioMount,
-    await imageFor(cfg, repo),
-  ], { GH_TOKEN: ghToken });
-  log("job:started", { repo, issue: issue.number, phase, mode, container: name });
-}
-
-/** Wertet einen beendeten Container aus und räumt ihn weg. `reason` = Grund, warum der Runner ihn beendet hat. */
-async function finish(cfg: Config, c: Container, reason?: string) {
-  const dir = jobDir(cfg, c.repo, c.issue);
-  const status: { status?: string; step?: string; pr?: string; unresolved?: boolean; update?: boolean } = readJobJson(join(dir, "status.json")) ?? {};
-  let result: any = {};
-  const tail = readJobFile(join(dir, "claude.jsonl"), 500_000) ?? "";
-  try { result = JSON.parse(tail.trim().split("\n").pop() ?? ""); } catch {}
-
-  const endStates: Record<Phase, string[]> = {
-    check: ["approved", "waiting", "question", "rejected", "failed"],
-    build: ["accepting", "question", "failed"],
-    accept: ["review", "working", "question", "failed"], // working = Rückgabe an die Entwicklung
-  };
-  // Ein Update-Lauf vor dem Review (Rebase auf den neuen Stand) endet mit review, wenn sich am Feature nichts ändern musste
-  if (c.mode === "update") endStates.build = [...endStates.build, "review"];
-  const t = texts(await projectLanguage(c.repo));
-  let problem = reason ?? null;
-  if (!problem && !(status.status && endStates[c.phase].includes(status.status))) problem = t.noResult;
-  if (!problem && (c.exitCode !== 0 || result.is_error)) problem = t.cliError(c.exitCode);
-  // Auch nach dem Update gilt: Checks grün auf genau dem gepushten Stand, keine Merge-Commits, Spec unverändert.
-  // Haben andere seit der Prüfung auf den Branch gepusht: kein Fehlschlag, sondern ein kurzer Lauf, der erneut prüft.
-  let reverify: BranchCommit[] | null = null;
-  if (!problem && c.phase === "build" && (status.status === "accepting" || status.status === "review")) {
-    const check = await checkBuild(c.repo, c.issue, dir, t, status.pr);
-    if (check && typeof check === "object") reverify = check.reverify;
-    else problem = check;
-  }
-  const ended = !problem;
-  const errTail = redact(readJobFile(join(dir, "claude.err"), 1500) ?? "");
-  // Vom Nutzungslimit unterbrochen (nicht vom Runner beendet): später mit demselben Arbeitsstand fortsetzen
-  const state = getState(cfg, c.repo, c.issue);
-  const resumeAt = !ended && !reason ? limitResumeAt(`${typeof result.result === "string" ? result.result : ""}\n${errTail}`) : null;
-  const resumeCount = (state.resume?.count ?? 0) + 1;
-  const pause = resumeAt && resumeCount <= MAX_RESUMES;
-  if (resumeAt && !pause) problem = t.limitExhausted(MAX_RESUMES);
-  // Abnahme bestanden, aber erst noch ein Update des Branches (Status working): zählt als bestanden, nicht als Rückgabe
-  const metricStatus = ended
-    ? (reverify ? "reverify" : status.status === "review" && status.unresolved ? "unresolved" : c.phase === "accept" && status.update ? "review" : status.status)
-    : pause ? "paused" : "failed";
-
-  log("job:finished", {
-    repo: c.repo, issue: c.issue, phase: c.phase, exitCode: c.exitCode, status: metricStatus, problem,
-    minutes: result.duration_ms ? Math.round(result.duration_ms / 60000) : null,
-    turns: result.num_turns ?? null, costUsd: result.total_cost_usd ?? null,
-  });
-  // Bricht der Job vor Claude ab (Klonen, Checkout …), steht der Grund nur im Log des Containers
-  const containerLog = redact((await docker(["logs", "--tail", "40", c.name]).catch(() => "")).slice(-1500));
-  // Kurze Zusammenfassung des Laufs dauerhaft festhalten: Grundlage für den Verbesserungs-Lauf
-  try {
-    const runsDir = join(cfg.dataDir, "runs");
-    mkdirSync(runsDir, { recursive: true });
-    writeFileSync(join(runsDir, `${new Date().toISOString().replace(/[:.]/g, "-")}__${c.repo.replace("/", "__")}__${c.issue}__${c.phase}.json`), JSON.stringify({
-      repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode, exitCode: c.exitCode,
-      status: metricStatus, problem, reported: status,
-      result: typeof result.result === "string" ? redact(result.result.slice(0, 4000)) : null,
-      turns: result.num_turns ?? null, costUsd: result.total_cost_usd ?? null, errTail, containerLog,
-    }, null, 2));
-  } catch (e) { log("runs:error", { error: String(e) }); }
-  // Dauerhaft festhalten, auch nach dem Aufräumen: Grundlage für factory-stats
-  const seconds = Math.max(0, Math.round((Date.parse(c.finishedAt) - Date.parse(c.startedAt)) / 1000));
-  appendFileSync(join(cfg.dataDir, "metrics.jsonl"), JSON.stringify({
-    t: new Date().toISOString(), repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode,
-    status: metricStatus, exitCode: c.exitCode, seconds: Number.isFinite(seconds) ? seconds : null,
-    turns: result.num_turns ?? null, costUsd: result.total_cost_usd ?? null, model: cfg.model,
-  }) + "\n");
-
-  if (ended) {
-    // Für welchen Stand des Standard-Branches der PR schon aktualisiert wurde, bleibt: sonst entstünde eine Schleife
-    setState(cfg, c.repo, c.issue, state.updatedFor ? { updatedFor: state.updatedFor } : {});
-    if (reverify) {
-      // Statt Abnahme: erst ein Lauf, der rebased und erneut prüft (Modus reverify, über den Marker beim nächsten Durchlauf)
-      const issue = JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo, "--json", "number,title,body,url,labels,comments"]));
-      await setStage(cfg, c.repo, issue, "working");
-      await syncBoard(cfg, issue.url, "working");
-      await comment(c.repo, c.issue, "reverify:build", t.reverifying(reverify.map((x) => `\`${x.sha}\` ${x.subject} (${x.author})`)));
-      log("build:reverify", { repo: c.repo, issue: c.issue, commits: reverify.map((x) => x.sha) });
-    }
-  } else if (pause && resumeAt) {
-    setLimitUntil(cfg, resumeAt);
-    setState(cfg, c.repo, c.issue, { ...state, resume: { at: resumeAt.toISOString(), phase: c.phase, count: resumeCount } });
-    const issue = JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo, "--json", "number,title,body,url,labels,comments"]));
-    await setStage(cfg, c.repo, issue, "paused");
-    await syncBoard(cfg, issue.url, "paused");
-    const when = resumeAt.toISOString().replace("T", " ").slice(0, 16) + " UTC";
-    await comment(c.repo, c.issue, `paused:${c.phase}`, t.paused(when, resumeCount, MAX_RESUMES));
-  } else {
-    let detail = typeof result.result === "string" ? result.result.slice(-1500) : "";
-    if (!detail) detail = errTail.slice(-800);
-    if (!detail) detail = containerLog.slice(-800);
-    detail = redact(detail).replace(/```/g, "'''").trim();
-    if (state.resume) setState(cfg, c.repo, c.issue, { ...state, resume: undefined });
-    const issue = JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo, "--json", "number,title,body,url,labels,comments"]));
-    await setStage(cfg, c.repo, issue, "failed");
-    await syncBoard(cfg, issue.url, "failed");
-    await comment(c.repo, c.issue, `failed:${c.phase}`, t.failed(problem ?? "", detail));
-  }
-  await docker(["rm", "-f", c.name]).catch(() => {});
-}
 
 // ---------- Vorschau pro Pull Request (optional) ----------
 
@@ -878,7 +642,7 @@ async function main() {
   }
 }
 
-export { finish, tick, improveRunning, listContainers, listPreviews, type Preview }; // für Tests und die Admin-Seite
+export { tick, improveRunning, listPreviews, type Preview }; // für Tests und die Admin-Seite
 // Bisherige Exporte von runner/main.ts, jetzt aus den Modulen: Die Admin-Seite (admin/*.ts) und die Tests importieren sie von hier
 export { type Config, loadConfig, type Container } from "./config.ts";
 export { gh, run } from "./shell.ts";
@@ -904,5 +668,7 @@ export {
   SECRET_SCAN_CHECK, type ProtectedRules, parseProtectedRules, PROTECTED_RULES_FILE, reviewUpdateReason, type BranchCommit,
   isFactoryCommit, mergeCommitsOnBranch,
 } from "./build-check.ts";
+export { languageRule, buildPrompt } from "./prompt.ts";
+export { JOB_OUTPUTS, launch, finish, listContainers } from "./jobs.ts";
 
 if ((import.meta as any).main) main().catch((e) => startupFailed(e));
