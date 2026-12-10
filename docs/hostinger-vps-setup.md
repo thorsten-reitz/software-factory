@@ -216,7 +216,7 @@ Der Runner pingt nach jedem Durchlauf, auch wenn einzelne Repos Fehler melden. B
 
 ## 6d. Admin-Seite (optional)
 
-Eine Status-Seite im Browser (auch am Handy): Läuft der Runner, welche Version, welche Repos und Läufe, welche Issues warten auf dich, das Log live. Dazu die Knöpfe **Rollout**, **Runner neu starten** (beide nur, solange kein Lauf aktiv ist), **Verbesserungs-Lauf starten** und **einzelnen Lauf stoppen**. Zugang nur mit deinem GitHub-Login. Die Seite läuft als eigener Dienst und funktioniert auch, wenn der Runner steht.
+Eine Status-Seite im Browser (auch am Handy): Läuft der Runner, welche Version und Läufe, pro Repo der Deploy-Stand und alles, was auf dich wartet (Board, siehe unten), das Log live. Dazu die Knöpfe **Rollout**, **Runner neu starten** (beide nur, solange kein Lauf aktiv ist), **Verbesserungs-Lauf starten** und **einzelnen Lauf stoppen**. Zugang nur mit deinem GitHub-Login. Die Seite läuft als eigener Dienst und funktioniert auch, wenn der Runner steht.
 
 Voraussetzung: Die Vorschau läuft mit HTTPS (Schritt 6b, `preview.domain`), denn deren Caddy liefert auch die Admin-Seite aus.
 
@@ -253,6 +253,27 @@ Voraussetzung: Die Vorschau läuft mit HTTPS (Schritt 6b, `preview.domain`), den
    Das startet den Dienst `software-factory-admin` (nur lokal, Port 4190), den GitHub-Login (oauth2-proxy, nur lokal, Port 4180) und legt die Caddy-Site an. Nach spätestens einer Minute ist die Seite unter `https://sf-admin.deine-domain.de` erreichbar; beim ersten Aufruf holt Caddy das Zertifikat. `factory-admin status` zeigt den Zustand, `factory-rollout` hält die Seite danach mit aktuell.
 
 Was die Seite tut, steht im Log der Seite: `journalctl -u software-factory-admin` (`admin:action` mit deinem Login bei jeder Aktion, `admin:denied` bei abgewiesenen Zugriffen).
+
+**Das Board „Wartet auf dich“** steht oben auf der Seite: eine Karte pro beobachtetem Repo. Die Gesamtzahl der offenen Einträge steht im Kopf der Seite und im Titel des Browser-Tabs, z. B. `(6) Software Factory – Admin`.
+
+- **Kopf jeder Karte: Deploy-Stand** je Umgebung (`staging`, `production`, `release`, soweit das Projekt sie hat): Version bzw. Commit des letzten Deploys, Ergebnis, Zeit und ein Link auf den Lauf. Wartet ein Lauf auf deine Freigabe, steht das dort mit der Wartezeit. Projekte ohne Umgebungen zeigen hier nichts.
+- **Darunter alles, was auf dich wartet**, jeweils mit Wartezeit, Art, Titel und Link auf die genaue Stelle bei GitHub:
+
+  | Art | Was | Erledigt, wenn |
+  |---|---|---|
+  | Rückfrage, Abgelehnt, Fehlgeschlagen, Pausiert | Factory-Issues mit diesem Status; eine Rückfrage zeigt Frage und Optionen (mit Empfehlung) | das Issue einen anderen Status hat |
+  | Review | Factory-PR bereit zum Merge: Checks, mergebar ja/nein, Einschätzung. Aufklappbar zu einer Zusammenfassung (Einschätzung, Gebautes, Kriterien, Abnahme-Runde, Annahmen, Checks, Vorschau, Links auf Diff und PR) | der PR gemergt oder geschlossen ist |
+  | Freigabe | ein Lauf, der an `production` oder `release` auf deine Freigabe wartet | du freigegeben oder abgelehnt hast |
+  | Incident, Deploy kaputt | offene Issues mit Label `incident` bzw. `deploy-failed` | das Issue geschlossen ist |
+  | PR | andere offene PRs (Renovate, der Status-PR für `features/INDEX.md`, PRs von Menschen) mit Check-Stand | der PR gemergt oder geschlossen ist |
+  | To-do | nicht abgehakte Punkte unter „Voraussetzungen (Mensch)“ in Plattform-Specs, die in `features/INDEX.md` nicht `Done` sind | der Punkt abgehakt oder die Spec `Done` ist |
+  | To-do | Secret-Namen, die ein gemergter Build gemeldet hat („Secret … setzen“), je Umgebung | die Umgebung nach dem Merge grün deployt hat |
+  | Spec | Features mit Status `Planned` in `features/INDEX.md` ohne Factory-Issue, dessen Titel mit ihrer ID beginnt | das Issue angelegt ist |
+
+- Die Karten sind nach ihrem am längsten wartenden Eintrag sortiert. Repos ohne offene Einträge stehen eingeklappt in einer Zeile am Ende. Ist ein Repo nicht lesbar (Rechte, Tippfehler in `repos`), steht der Fehler auf seiner Karte; die anderen Karten laden trotzdem.
+- **Nichts wird gespeichert:** Die Seite leitet jeden Eintrag bei jedem Laden aus GitHub und den Lauf-Zusammenfassungen unter `runs/` im Datenordner ab und hält das Ergebnis pro Repo etwa 60 Sekunden vor. Pro Repo sind das zwei Aufrufe (eine GraphQL-Abfrage, die wartenden Workflow-Läufe), dazu bei Bedarf einer für die Plattform-Specs und einer je wartendem Lauf. Die Seite liest nur; sie schreibt nichts nach GitHub.
+- Optionen einer Rückfrage, die Review-Zusammenfassung und die Secret-Namen kommen aus den strukturierten Feldern der Berichte (`factory-report`). Melden Läufe sie nicht, zeigt die Rückfrage nur ihren Titel, das Review bleibt eine Zeile, und Secret-To-dos entfallen.
+- Alle Texte kommen als reiner Text auf die Seite: kein Markdown, keine Bilder von außen, Links nur mit `https`.
 
 ## 7. Deinen Rechner vorbereiten
 
