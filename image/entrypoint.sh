@@ -16,6 +16,11 @@ export PHASE="${PHASE:-build}"   # check = prüfen, build = entwickeln, accept =
 WORKFLOW="${WORKFLOW:-starter-kit}"
 RESUME="${RESUME:-}"
 export FACTORY_LANGUAGE="${FACTORY_LANGUAGE:-de}"   # für factory-report, factory-verify und die Skills
+# Version von factory-pipelines für Projekte ohne eigenen Aufruf (Playbook, „Use the templates“). Einzige Quelle:
+# conventions/pipelines-version. Fehlt die Datei oder passt sie nicht, bricht der Job hier ab.
+FACTORY_PIPELINES_VERSION=$(tr -d '[:space:]' < /factory/conventions/pipelines-version)
+[[ "$FACTORY_PIPELINES_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { log "Ungültige /factory/conventions/pipelines-version: $FACTORY_PIPELINES_VERSION"; exit 1; }
+export FACTORY_PIPELINES_VERSION
 
 # Workflow-Skills als Nutzer-Skills bereitstellen (landen nicht im Ziel-Repo)
 mkdir -p "$HOME/.claude/skills"
