@@ -74,6 +74,10 @@ The board adds no transition of its own. Each action leads to a trigger in the t
 
 A board comment counts as the human comment of the login its marker names, if the factory's own login wrote it and that login is trusted (`runner/issues.ts`, `speakerOf`).
 
+## Paused repos (#49)
+
+A repo listed in `config.json` → `paused` keeps its issues in their status: the runner skips it in the loop (no `tickRepo`), so it starts no run, writes no CI-gate result, asks GitHub for no rebase, starts no update of a PR in review, keeps no preview current and starts no triage. A run that is active when the pause starts ends normally: its container is evaluated like every other one, and its end status is set. Actions from the board are still executed (they only write comments and labels); what they ask for starts after the repo is resumed. Removing the entry resumes the repo on the next tick. The `paused` status above is the usage limit and has nothing to do with this.
+
 ## End statuses the runner accepts
 
 | Phase | `status.json` must say |

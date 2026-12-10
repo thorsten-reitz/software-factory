@@ -140,6 +140,22 @@ async function writeCaddy(cfg: Config, previews: Preview[]) {
 
 const previewDir = (cfg: Config, name: string) => join(cfg.dataDir, "previews", name);
 
+/**
+ * Vorschauen von Repos, die nicht mehr in `repos` stehen (abgehängt, #49), beenden: Ihr Repo bekommt keinen Durchlauf
+ * mehr, in dem syncPreviews sie aufräumen würde. Vorschauen pausierter Repos bleiben (sie stehen noch in `repos`).
+ */
+export async function pruneDetachedPreviews(cfg: Config) {
+  const gone = (await listPreviews()).filter((p) => !cfg.repos.includes(p.repo));
+  if (!gone.length) return;
+  for (const p of gone) {
+    await docker(["rm", "-f", p.name]).catch(() => {});
+    rmSync(previewDir(cfg, p.name), { recursive: true, force: true });
+    for (const key of previewAttempts.keys()) if (key.startsWith(`${p.repo}#`)) previewAttempts.delete(key);
+    log("preview:stopped", { repo: p.repo, issue: p.issue, reason: "Repo abgehängt" });
+  }
+  await writeCaddy(cfg, await listPreviews());
+}
+
 /** Startet/aktualisiert Vorschauen für offene Factory-PRs und räumt alte weg. */
 export async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
   if (!cfg.preview) return;

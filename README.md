@@ -46,7 +46,7 @@ Danach:
 1. **Claude-Login:** auf deinem Rechner `claude setup-token` ausführen und den Token als `CLAUDE_CODE_OAUTH_TOKEN=...` in `/etc/software-factory/secrets.env` eintragen
 2. **GitHub-Login** auf dem Server: `gh auth login -s workflow` (ein GitHub-Board ist optional, dafür zusätzlich `-s project`)
 3. **Factory starten:** `systemctl restart software-factory`
-4. **Auf deinem Rechner:** `./scripts/install-local-skills.sh`, dann `FACTORY_SERVER=root@DEINE-IP ./scripts/new-project.sh mein-projekt`. Legt das Repo aus der Vorlage an und bindet es samt Labels an die Factory an (mit einem GitHub-Board, wenn eins eingetragen ist). Ein bestehendes Repo bindest du stattdessen auf dem Server mit `./scripts/add-repo.sh dein-name/dein-repo` an; `/document-architecture` hält dann im Projekt fest, wie es gebaut ist.
+4. **Auf deinem Rechner:** `./scripts/install-local-skills.sh`, dann `FACTORY_SERVER=root@DEINE-IP ./scripts/new-project.sh mein-projekt`. Legt das Repo aus der Vorlage an und bindet es samt Labels an die Factory an (mit einem GitHub-Board, wenn eins eingetragen ist). Ein bestehendes Repo bindest du stattdessen auf der Admin-Seite an (dieselben Schritte, mit Checkliste der Einrichtung, Pausieren und Abhängen) oder auf dem Server mit `./scripts/add-repo.sh dein-name/dein-repo`; `/document-architecture` hält dann im Projekt fest, wie es gebaut ist.
 5. Im Projekt: Briefing in `docs/briefing.md` → `/init` (legt auch Betrieb und Plattform-Specs an) → Plattform-Specs mit `/to-factory` übergeben → pro Produkt-Feature `/write-spec` → `/to-factory`
 
 Die ausführliche Schritt-für-Schritt-Anleitung (inkl. Server bei Hostinger): [docs/hostinger-vps-setup.md](docs/hostinger-vps-setup.md).

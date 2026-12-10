@@ -3,6 +3,8 @@
 // Lauscht nur auf 127.0.0.1. Davor stehen oauth2-proxy (GitHub-Login, nur admin.users) und Caddy (HTTPS),
 // eingerichtet mit ops/admin/admin.sh. Die Seite ändert selbst keine Labels, Kommentare oder Container:
 // Sie schreibt Anfragen in den Datenordner (Haltesignal, Stopp, Verbesserungs-Lauf, Triage, Aktionen vom Board), den Rest erledigt der Runner.
+// Rollout, Neustart und die Repo-Aktionen (#49: anbinden, reparieren, pausieren, fortsetzen, abhängen) starten feste
+// Befehle als eigene systemd-Units; nur diese ändern die Config auf dem Server, über scripts/lib/config.sh.
 
 import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
@@ -12,7 +14,7 @@ import { CONTAINER_NAME, heldUntil, holdFile, readRunnerState, stopDir, stopRequ
 import { limitUntil } from "../runner/limit.ts";
 import { listContainers } from "../runner/jobs.ts";
 import { listPreviews, previewLink } from "../runner/previews.ts";
-import { loadConfig, type Config } from "../runner/config.ts";
+import { REPO_NAME, isPaused, loadConfig, type Config } from "../runner/config.ts";
 import { redact } from "../runner/jobfiles.ts";
 import { run } from "../runner/shell.ts";
 import { textLang } from "../runner/strings.ts";
@@ -29,6 +31,7 @@ import { comparePeriods, computeStats, statRows, statsCommand, type Lang } from 
 import { ciWaiting, currentStep, eventsAll, issueTimeline, metricsOf, needsOf } from "./timeline.ts";
 import { checksView, grafanaLinks, serverCapacity } from "./health.ts";
 import { fetchReleases, highestTag, readReleaseState, repoFromRemote, rollbackTarget, versionView } from "./release.ts";
+import { REPO_ACTIONS, attachableRepos, repoCommand, resetRepoCaches, type RepoActionKind } from "./repos.ts";
 
 export { ATTENTION };
 
@@ -190,9 +193,11 @@ export async function activeRuns(): Promise<{ runs: Run[]; improve: { startedAt:
 
 // ---------- Aktionen ----------
 
-export type ActionKind = "rollout" | "back" | "restart";
+export type ActionKind = "rollout" | "back" | "restart" | RepoActionKind;
 export type Action = {
   id: string; kind: ActionKind; unit: string; login: string; startedAt: string;
+  /** Repo-Aktionen (#49): das Repo, für das das Skript läuft */
+  repo?: string;
   /** Rollout und Weg zurück: Version vorher und Ziel; nach dem Ende die installierte Version (release.json) */
   from?: string | null; to?: string | null; installed?: string | null;
   endedAt?: string; result?: "success" | "failed" | "unknown"; exitCode?: number;
@@ -210,7 +215,7 @@ function writeAction(cfg: Config, a: Action) {
 }
 
 /** Befehle der Aktionen. Feste Texte, nie Eingaben aus der Anfrage. */
-export const ACTION_COMMAND: Record<ActionKind, string> = {
+export const ACTION_COMMAND: Record<"rollout" | "back" | "restart", string> = {
   // Neueste Veröffentlichung (ops/rollout.sh)
   rollout: "/usr/local/bin/factory-rollout",
   // Die Version, die vorher lief: Das Skript liest sie selbst aus release.json, die Anfrage nennt keine Version
@@ -244,16 +249,18 @@ export async function reconcileAction(cfg: Config, now = Date.now()): Promise<Ac
     a.result = code === 0 ? "success" : "failed";
   }
   a.endedAt = new Date(now).toISOString();
-  if (a.kind !== "restart") a.installed = installedVersion(cfg);
+  if (a.kind === "rollout" || a.kind === "back") a.installed = installedVersion(cfg);
   writeAction(cfg, a);
   rmSync(exitFile(cfg, a.id), { force: true });
-  rmSync(holdFile(cfg), { force: true });
-  log("admin:action", { login: a.login, action: a.kind, unit: a.unit, result: a.result, exitCode: a.exitCode, ...versionsOf(a) });
+  // Repo-Aktionen setzen kein Haltesignal; ein Haltesignal eines anderen (z. B. von Hand) bleibt dann stehen
+  if (!a.repo) rmSync(holdFile(cfg), { force: true });
+  else { resetRepoCaches(); resetBoardCache(); }
+  log("admin:action", { login: a.login, action: a.kind, ...(a.repo ? { repo: a.repo } : {}), unit: a.unit, result: a.result, exitCode: a.exitCode, ...versionsOf(a) });
   return a;
 }
 
 const versionsOf = (a: { kind: ActionKind; from?: string | null; to?: string | null; installed?: string | null }) =>
-  a.kind === "restart" ? {} : { from: a.from ?? null, to: a.to ?? null, ...(a.installed !== undefined ? { installed: a.installed } : {}) };
+  a.kind !== "rollout" && a.kind !== "back" ? {} : { from: a.from ?? null, to: a.to ?? null, ...(a.installed !== undefined ? { installed: a.installed } : {}) };
 
 type Outcome = { status: number; body: Record<string, unknown> };
 
@@ -261,7 +268,7 @@ type Outcome = { status: number; body: Record<string, unknown> };
  * Rollout, Weg zurück oder Neustart: nur ohne laufende Agent-Läufe. Erst Haltesignal setzen, dann prüfen, dann starten.
  * `latest`: neueste bekannte Veröffentlichung, nur für das Log (welche Version es wird, entscheidet factory-rollout).
  */
-export async function startAction(cfg: Config, kind: ActionKind, login: string, now = Date.now(), latest: string | null = null): Promise<Outcome> {
+export async function startAction(cfg: Config, kind: "rollout" | "back" | "restart", login: string, now = Date.now(), latest: string | null = null): Promise<Outcome> {
   const current = await reconcileAction(cfg, now);
   if (current && !current.result) return { status: 409, body: { error: "busy", action: current } };
   const versions: { from?: string | null; to?: string | null } = kind === "restart" ? {} : { from: installedVersion(cfg), to: kind === "back" ? rollbackTarget(readReleaseState(cfg)) : latest };
@@ -299,6 +306,75 @@ export async function startAction(cfg: Config, kind: ActionKind, login: string, 
   writeAction(cfg, action);
   log("admin:action", { login, action: kind, unit, result: "started", ...versions });
   return { status: 202, body: { action } };
+}
+
+// ---------- Repos anbinden, reparieren, pausieren, fortsetzen, abhängen (#49) ----------
+
+/** Unit-Befehl: Argumente des Skripts nach "$@", nie im Shell-Text; der Text selbst ist fest (nur Pfad der Exit-Datei) */
+export function unitArgs(cmd: string[], exit: string): string[] {
+  return ["/bin/sh", "-c", `"$@"; echo $? > '${exit}'`, "sf-admin", ...cmd];
+}
+
+/**
+ * Eine Repo-Aktion anfordern. Wer: Logins aus admin.users (prüft der Handler, ebenso Origin und CSRF-Token).
+ * Welches Repo: Anbinden nur eines, das die Seite anbietet (Liste von GitHub, bekannter Besitzer), alles andere nur
+ * eines aus `repos`. Der Name muss außerdem REPO_NAME entsprechen. Was schon so ist (angebunden, pausiert,
+ * fortgesetzt), meldet Erfolg und startet nichts. Abhängen nur ohne aktiven Lauf des Repos.
+ */
+export async function requestRepoAction(cfg: Config, login: string, body: any, now = Date.now()): Promise<Outcome> {
+  const action = body?.action;
+  const repo = typeof body?.repo === "string" ? body.repo : "";
+  const refused = (status: number, error: string, extra: Record<string, unknown> = {}): Outcome => {
+    log("admin:action", { login, action: REPO_ACTIONS.includes(action) ? action : "repo", repo: repo.slice(0, 140), result: "refused", reason: error });
+    return { status, body: { error, ...extra } };
+  };
+  if (!REPO_ACTIONS.includes(action)) return refused(400, "bad-action");
+  if (!REPO_NAME.test(repo)) return refused(400, "bad-repo");
+  const kind = action as RepoActionKind;
+  const done = (result: string): Outcome => {
+    log("admin:action", { login, action: kind, repo, result });
+    return { status: 200, body: { result } };
+  };
+  const watched = cfg.repos.find((r) => r.toLowerCase() === repo.toLowerCase());
+  let target: string;
+  if (kind === "attach") {
+    if (watched) return done("already-attached");
+    let offered;
+    try { offered = await attachableRepos(cfg, readRunnerState(cfg).login, now); }
+    catch (e) { return refused(503, "github", { detail: redact(String(e)).slice(0, 300) }); }
+    const hit = offered.repos.find((r) => r.repo.toLowerCase() === repo.toLowerCase());
+    if (!hit) return refused(409, "not-offered");
+    target = hit.repo; // Schreibweise von GitHub
+  } else {
+    if (!watched) return refused(409, "not-attached");
+    target = watched;
+    if (kind === "pause" && isPaused(cfg, target)) return done("already-paused");
+    if (kind === "resume" && !isPaused(cfg, target)) return done("not-paused");
+  }
+  if (kind === "detach") {
+    let active: Awaited<ReturnType<typeof activeRuns>>;
+    try { active = await activeRuns(); } catch (e) { return refused(503, "docker", { detail: redact(String(e)).slice(0, 300) }); }
+    const runs = [...active.runs.filter((r) => r.repo === target).map((r) => r.name), ...active.triage.filter((r) => r.repo === target).map((r) => r.name)];
+    if (runs.length) return refused(409, "runs-active", { runs });
+  }
+  const current = await reconcileAction(cfg, now);
+  if (current && !current.result) return refused(409, "busy", { action: current });
+  const id = `${now}`;
+  const unit = `sf-admin-${kind}-${id}`;
+  try {
+    mkdirSync(adminDir(cfg), { recursive: true, mode: 0o700 });
+    await run(["systemd-run", `--unit=${unit}`, "--collect", "--quiet", `--description=Software Factory ${kind} (admin page)`,
+      "--setenv=HOME=/root", `--setenv=PATH=${process.env.PATH ?? "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"}`,
+      `--setenv=FACTORY_CONFIG=${process.env.FACTORY_CONFIG ?? "/etc/software-factory/config.json"}`,
+      ...unitArgs(repoCommand(kind, target, login), exitFile(cfg, id))]);
+  } catch (e) {
+    log("admin:action", { login, action: kind, repo: target, result: "error", error: redact(String(e)).slice(0, 300) });
+    return { status: 500, body: { error: "start-failed", detail: redact(String(e)).slice(0, 300) } };
+  }
+  const a: Action = { id, kind, unit, login, startedAt: new Date(now).toISOString(), repo: target };
+  writeAction(cfg, a);
+  log("admin:action", { login, action: kind, repo: target, unit, result: "started" });
+  return { status: 202, body: { action: a } };
 }
 
 export function requestImprove(cfg: Config, login: string): Outcome {
@@ -346,6 +422,10 @@ export async function requestTriage(cfg: Config, login: string, body: any): Prom
   }
   const repo = body?.repo;
   if (typeof repo !== "string" || !cfg.repos.includes(repo)) return { status: 400, body: { error: "bad-repo" } };
+  if (isPaused(cfg, repo)) {
+    log("admin:action", { login, action: "triage", repo, result: "refused", reason: "paused" });
+    return { status: 409, body: { error: "paused" } };
+  }
   const all = body?.all === true;
   const pr = body?.pr;
   if (!all && (!Number.isSafeInteger(pr) || pr <= 0)) return { status: 400, body: { error: "bad-pr" } };
@@ -530,6 +610,13 @@ export function withProgress(cfg: Config, card: RepoCard, runs: Run[], data: { m
   return { ...card, progress };
 }
 
+/** Pause und Zuordnung im Incident-Intake aus der Config an die Karte (#49), live statt aus dem Cache */
+export function withRepoState(cfg: Config, card: RepoCard): RepoCard {
+  const p = isPaused(cfg, card.repo) ? cfg.paused![card.repo] : null;
+  const incidentProjects = Object.entries(cfg.incidents?.projects ?? {}).filter(([, r]) => r === card.repo).map(([name]) => name);
+  return { ...card, paused: p ? { by: typeof p?.by === "string" ? p.by : null, at: typeof p?.at === "string" ? p.at : null } : null, incidentProjects };
+}
+
 // ---------- Statistik und Zeitleiste ----------
 
 export const STAT_DAYS = [7, 14, 30, 90];
@@ -574,7 +661,7 @@ export async function status(cfg: Config, login: string) {
     runner: { ...runner, pid: state.pid ?? null, startedAt: state.startedAt ?? null, tickAt: state.tickAt ?? null, pollSeconds: cfg.pollSeconds },
     version, repos: cfg.repos, statDays: STAT_DAYS, dockerError,
     runs: active.runs.map((r) => ({ ...r, stopping: stopping.has(r.name) })), improve: active.improve, triage: active.triage,
-    board: { total: cards.total, repos: cards.repos.map((c) => withHealth(withActions(cfg, withTriage(cfg, withProgress(cfg, withPreviews(cfg, c, previews), active.runs, progressData))))) },
+    board: { total: cards.total, repos: cards.repos.map((c) => withRepoState(cfg, withHealth(withActions(cfg, withTriage(cfg, withProgress(cfg, withPreviews(cfg, c, previews), active.runs, progressData)))))) },
     health: {
       checks: checks ? { at: checks.at, error: checks.error, errorAt: checks.errorAt, unassigned: checks.unassigned } : null,
       capacity, grafana: grafana?.host ?? null,
@@ -593,6 +680,8 @@ export async function status(cfg: Config, login: string) {
       triage: triageAllowed(cfg, login),
       // Aktionen auf dem Board (#48): dieselben Logins
       act: actionsAllowed(cfg, login),
+      // Repos anbinden, reparieren, pausieren, abhängen (#49): jeder Login aus admin.users, eine Aktion zur Zeit
+      repos: !busy,
     },
   };
 }
@@ -702,6 +791,11 @@ export function createHandler(getConfig: () => Config) {
           if (split && (!/^\d{4}-\d{2}-\d{2}$/.test(split) || !Number.isFinite(Date.parse(split)))) return json(400, { error: "bad-date" });
           return json(200, statsFor(cfg, { repo, days, split }));
         }
+        case "/api/repos/attachable": {
+          // Erst beim Öffnen des Formulars geladen, nicht mit jedem Status (Aufrufe an GitHub, 5 min im Cache)
+          try { return json(200, await attachableRepos(cfg, readRunnerState(cfg).login)); }
+          catch (e) { return json(503, { error: "github", detail: redact(String(e)).slice(0, 300) }); }
+        }
         case "/api/action/log": {
           const a = readAction(cfg);
           if (!a) return json(404, { error: "no-action" });
@@ -737,6 +831,12 @@ export function createHandler(getConfig: () => Config) {
         let body: any = {};
         try { body = await req.json(); } catch {}
         out = await requestBoardAction(cfg, login, body);
+        break;
+      }
+      case "/api/repos": {
+        let body: any = {};
+        try { body = await req.json(); } catch {}
+        out = await requestRepoAction(cfg, login, body);
         break;
       }
       default: return text(404, "Not found");

@@ -220,7 +220,7 @@ Der Runner pingt nach jedem Durchlauf, auch wenn einzelne Repos Fehler melden. B
 
 ## 6d. Admin-Seite (optional)
 
-Eine Status-Seite im Browser (auch am Handy): Läuft der Runner, welche Version und Läufe, pro Repo der Deploy-Stand und alles, was auf dich wartet (Board, siehe unten), das Log live. Dazu die Knöpfe **Rollout** (neueste Veröffentlichung), **Zurück zu vX.Y.Z** (vorige Version, Abschnitt 11b), **Runner neu starten** (alle drei nur, solange kein Lauf aktiv ist, auch kein Triage-Lauf), **Verbesserungs-Lauf starten**, **einzelnen Lauf stoppen**, **Triage** für Abhängigkeits-Updates und **Aktionen auf dem Board** (antworten, Änderung wünschen, erneut versuchen, Incident oder Spec übergeben, Voraussetzung bestätigen; siehe unten). Zugang nur mit deinem GitHub-Login. Die Seite läuft als eigener Dienst und funktioniert auch, wenn der Runner steht.
+Eine Status-Seite im Browser (auch am Handy): Läuft der Runner, welche Version und Läufe, pro Repo der Deploy-Stand und alles, was auf dich wartet (Board, siehe unten), das Log live. Dazu die Knöpfe **Rollout** (neueste Veröffentlichung), **Zurück zu vX.Y.Z** (vorige Version, Abschnitt 11b), **Runner neu starten** (alle drei nur, solange kein Lauf aktiv ist, auch kein Triage-Lauf), **Verbesserungs-Lauf starten**, **einzelnen Lauf stoppen**, **Triage** für Abhängigkeits-Updates **Aktionen auf dem Board** (antworten, Änderung wünschen, erneut versuchen, Incident oder Spec übergeben, Voraussetzung bestätigen; siehe unten) und **Repos** anbinden, reparieren, pausieren und abhängen, mit einer Checkliste der Einrichtung an jeder Karte (siehe unten). Zugang nur mit deinem GitHub-Login. Die Seite läuft als eigener Dienst und funktioniert auch, wenn der Runner steht.
 
 Voraussetzung: Die Vorschau läuft mit HTTPS (Schritt 6b, `preview.domain`), denn deren Caddy liefert auch die Admin-Seite aus.
 
@@ -305,6 +305,15 @@ Was die Seite tut, steht im Log der Seite: `journalctl -u software-factory-admin
   - **Übergeben ohne Vorprüfung:** Das Issue entsteht ohne die lokale Vorprüfung von `/to-factory`. Die Prüfung der Factory wendet dieselben Regeln an; eine schwache Spec kommt als Rückfrage oder Ablehnung zurück. Abhängigkeiten nennt das Issue nicht, die Prüfung findet sie in der Spec.
 - Alle Texte kommen als reiner Text auf die Seite: kein Markdown, keine Bilder von außen, Links nur mit `https`.
 
+**Repos anbinden, einrichten, pausieren und abhängen (#49).** Ohne SSH, für jeden Login aus `admin.users`:
+
+- **Anbinden:** Im Abschnitt **Repos** zeigt „Repos zum Anbinden zeigen“ die Repos, die noch nicht angebunden sind, die der GitHub-Login der Factory lesen kann und deren Besitzer bekannt ist: der Login der Factory selbst, die Besitzer schon angebundener Repos und die Einträge in `admin.repoOwners` (z. B. `"repoOwners": ["meine-firma"]`). Andere Repos bietet die Seite nicht an, und eine Anfrage für sie weist sie ab. **Anbinden** startet `scripts/add-repo.sh besitzer/repo` als eigene systemd-Unit, wie den Rollout: dieselben Schritte wie auf dem Server (Labels, GitHub-Umgebungen, Eintrag in der Config, Board falls eingetragen). Die Ausgabe steht unter **Aktionen**. Der Runner liest die Config bei jedem Durchlauf und übernimmt die Issues des Repos innerhalb einer Minute. Ein schon angebundenes Repo noch einmal anbinden ändert nichts und meldet Erfolg.
+- **Nicht auf der Seite:** neue Projekte anlegen (`new-project.sh`, die nächsten Schritte sind ohnehin lokal) und den Betrieb auf diesem Server einrichten (`enable-operations.sh`, gibt Werte für Infisical aus).
+- **Checkliste:** An jeder Karte steht „Einrichtung: vollständig“ oder, aufklappbar, was offen ist: Factory-Labels (alle aus `add-repo.sh`), GitHub-Umgebungen `staging` und `production` (nur Standard-Branch, production mit Pflicht-Prüfer), Board (entfällt ohne Board), `.factory/setup.json` (gültig, mindestens ein Check), `.factory/delivery.json`, ein Workflow, der factory-pipelines aufruft, `CODEOWNERS` für `.github/`, `.factory/delivery.json` und `deploy/`, die Variablen `INFISICAL_PROJECT_ID` und `INFISICAL_IDENTITY_ID` im Repo, die Zuordnung im Incident-Intake (wenn er an ist) und, wenn laut `docs/operations.md` eine Umgebung auf diesem Server läuft, der Betrieb hier mit dem Befehl `./scripts/enable-operations.sh --repo besitzer/repo`. Was für die Betriebsart nicht gilt (ausgeliefert, kein Dienst), steht als „entfällt“. **Reparieren** führt die Schritte des Anbindens noch einmal aus; was das nicht beheben kann, ist als „von Hand“ markiert. Die Checkliste liest nur und fragt GitHub höchstens alle 10 Minuten.
+- **Pausieren:** Das Repo bleibt angebunden und sichtbar. Laufende Arbeit endet normal; danach startet die Factory dort nichts Neues: keine Läufe, keine Folgen des CI-Gates, kein Rebase und keine Aktualisierung von PRs im Review, keine Triage, keine neue Vorschau. Gespeichert als `paused` in der Config (mit Login und Zeit), also auch nach einem Neustart. Die Karte zeigt „Pausiert von … seit …“. **Fortsetzen** entfernt den Eintrag; wartende Issues starten beim nächsten Durchlauf. Von Hand: `./scripts/repo-control.sh pause|resume besitzer/repo`.
+- **Abhängen:** abgewiesen, solange ein Lauf des Repos aktiv ist (am besten erst pausieren). Entfernt das Repo aus `repos`; seine Vorschauen beendet der Runner beim nächsten Durchlauf. Labels, Issues, Board-Einträge und GitHub-Umgebungen bleiben, erneutes Anbinden macht dort weiter. Ordnet `incidents.projects` noch ein Projekt dem Repo zu, sagt die Seite das. Von Hand: `./scripts/repo-control.sh detach besitzer/repo`.
+- **Sicherheit:** dieselben Prüfungen wie bei den anderen Aktionen (Login aus `admin.users`, POST nur von der eigenen Seite, CSRF-Token). Der Repo-Name muss dem festen Muster `besitzer/name` entsprechen und in der Liste stehen, die die Seite angeboten hat; er geht als eigenes Argument an das Skript, nie in einen Shell-Befehl. Die Config schreibt nur `scripts/lib/config.sh`: unter einer Sperre, alle unbekannten Schlüssel bleiben, die Datei wird auf einmal ersetzt. Eine Aktion zur Zeit; je Aktion eine Zeile `admin:action` mit Login, Aktion, Repo und Ergebnis.
+
 **In Arbeit, fertig und der Verlauf eines Issues.** Unter den Einträgen jeder Karte stehen zwei eingeklappte Listen: **In Arbeit** (übergeben, Prüfung, freigegeben, Bau mit dem aktuellen Schritt und der Nummer des Laufs, Abnahme, wartet auf `#…`) und **Fertig in den letzten 7 Tagen**. Sie zählen nicht zu „Wartet auf dich“. Der Knopf **Verlauf** an jedem Factory-Issue klappt dessen Zeitleiste auf:
 
 - jeder Lauf mit Phase, Modus (neu, Antwort, Änderungswunsch, Nacharbeit, Update …), Ergebnis, Dauer und Schritten; ein fehlgeschlagener Lauf mit dem Grund aus der Lauf-Zusammenfassung (bereinigt), ein Lauf mit Rückfrage oder Zusammenfassung aufklappbar;
@@ -380,7 +389,7 @@ Dann im neuen Projektordner:
 
 ### Bestehendes Repo
 
-Ein Repo, das es schon gibt, bindest du **auf dem Server** an:
+Ein Repo, das es schon gibt, bindest du auf der Admin-Seite an (Abschnitt **Repos**, Schritt 6d), oder **auf dem Server**:
 
 ```bash
 cd /opt/software-factory
@@ -537,6 +546,8 @@ Die Konfiguration liegt in `/etc/software-factory/config.json`. Die wichtigsten 
 | `preview.max` | `1` | Gleichzeitige Vorschauen |
 | `preview.domain` | leer | Subdomain für HTTPS-Vorschauen (Schritt 6b) |
 | `preview.domainBlock` | `true` | `false`: Die Factory bedient die Vorschau-Domain auf Port 443 nicht selbst, weil ein anderer Dienst sie über `sites.d` bedient (Schritt 6b) |
+| `admin.repoOwners` | `[]` | Weitere GitHub-Accounts oder Organisationen, deren Repos die Admin-Seite zum Anbinden anbietet (zusätzlich zum Login der Factory und den Besitzern angebundener Repos, Schritt 6d) |
+| `paused` | leer | Pausierte Repos mit Login und Zeit, z. B. `{"dein-name/dein-repo": {"by": "dein-name", "at": "…"}}`. Schreibt die Admin-Seite bzw. `scripts/repo-control.sh`; die Factory startet dort nichts Neues (Schritt 6d) |
 | `project` | leer (aus) | GitHub-Projects-Board, z. B. `{"owner": "dein-name", "number": 1}`. Optional: Ohne steht der Status in den Labels und auf der Admin-Seite; nicht erreichbar wird einmal gemeldet, die Factory arbeitet weiter (Schritt 5) |
 | `allowedUsers` | `[]` | Weitere GitHub-Nutzer, deren Antworten und Änderungswünsche die Factory annimmt. Dein eigener Login zählt immer |
 | `improve.everyDays` | `0` (aus) | Automatischer Verbesserungs-Lauf alle X Tage. Sonst nur mit `factory-improve` |

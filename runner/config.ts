@@ -6,6 +6,12 @@ import { fileURLToPath } from "node:url";
 
 export type Config = {
   repos: string[];
+  /**
+   * Pausierte Repos (#49): bleiben angebunden und sichtbar, aber der Runner startet für sie nichts Neues (keine Läufe,
+   * keine Folgen des CI-Gates, kein Rebase und keine Aktualisierung von PRs im Review, keine Triage, keine Vorschau).
+   * Laufende Arbeit endet normal. Geschrieben von scripts/repo-control.sh (Admin-Seite oder Hand), mit Login und Zeit.
+   */
+  paused?: Record<string, { by?: string; at?: string }>;
   label: string;
   /** Factory-Sprache (BCP 47): Spalten des gemeinsamen Boards und Hinweise auf dem Server. Standard: de.
    *  Die Sprache der Ausgaben in einem Projekt steht in dessen `.factory/setup.json` → `language`. */
@@ -65,7 +71,11 @@ export type Config = {
    * Admin-Seite (admin/main.ts, eigener Dienst software-factory-admin, eingerichtet mit `factory-admin install`).
    * Zugang nur mit GitHub-Login über oauth2-proxy, und nur für `users`. Unabhängig von allowedUsers.
    */
-  admin?: { domain: string; users: string[]; oauthClientId: string; port?: number };
+  admin?: {
+    domain: string; users: string[]; oauthClientId: string; port?: number;
+    /** Weitere Besitzer (Accounts oder Organisationen), deren Repos die Seite zum Anbinden anbietet (#49) */
+    repoOwners?: string[];
+  };
 };
 
 export type Comment = { author: { login: string } | null; body: string; createdAt: string; url?: string };
@@ -113,6 +123,13 @@ export function modelOf(cfg: Pick<Config, "model" | "models">, key: ModelPhase):
   return { model: entry?.model || cfg.model, ...(entry?.effort ? { effort: entry.effort } : {}) };
 }
 export type Mode = "new" | "answer" | "change-request" | "retry" | "rework" | "resume" | "dependencies-merged" | "update" | "reverify" | "ci-failed";
+
+/** Ist das Repo pausiert (#49)? */
+export const isPaused = (cfg: Pick<Config, "paused">, repo: string): boolean =>
+  !!cfg.paused && typeof cfg.paused === "object" && Object.prototype.hasOwnProperty.call(cfg.paused, repo);
+
+/** Name eines Repos, wie er als Argument an ein Skript gehen darf: besitzer/name, nur diese Zeichen (#49; `_` für Logins von Enterprise Managed Users) */
+export const REPO_NAME = /^[A-Za-z0-9][A-Za-z0-9_-]{0,38}\/(?!\.\.?$)[A-Za-z0-9._-]{1,100}$/;
 
 export const CONFIG_PATH = process.env.FACTORY_CONFIG ?? "/etc/software-factory/config.json";
 /** Ordner des Factory-Repos auf dem Server (z. B. /opt/software-factory) */

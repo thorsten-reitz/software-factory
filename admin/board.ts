@@ -7,6 +7,8 @@
 //   2. REST: Workflow-Läufe, die auf eine Freigabe warten
 //   3. nur wenn nötig: GraphQL für Plattform-Specs und Specs ohne Issue (Text bzw. Datum der letzten Änderung)
 //   4. nur bei wartenden Läufen: pro Lauf die Umgebungen, auf die er wartet
+//   5. Checkliste der Einrichtung (#49): Labels und Dateien stehen in Aufruf 1; Umgebungen, Variablen und die
+//      Verknüpfung mit dem Board kommen aus repos.ts (setupExtras), dort SETUP_TTL_MS im Cache
 
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
@@ -18,6 +20,7 @@ import { SECRET_NAME } from "../runner/report.ts";
 import { type IndexRow, parseIndex, specPath, titleHasId } from "../runner/feature-index.ts";
 import type { ActionView, BoardAction } from "../runner/actions.ts";
 import { latestRelease, pipelineCalls, pipelinesView, type PipelinesView } from "./health.ts";
+import { setupCheck, setupExtras, type SetupCheck } from "./repos.ts";
 
 /** Status der Factory-Issues, die einen Menschen brauchen (Label factory:<status>) */
 export const ATTENTION = ["question", "rejected", "failed", "review", "paused"];
@@ -101,6 +104,12 @@ export type RepoCard = {
   pipelines: PipelinesView | null;
   /** Aktionen vom Board, deren Eintrag nicht mehr da ist (#48). Live in main.ts ergänzt. */
   actions?: ActionNote[];
+  /** Checkliste der Einrichtung (#49). null: Abfrage nicht lesbar */
+  setup?: SetupCheck | null;
+  /** Pausiert (#49): von wem, seit wann. Live in main.ts aus der Config ergänzt. */
+  paused?: { by: string | null; at: string | null } | null;
+  /** Projekte, die incidents.projects diesem Repo zuordnet (Hinweis beim Abhängen). Live in main.ts ergänzt. */
+  incidentProjects?: string[];
 };
 
 const short = (s: unknown, max = 300) => redact(String(s ?? "")).replace(/\s+/g, " ").trim().slice(0, max);
@@ -212,6 +221,13 @@ export const BOARD_QUERY = `query($owner: String!, $name: String!, $label: Strin
     defaultBranchRef { name }
     index: object(expression: "HEAD:features/INDEX.md") { ... on Blob { text } }
     workflows: object(expression: "HEAD:.github/workflows") { ... on Tree { entries { name object { ... on Blob { text } } } } }
+    setupFile: object(expression: "HEAD:.factory/setup.json") { ... on Blob { text } }
+    deliveryFile: object(expression: "HEAD:.factory/delivery.json") { ... on Blob { text } }
+    operationsFile: object(expression: "HEAD:docs/operations.md") { ... on Blob { text } }
+    codeowners: object(expression: "HEAD:.github/CODEOWNERS") { ... on Blob { text } }
+    codeownersRoot: object(expression: "HEAD:CODEOWNERS") { ... on Blob { text } }
+    codeownersDocs: object(expression: "HEAD:docs/CODEOWNERS") { ... on Blob { text } }
+    repoLabels: labels(first: 100) { nodes { name } }
     factory: issues(states: OPEN, labels: [$label], first: 100) {
       nodes {
         number title url createdAt updatedAt
@@ -626,7 +642,9 @@ export async function repoCard(cfg: Config, repo: string, now = Date.now()): Pro
   // factory-pipelines: Aufrufe aus den Workflows (in derselben Abfrage), neueste Version höchstens stündlich
   const calls = pipelineCalls(graph?.workflows);
   const pipelines = calls.length ? pipelinesView(calls, await latestRelease(calls[0].repo, now), nodes(graph?.prs)) : null;
-  return { repo, url: httpsUrl(graph?.url) ?? `https://github.com/${repo}`, error: errors.length ? errors.join(" · ") : null, deploys, items, deps, progress, done, pipelines };
+  // Checkliste der Einrichtung (#49): Fehler der Zusatzabfragen bleiben in der Checkliste, nicht im Fehler der Karte
+  const setup = graph ? setupCheck(cfg, repo, graph, await setupExtras(cfg, repo, graph, now), now) : null;
+  return { repo, url: httpsUrl(graph?.url) ?? `https://github.com/${repo}`, error: errors.length ? errors.join(" · ") : null, deploys, items, deps, progress, done, pipelines, setup };
 }
 
 const cache = new Map<string, { at: number; card: RepoCard }>();

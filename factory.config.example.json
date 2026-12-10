@@ -37,7 +37,8 @@
   "admin": {
     "domain": "",
     "users": [],
-    "oauthClientId": ""
+    "oauthClientId": "",
+    "repoOwners": []
   },
   "incidents": {
     "enabled": false,

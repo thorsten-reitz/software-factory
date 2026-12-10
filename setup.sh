@@ -67,8 +67,9 @@ install -d /var/lib/software-factory/jobs
 if jq -e '.preview.host == "AUTO" or .preview.password == "AUTO"' "$CONF_DIR/config.json" >/dev/null 2>&1; then
   IP=$(curl -fsS4 https://ifconfig.me || hostname -I | awk '{print $1}')
   PW=$(openssl rand -base64 18 | tr -d '/+=' | cut -c1-16)
-  TMP=$(mktemp)
-  jq --arg ip "$IP" --arg pw "$PW" '.preview.host = (if .preview.host == "AUTO" then $ip else .preview.host end) | .preview.password = (if .preview.password == "AUTO" then $pw else .preview.password end)' "$CONF_DIR/config.json" > "$TMP" && mv "$TMP" "$CONF_DIR/config.json" && chmod 600 "$CONF_DIR/config.json"
+  . scripts/lib/config.sh
+  chmod 600 "$CONF_DIR/config.json"
+  config_edit "$CONF_DIR/config.json" '.preview.host = (if .preview.host == "AUTO" then $ip else .preview.host end) | .preview.password = (if .preview.password == "AUTO" then $pw else .preview.password end)' --arg ip "$IP" --arg pw "$PW"
   echo "  Vorschau: http://$IP:4001… · Login factory · Passwort in $CONF_DIR/config.json"
   echo "  Für HTTPS (empfohlen): eine Subdomain auf $IP zeigen lassen und unter preview.domain eintragen (siehe Anleitung)"
 fi
