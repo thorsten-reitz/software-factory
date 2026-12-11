@@ -2514,7 +2514,7 @@ test("Seite (#85): zwei Schriftgrößen, Theme und Drilldowns in localStorage, S
   const sizes = new Set([...PAGE_CSS.matchAll(/font(?:-size)?:\s*(\d+)px/g)].map((m) => m[1]));
   assert.deepEqual([...sizes].sort(), ["12", "14"]);
   assert.ok(!/box-shadow:\s*0\s+\d/.test(PAGE_CSS), "keine Schlagschatten");
-  for (const k of ['"sf-theme"', '"sf-drills"', '"sf-window"', '"sf-lang"', "prefers-color-scheme", "prefers-reduced-motion"]) assert.ok(PAGE_JS.includes(k) || PAGE_CSS.includes(k), k);
+  for (const k of ['"sf-theme"', '"sf-groups"', '"sf-window"', '"sf-lang"', "prefers-color-scheme", "prefers-reduced-motion"]) assert.ok(PAGE_JS.includes(k) || PAGE_CSS.includes(k), k);
   assert.match(PAGE_JS, /ev\.key !== "\/"/);
   assert.match(PAGE_JS, /ev\.key === "Escape"/);
   // Zeile: Icon (Status als Tooltip und Name), ID, Titel. Kein sichtbarer Status nach dem Titel.
@@ -2546,6 +2546,152 @@ test("Seite (#85): Aufbau, Sprache über ?lang, Statistik in der Sprache der Sei
   assert.ok(stats.current.rows.length > 0);
   for (const k of ["sb_needs", "sb_slots", "sb_prereq", "cta_question", "noMatch", "rowAria", "hist_title", "q_source", "q_observed", "ph_wait", "nowAt", "drill_system"])
     assert.ok((ADMIN_TEXT.de as any)[k] && (ADMIN_TEXT.en as any)[k], k);
+});
+
+// ---------- Feedback zu v0.2.0: Statusgruppen, Drilldowns als Modal, beobachtete Repos, Dreiecke ----------
+
+/** Eine Funktion aus dem Skript der Seite herauslösen und mit ihren Abhängigkeiten auswerten (kein DOM nötig) */
+const pageFn = (name: string, prelude = "") => {
+  const m = PAGE_JS.match(new RegExp("\\nfunction " + name + "\\([^]*?\\n}\\n"));
+  assert.ok(m, name);
+  return new Function(prelude + m![0] + "; return " + name + ";")();
+};
+
+test("Statusgruppen: jede Zeile in genau einer Gruppe (fertig geschlossen, Spec und new geplant, alles dazwischen aktiv)", async () => {
+  const { laneGroup } = await import("./overview.ts");
+  const expect: Record<string, string> = {
+    done: "closed", new: "planned", checking: "active", approved: "active", working: "active", accepting: "active", waiting: "active",
+    question: "active", rejected: "active", failed: "active", review: "active", paused: "active",
+  };
+  for (const [status, group] of Object.entries(expect)) assert.equal(laneGroup("issue", status, status !== "done"), group, status);
+  assert.equal(laneGroup("issue", "review", false), "closed", "geschlossen ist geschlossen");
+  assert.equal(laneGroup("spec", "spec", true), "planned");
+  const d = derive();
+  const lanes = repoLanes({ repo: "a/b", url: "https://github.com/a/b", ...d } as any, new Map(), at("2026-12-10T12:00:00Z"));
+  assert.ok(lanes.every((l: any) => ["closed", "planned", "active"].includes(l.group)));
+  for (const l of lanes as any[]) assert.equal(l.group, laneGroup(l.kind, l.status, l.open), l.key);
+  assert.ok(lanes.filter((l: any) => l.kind === "spec").every((l: any) => l.group === "planned"));
+});
+
+test("Statusgruppen: Filter und Zahl der ausgeblendeten Zeilen je Gruppe; Suche zuerst, gewählte Zeile bleibt", () => {
+  const filterLanes = pageFn("filterLanes", 'const GROUPS = ["closed", "planned", "active"];');
+  const lanes = [
+    ...Array.from({ length: 86 }, (_, i) => ({ key: "a/b#" + i, group: "closed", title: i === 3 ? "Login" : "x" })),
+    { key: "a/b:PROJ-4", group: "planned", title: "Login spec" }, { key: "a/b#200", group: "planned", title: "y" },
+    { key: "a/b#300", group: "active", title: "Login bug" },
+  ];
+  const all = () => true;
+  const def = filterLanes(lanes, all, new Set(["planned", "active"]), null);
+  assert.equal(def.shown.length, 3);
+  assert.deepEqual(def.hidden, { closed: 86, planned: 0, active: 0 });
+  const none = filterLanes(lanes, all, new Set(), null);
+  assert.deepEqual(none.hidden, { closed: 86, planned: 2, active: 1 });
+  assert.equal(none.shown.length, 0);
+  // Mit Suche zählen nur Treffer
+  const q = filterLanes(lanes, (l: any) => l.title.includes("Login"), new Set(["active"]), null);
+  assert.deepEqual(q.shown.map((l: any) => l.key), ["a/b#300"]);
+  assert.deepEqual(q.hidden, { closed: 1, planned: 1, active: 0 });
+  // Die gewählte Zeile (z. B. aus "Wartet auf dich" angeklickt) bleibt sichtbar und zählt nicht als ausgeblendet
+  const sel = filterLanes(lanes, all, new Set(["active"]), "a/b:PROJ-4");
+  assert.ok(sel.shown.some((l: any) => l.key === "a/b:PROJ-4"));
+  assert.equal(sel.hidden.planned, 1);
+});
+
+test("Statusgruppen auf der Seite: drei Kästchen neben der Suche, Vorgabe gespeichert, Leiste und Wartet auf dich ungefiltert", async () => {
+  reset();
+  const h = createHandler(() => cfg());
+  for (const lang of ["de", "en"] as const) {
+    const html = await (await h(req("/?lang=" + lang, { user: "thorsten-reitz" }))).text();
+    for (const g of ["closed", "planned", "active"]) {
+      assert.ok(html.includes(`data-group="${g}"`), g);
+      assert.ok(html.includes(ADMIN_TEXT[lang][`grp_${g}` as "grp_closed"]), lang + " " + g);
+      assert.ok((ADMIN_TEXT[lang] as any)["grpHidden_" + g].includes("{n}"));
+    }
+    assert.ok(html.indexOf('data-group="active"') < html.indexOf('id="search"'), "neben der Suche");
+    assert.ok(html.includes('id="grp-hidden"'));
+  }
+  assert.match(PAGE_JS, /let groupsOn = new Set\(\["planned", "active"\]\);/);
+  assert.match(PAGE_JS, /store\.set\("sf-groups"/);
+  // Zähler und Karten aus allen Einträgen, nur die Suche filtert die Karten
+  assert.match(PAGE_JS, /renderBar\(s, \{ needs: items\.length, prereq, unreachable \}\);/);
+  assert.match(PAGE_JS, /const cards = renderQueue\(items, q\);/);
+  assert.ok(!PAGE_JS.slice(PAGE_JS.indexOf("function queueItems"), PAGE_JS.indexOf("// ---------- Detail")).includes("groupsOn"), "Karten ohne Gruppenfilter");
+});
+
+test("Drilldowns als Modal: eines zur Zeit, Esc, Schließen und Klick daneben, Fokus zurück, Seite rollt nicht, Inhalt bleibt im DOM", async () => {
+  reset();
+  const h = createHandler(() => cfg());
+  const html = await (await h(req("/", { user: "thorsten-reitz" }))).text();
+  const dialog = html.slice(html.indexOf('<dialog id="drill"'), html.indexOf("</dialog>"));
+  assert.ok(dialog.length > 0);
+  for (const id of ["stats", "system", "watched", "log"]) {
+    assert.ok(html.includes(`data-drill="${id}" aria-haspopup="dialog"`), id);
+    assert.ok(dialog.includes(`<section id="${id}" class="drill" hidden>`), "im Modal: " + id);
+    assert.ok(dialog.includes(`data-tab="${id}"`), "Wechsel im Modal: " + id);
+  }
+  assert.equal((html.match(/<dialog/g) ?? []).length, 1, "ein Modal für alle");
+  assert.ok(dialog.includes('id="drill-close"') && dialog.includes(ADMIN_TEXT.de.drill_close));
+  assert.ok(dialog.includes('id="log-pause"') && dialog.includes('id="stats-repo"'));
+  assert.match(PAGE_JS, /dlg\.showModal\(\)/, "Fokus im Modal, Seite dahinter inert, Esc schließt");
+  assert.match(PAGE_JS, /function drillClosed\(\) \{[^]*?classList\.remove\("modal-open"\)[^]*?o\.focus\(/, "Fokus zurück zum Knopf, Seite rollt wieder");
+  assert.match(PAGE_JS, /dlg\.addEventListener\("close", drillClosed\);/);
+  assert.match(PAGE_JS, /ev\.newState === "closed"\) drillClosed\(\)/, "Esc räumt auch ohne close-Ereignis auf");
+  assert.match(PAGE_JS, /ev\.target === dlg && downOutside/, "Klick daneben");
+  assert.match(PAGE_JS, /classList\.add\("modal-open"\)/);
+  assert.match(PAGE_CSS, /html\.modal-open \{ overflow: hidden; \}/);
+  assert.match(PAGE_CSS, /dialog#drill::backdrop/);
+  assert.ok(!PAGE_JS.includes("sf-drills"), "Modal beim Laden zu");
+  // Ein Modal: Öffnen eines anderen ersetzt den Inhalt
+  const applyDrill = pageFn("applyDrill", "");
+  const els: Record<string, any> = { "drill-title": {} };
+  for (const id of ["stats", "system", "watched", "log"]) els[id] = { hidden: true };
+  const tabs = ["stats", "system", "watched", "log"].map((id) => ({ id, a: {} as any, getAttribute: () => id, setAttribute(k: string, v: string) { this.a[k] = v; }, textContent: id }));
+  const doc = { getElementById: (id: string) => els[id], querySelectorAll: () => tabs, querySelector: (q: string) => tabs.find((t) => q.includes('"' + t.id + '"')) };
+  const run = (open: string | null) => new Function("document", "DRILL_IDS", "drillOpen", "(" + applyDrill.toString() + ")()")(doc, ["stats", "system", "watched", "log"], open);
+  run("system");
+  assert.deepEqual(Object.entries(els).filter(([k, v]) => k !== "drill-title" && !v.hidden).map(([k]) => k), ["system"]);
+  run("log");
+  assert.deepEqual(Object.entries(els).filter(([k, v]) => k !== "drill-title" && !v.hidden).map(([k]) => k), ["log"]);
+  assert.equal(tabs.find((t) => t.id === "log")!.a["aria-current"], "true");
+  assert.equal(els["drill-title"].textContent, "log");
+  run(null);
+  assert.ok(["stats", "system", "watched", "log"].every((id) => els[id].hidden));
+  for (const k of ["drill_close", "drill_closeAria", "drill_reposSub"]) assert.ok((ADMIN_TEXT.de as any)[k] && (ADMIN_TEXT.en as any)[k], k);
+});
+
+test("Beobachtete Repos: eine Liste aller Repos mit Zustand, Reparieren, Pause/Fortsetzen, Abhängen, Checkliste, neben dem Anbinden", async () => {
+  reset();
+  const h = createHandler(() => cfg());
+  const html = await (await h(req("/?lang=en", { user: "thorsten-reitz" }))).text();
+  const sec = html.slice(html.indexOf('<section id="watched"'), html.indexOf('<section id="log"'));
+  assert.ok(sec.includes('id="repolist"') && sec.includes('id="attach"'), "Liste und Anbinden nebeneinander");
+  assert.ok(sec.includes(ADMIN_TEXT.en.reposList) && sec.includes(ADMIN_TEXT.en.reposAttachNew));
+  assert.ok(!html.slice(html.indexOf('<section id="system"'), html.indexOf('<section id="watched"')).includes('id="attach"'), "nicht mehr unter System");
+  // Jedes beobachtete Repo, auch eines ohne Karte, mit den Aktionen aus #49 und seiner Checkliste
+  assert.match(PAGE_JS, /const list = s\.repos\.map\(\(r\) => cards\.get\(r\) \?\?/);
+  const item = PAGE_JS.slice(PAGE_JS.indexOf("function repoItem"), PAGE_JS.indexOf("function renderRepoList"));
+  assert.match(item, /repoActionsNode\(c\)/);
+  assert.match(item, /setupNode\(c\)/);
+  assert.match(item, /c\.paused \? \["warn", T\.repoState_paused\]/);
+  const actions = PAGE_JS.slice(PAGE_JS.indexOf("function repoActionsNode"), PAGE_JS.indexOf("/** Anbinden"));
+  for (const a of ['btn("repair"', 'btn("resume"', 'btn("pause"', 'btn("detach"', "confirm(question)", "last.can.repos"]) assert.ok(actions.includes(a), a);
+  // Der Kopf jeder Gruppe zeigt den Stand der Einrichtung als Knopf, der die Liste öffnet
+  assert.match(PAGE_JS, /depsNode\(c\), setupButton\(c\),/);
+  assert.match(PAGE_JS, /openDrill\("watched", ev\.currentTarget\)/);
+  assert.match(PAGE_JS, /renderRepoList\(s\);/);
+  for (const k of ["reposList", "reposAttachNew", "repoState_active", "repoState_paused", "repoState_error"]) assert.ok((ADMIN_TEXT.de as any)[k] && (ADMIN_TEXT.en as any)[k], k);
+});
+
+test("Dreiecke: kein Kreis an derselben Stelle; Farbe der Phase, Rand in der Farbe des Grunds", () => {
+  const visibleMarks = pageFn("visibleMarks", "");
+  const p = (type: string, x: number) => ({ m: { type }, x });
+  const out = visibleMarks([p("start", 10), p("tri", 10.3), p("gate", 40), p("tri", 60), p("open", 61), p("tri", 99.5), p("head", 100)], 1.2);
+  assert.deepEqual(out.map((q: any) => q.m.type + "@" + q.x), ["tri@10.3", "gate@40", "tri@60", "tri@99.5"]);
+  assert.match(PAGE_JS, /trackNodes\(l, now, r\.track\.clientWidth\)/);
+  assert.match(PAGE_CSS, /\.mk-tri \{[^}]*background: var\(--tile\);[^}]*clip-path/);
+  assert.match(PAGE_CSS, /\.mk-tri::after \{[^}]*background: var\(--c\)/);
+  assert.match(PAGE_CSS, /\.lane\.sel \.mk-tri \{ background: var\(--sel\); \}/);
+  assert.ok(!/\.mk-tri[^}]*var\(--fg\)/.test(PAGE_CSS), "nicht mehr schwarz");
 });
 
 // ---------- Belege aus git und GitHub (#87) ----------

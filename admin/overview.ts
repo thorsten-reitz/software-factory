@@ -18,9 +18,23 @@ export type Lane = {
   status: string; since: string | null; open: boolean;
   /** events: Verlauf aus events.jsonl; label: nur der aktuelle Status seit dem Label-Wechsel; none: keine Zeit bekannt */
   history: "events" | "label" | "none";
+  /** Statusgruppe für den Filter der Seite: closed (fertig), planned (noch nicht begonnen), active (alles dazwischen) */
+  group: LaneGroup;
   segs: LaneSeg[]; marks: LaneMark[];
   needs?: number[]; run?: { n: number; startedAt: string; phase: string }; step?: string; ci?: boolean;
 };
+
+export type LaneGroup = "closed" | "planned" | "active";
+/**
+ * Jede Zeile in genau eine Gruppe: fertig (done, geschlossen) ist closed; eine nicht übergebene Spec und ein Issue mit
+ * factory:new (noch nicht geprüft) sind planned; alles dazwischen ist active, auch was auf dich wartet (question,
+ * rejected, failed, review, paused) und was auf Abhängigkeiten wartet (waiting: schon geprüft und freigegeben).
+ */
+export function laneGroup(kind: "issue" | "spec", status: string, open: boolean): LaneGroup {
+  if (kind === "spec") return "planned";
+  if (status === "done" || !open) return "closed";
+  return status === "new" ? "planned" : "active";
+}
 
 const RUN_PHASE: Record<string, LanePhase> = { check: "clar", build: "build", accept: "accept" };
 /** Phase eines Status ohne laufenden Agent: Arbeitsstatus ohne Lauf heißt warten (Platz, CI) */
@@ -83,7 +97,7 @@ type Row = { number: number; title: string; url: string; status: string; since: 
 export function issueLane(repo: string, row: Row, data: IssueData | undefined, now: number): Lane {
   const lane: Lane = {
     key: repo + "#" + row.number, kind: "issue", number: row.number, title: row.title, url: row.url, status: row.status,
-    since: row.since, open: row.open, history: "none", segs: [], marks: [],
+    since: row.since, open: row.open, history: "none", group: laneGroup("issue", row.status, row.open), segs: [], marks: [],
     ...(row.needs?.length ? { needs: row.needs } : {}), ...(row.run ? { run: row.run } : {}), ...(row.step ? { step: row.step } : {}), ...(row.ci ? { ci: true } : {}),
   };
   const live = row.run && Number.isFinite(Date.parse(row.run.startedAt))
@@ -133,7 +147,7 @@ export function specLane(repo: string, spec: { spec: string; title: string; url:
   const since = spec.since ? Date.parse(spec.since) : NaN;
   return {
     key: repo + ":" + spec.spec, kind: "spec", spec: spec.spec, title: spec.title, url: spec.url, status: "spec", since: spec.since, open: true,
-    history: "none", segs: Number.isFinite(since) ? [{ from: since, to: now, phase: "unknown" }] : [],
+    history: "none", group: "planned", segs: Number.isFinite(since) ? [{ from: since, to: now, phase: "unknown" }] : [],
     marks: [{ at: now, type: "head", phase: "human" }],
   };
 }

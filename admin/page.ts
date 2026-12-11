@@ -4,8 +4,9 @@
 // die CSP Stil-Attribute im Markup sperrt.
 //
 // Layout (#85): Statusleiste, "Wartet auf dich" mit Suche, eine Zeitleiste für alle Repos (eine Gruppe je Repo, eine
-// Zeile je Issue bzw. nicht übergebener Spec), das Detail der gewählten Zeile, darunter die Drilldowns Statistik,
-// System und Log. Alle 5 s an Ort und Stelle aktualisiert: Auswahl, Fokus, Suche, Entwürfe und offene Drilldowns bleiben.
+// Zeile je Issue bzw. nicht übergebener Spec, gefiltert nach Suche und Statusgruppe), das Detail der gewählten Zeile,
+// darunter die Knöpfe der Drilldowns Statistik, System, Repos und Log; jeder öffnet ein Modal über der Seite. Alle 5 s an
+// Ort und Stelle aktualisiert: Auswahl, Fokus, Suche, Filter, Entwürfe und das offene Modal bleiben.
 
 import type { AdminText } from "./strings.ts";
 
@@ -16,6 +17,7 @@ const safeJson = (v: unknown) => JSON.stringify(v).replace(/</g, "\\u003c");
 /**
  * Design-Tokens (#85). Die Tabelle des Issues, dazu Textfarben, die auf den Flächen 4,5:1 erreichen (okText, warnText,
  * failText; die Phasenfarben selbst sind als Text zu hell) und die Schrift auf gefüllten Status-Icons (onStrong, onBright).
+ * scrim: der Schleier hinter einem Drilldown-Modal (Feedback zu v0.2.0).
  */
 export const TOKENS = {
   light: {
@@ -24,6 +26,7 @@ export const TOKENS = {
     plan: "#C3CAD6", spec: "#A3B3D8", clar: "#7C99C9", build: "#2F5BD3", accept: "#6A45C4", review: "#D97A1E", human: "#F0B429",
     wait: "#9AA1AD", fail: "#C4352B", ship: "#1D8A5A",
     okText: "#16704A", warnText: "#8A5A00", failText: "#B3261E", onStrong: "#FFFFFF", onBright: "#1A1F2B",
+    scrim: "#1A1F2B73",
   },
   navy: {
     ground: "#08101E", tile: "#0F1A2E", soft: "#0C1627", line: "#22314C", fg: "#E4E9F3", muted: "#98A6C0",
@@ -31,6 +34,7 @@ export const TOKENS = {
     plan: "#3B4B68", spec: "#4C6290", clar: "#5F7EB8", build: "#5B84F0", accept: "#9D7EEC", review: "#F0A04B", human: "#F5C451",
     wait: "#6B7790", fail: "#F06A5E", ship: "#3FB884",
     okText: "#3FB884", warnText: "#F5C451", failText: "#F06A5E", onStrong: "#08101E", onBright: "#08101E",
+    scrim: "#000000A6",
   },
 } as const;
 /** Phasen mit gefülltem Icon (Schrift onStrong bzw. onBright); die anderen haben nur einen Rand in der Phasenfarbe */
@@ -39,6 +43,10 @@ export const FILLED_ICONS = { build: "onStrong", accept: "onStrong", fail: "onSt
 const vars = (t: Record<string, string>) => Object.entries(t).map(([k, v]) => `--${k}: ${v};`).join(" ");
 
 const SEARCH_ICON = `<svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-4-4"></path></svg>`;
+
+/** Drilldowns (#85), seit dem Feedback zu v0.2.0 je ein Modal über der Seite: id, Name, Untertitel */
+const DRILLS = [["stats", "stats", "drill_stats"], ["system", "drill_system", "drill_systemSub"], ["watched", "repos", "drill_reposSub"],
+  ["log", "log", "drill_logSub"]] as const;
 
 export function pageHtml(t: AdminText, login: string, csrf: string, lang: string): string {
   const h = escapeHtml;
@@ -71,6 +79,8 @@ export function pageHtml(t: AdminText, login: string, csrf: string, lang: string
 <section id="needs" class="area" aria-labelledby="needs-h">
   <div class="sec-head">
     <h2 id="needs-h">${h(t.board)}</h2><span id="needs-count" class="muted"></span>
+    <fieldset class="groups" aria-describedby="grp-hidden"><legend class="vh">${h(t.grp_label)}</legend>${(["closed", "planned", "active"] as const).map((g) =>
+      `<label><input type="checkbox" data-group="${g}" data-k="grp:${g}"> ${h(t[`grp_${g}`])}</label>`).join("")}</fieldset>
     <label class="search">${SEARCH_ICON}<span class="vh">${h(t.searchLabel)}</span><input id="search" type="search" autocomplete="off" spellcheck="false" placeholder="${h(t.searchPlaceholder)}" data-k="search"><kbd>/</kbd></label>
   </div>
   <div id="queue" class="queue" role="list"></div>
@@ -83,15 +93,22 @@ export function pageHtml(t: AdminText, login: string, csrf: string, lang: string
   </div>
   <div class="grid2 axis-row"><div></div><div id="axis" class="trk axis s muted"></div></div>
   <div id="groups"></div>
+  <div id="grp-hidden" class="grp-hidden s muted"></div>
   <div id="detail" hidden></div>
   <p id="nomatch" class="muted pad" hidden></p>
 </section>
 <footer id="drills">
   <nav class="drill-heads" aria-label="Drilldowns">
-    <button type="button" data-drill="stats" aria-controls="stats" aria-expanded="false" data-k="drill:stats"><b>${h(t.stats)}</b> <span class="s muted">${h(t.drill_stats)}</span></button>
-    <button type="button" data-drill="system" aria-controls="system" aria-expanded="false" data-k="drill:system"><b>${h(t.drill_system)}</b> <span class="s muted">${h(t.drill_systemSub)}</span></button>
-    <button type="button" data-drill="log" aria-controls="log" aria-expanded="false" data-k="drill:log"><b>${h(t.log)}</b> <span class="s muted">${h(t.drill_logSub)}</span></button>
+    ${DRILLS.map(([id, name, sub]) => `<button type="button" data-drill="${id}" aria-haspopup="dialog" aria-controls="drill" data-k="drill:${id}"><b>${h(t[name])}</b> <span class="s muted">${h(t[sub])}</span></button>`).join("\n    ")}
   </nav>
+</footer>
+<dialog id="drill" aria-labelledby="drill-title">
+  <div class="dlg-head">
+    <h2 id="drill-title" class="vh"></h2>
+    <nav class="dlg-tabs" aria-label="Drilldowns">${DRILLS.map(([id, name]) => `<button type="button" data-tab="${id}" data-k="tab:${id}">${h(t[name])}</button>`).join("")}</nav>
+    <button type="button" id="drill-close" class="dlg-close" aria-label="${h(t.drill_closeAria)}" data-k="drill-close">✕ ${h(t.drill_close)}</button>
+  </div>
+  <div class="dlg-body" id="drill-body">
   <section id="stats" class="drill" hidden>
     <div class="controls">
       <select id="stats-repo" aria-label="${h(t.repos)}"><option value="">${h(t.allRepos)}</option></select>
@@ -108,8 +125,13 @@ export function pageHtml(t: AdminText, login: string, csrf: string, lang: string
       <section id="version" class="tile"><h3>${h(t.version)}</h3><div class="body"></div></section>
       <section id="runs" class="tile"><h3>${h(t.runs)}</h3><div class="body"></div></section>
       <section id="state" class="tile"><h3>${h(t.state)}</h3><div class="body"></div></section>
-      <section id="attach" class="tile"><h3>${h(t.repos)}</h3><div class="body"></div></section>
       <section id="unassigned" class="tile" hidden><h3>${h(t.checksUnassignedTitle)}</h3><div class="body"></div></section>
+    </div>
+  </section>
+  <section id="watched" class="drill" hidden>
+    <div class="tiles repo-tiles">
+      <section id="repolist" class="tile"><h3>${h(t.reposList)}</h3><div class="body"></div></section>
+      <section id="attach" class="tile"><h3>${h(t.reposAttachNew)}</h3><div class="body"></div></section>
     </div>
   </section>
   <section id="log" class="drill" hidden>
@@ -121,7 +143,8 @@ export function pageHtml(t: AdminText, login: string, csrf: string, lang: string
     </div>
     <pre id="log-lines" class="log"></pre>
   </section>
-</footer>
+  </div>
+</dialog>
 </div>
 </body>
 </html>
@@ -180,6 +203,13 @@ ul { margin: 0; padding-left: 20px; } li { margin: 4px 0; overflow-wrap: anywher
 .search { margin-left: auto; display: flex; align-items: center; gap: 8px; width: 360px; padding: 0 8px; background: var(--soft); border: 1px solid var(--line); border-radius: 4px; color: var(--muted); }
 .search input { flex: 1; min-width: 0; border: 0; background: transparent; padding: 4px 0; outline: none; }
 .search input::-webkit-search-cancel-button { display: none; }
+.groups { margin: 0 0 0 auto; padding: 0; border: 0; display: flex; gap: 14px; align-items: center; }
+.groups label { display: inline-flex; gap: 4px; align-items: center; white-space: nowrap; cursor: pointer; }
+.groups + .search { margin-left: 0; }
+.grp-hidden:empty { display: none; }
+.grp-hidden { display: flex; flex-direction: column; gap: 4px; padding: 8px 14px; border-bottom: 1px solid var(--line); }
+.grp-hidden p { margin: 0; display: flex; gap: 8px; align-items: center; }
+.grp-hidden button { font-size: 12px; padding: 0 8px; }
 kbd { color: var(--muted); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; }
 /* Wartet auf dich: Karten in einer Reihe, höchstens fünf im Blick, die nächste rückt von rechts nach */
 .queue { display: flex; overflow-x: auto; background: var(--urgent); border-bottom: 1px solid var(--urgentLine); min-height: 64px; }
@@ -236,7 +266,9 @@ kbd { color: var(--muted); border: 1px solid var(--line); border-radius: 4px; pa
 .mk-head { width: 14px; height: 14px; background: var(--tile); border: 3px solid var(--c); }
 .mk-gate { width: 9px; height: 9px; background: var(--c); border: 2px solid var(--tile); }
 .mk-open { width: 9px; height: 9px; background: var(--tile); border: 2px solid var(--c); }
-.mk-tri { width: 0; height: 0; border-radius: 0; border-left: 8px solid var(--fg); border-top: 5px solid transparent; border-bottom: 5px solid transparent; }
+.mk-tri { width: 13px; height: 16px; border-radius: 0; background: var(--tile); clip-path: polygon(0 0, 100% 50%, 0 100%); }
+.mk-tri::after { content: ""; position: absolute; left: 2px; top: 3px; width: 8px; height: 10px; background: var(--c); clip-path: polygon(0 0, 100% 50%, 0 100%); }
+.lane.sel .mk-tri { background: var(--sel); }
 .clip { position: absolute; left: 0; top: 4px; padding-right: 4px; font-size: 12px; color: var(--muted); background: var(--tile); }
 .lane.sel .clip { background: var(--sel); }
 /* Status-Icon: Zeichen plus Farbe; gefüllt nur, wo die Schrift darauf 4,5:1 erreicht */
@@ -289,12 +321,29 @@ details > summary { cursor: pointer; }
 footer { background: var(--foot); display: flex; flex-direction: column; gap: 1px; margin-top: auto; }
 .drill-heads { display: flex; gap: 1px; background: var(--ground); }
 .drill-heads button { flex: 1; text-align: left; padding: 8px 14px; border: 0; border-radius: 0; background: var(--foot); }
-.drill-heads button[aria-expanded="true"] { background: var(--tile); }
-.drill { background: var(--foot); padding: 14px 20px; }
+.drill-heads button:hover { background: var(--tile); }
+html.modal-open { overflow: hidden; }
+dialog#drill { padding: 0; border: 1px solid var(--line); background: var(--foot); color: var(--fg); width: min(1200px, calc(100vw - 40px));
+  max-width: none; max-height: calc(100vh - 40px); }
+dialog#drill[open] { display: flex; flex-direction: column; }
+dialog#drill::backdrop { background: var(--scrim, #1A1F2B73); }
+.dlg-head { display: flex; gap: 1px; background: var(--ground); flex: none; }
+.dlg-tabs { display: flex; gap: 1px; flex: 1; min-width: 0; overflow-x: auto; }
+.dlg-head button { border: 0; border-radius: 0; background: var(--foot); padding: 8px 14px; white-space: nowrap; }
+.dlg-tabs button[aria-current="true"] { background: var(--tile); font-weight: 650; box-shadow: inset 0 -2px 0 var(--accent); }
+.dlg-body { overflow: auto; padding: 14px 20px; min-height: 0; }
+.drill { background: var(--foot); }
 .drill > .controls, .drill > .body { background: var(--tile); padding: 8px 14px; margin: 0; }
 .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 1px; }
 .tile { background: var(--tile); padding: 14px; min-width: 0; }
 .tile .banner { padding: 4px 0; }
+.repo-tiles { grid-template-columns: minmax(0, 2fr) minmax(320px, 1fr); }
+@media (max-width: 760px) { .repo-tiles { grid-template-columns: minmax(0, 1fr); } }
+.repo-item { padding: 8px 0; }
+.repo-item + .repo-item { border-top: 1px solid var(--line); }
+.repo-item .row { margin: 0; }
+.repo-item .setup { margin-top: 4px; }
+.setup-btn { font-size: 12px; padding: 0 8px; }
 pre.log, pre.output { margin: 8px 0 0; padding: 8px; background: var(--soft); border: 1px solid var(--line); max-height: 420px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
 #log pre.log { background: var(--tile); margin: 1px 0 0; }
 .line-error { color: var(--failText); }
@@ -906,21 +955,43 @@ function renderCapacity(s) {
 // Ausgabe steht wie beim Rollout unter der Statusleiste.
 const openSetups = new Set();
 const SETUP_CLASS = { ok: "ok", open: "warn", na: "muted", unknown: "bad" };
+/** Checkliste der Einrichtung, eingeklappt; offen bleibt sie über das Neuladen */
 function setupNode(c) {
   const s = c.setup;
-  const actions = repoActionsNode(c);
-  if (!s) return el("details", { class: "setup", open: openSetups.has(c.repo) || undefined,
-    ontoggle: (ev) => { if (ev.target.open) openSetups.add(c.repo); else openSetups.delete(c.repo); } }, el("summary", {}, T.repos), actions);
+  if (!s) return null;
   const open = s.items.filter((i) => i.state === "open" || i.state === "unknown").length;
   return el("details", { class: "setup", open: openSetups.has(c.repo) || undefined,
       ontoggle: (ev) => { if (ev.target.open) openSetups.add(c.repo); else openSetups.delete(c.repo); } },
-    el("summary", { class: s.complete ? "ok" : "warn" }, s.complete ? T.setupComplete : fmt("setupOpen", { n: open })),
+    el("summary", { class: s.complete ? "ok" : "warn" }, setupText(c)),
     el("ul", {}, s.items.map((i) => el("li", { class: SETUP_CLASS[i.state] ?? "" },
       (T["setup_" + i.key] ?? i.key) + ": " + (T["setupState_" + i.state] ?? i.state),
       i.detail ? " · " + (T["setupDetail_" + i.detail] ?? i.detail) : "",
       i.state !== "ok" && i.state !== "na" && i.fix ? " · " + T["setupFix_" + i.fix] : "",
       i.state !== "ok" && i.state !== "na" && i.command ? [" ", el("code", {}, i.command)] : null))),
-    el("div", { class: "muted" }, fmt("setupMode", { mode: T["mode_" + s.mode] ?? s.mode })), actions);
+    el("div", { class: "muted" }, fmt("setupMode", { mode: T["mode_" + s.mode] ?? s.mode })));
+}
+const setupText = (c) => !c.setup ? T.repos : c.setup.complete ? T.setupComplete
+  : fmt("setupOpen", { n: c.setup.items.filter((i) => i.state === "open" || i.state === "unknown").length });
+/** Im Kopf der Gruppe: Stand der Einrichtung als Knopf, der die Repo-Verwaltung öffnet */
+function setupButton(c) {
+  return el("button", { type: "button", class: "setup-btn " + (!c.setup ? "" : c.setup.complete ? "ok" : "warn"), "data-k": "setup:" + c.repo,
+    "aria-haspopup": "dialog", onclick: (ev) => openDrill("watched", ev.currentTarget) }, setupText(c));
+}
+/** Eine Zeile je beobachtetem Repo: Name, Zustand, Aktionen, Checkliste */
+function repoItem(s, c) {
+  const state = c.error ? ["bad", T.repoState_error] : c.paused ? ["warn", T.repoState_paused] : ["ok", T.repoState_active];
+  return el("div", { class: "repo-item" },
+    el("div", { class: "row" }, el("b", {}, c.url ? el("a", { href: c.url }, c.repo) : c.repo), el("span", { class: state[0] }, "● " + state[1]),
+      c.paused ? el("span", { class: "muted" }, fmt("repoPaused", { login: c.paused.by ?? "?", time: time(c.paused.at) })) : null),
+    c.error ? el("div", { class: "bad s" }, fmt("repoError", { error: c.error })) : null,
+    repoActionsNode(c),
+    setupNode(c));
+}
+function renderRepoList(s) {
+  const cards = new Map(s.board.repos.map((c) => [c.repo, c]));
+  const list = s.repos.map((r) => cards.get(r) ?? { repo: r, url: "https://github.com/" + r, setup: null, paused: null, incidentProjects: [] });
+  fill("repolist", el("div", { class: "muted" }, fmt("reposWatched", { n: s.repos.length })),
+    list.length ? list.map((c) => repoItem(s, c)) : el("p", { class: "muted" }, T.noRepos));
 }
 async function repoPost(action, repo) {
   const data = await post("/api/repos", { action, repo });
@@ -972,7 +1043,6 @@ function renderRepos(s) {
       attachList.errors.map((e) => el("div", { class: "bad" }, e.owner + ": " + e.error)));
   }
   fill("attach",
-    el("div", { class: "muted" }, fmt("reposWatched", { n: s.repos.length })),
     el("div", { class: "row" }, el("button", { type: "button", disabled: attachLoading, "data-k": "attach-show", onclick: loadAttachable },
       attachLoading ? T.attachLoading : attachList ? T.attachReload : T.attachShow)),
     form,
@@ -1103,11 +1173,41 @@ const matches = (q, hay) => q.every((w) => hay.includes(w));
 search.addEventListener("input", () => { if (last) render(last); });
 search.addEventListener("keydown", (ev) => { if (ev.key === "Escape") { search.value = ""; if (last) render(last); } });
 document.addEventListener("keydown", (ev) => {
-  if (ev.key !== "/" || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+  if (ev.key !== "/" || ev.ctrlKey || ev.metaKey || ev.altKey || dlg.open) return;
   const t = ev.target;
   if (t && (t.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(t.tagName))) return;
   ev.preventDefault(); search.focus(); search.select();
 });
+
+// ---------- Filter nach Statusgruppe (Feedback zu v0.2.0): geschlossen aus, geplant und aktiv an; bleibt in localStorage ----------
+const GROUPS = ["closed", "planned", "active"];
+let groupsOn = new Set(["planned", "active"]);
+try { const g = JSON.parse(store.get("sf-groups") || "null"); if (Array.isArray(g)) groupsOn = new Set(g.filter((x) => GROUPS.includes(x))); } catch {}
+/** Zeilen nach Suche (keep) und Gruppen (on); die gewählte Zeile bleibt sichtbar. hidden: Treffer der Suche je ausgeblendeter Gruppe. */
+function filterLanes(lanes, keep, on, selKey) {
+  const shown = [], hidden = { closed: 0, planned: 0, active: 0 };
+  for (const l of lanes) {
+    if (!keep(l)) continue;
+    const g = GROUPS.includes(l.group) ? l.group : "active";
+    if (on.has(g) || l.key === selKey) shown.push(l); else hidden[g]++;
+  }
+  return { shown, hidden };
+}
+function setGroup(g, on) {
+  if (on) groupsOn.add(g); else groupsOn.delete(g);
+  store.set("sf-groups", JSON.stringify(GROUPS.filter((x) => groupsOn.has(x))));
+  for (const b of document.querySelectorAll("[data-group]")) b.checked = groupsOn.has(b.getAttribute("data-group"));
+  if (last) render(last);
+}
+for (const b of document.querySelectorAll("[data-group]")) {
+  b.checked = groupsOn.has(b.getAttribute("data-group"));
+  b.addEventListener("change", () => setGroup(b.getAttribute("data-group"), b.checked));
+}
+function renderHidden(hidden) {
+  keepFocus(() => document.getElementById("grp-hidden").replaceChildren(...GROUPS.filter((g) => !groupsOn.has(g)).map((g) =>
+    el("p", {}, fmt("grpHidden_" + g, { n: hidden[g] }),
+      el("button", { type: "button", "data-k": "grp-show:" + g, onclick: () => setGroup(g, true) }, T.grpShow + ": " + T["grp_" + g])))));
+}
 
 // ---------- Zeilen der Zeitleiste ----------
 const WINDOWS = [6, 12, 24, 72, 144];
@@ -1146,7 +1246,7 @@ function select(key) {
   if (last) render(last);
   if (sel) { const d = document.getElementById("detail"); if (!d.hidden) d.scrollIntoView({ block: "nearest" }); }
 }
-function trackNodes(l, now) {
+function trackNodes(l, now, width) {
   const W = windowH * 3600000, start = now - W;
   const pos = (t) => Math.max(0, Math.min(100, ((t - start) / W) * 100));
   const out = [];
@@ -1158,10 +1258,17 @@ function trackNodes(l, now) {
     if (b <= a) continue;
     out.push(el("span", { class: "sg p-" + s.phase, style: { left: a + "%", width: b - a + "%" } }));
   }
-  for (const m of l.marks) if (m.at >= start) out.push(el("span", { class: "mk mk-" + m.type, style: { left: pos(m.at) + "%", "--c": "var(--" + m.phase + ")" } }));
+  for (const p of visibleMarks(l.marks.filter((m) => m.at >= start).map((m) => ({ m, x: pos(m.at) })), width ? (TRI_NEAR_PX / width) * 100 : 1.5))
+    out.push(el("span", { class: "mk mk-" + p.m.type, style: { left: p.x + "%", "--c": "var(--" + p.m.phase + ")" } }));
   // Eine Wartezeit, die vor dem Fenster begann, nennt ihre ganze Länge
   if (clipped) out.push(el("span", { class: "clip" }, "‹ " + span(Math.min(clipped.to, now) - clipped.from)));
   return out;
+}
+/** Wo ein Dreieck steht, kein Kreis an derselben Stelle: keiner, der es berühren würde (näher als TRI_NEAR_PX Pixel) */
+const TRI_NEAR_PX = 16;
+function visibleMarks(ps, near) {
+  const tris = ps.filter((p) => p.m.type === "tri").map((p) => p.x);
+  return ps.filter((p) => p.m.type === "tri" || !tris.some((x) => Math.abs(x - p.x) < near));
 }
 const rowNodes = new Map();
 function rowNode(l, now) {
@@ -1177,7 +1284,7 @@ function rowNode(l, now) {
   r.btn.setAttribute("aria-pressed", on ? "true" : "false");
   r.btn.setAttribute("aria-label", fmt("rowAria", { id, title, status: st, duration: since(l.since) }));
   r.btn.replaceChildren(icon(l.kind === "spec" ? "S" : STATUS_GLYPH[l.status] ?? "·", lanePhase(l), st), el("span", { class: "mono" }, id), el("span", { class: "ttl" }, title));
-  r.track.replaceChildren(...trackNodes(l, now));
+  r.track.replaceChildren(...trackNodes(l, now, r.track.clientWidth));
   return r.wrap;
 }
 function sync(parent, nodes) {
@@ -1194,7 +1301,7 @@ function groupHead(c) {
       c.grafana ? el("a", { href: c.grafana }, T.grafana) : null,
       checks.length ? el("span", {}, T.checks + ": ", checks.map(checkNode)) : null,
       c.pipelines ? pipelinesNode(c.pipelines) : null,
-      depsNode(c), setupNode(c),
+      depsNode(c), setupButton(c),
       !c.lanes || !c.lanes.length ? el("span", {}, T.nothingOpen) : null,
       c.paused ? el("p", { class: "banner warn" }, fmt("repoPaused", { login: c.paused.by ?? "?", time: time(c.paused.at) })) : null,
       c.error ? el("p", { class: "banner bad" }, fmt("repoError", { error: c.error })) : null,
@@ -1205,6 +1312,7 @@ function renderGroups(s, q) {
   const now = Date.parse(s.now) || Date.now();
   const used = new Set();
   visibleLanes = new Set();
+  const hidden = { closed: 0, planned: 0, active: 0 };
   const groups = s.board.repos.map((c) => {
     let g = groupNodes.get(c.repo);
     if (!g) {
@@ -1212,7 +1320,9 @@ function renderGroups(s, q) {
       g = { wrap: el("div", { class: "group" }, head, rows), head, rows };
       groupNodes.set(c.repo, g);
     }
-    const lanes = (c.lanes ?? []).filter((l) => !q.length || matches(q, laneHay(c.repo, l)));
+    const f = filterLanes(c.lanes ?? [], (l) => !q.length || matches(q, laneHay(c.repo, l)), groupsOn, sel);
+    for (const g of GROUPS) hidden[g] += f.hidden[g];
+    const lanes = f.shown;
     g.head.replaceChildren(...groupHead(c));
     sync(g.rows, lanes.map((l) => { used.add(l.key); visibleLanes.add(l.key); return rowNode(l, now); }));
     g.wrap.hidden = q.length > 0 && !lanes.length;
@@ -1220,6 +1330,7 @@ function renderGroups(s, q) {
   });
   sync(document.getElementById("groups"), groups);
   for (const k of [...rowNodes.keys()]) if (!used.has(k)) rowNodes.delete(k);
+  renderHidden(hidden);
   return visibleLanes.size;
 }
 function renderAxis(s) {
@@ -1378,7 +1489,7 @@ function renderBoard(s) {
   const cards = renderQueue(items, q);
   renderAxis(s);
   const rows = s.board.repos.length ? renderGroups(s, q) : 0;
-  if (!s.board.repos.length) document.getElementById("groups").replaceChildren(el("p", { class: "pad muted" }, T.noRepos));
+  if (!s.board.repos.length) { document.getElementById("groups").replaceChildren(el("p", { class: "pad muted" }, T.noRepos)); renderHidden({ closed: 0, planned: 0, active: 0 }); }
   renderDetail(s);
   const none = q.length > 0 && !rows && !cards;
   const nm = document.getElementById("nomatch");
@@ -1386,24 +1497,74 @@ function renderBoard(s) {
   nm.textContent = none ? fmt("noMatch", { q: search.value.trim() }) : "";
 }
 
-// ---------- Drilldowns (zu beim ersten Besuch; die Wahl bleibt in localStorage) ----------
-let drillsOpen = new Set();
-try { drillsOpen = new Set(JSON.parse(store.get("sf-drills") || "[]").filter((d) => ["stats", "system", "log"].includes(d))); } catch {}
-function applyDrills() {
-  for (const b of document.querySelectorAll("[data-drill]")) {
-    const id = b.getAttribute("data-drill"), on = drillsOpen.has(id);
-    b.setAttribute("aria-expanded", on ? "true" : "false");
-    document.getElementById(id).hidden = !on;
-  }
+// ---------- Drilldowns: je ein Modal über der Seite, immer nur eines (Feedback zu v0.2.0) ----------
+// Esc, der Knopf Schließen und ein Klick neben das Fenster schließen es; der Fokus kehrt zum Knopf zurück, der es
+// geöffnet hat. Die Seite dahinter rollt nicht. Der Inhalt bleibt im DOM und wird alle 5 s wie bisher an Ort und Stelle
+// aktualisiert: Rollposition, Entwürfe und die Pause des Logs bleiben.
+const dlg = document.getElementById("drill");
+const dlgBody = document.getElementById("drill-body");
+const DRILL_IDS = ["stats", "system", "watched", "log"];
+let drillOpen = null;
+let drillOpener = null;
+function applyDrill() {
+  for (const id of DRILL_IDS) document.getElementById(id).hidden = drillOpen !== id;
+  for (const b of document.querySelectorAll("[data-tab]")) b.setAttribute("aria-current", b.getAttribute("data-tab") === drillOpen ? "true" : "false");
+  const tab = drillOpen && document.querySelector('[data-tab="' + drillOpen + '"]');
+  document.getElementById("drill-title").textContent = tab ? tab.textContent : "";
 }
-for (const b of document.querySelectorAll("[data-drill]")) b.addEventListener("click", () => {
-  const id = b.getAttribute("data-drill");
-  if (drillsOpen.has(id)) drillsOpen.delete(id); else drillsOpen.add(id);
-  store.set("sf-drills", JSON.stringify([...drillsOpen]));
-  applyDrills();
-  if (id === "stats" && drillsOpen.has(id) && statsFilled) loadStats();
-});
-applyDrills();
+/**
+ * Auf dem Telefon ist die Seite breiter als der Bildschirm (min-width 1100 px) und der Browser weitet den Viewport: dann
+ * steht das Modal im sichtbaren Ausschnitt statt in der Mitte der ganzen Seite.
+ */
+function placeDrill() {
+  const v = window.visualViewport;
+  const props = ["margin", "left", "top", "width", "max-height"];
+  if (!v || !dlg.open || (innerWidth - v.width < 2 && innerHeight - v.height < 2)) { for (const p of props) dlg.style.removeProperty(p); return; }
+  const pad = Math.min(20, v.width * 0.03);
+  const set = { margin: "0", left: v.offsetLeft + pad + "px", top: v.offsetTop + pad + "px", width: v.width - 2 * pad + "px", "max-height": v.height - 2 * pad + "px" };
+  for (const p of props) dlg.style.setProperty(p, set[p]);
+}
+if (window.visualViewport) for (const e of ["resize", "scroll"]) window.visualViewport.addEventListener(e, placeDrill);
+function openDrill(id, opener) {
+  if (!DRILL_IDS.includes(id)) return;
+  const switching = dlg.open && drillOpen !== id;
+  drillOpen = id;
+  applyDrill();
+  if (!dlg.open) {
+    drillOpener = opener || document.activeElement;
+    document.documentElement.classList.add("modal-open");
+    dlg.showModal();
+    placeDrill();
+    dlgBody.scrollTop = 0;
+  } else if (switching) dlgBody.scrollTop = 0;
+  const tab = document.querySelector('[data-tab="' + id + '"]');
+  if (tab) tab.focus({ preventScroll: true });
+  if (id === "stats" && statsFilled) loadStats();
+  if (id === "watched" && last) { renderRepoList(last); renderRepos(last); }
+}
+/** Aufräumen nach dem Schließen, gleich auf welchem Weg (Esc, Knopf, daneben); einmal je Öffnen */
+function drillClosed() {
+  if (dlg.open || drillOpen === null) return;
+  drillOpen = null;
+  applyDrill();
+  document.documentElement.classList.remove("modal-open");
+  placeDrill();
+  const o = drillOpener;
+  drillOpener = null;
+  if (o && o.isConnected) o.focus({ preventScroll: true });
+}
+function closeDrill() { if (dlg.open) dlg.close(); drillClosed(); }
+// Esc schließt das Modal selbst; "close" kommt nicht in jedem Chromium zuverlässig, "toggle" schon: beides räumt auf
+dlg.addEventListener("close", drillClosed);
+dlg.addEventListener("toggle", (ev) => { if (ev.newState === "closed") drillClosed(); });
+// Klick neben das Fenster: nur, wenn er auch dort begann (Text markieren und daneben loslassen schließt nicht)
+let downOutside = false;
+dlg.addEventListener("pointerdown", (ev) => { downOutside = ev.target === dlg; });
+dlg.addEventListener("click", (ev) => { if (ev.target === dlg && downOutside) closeDrill(); downOutside = false; });
+document.getElementById("drill-close").addEventListener("click", closeDrill);
+for (const b of document.querySelectorAll("[data-drill]")) b.addEventListener("click", () => openDrill(b.getAttribute("data-drill"), b));
+for (const b of document.querySelectorAll("[data-tab]")) b.addEventListener("click", () => openDrill(b.getAttribute("data-tab")));
+applyDrill();
 
 // ---------- Statistik (#50) ----------
 const statsCtl = { repo: document.getElementById("stats-repo"), days: document.getElementById("stats-days"),
@@ -1450,10 +1611,10 @@ function render(s) {
   keepFocus(() => {
     document.getElementById("error").hidden = true;
     renderBoard(s); renderStrips(s);
-    renderCapacity(s); renderRunner(s); renderRepos(s); renderRuns(s); renderVersion(s); renderState(s); renderUnassigned(s.health); renderRepoOptions(s);
+    renderCapacity(s); renderRunner(s); renderRepos(s); renderRepoList(s); renderRuns(s); renderVersion(s); renderState(s); renderUnassigned(s.health); renderRepoOptions(s);
     fillStatsControls(s);
   });
-  if (drillsOpen.has("stats") && Date.now() - statsAt > 60000) loadStats();
+  if (drillOpen === "stats" && Date.now() - statsAt > 60000) loadStats();
 }
 
 async function load() {
