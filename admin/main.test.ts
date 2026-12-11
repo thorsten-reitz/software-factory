@@ -41,6 +41,8 @@ let releaseList: any[] | null = null;
  */
 type HistCommit = { oid: string; at: string; index: string | null; spec: boolean; pr?: { number: number; mergedAt: string; base?: string } };
 let histories: Record<string, { commits: HistCommit[]; truncated?: boolean; fail?: string }> = {};
+/** Aufgezeichnete Antwort der Abfrage für Releases und Deployments eines Merge-Commits (#88) */
+let deliveryAnswers: Record<string, { repository?: any; errors?: any[]; fail?: string }> = {};
 function historyAnswer(repo: string, cmd: string[], query: string): any {
   const h = histories[repo] ?? { commits: [] };
   const byOid = (oid: string) => h.commits.find((c) => c.oid === oid);
@@ -101,6 +103,11 @@ const streamOf = (s: string) => new Blob([s]).stream();
       const query = argValue(cmd, "query") ?? "";
       if (ghFails[repo]) { code = 1; out = ghFails[repo]; }
       else if (query.includes("closedFactory")) out = JSON.stringify({ data: { repository: graphs[repo] ?? null } });
+      else if (query.includes("deliveries")) {
+        const d = deliveryAnswers[repo];
+        if (!d || d.fail) { code = 1; out = d?.fail ?? "HTTP 403: Resource not accessible by integration"; }
+        else out = JSON.stringify({ data: { repository: d.repository }, ...(d.errors ? { errors: d.errors } : {}) });
+      }
       else if (/indexHistory|probeIndex|landing0/.test(query)) {
         if (histories[repo]?.fail) { code = 1; out = histories[repo].fail!; } else out = JSON.stringify({ data: { repository: historyAnswer(repo, cmd, query) } });
       }
@@ -152,7 +159,7 @@ const cfg = (extra: Partial<Config> = {}): Config => ({
 });
 const reset = () => {
   calls.length = 0; containers = {}; improveRunning = false; triageRunning = null; dockerDown = false;
-  graphs = {}; specAnswers = {}; waitingRuns = {}; pendingDeployments = {}; ghFails = {}; issueAnswers = {}; histories = {}; releases = {}; resetBoardCache(); resetReleaseCache();
+  graphs = {}; specAnswers = {}; waitingRuns = {}; pendingDeployments = {}; ghFails = {}; issueAnswers = {}; histories = {}; deliveryAnswers = {}; releases = {}; resetBoardCache(); resetReleaseCache();
   originUrl = ""; tagsAtCommit = ""; releaseList = null; resetReleasesCache(); repoLists = {}; resetRepoCaches();
 };
 const req = (path: string, init: RequestInit & { user?: string } = {}) => {
@@ -2664,6 +2671,7 @@ test("#87 AK-4/5: jedes Gate mit Güte, Quelle und Link; Fehler und gekürzte Li
   resetTimelineCache();
   const c = cfg({ allowedUsers: ["alice"] });
   histories["a/b"] = { commits: history(40, 5, 20) };
+  deliveryAnswers["a/b"] = { repository: { deliveries: { deployments: { nodes: [] } }, recentDeployments: { nodes: [] }, releases: { nodes: [] } } };
   issueAnswers["a/b#7"] = specIssue({ timelineItems: { pageInfo: { hasNextPage: true }, nodes: [] } },
     [pr12([review(30, "alice", "APPROVED", "2026-12-09T12:00:00Z")], "2026-12-10T07:59:00Z", { reviews: { pageInfo: { hasNextPage: true }, nodes: [review(30, "alice", "APPROVED", "2026-12-09T12:00:00Z")] } })]);
   const t = await issueTimeline(c, "a/b", 7, null, at("2026-12-10T12:00:00Z"));
@@ -2704,4 +2712,99 @@ test("#87 Last: Belege nur für das gewählte Issue, gecacht; gefundene Gates fr
   assert.equal(calls.filter((x) => x.cmd[0] === "gh").length, first + 1, "später: nur Issue und PR neu, die Gates nicht");
   assert.ok(calls.filter((x) => x.cmd[0] === "gh").every((x) => x.cmd[1] === "api" && x.cmd[2] === "graphql" && /^query\(/.test(argValue(x.cmd, "query") ?? "")),
     "nur lesende Abfragen");
+});
+
+// ---------- Auslieferung mit Beleg (#88) ----------
+
+const { deliveryOf, namesChange } = await import("./board.ts");
+const OTHER = "d".repeat(40), LATER = "e".repeat(40);
+const merge88 = { commit: MERGE, pr: 12, mergedAt: "2026-12-10T08:00:00Z", feature: "PROJ-3" };
+let depId = 100;
+const deploy88 = (env: string, commit: string, createdAt: string, statuses: [string, string, string?][], description = "") => ({
+  databaseId: depId++, environment: env, createdAt, description, commitOid: commit, ref: { name: "main" },
+  statuses: { pageInfo: { hasNextPage: false }, nodes: statuses.map(([state, t, desc]) => ({ state, createdAt: t, description: desc ?? "", logUrl: `https://github.com/a/b/actions/runs/${depId}` })) },
+});
+const release = (tag: string, commit: string, publishedAt: string, description = "", extra: Record<string, unknown> = {}) =>
+  ({ tagName: tag, name: tag, url: `https://github.com/a/b/releases/tag/${tag}`, publishedAt, isDraft: false, tagCommit: { oid: commit }, description, ...extra });
+const deliveryRepo = (own: any[], recent: any[], rels: any[], more = false) => ({
+  deliveries: { deployments: { pageInfo: { hasNextPage: false }, nodes: own } },
+  recentDeployments: { nodes: recent },
+  releases: { pageInfo: { hasNextPage: more }, nodes: rels },
+});
+
+test("#88 Verweis: nur ausdrücklich (#12, /pull/12, PROJ-3); #120, PROJ-30 und &#12; zählen nicht", () => {
+  for (const t of ["Deploy #12", "fix (#12)", "https://github.com/a/b/pull/12", "proj-3 export", "PROJ-3: Export"]) assert.ok(namesChange(t, merge88), t);
+  for (const t of ["Deploy #120", "PROJ-30", "x&#12;", "#1", "issue 12", ""]) assert.ok(!namesChange(t, merge88), t);
+});
+
+test("#88 AK-1/2: nur Merge-Commit oder Verweis verlängert die Zeile; Sammel-Release und fremder letzter staging-Deploy nicht", () => {
+  // (a) späteres Sammel-Release enthält den Commit nur in seiner Geschichte; (b) zuletzt nach staging deployt: ein anderes Issue
+  const collective = release("v2.0", LATER, "2026-12-11T09:00:00Z", "Sammel-Release mit allem seit v1.9 (#13, #120)");
+  const otherStaging = deploy88("staging", OTHER, "2026-12-11T10:00:00Z", [["SUCCESS", "2026-12-11T10:05:00Z"]], "Deploy #13");
+  const none = deliveryOf(deliveryRepo([], [otherStaging], [collective]), merge88);
+  assert.deepEqual([none.state, none.releases, none.deploys, none.incomplete], ["read", [], [], []]);
+  // Mit Beleg: Deploy desselben SHA, Release am Merge-Commit, Release mit Verweis
+  const own = deploy88("staging", MERGE, "2026-12-10T08:02:00Z", [["IN_PROGRESS", "2026-12-10T08:02:10Z"], ["SUCCESS", "2026-12-10T08:06:00Z"]]);
+  const d = deliveryOf(deliveryRepo([own], [otherStaging, own], [collective, release("v1.9.1", OTHER, "2026-12-10T12:00:00Z", "Enthält PROJ-3"), release("v1.9", MERGE, "2026-12-10T09:00:00Z")]), merge88);
+  assert.deepEqual(d.deploys.map((x) => [x.environment, x.result, x.successAt, x.link]), [["staging", "success", "2026-12-10T08:06:00Z", "sha"]], "einmal, trotz zweier Listen");
+  assert.deepEqual(d.releases.map((r) => [r.tag, r.at, r.link]), [["v1.9", "2026-12-10T09:00:00Z", "sha"], ["v1.9.1", "2026-12-10T12:00:00Z", "reference"]]);
+  assert.ok(d.deploys[0].url?.startsWith("https://"));
+});
+
+test("#88 AK-3/4: nur Release zeigt Tag und Zeit; Deploy Umgebung und belegtes Ergebnis; Fehlschlag und Rollback bleiben, früherer Erfolg mit Umgebung", () => {
+  const rel = deliveryOf(deliveryRepo([], [], [release("v1.9", MERGE, "2026-12-10T09:00:00Z")]), merge88);
+  assert.deepEqual([rel.releases.length, rel.deploys.length], [1, 0], "ein Release belegt keinen Deploy");
+  const ds = [
+    deploy88("staging", MERGE, "2026-12-10T08:02:00Z", [["SUCCESS", "2026-12-10T08:06:00Z"], ["INACTIVE", "2026-12-11T08:00:00Z"]]),
+    deploy88("production", MERGE, "2026-12-10T10:00:00Z", [["FAILURE", "2026-12-10T10:04:00Z"]]),
+    deploy88("production", MERGE, "2026-12-10T11:00:00Z", [["SUCCESS", "2026-12-10T11:05:00Z"], ["INACTIVE", "2026-12-10T12:00:00Z", "Rolled back to v1.8"]]),
+    deploy88("production", MERGE, "2026-12-10T13:00:00Z", [["WAITING", "2026-12-10T13:00:05Z"]]),
+  ];
+  const both = deliveryOf(deliveryRepo(ds, [], [release("v1.9", MERGE, "2026-12-10T09:00:00Z")]), merge88);
+  assert.equal(both.releases.length, 1);
+  assert.deepEqual(both.deploys.map((x) => `${x.environment}:${x.result}:${x.successAt ?? "-"}`), [
+    "staging:success:2026-12-10T08:06:00Z", "production:failure:-", "production:rolled-back:2026-12-10T11:05:00Z", "production:waiting:-"]);
+  assert.equal(both.deploys[2].resultAt, "2026-12-10T12:00:00Z");
+  for (const k of ["ev_release", "ev_deploy", "ev_deployOk", "dres_rolled-back", "dres_failure", "ev_deployApproval", "ev_deliveryUnknown"]) {
+    assert.ok((ADMIN_TEXT.de as any)[k] && (ADMIN_TEXT.en as any)[k], k);
+  }
+  assert.ok(PAGE_JS.includes('"dres_" + x.result') && PAGE_JS.includes('"ev_link_" + x.link'));
+});
+
+test("#88 AK-5/6: ohne Zugriff auf Deployments 'unbekannt' mit Hinweis, der Rest der Zeile bleibt; nur für gemergte Issues; offline", async () => {
+  reset();
+  resetTimelineCache();
+  const c = cfg({ allowedUsers: ["alice"] });
+  histories["a/b"] = { commits: history(30, 3, 10) };
+  issueAnswers["a/b#7"] = specIssue({ closedAt: "2026-12-10T08:01:00Z" }, [pr12([review(40, "alice", "APPROVED", "2026-12-09T12:00:00Z")], "2026-12-10T08:00:00Z")]);
+  const t = await issueTimeline(c, "a/b", 7, null, at("2026-12-10T12:00:00Z"));
+  assert.deepEqual([t.evidence.delivery?.state, t.evidence.delivery?.deploys.length], ["unknown", 0]);
+  assert.ok(t.evidence.incomplete.includes("deployments-error"));
+  assert.deepEqual([t.evidence.approved?.review, t.evidence.merged?.commit, t.evidence.specified.quality], [40, MERGE, "source"], "Rest bleibt");
+  // Releases ohne Berechtigung (Teilantwort): Deploys bleiben, Releases als Lücke genannt
+  resetTimelineCache();
+  deliveryAnswers["a/b"] = { repository: { ...deliveryRepo([deploy88("staging", MERGE, "2026-12-10T08:02:00Z", [["SUCCESS", "2026-12-10T08:06:00Z"]])], [], []), releases: null },
+    errors: [{ path: ["repository", "releases"], message: "Resource not accessible" }] };
+  const p = await issueTimeline(c, "a/b", 7, null, at("2026-12-10T12:00:00Z"));
+  assert.deepEqual([p.evidence.delivery?.state, p.evidence.delivery?.deploys.length], ["read", 1]);
+  assert.ok(p.evidence.incomplete.includes("releases-error"));
+  const deliveryCalls = calls.filter((x) => (argValue(x.cmd, "query") ?? "").includes("deliveries"));
+  assert.ok(deliveryCalls.every((x) => argValue(x.cmd, "oid") === MERGE), "gefragt wird nach dem Merge-Commit");
+  // Nicht gemergt: keine Abfrage, kein Abschnitt nach dem Merge
+  reset();
+  resetTimelineCache();
+  issueAnswers["a/b#7"] = specIssue({ closedAt: "2026-12-10T08:01:00Z" }, [pr12([], null, { state: "CLOSED" })]);
+  const closed = await issueTimeline(c, "a/b", 7, null, at("2026-12-10T12:00:00Z"));
+  assert.equal(closed.evidence.delivery, null);
+  assert.equal(calls.filter((x) => (argValue(x.cmd, "query") ?? "").includes("deliveries")).length, 0);
+  assert.ok(!process.env.GH_TOKEN || calls.every((x) => !x.cmd.some((a) => a.includes(process.env.GH_TOKEN!))));
+});
+
+test("#88 Freigabe einer Umgebung: Eintrag 'Freigabe' trägt den Commit des wartenden Laufs, das Detail ordnet ihn dem Merge zu", () => {
+  const graph = recorded();
+  const waiting = [{ run: { id: 5, html_url: "https://github.com/a/b/actions/runs/5", head_sha: MERGE, updated_at: "2026-12-10T09:00:00Z", name: "deploy" }, environments: ["production"] }];
+  const { items } = deriveRepo("a/b", { graph, specs: recordedSpecs(), waiting, summaries: recordedRuns() }, at("2026-12-10T12:00:00Z"));
+  const appr = items.find((i) => i.kind === "approval")!;
+  assert.deepEqual([appr.environment, appr.sha, appr.since], ["production", MERGE, "2026-12-10T09:00:00Z"]);
+  assert.ok(PAGE_JS.includes("i.sha !== ev.merged.commit"));
 });

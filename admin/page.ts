@@ -665,7 +665,7 @@ function gateSource(g) {
   if (g.source === "pr-merge") return T.src_prMerge;
   return g.commit ? fmt("src_commit", { sha: g.commit.slice(0, 7) }) : "";
 }
-function evidenceLines(ev) {
+function evidenceLines(ev, c) {
   if (!ev) return [];
   const gate = (g, phase, label) => !ev.spec ? evLine(null, phase, label + " · " + T.ev_noSpec, "unknown", null, -1)
     : !g.at ? evLine(null, phase, label + " · " + T.ev_timeUnknown, "unknown", null, -1)
@@ -678,11 +678,28 @@ function evidenceLines(ev) {
   }
   if (ev.merged) out.push(evLine(ev.merged.at, "ship", fmt(ev.approved ? "ev_merged" : "ev_mergedUnproven", { pr: ev.merged.pr }), "source", ev.merged.url, 1));
   else if (ev.closedUnmerged) out.push(evLine(null, "ship", T.ev_closedUnmerged, "unknown", null, 1));
+  // Auslieferung (#88): nur Releases und Deploys mit Beleg; nicht lesbar: unbekannt
+  const dl = ev.merged && ev.delivery;
+  if (dl && dl.state === "unknown") out.push(evLine(null, "ship", T.ev_deliveryUnknown, "unknown", null, 1));
+  for (const r of (dl && dl.releases) || []) {
+    out.push(evLine(r.at, "ship", fmt("ev_release", { tag: r.tag }) + " · " + T["ev_link_" + r.link], r.at ? "source" : "unknown", r.url, 1));
+  }
+  for (const x of (dl && dl.deploys) || []) {
+    const result = x.result === "success" && x.successAt ? fmt("ev_deployOk", { time: clock(x.successAt) })
+      : (T["dres_" + x.result] ?? x.result) + (x.successAt ? " · " + fmt("ev_deployWasOk", { time: clock(x.successAt) }) : "");
+    const text = fmt("ev_deploy", { env: x.environment, result }) + " · " + T["ev_link_" + x.link];
+    out.push(evLine(x.startedAt, "ship", text, x.startedAt ? "source" : "unknown", x.url, 1));
+  }
+  // Wartende Deploy-Freigabe für den Merge-Commit: aus dem Board, ohne eigene Abfrage
+  for (const i of (c && ev.merged && ev.merged.commit ? c.items : [])) {
+    if (i.kind !== "approval" || i.sha !== ev.merged.commit) continue;
+    out.push(evLine(i.since, "human", fmt("ev_deployApproval", { env: i.environment, duration: i.since ? since(i.since) : "–" }), i.since ? "source" : "unknown", i.url, 1));
+  }
   return out;
 }
 /** Stufen-Verlauf und Belege nach Zeit; ohne Zeit: Gates vor dem Beginn oben, alles andere unten */
-function histRows(d) {
-  const rows = [...evidenceLines(d.evidence), ...d.entries.map((e) => ({ at: e.at, rank: 0, nodes: stageLine(e) }))];
+function histRows(d, c) {
+  const rows = [...evidenceLines(d.evidence, c), ...d.entries.map((e) => ({ at: e.at, rank: 0, nodes: stageLine(e) }))];
   const k = (r) => (r.at ? Date.parse(r.at) : r.rank < 0 ? -Infinity : Infinity);
   return rows.map((r, i) => [r, i]).sort((a, b) => k(a[0]) - k(b[0]) || a[1] - b[1]).map((x) => x[0].nodes);
 }
@@ -1327,7 +1344,7 @@ function detailNodes(c, l) {
     links);
   const history = l.kind === "spec" ? el("p", { class: "muted" }, T.hist_none)
     : !tl || !tl.data ? el("p", { class: tl && tl.error ? "bad" : "muted" }, tl && tl.error ? fmt("timelineError", { error: tl.error }) : T.timelineLoading)
-    : el("div", { class: "hist", role: "list", "aria-label": T.hist_title }, histRows(d));
+    : el("div", { class: "hist", role: "list", "aria-label": T.hist_title }, histRows(d, c));
   const right = el("div", {}, el("h3", {}, T.hist_title),
     d && d.source === "github" ? el("p", { class: "muted s" }, T.timelineGithub) : null,
     d && d.error ? el("p", { class: "warn s" }, fmt("timelinePartial", { error: d.error })) : null,

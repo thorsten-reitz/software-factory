@@ -9,6 +9,7 @@ import { gh } from "../runner/shell.ts";
 import { readJobFile, redact } from "../runner/jobfiles.ts";
 import { type Config } from "../runner/config.ts";
 import { indexRowOf, specListed, specRefOf } from "../runner/feature-index.ts";
+import { readDelivery, type Delivery, type MergeFacts } from "./board.ts";
 import {
   classify, completeHistory, dedupeFacts, eventsOf, headFacts, readJsonl, runSpan, totals,
   type Category, type Change, type HeadFact, type MetricRun, type StatusEvent, type Totals,
@@ -180,6 +181,8 @@ export function buildTimeline(input: {
   now?: number; preview?: string | null;
   /** Roadmap- und Spec-Gate (#87), schon gelesen; fehlt: unbekannt */
   gates?: FeatureGates | null;
+  /** Releases und Deploys dieses Merges (#88), schon gelesen */
+  delivery?: Delivery | null;
   /** Darf dieser Login freigeben? (Entscheidung "only trusted comments count": Login der Factory oder allowedUsers) */
   trusted?: (login: string) => boolean;
 }): Timeline {
@@ -248,7 +251,7 @@ export function buildTimeline(input: {
       ...(input.preview ? { preview: input.preview } : {}),
     },
     heads: headFacts(runs, repo, issue),
-    evidence: evidenceOf(graph, input.gates ?? null, input.trusted ?? (() => false)),
+    evidence: evidenceOf(graph, input.gates ?? null, input.trusted ?? (() => false), input.delivery ?? null),
   };
 }
 
@@ -283,6 +286,8 @@ export type Evidence = {
   merged: { at: string; url: string | null; commit: string | null; pr: number } | null;
   /** Issue geschlossen ohne Merge: weder freigegeben noch ausgeliefert (EC-2) */
   closedUnmerged: boolean;
+  /** Releases und Deploys mit Beleg (#88); null: kein Merge, nichts nach dem Merge */
+  delivery: Delivery | null;
   /** Was fehlt (AK-14): Codes, die Seite nennt sie als "unvollständig" */
   incomplete: string[];
 };
@@ -321,7 +326,7 @@ export function reviewFacts(pr: GraphPr | null, trusted: (login: string) => bool
 }
 
 /** Alle Belege einer Zeile aus der Antwort von GitHub und den gelesenen Gates. Rein, ohne GitHub. */
-export function evidenceOf(graph: IssueGraph | null, gates: FeatureGates | null, trusted: (login: string) => boolean): Evidence {
+export function evidenceOf(graph: IssueGraph | null, gates: FeatureGates | null, trusted: (login: string) => boolean, delivery: Delivery | null = null): Evidence {
   const ref = specRefOf(graph?.body);
   const pr = prOf(graph);
   const mergedPr = graph?.prs.find((p) => p.mergedAt) ?? null;
@@ -333,6 +338,7 @@ export function evidenceOf(graph: IssueGraph | null, gates: FeatureGates | null,
   if (pr?.reviewsTruncated) incomplete.push("reviews-truncated");
   if (ref === "ambiguous") incomplete.push("spec-ambiguous");
   incomplete.push(...(gates?.incomplete ?? []));
+  if (mergedPr) incomplete.push(...(delivery?.incomplete ?? []));
   return {
     spec: ref && ref !== "ambiguous" ? ref : null,
     planned: gates?.planned ?? UNKNOWN_GATE, specified: gates?.specified ?? UNKNOWN_GATE,
@@ -342,6 +348,7 @@ export function evidenceOf(graph: IssueGraph | null, gates: FeatureGates | null,
       ...(first.commit ? { commit: first.commit } : {}) } : null,
     merged: mergedPr ? { at: mergedPr.mergedAt!, url: httpsUrl(mergedPr.url), commit: sha(mergedPr.mergeCommit), pr: mergedPr.number } : null,
     closedUnmerged,
+    delivery: mergedPr ? delivery : null,
     incomplete: [...new Set(incomplete)],
   };
 }
@@ -573,13 +580,25 @@ export function parseIssueGraph(data: any): IssueGraph | null {
 
 const TIMELINE_TTL_MS = 60_000;
 const graphCache = new Map<string, { at: number; graph: IssueGraph | null; error?: string }>();
-export const resetTimelineCache = () => { graphCache.clear(); gatesCache.clear(); };
+export const resetTimelineCache = () => { graphCache.clear(); gatesCache.clear(); deliveryCache.clear(); };
+
+/** Auslieferung je Merge-Commit (#88): Status von Deploys ändern sich, daher 5 Minuten; nicht lesbar: 60 s */
+const DELIVERY_TTL_MS = 5 * 60_000;
+const deliveryCache = new Map<string, { at: number; delivery: Delivery }>();
+async function cachedDelivery(repo: string, m: MergeFacts, now: number): Promise<Delivery> {
+  const k = `${repo}@${m.commit}`;
+  const hit = deliveryCache.get(k);
+  if (hit && now - hit.at < (hit.delivery.state === "read" ? DELIVERY_TTL_MS : TIMELINE_TTL_MS)) return hit.delivery;
+  const delivery = await readDelivery(repo, m);
+  deliveryCache.set(k, { at: now, delivery });
+  return delivery;
+}
 
 /**
  * Zeitleiste eines Issues. GitHub nicht erreichbar: aus den Dateien des Servers, mit Hinweis.
  * Aufrufe an GitHub (nur lesend, nur für das gewählte Issue): 1 Abfrage für Issue, PR und Reviews (60 s im Cache); mit einer
  * Spec dazu die Gates: 1 bis HISTORY_PAGES für die Geschichte, bis PROBE_ROUNDS für die Suche, 1 für den Merge der Funde
- * (gefunden: bis zum Neustart im Cache).
+ * (gefunden: bis zum Neustart im Cache). Gemergt (#88): 1 Abfrage für Deployments und Releases des Merge-Commits (5 min im Cache).
  */
 export async function issueTimeline(cfg: Config, repo: string, issue: number, preview: string | null = null, now = Date.now()): Promise<Timeline> {
   const key = `${repo}#${issue}`;
@@ -598,10 +617,13 @@ export async function issueTimeline(cfg: Config, repo: string, issue: number, pr
   }
   const ref = specRefOf(hit.graph?.body);
   const gates = ref && ref !== "ambiguous" ? await cachedGates(repo, ref, now) : null;
+  const merged = hit.graph?.prs.find((p) => p.mergedAt && sha(p.mergeCommit));
+  const delivery = merged ? await cachedDelivery(repo, { commit: sha(merged.mergeCommit)!, pr: merged.number, mergedAt: merged.mergedAt!,
+    feature: ref && ref !== "ambiguous" ? ref.id : null }, now) : null;
   const viewer = hit.graph?.viewer ?? "";
   const trusted = (login: string) => !!login && (login === viewer || (cfg.allowedUsers ?? []).some((u) => u.toLowerCase() === login.toLowerCase()));
   const t = buildTimeline({ repo, issue, label: cfg.label, events: eventsAll(cfg), runs: metricsOf(cfg), details: runDetails(cfg, repo, issue),
-    graph: hit.graph, now, preview, gates, trusted });
+    graph: hit.graph, now, preview, gates, trusted, delivery });
   return hit.error ? { ...t, error: hit.error } : t;
 }
 
