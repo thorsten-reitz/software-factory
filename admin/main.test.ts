@@ -2954,3 +2954,41 @@ test("#88 Freigabe einer Umgebung: Eintrag 'Freigabe' trägt den Commit des wart
   assert.deepEqual([appr.environment, appr.sha, appr.since], ["production", MERGE, "2026-12-10T09:00:00Z"]);
   assert.ok(PAGE_JS.includes("i.sha !== ev.merged.commit"));
 });
+
+test("Stufen-Verlauf: eine Wartezeit ist eine Zeile, mit Ende; Grund 'kein Platz' nur mit Beleg; laufender Lauf ist kein Warten", () => {
+  // Wie PROJ-12: übergeben (new), Runner setzt checking und startet sofort; der Container läuft noch
+  const evs = [ev("2026-12-11T08:26:00.000Z", null, "new"), ev("2026-12-11T08:26:20.000Z", "new", "checking")];
+  const base = { repo: "a/b", issue: 7, label: "factory", events: evs as any, details: [], graph: null, now: at("2026-12-11T08:30:00Z") };
+  const gaps = (t: any) => t.entries.filter((e: any) => e.kind === "gap");
+  // Ohne laufenden Container: eine Zeile (nicht je Status), sie dauert an, kein erfundener Grund
+  let t = buildTimeline({ ...base, runs: [] });
+  assert.equal(gaps(t).length, 1);
+  assert.equal(gaps(t)[0].until, undefined);
+  assert.equal(gaps(t)[0].reason, undefined);
+  // Mit dem laufenden Prüf-Lauf (sofort gestartet): kein Warten mehr, der Lauf steht als laufend da
+  t = buildTimeline({ ...base, runs: [], live: { phase: "check", mode: "new", startedAt: "2026-12-11T08:26:28Z", readyAt: "2026-12-11T08:26:21Z", slotWait: false } });
+  assert.equal(gaps(t).length, 1, "new und checking: eine Zeile");
+  assert.equal(gaps(t)[0].until, "2026-12-11T08:26:20.000Z", "endet, wo die Zeile des Laufs beginnt (Takt zählt zum Lauf)");
+  assert.equal(gaps(t)[0].reason, undefined, "sofort gestartet: kein 'kein freier Platz'");
+  assert.deepEqual(t.entries.filter((e: any) => e.kind === "run").map((e: any) => e.result), ["running"]);
+  // Längere Wartezeit, die mit dem Start endet: eine Zeile mit Ende; Grund nur, wenn der Lauf ihn belegt
+  const later = { phase: "check", mode: "new", startedAt: "2026-12-11T08:29:00Z" };
+  t = buildTimeline({ ...base, runs: [], live: { ...later, slotWait: false } });
+  assert.equal(gaps(t).length, 1);
+  assert.equal(gaps(t)[0].until, "2026-12-11T08:29:00.000Z");
+  assert.equal(gaps(t)[0].ms, 3 * 60_000);
+  assert.equal(gaps(t)[0].reason, undefined);
+  t = buildTimeline({ ...base, runs: [], live: { ...later, slotWait: true } });
+  assert.equal(gaps(t)[0].reason, "slot");
+  // Ältere Zeilen ohne sf.slot-wait: readyAt weit vor dem Start schreibt nur markReady; kurz davor: unbekannt
+  const done = (readyAt: string) => ({ t: "2026-12-11T08:29:30Z", repo: "a/b", issue: 7, phase: "check", mode: "new", status: "approved", seconds: 30,
+    startedAt: "2026-12-11T08:29:00Z", endedAt: "2026-12-11T08:29:30Z", readyAt });
+  t = buildTimeline({ ...base, runs: [done("2026-12-11T08:26:20Z")] as any });
+  assert.equal(gaps(t)[0].reason, "slot");
+  assert.equal(gaps(t)[0].until, "2026-12-11T08:29:00.000Z");
+  t = buildTimeline({ ...base, runs: [done("2026-12-11T08:28:59Z")] as any });
+  assert.equal(gaps(t)[0].reason, undefined);
+  // Seite: Grund nur aus reason, Ende als Text in beiden Sprachen
+  assert.match(PAGE_JS, /e\.reason === "slot" \? T\.gapNoSlot : ""/);
+  for (const k of ["gapUntil", "gapOngoing", "result_running"]) { assert.ok((ADMIN_TEXT as any).de[k] && (ADMIN_TEXT as any).en[k], k); }
+});

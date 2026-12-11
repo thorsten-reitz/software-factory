@@ -639,7 +639,7 @@ function timelineOf(repo, number) {
 }
 function gapText(e) {
   if (e.category === "you") return T["kind_" + e.status] ?? (e.status === "waiting" ? T.prog_waitingNone : e.status ?? "");
-  if (e.category === "queued") return T.gapNoSlot;
+  if (e.category === "queued") return e.reason === "slot" ? T.gapNoSlot : "";
   if (e.category === "dependencies") return (e.needs ?? []).map((n) => "#" + n).join(", ");
   return e.status ?? "";
 }
@@ -691,7 +691,8 @@ function stageLine(e) {
     case "run": phase = RUN_PHASE[e.phase] ?? "build";
       text = (T["mode_" + e.mode] ?? e.mode) + " · " + (T["result_" + e.result] ?? e.result) + " · " + span(e.ms) + (e.problem ? " – " + e.problem : ""); break;
     case "gap": phase = e.category === "you" && e.status === "review" ? "review" : e.category === "you" && e.status === "failed" ? "fail" : GAP_PHASE[e.category] ?? "wait";
-      text = (T["gap_" + e.category] ?? e.category) + " · " + span(e.ms) + (gapText(e) ? " · " + gapText(e) : ""); q = "observed"; break;
+      text = (T["gap_" + e.category] ?? e.category) + " · " + span(e.ms) + (gapText(e) ? " · " + gapText(e) : "")
+        + " · " + (e.until ? fmt("gapUntil", { time: clock(e.until) }) : T.gapOngoing); q = "observed"; break;
     case "ci": phase = "accept"; text = fmt("tl_ci", { result: T["ci_" + e.result] ?? e.result, sha: e.sha }); q = "observed"; break;
     case "comment": phase = "human"; text = fmt("tl_comment", { login: e.login }); break;
     default: return [];

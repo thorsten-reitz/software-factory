@@ -105,6 +105,7 @@ function attemptLabels(labels: Record<string, string>): Partial<Container> {
   if (answerAt) out.answerAt = answerAt;
   if (readyAt) out.readyAt = readyAt;
   if (head) out.head = head;
+  if (labels["sf.slot-wait"] === "1" || labels["sf.slot-wait"] === "0") out.slotWait = labels["sf.slot-wait"] === "1";
   return out;
 }
 
@@ -187,7 +188,7 @@ export async function launch(cfg: Config, repo: string, issue: Issue, phase: Pha
     ...(paused?.attempt && ATTEMPT_KEY.test(paused.attempt) ? ["--label", `sf.continues=${paused.attempt}`] : []),
     ...(paused?.mode && /^[a-z-]{1,40}$/.test(paused.mode) ? ["--label", `sf.origin-mode=${paused.mode}`] : []),
     ...(answerAt ? ["--label", `sf.answer-at=${answerAt}`] : []),
-    "--label", `sf.ready-at=${readyAt ?? new Date().toISOString()}`,
+    "--label", `sf.ready-at=${readyAt ?? new Date().toISOString()}`, "--label", `sf.slot-wait=${readyAt ? 1 : 0}`,
     ...(head ? ["--label", `sf.head=${head}`] : []),
   ];
   await setStage(cfg, repo, issue, status, { attempt });
@@ -286,7 +287,7 @@ export async function finish(cfg: Config, c: Container, reason?: string, opts: {
   const facts = redactDeep({
     attempt, origin: c.origin ?? c.phase, ...(c.continues ? { continues: c.continues } : {}), ...(c.originMode ? { originMode: c.originMode } : {}),
     startedAt: sourceTime(c.startedAt), endedAt: sourceTime(c.finishedAt), reportedAt: sourceTime(status.at),
-    ...(c.answerAt ? { answerAt: c.answerAt } : {}), ...(c.readyAt ? { readyAt: c.readyAt } : {}),
+    ...(c.answerAt ? { answerAt: c.answerAt } : {}), ...(c.readyAt ? { readyAt: c.readyAt } : {}), ...(c.slotWait !== undefined ? { slotWait: c.slotWait } : {}),
     ...(stepChanges ? { stepLog: stepChanges } : {}), ...(buildCheck ? { buildCheck } : {}),
     ...(decision ? { acceptance: { decision, sha: c.head ?? shaOf(readJobJson(join(dir, "verify.json"))?.sha), at: new Date().toISOString() } } : {}),
   });

@@ -3377,6 +3377,7 @@ test("#86 Neustart mitten im Lauf und Aufräumen bei done: Versuch, Schritte, vo
     assert.ok(run.includes(`ATTEMPT=${attempt}`));
     assert.equal(labelOf(run, "sf.origin"), "build");
     assert.equal(labelOf(run, "sf.ready-at"), "2026-12-11T09:00:00.000Z");
+    assert.equal(labelOf(run, "sf.slot-wait"), "1", "readyAt von markReady: wartete auf einen Platz");
     assert.equal(JSON.parse(readFileSync(join(config.dataDir, "state", "a__b__7.json"), "utf8")).ready, undefined, "beim Start gelöscht");
     const startEvent = jsonLines(join(config.dataDir, "events.jsonl")).pop();
     assert.equal(startEvent.to, "working");
@@ -3394,6 +3395,7 @@ test("#86 Neustart mitten im Lauf und Aufräumen bei done: Versuch, Schritte, vo
     const [c] = await J.listContainers();
     assert.equal(c.attempt, attempt);
     assert.equal(c.readyAt, "2026-12-11T09:00:00.000Z");
+    assert.equal(c.slotWait, true);
 
     writeFileSync(join(dir, "status.json"), JSON.stringify({ status: "accepting", pr: "https://x/pull/1", at: "2026-12-11T10:44:00Z", attempt }));
     writeFileSync(join(dir, "verify.json"), greenVerify(FULL_SHA));
@@ -3411,6 +3413,7 @@ test("#86 Neustart mitten im Lauf und Aufräumen bei done: Versuch, Schritte, vo
     assert.equal(m.endedAt, "2026-12-11T10:45:00.500Z");
     assert.equal(m.reportedAt, "2026-12-11T10:44:00.000Z");
     assert.equal(m.readyAt, "2026-12-11T09:00:00.000Z");
+    assert.equal(m.slotWait, true);
     assert.deepEqual(m.stepLog.map((s: any) => s.step), ["architecture", "implementing", "verifying", "implementing", "verifying"]);
     assert.equal(m.stepLog[3].at, "2026-12-11T10:25:00.000Z");
     assert.equal(m.buildCheck.result, "passed");
@@ -3461,6 +3464,7 @@ test("#86 Fortsetzung nennt den unterbrochenen Versuch; Antwortzeit; Abnahme gil
   await launch(config, "a/b", issue([]) as any, "accept", "new", "https://x/pull/1", undefined, {}, { head: FULL_SHA });
   run = lastRun();
   assert.equal(labelOf(run, "sf.head"), FULL_SHA);
+  assert.equal(labelOf(run, "sf.slot-wait"), "0", "ohne markReady: kein Warten auf einen Platz");
   assert.equal(labelOf(run, "sf.answer-at"), undefined, "nur bei Antwort, Änderungswunsch, Wiederholung, Fortsetzung");
 
   const cases: [Record<string, unknown>, string][] = [

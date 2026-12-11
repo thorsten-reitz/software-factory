@@ -11,8 +11,8 @@ import { type Config } from "../runner/config.ts";
 import { indexRowOf, specListed, specRefOf } from "../runner/feature-index.ts";
 import { readDelivery, type Delivery, type MergeFacts } from "./board.ts";
 import {
-  classify, completeHistory, dedupeFacts, eventsOf, headFacts, readJsonl, runSpan, totals,
-  type Category, type Change, type HeadFact, type MetricRun, type StatusEvent, type Totals,
+  ABSORB_MS, classify, completeHistory, dedupeFacts, eventsOf, headFacts, readJsonl, runSpan, totals,
+  type Category, type Change, type HeadFact, type Segment, type MetricRun, type StatusEvent, type Totals,
 } from "./stats.ts";
 
 const short = (s: unknown, max = 300) => redact(String(s ?? "")).replace(/\s+/g, " ").trim().slice(0, max);
@@ -111,10 +111,24 @@ export function runFacts(r: MetricRun): RunFacts {
 
 // ---------- Zeitleiste ----------
 
+/** Laufender Container (Labels des Versuchs, #86) */
+export type LiveRun = { phase: string; mode: string; startedAt: string; attempt?: string; readyAt?: string; slotWait?: boolean };
+
+/**
+ * Wartete ein Lauf vor dem Start auf einen freien Platz? Seit sf.slot-wait steht es im Lauf. Ältere Zeilen: nur wenn readyAt
+ * deutlich (ABSORB_MS) vor dem Start liegt; so früh schreibt es nur markReady. Sonst unbekannt (null), kein Grund.
+ */
+export function slotWaitOf(r: MetricRun): boolean | null {
+  if (typeof r.slotWait === "boolean") return r.slotWait;
+  const ready = Date.parse(r.readyAt ?? ""), start = Date.parse(r.startedAt ?? "");
+  return Number.isFinite(ready) && Number.isFinite(start) && start - ready >= ABSORB_MS ? true : null;
+}
+
 export type Entry =
   | { kind: "start"; at: string }
   | ({ kind: "run"; at: string; ms: number; phase: string; mode: string; result: string; turns: number | null; summary?: string; question?: string; problem?: string; detail?: string } & RunFacts)
-  | { kind: "gap"; at: string; ms: number; category: Category; status: string | null; needs?: number[] }
+  /** until: die Wartezeit ist zu Ende (fehlt: sie dauert an); reason "slot": belegt, dass kein Platz frei war (#86) */
+  | { kind: "gap"; at: string; ms: number; category: Category; status: string | null; needs?: number[]; until?: string; reason?: "slot" }
   | { kind: "comment"; at: string; login: string; url: string | null }
   /** Ergebnis des CI-Gates für einen Commit (#59); rebase: der Commit ist der Rebase, um den der Runner GitHub gebeten hat (#60) */
   /** head: voller SHA (#86; fehlt in Zeilen von vorher) */
@@ -185,6 +199,8 @@ export function buildTimeline(input: {
   delivery?: Delivery | null;
   /** Darf dieser Login freigeben? (Entscheidung "only trusted comments count": Login der Factory oder allowedUsers) */
   trusted?: (login: string) => boolean;
+  /** Laufender Container dieses Issues: zählt als Lauf bis jetzt (sonst stünde die Zeit als Warten da) */
+  live?: LiveRun | null;
 }): Timeline {
   const { repo, issue, graph } = input;
   const now = input.now ?? Date.now();
@@ -205,6 +221,10 @@ export function buildTimeline(input: {
     if (start !== null && (!changes.length || changes[0].at > start)) changes = [{ at: start, to: "new" }, ...changes];
   }
   const runs = dedupeFacts(input.runs.filter((r) => r.repo === repo && r.issue === issue));
+  const live = input.live && Number.isFinite(Date.parse(input.live.startedAt)) && Date.parse(input.live.startedAt) <= now ? input.live : null;
+  if (live) runs.push({ t: iso(now), repo, issue, phase: live.phase, mode: live.mode, status: "running", seconds: (now - Date.parse(live.startedAt)) / 1000,
+    startedAt: iso(Date.parse(live.startedAt)), endedAt: iso(now), ...(live.attempt ? { attempt: live.attempt } : {}),
+    ...(live.readyAt ? { readyAt: live.readyAt } : {}), ...(live.slotWait !== undefined ? { slotWait: live.slotWait } : {}) } as MetricRun);
   if (start === null && runs.length) start = Math.min(...runs.map((r) => runSpan(r).start));
   const doneAt = changes.find((c) => c.to === "done")?.at
     ?? (graph?.prs.find((p) => p.mergedAt)?.mergedAt ? Date.parse(graph.prs.find((p) => p.mergedAt)!.mergedAt!) : undefined);
@@ -214,7 +234,15 @@ export function buildTimeline(input: {
   const segments = start !== null ? classify(changes, runs, start, end) : [];
   const entries: Entry[] = [];
   if (start !== null) entries.push({ kind: "start", at: iso(start) });
+  // Eine Wartezeit ist eine Zeile: aufeinanderfolgende Wartezeiten auf einen Platz (z. B. new, dann checking) zusammen
+  const lines: Segment[] = [];
   for (const s of segments) {
+    const p = lines[lines.length - 1];
+    if (p && !p.run && !s.run && p.category === "queued" && s.category === "queued") p.end = s.end;
+    else lines.push({ ...s });
+  }
+  for (let i = 0; i < lines.length; i++) {
+    const s = lines[i], next = lines[i + 1];
     if (s.run) {
       const d = detailFor(s.run, input.details);
       entries.push({
@@ -224,7 +252,10 @@ export function buildTimeline(input: {
         ...(d?.problem ? { problem: d.problem } : {}), ...(d?.detail ? { detail: d.detail } : {}),
       });
     } else {
-      entries.push({ kind: "gap", at: iso(s.start), ms: s.end - s.start, category: s.category, status: s.status, ...(s.needs ? { needs: s.needs } : {}) });
+      const ended = !!next || !open;
+      const slot = s.category === "queued" && next?.run && slotWaitOf(next.run);
+      entries.push({ kind: "gap", at: iso(s.start), ms: s.end - s.start, category: s.category, status: s.status, ...(s.needs ? { needs: s.needs } : {}),
+        ...(ended ? { until: iso(s.end) } : {}), ...(slot ? { reason: "slot" as const } : {}) });
     }
   }
   // Kommentare von Menschen (nur aus GitHub, ohne Inhalt): wann geantwortet oder etwas gewünscht wurde
@@ -600,7 +631,7 @@ async function cachedDelivery(repo: string, m: MergeFacts, now: number): Promise
  * Spec dazu die Gates: 1 bis HISTORY_PAGES für die Geschichte, bis PROBE_ROUNDS für die Suche, 1 für den Merge der Funde
  * (gefunden: bis zum Neustart im Cache). Gemergt (#88): 1 Abfrage für Deployments und Releases des Merge-Commits (5 min im Cache).
  */
-export async function issueTimeline(cfg: Config, repo: string, issue: number, preview: string | null = null, now = Date.now()): Promise<Timeline> {
+export async function issueTimeline(cfg: Config, repo: string, issue: number, preview: string | null = null, now = Date.now(), live: LiveRun | null = null): Promise<Timeline> {
   const key = `${repo}#${issue}`;
   let hit = graphCache.get(key);
   if (!hit || now - hit.at >= TIMELINE_TTL_MS) {
@@ -623,7 +654,7 @@ export async function issueTimeline(cfg: Config, repo: string, issue: number, pr
   const viewer = hit.graph?.viewer ?? "";
   const trusted = (login: string) => !!login && (login === viewer || (cfg.allowedUsers ?? []).some((u) => u.toLowerCase() === login.toLowerCase()));
   const t = buildTimeline({ repo, issue, label: cfg.label, events: eventsAll(cfg), runs: metricsOf(cfg), details: runDetails(cfg, repo, issue),
-    graph: hit.graph, now, preview, gates, trusted, delivery });
+    graph: hit.graph, now, preview, gates, trusted, delivery, live });
   return hit.error ? { ...t, error: hit.error } : t;
 }
 

@@ -92,6 +92,8 @@ export type Container = {
   /** Fakten des Versuchs (#86, Labels sf.attempt, sf.origin, sf.continues, sf.origin-mode, sf.answer-at, sf.ready-at, sf.head);
    *  fehlen bei Containern von vor #86 */
   attempt?: string; origin?: string; continues?: string; originMode?: string; answerAt?: string; readyAt?: string; head?: string;
+  /** Label sf.slot-wait (1/0): readyAt stammt von markReady, der Versuch wartete auf einen Platz. Fehlt bei älteren Containern. */
+  slotWait?: boolean;
 };
 export type Phase = "check" | "build" | "accept";
 /** Schlüssel in `models`: die drei Phasen, die kurzen Update-Läufe und die Triage von Abhängigkeits-Updates (#79) */

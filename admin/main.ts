@@ -790,7 +790,11 @@ export function createHandler(getConfig: () => Config) {
           if (!cfg.repos.includes(repo)) return json(400, { error: "bad-repo" });
           if (!Number.isSafeInteger(issue) || issue <= 0) return json(400, { error: "bad-issue" });
           const p = (await listPreviews().catch(() => [])).find((x) => x.running && x.repo === repo && x.issue === issue);
-          return json(200, await issueTimeline(cfg, repo, issue, p ? previewLink(cfg, p.slot) : null));
+          // Laufender Container: seine Zeit ist Agent-Zeit, nicht Warten (sonst stünde ein laufender Lauf als Wartezeit da)
+          const c = (await listContainers().catch(() => [])).find((x) => x.running && x.repo === repo && x.issue === issue);
+          const live = c ? { phase: c.phase, mode: c.mode, startedAt: c.startedAt, ...(c.attempt ? { attempt: c.attempt } : {}),
+            ...(c.readyAt ? { readyAt: c.readyAt } : {}), ...(c.slotWait !== undefined ? { slotWait: c.slotWait } : {}) } : null;
+          return json(200, await issueTimeline(cfg, repo, issue, p ? previewLink(cfg, p.slot) : null, Date.now(), live));
         }
         case "/api/stats": {
           const repo = url.searchParams.get("repo") || undefined;
