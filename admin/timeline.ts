@@ -8,6 +8,8 @@ import { join } from "node:path";
 import { gh } from "../runner/shell.ts";
 import { readJobFile, redact } from "../runner/jobfiles.ts";
 import { type Config } from "../runner/config.ts";
+import { indexRowOf, specListed, specRefOf } from "../runner/feature-index.ts";
+import { readDelivery, type Delivery, type MergeFacts } from "./board.ts";
 import {
   classify, completeHistory, dedupeFacts, eventsOf, headFacts, readJsonl, runSpan, totals,
   type Category, type Change, type HeadFact, type MetricRun, type StatusEvent, type Totals,
@@ -127,14 +129,24 @@ export type Timeline = {
   links: { pr?: string; checks?: string; preview?: string };
   /** Fakten je Head-Commit (#86): gebaut, CI-Gate, Abnahme, accepted nur mit beidem für denselben SHA. Leer vor #86. */
   heads: HeadFact[];
+  /** Belege aus git und GitHub (#87): Roadmap- und Spec-Gate, Reviews, Freigabe getrennt vom Merge */
+  evidence: Evidence;
   error?: string;
 };
 
+export type GraphReview = { id: number | null; login: string; state: string; at: string | null; url: string | null; commit: string | null };
+export type GraphPr = {
+  number: number; url: string; state: string; mergedAt: string | null;
+  head?: string | null; base?: string | null; mergeCommit?: string | null; reviews?: GraphReview[]; reviewsTruncated?: boolean;
+};
 export type IssueGraph = {
   title?: string; url?: string; createdAt?: string; closedAt?: string | null; labels?: string[];
   labelEvents: { at: string; label: string }[];
   comments: { at: string; login: string; url: string | null; marked: boolean; body: string }[];
-  prs: { number: number; url: string; state: string; mergedAt: string | null }[];
+  prs: GraphPr[];
+  /** Seit #87: Text des Issues (für die Zeile "Spec:"), Login der Seite, Standard-Branch, Lücken der Antwort */
+  body?: string; viewer?: string | null; defaultBranch?: string | null;
+  timelineTruncated?: boolean; partial?: string[];
 };
 
 const NEEDS_MARK = /<!-- software-factory-needs:([\d\s,]*)-->/;
@@ -167,6 +179,12 @@ export function changesFromGithub(g: IssueGraph, label: string): { start: number
 export function buildTimeline(input: {
   repo: string; issue: number; label: string; events: StatusEvent[]; runs: MetricRun[]; details: RunDetail[]; graph: IssueGraph | null;
   now?: number; preview?: string | null;
+  /** Roadmap- und Spec-Gate (#87), schon gelesen; fehlt: unbekannt */
+  gates?: FeatureGates | null;
+  /** Releases und Deploys dieses Merges (#88), schon gelesen */
+  delivery?: Delivery | null;
+  /** Darf dieser Login freigeben? (Entscheidung "only trusted comments count": Login der Factory oder allowedUsers) */
+  trusted?: (login: string) => boolean;
 }): Timeline {
   const { repo, issue, graph } = input;
   const now = input.now ?? Date.now();
@@ -233,21 +251,297 @@ export function buildTimeline(input: {
       ...(input.preview ? { preview: input.preview } : {}),
     },
     heads: headFacts(runs, repo, issue),
+    evidence: evidenceOf(graph, input.gates ?? null, input.trusted ?? (() => false), input.delivery ?? null),
   };
+}
+
+// ---------- Belege aus git und GitHub (#87) ----------
+// Für die Phasen, die der Runner nicht sieht: wann ein Feature in die Roadmap kam (erster Commit auf dem Standard-Branch
+// mit der ID in features/INDEX.md), wann seine Spec zum ersten Mal vollständig war (Zeile nach "Roadmap" und Spec-Datei
+// vorhanden), wann ein Mensch den PR freigegeben hat, und getrennt davon der Merge. Ohne Beleg: unbekannt, nie geschätzt.
+// Datum im Kopf der Spec und Dateizeiten zählen nie.
+
+/** Güte einer Zeit (AK-13): Quellzeit, beobachtet, ungefähr, unbekannt */
+export type Quality = "source" | "observed" | "approx" | "unknown";
+/** commit: Commit-Zeit; pr-merge: Merge des PRs, mit dem der Commit auf den Standard-Branch kam; review, pr: GitHub */
+export type GateSource = "commit" | "pr-merge" | "review" | "pr" | "none";
+/** Ein Gate mit Beleg. at null: Zeit unbekannt (die Seite zeichnet nichts). firstObserved: lag schon vor dem ältesten gelesenen Commit vor. */
+export type Gate = { at: string | null; quality: Quality; source: GateSource; url: string | null; commit?: string; firstObserved?: boolean };
+export type FeatureGates = { planned: Gate; specified: Gate; incomplete: string[] };
+/** Ein Review in der Geschichte. counts: zählt als Freigabe; sonst why (zurückgezogen, veraltet, …) */
+export type ReviewFact = {
+  id: number | null; login: string; state: "approved" | "changes" | "dismissed" | "pending"; at: string | null; url: string | null;
+  commit: string | null; counts: boolean; why?: "outdated" | "withdrawn" | "untrusted" | "dismissed" | "pending" | "closed";
+};
+export type Evidence = {
+  /** Die eine Spec aus der Zeile "Spec:" im Issue; null: keine (z. B. Bug) */
+  spec: { id: string; path: string } | null;
+  planned: Gate; specified: Gate;
+  /** PR der Zeile: gemergt vor offen vor neuestem */
+  pr: { number: number; url: string | null; state: string; head: string | null } | null;
+  reviews: ReviewFact[];
+  /** Wirksame Freigabe eines vertrauenswürdigen Menschen für den Head des PRs; null: nicht belegt */
+  approved: (Gate & { review: number | null; login: string }) | null;
+  /** Merge als eigene Tatsache (mergedAt) */
+  merged: { at: string; url: string | null; commit: string | null; pr: number } | null;
+  /** Issue geschlossen ohne Merge: weder freigegeben noch ausgeliefert (EC-2) */
+  closedUnmerged: boolean;
+  /** Releases und Deploys mit Beleg (#88); null: kein Merge, nichts nach dem Merge */
+  delivery: Delivery | null;
+  /** Was fehlt (AK-14): Codes, die Seite nennt sie als "unvollständig" */
+  incomplete: string[];
+};
+
+export const UNKNOWN_GATE: Gate = { at: null, quality: "unknown", source: "none", url: null };
+const sha = (s: unknown) => (typeof s === "string" && /^[0-9a-f]{40}$/i.test(s) ? s.toLowerCase() : null);
+const REVIEW_STATE: Record<string, ReviewFact["state"]> = { APPROVED: "approved", CHANGES_REQUESTED: "changes", DISMISSED: "dismissed", PENDING: "pending" };
+
+/** PR der Zeile: der gemergte, sonst der offene, sonst der neueste */
+const prOf = (g: IssueGraph | null) => g?.prs.find((p) => p.mergedAt) ?? g?.prs.find((p) => p.state === "OPEN") ?? g?.prs[0] ?? null;
+
+/**
+ * Reviews eines PRs (AK-11). Eine Freigabe zählt nur, wenn ein vertrauenswürdiger Mensch sie für den Head des PRs gegeben
+ * hat (beim gemergten PR: der Head beim Merge), sie nicht verworfen ist und derselbe Mensch sie nicht später mit "Änderungen
+ * gewünscht" zurückgenommen hat. Kommentare ohne Urteil stehen nicht in der Geschichte; ein begonnenes Review (PENDING) zählt nie.
+ */
+export function reviewFacts(pr: GraphPr | null, trusted: (login: string) => boolean, closedUnmerged = false): ReviewFact[] {
+  const head = sha(pr?.head);
+  const list = [...(pr?.reviews ?? [])].filter((r) => REVIEW_STATE[r.state])
+    .sort((a, b) => (a.at ? Date.parse(a.at) : Infinity) - (b.at ? Date.parse(b.at) : Infinity));
+  return list.map((r, i) => {
+    const state = REVIEW_STATE[r.state];
+    const fact: ReviewFact = { id: r.id, login: short(r.login, 60), state, at: r.at, url: httpsUrl(r.url), commit: sha(r.commit), counts: false };
+    if (state === "pending") fact.why = "pending";
+    else if (state === "dismissed") fact.why = "dismissed";
+    else if (state === "approved") {
+      const later = list.slice(i + 1).some((x) => x.login.toLowerCase() === r.login.toLowerCase() && x.state === "CHANGES_REQUESTED");
+      if (!trusted(r.login)) fact.why = "untrusted";
+      else if (later) fact.why = "withdrawn";
+      else if (!head || fact.commit !== head) fact.why = "outdated";
+      else if (closedUnmerged) fact.why = "closed";
+      else fact.counts = true;
+    }
+    return fact;
+  });
+}
+
+/** Alle Belege einer Zeile aus der Antwort von GitHub und den gelesenen Gates. Rein, ohne GitHub. */
+export function evidenceOf(graph: IssueGraph | null, gates: FeatureGates | null, trusted: (login: string) => boolean, delivery: Delivery | null = null): Evidence {
+  const ref = specRefOf(graph?.body);
+  const pr = prOf(graph);
+  const mergedPr = graph?.prs.find((p) => p.mergedAt) ?? null;
+  const closedUnmerged = !!graph?.closedAt && !mergedPr;
+  const reviews = reviewFacts(pr, trusted, closedUnmerged);
+  const first = reviews.find((r) => r.counts);
+  const incomplete = [...(graph?.partial ?? [])];
+  if (graph?.timelineTruncated) incomplete.push("timeline-truncated");
+  if (pr?.reviewsTruncated) incomplete.push("reviews-truncated");
+  if (ref === "ambiguous") incomplete.push("spec-ambiguous");
+  incomplete.push(...(gates?.incomplete ?? []));
+  if (mergedPr) incomplete.push(...(delivery?.incomplete ?? []));
+  return {
+    spec: ref && ref !== "ambiguous" ? ref : null,
+    planned: gates?.planned ?? UNKNOWN_GATE, specified: gates?.specified ?? UNKNOWN_GATE,
+    pr: pr ? { number: pr.number, url: httpsUrl(pr.url), state: short(pr.state, 20), head: sha(pr.head) } : null,
+    reviews,
+    approved: first ? { at: first.at, quality: first.at ? "source" : "unknown", source: "review", url: first.url, review: first.id, login: first.login,
+      ...(first.commit ? { commit: first.commit } : {}) } : null,
+    merged: mergedPr ? { at: mergedPr.mergedAt!, url: httpsUrl(mergedPr.url), commit: sha(mergedPr.mergeCommit), pr: mergedPr.number } : null,
+    closedUnmerged,
+    delivery: mergedPr ? delivery : null,
+    incomplete: [...new Set(incomplete)],
+  };
+}
+
+// ---------- Gates aus der Geschichte des Standard-Branches (lesend, gecacht) ----------
+
+const INDEX_PATH = "features/INDEX.md";
+/** Seiten zu je 100 Commits je Pfad; mehr: Geschichte abgeschnitten (AK-14) */
+const HISTORY_PAGES = 3;
+/** Commits je Runde der Suche; die Bedingung "steht im Index" bzw. "Spec vollständig" gilt ab einem Commit dauerhaft */
+const PROBES = 10;
+const PROBE_ROUNDS = 4;
+
+export const HISTORY_QUERY = `query($owner: String!, $name: String!, $idx: String!, $spec: String!, $ci: String, $cs: String, $mi: Boolean!, $ms: Boolean!) {
+  repository(owner: $owner, name: $name) { defaultBranchRef { name target { ... on Commit {
+    indexHistory: history(first: 100, path: $idx, after: $ci) @include(if: $mi) { pageInfo { hasNextPage endCursor } nodes { oid committedDate url } }
+    specHistory: history(first: 100, path: $spec, after: $cs) @include(if: $ms) { pageInfo { hasNextPage endCursor } nodes { oid committedDate url } }
+  } } } }
+}`;
+
+/** Abfrage für INDEX.md und die Spec-Datei an einzelnen Commits. Ausdrücke als Variablen. */
+export function probeQuery(oids: string[], specPath: string): { query: string; vars: string[] } {
+  const decl = ["$owner: String!", "$name: String!"];
+  const vars: string[] = [];
+  const fields: string[] = [];
+  oids.forEach((oid, i) => {
+    decl.push(`$i${i}: String!`, `$s${i}: String!`);
+    vars.push("-f", `i${i}=${oid}:${INDEX_PATH}`, "-f", `s${i}=${oid}:${specPath}`);
+    fields.push(`probeIndex${i}: object(expression: $i${i}) { ... on Blob { text } } probeSpec${i}: object(expression: $s${i}) { ... on Blob { byteSize } }`);
+  });
+  return { query: `query(${decl.join(", ")}) { repository(owner: $owner, name: $name) { ${fields.join(" ")} } }`, vars };
+}
+
+export function landingQuery(oids: string[]): { query: string; vars: string[] } {
+  const decl = ["$owner: String!", "$name: String!"];
+  const vars: string[] = [];
+  const fields = oids.map((oid, i) => {
+    decl.push(`$o${i}: GitObjectID!`);
+    vars.push("-f", `o${i}=${oid}`);
+    return `landing${i}: object(oid: $o${i}) { ... on Commit { associatedPullRequests(first: 5) { nodes { number url mergedAt baseRefName } } } }`;
+  });
+  return { query: `query(${decl.join(", ")}) { repository(owner: $owner, name: $name) { ${fields.join(" ")} } }`, vars };
+}
+
+type Commit = { oid: string; at: string; url: string | null };
+type Probe = { listed: boolean; complete: boolean };
+
+/**
+ * Erster Index, ab dem `pred` gilt, in einer Liste, in der die Bedingung ab einem Punkt dauerhaft gilt. Je Runde werden
+ * höchstens PROBES Punkte gelesen (eine Abfrage für beide Suchen). n: keiner; undefined: nach PROBE_ROUNDS nicht entschieden.
+ */
+async function firstWhere(n: number, preds: ((p: Probe) => boolean)[], read: (idx: number[]) => Promise<Map<number, Probe>>): Promise<(number | undefined)[]> {
+  const known = new Map<number, Probe>();
+  const ranges = preds.map(() => ({ lo: 0, hi: n }));
+  for (let round = 0; round < PROBE_ROUNDS && ranges.some((r) => r.lo < r.hi); round++) {
+    const want = new Set<number>();
+    for (const r of ranges) {
+      if (r.lo >= r.hi) continue;
+      if (r.hi === n) want.add(n - 1);
+      if (r.hi - r.lo <= PROBES) for (let i = r.lo; i < r.hi; i++) want.add(i);
+      else for (let j = 1; j <= PROBES; j++) want.add(r.lo + Math.floor((j * (r.hi - r.lo)) / (PROBES + 1)));
+    }
+    const fresh = [...want].filter((i) => !known.has(i));
+    for (const [i, p] of await read(fresh)) known.set(i, p);
+    preds.forEach((pred, k) => {
+      const r = ranges[k];
+      const pts = [...known.keys()].filter((i) => i >= r.lo && i < r.hi).sort((a, b) => a - b);
+      const t = pts.find((i) => pred(known.get(i)!));
+      if (t !== undefined) r.hi = t;
+      const f = pts.filter((i) => i < r.hi && !pred(known.get(i)!)).pop();
+      if (f !== undefined) r.lo = f + 1;
+    });
+  }
+  return ranges.map((r) => (r.lo >= r.hi ? r.lo : undefined));
+}
+
+async function graphql(repo: string, query: string, vars: string[]): Promise<any> {
+  const [owner, name] = repo.split("/");
+  const d = JSON.parse(await gh(["api", "graphql", "-f", `owner=${owner}`, "-f", `name=${name}`, ...vars, "-f", `query=${query}`]));
+  if (!d?.data?.repository) throw new Error(short(d?.errors?.[0]?.message ?? "repository not found", 200));
+  return d.data.repository;
+}
+
+/**
+ * Roadmap- und Spec-Gate einer Spec (AK-8). Liest die Geschichte von INDEX.md und der Spec-Datei auf dem Standard-Branch
+ * (höchstens HISTORY_PAGES Seiten), sucht den ersten Commit, an dem die ID im Index steht bzw. die Spec vollständig ist,
+ * und für diese Commits den PR, mit dem sie auf den Standard-Branch kamen (Zeit = dessen Merge). Spätere Textänderungen
+ * verschieben nichts. Lag die Zeile schon vor dem ältesten gelesenen Commit vor: "zuerst gesehen" und unvollständig.
+ */
+export async function featureGates(repo: string, spec: { id: string; path: string }): Promise<FeatureGates> {
+  const incomplete: string[] = [];
+  const commits = new Map<string, Commit>();
+  let branch: string | null = null;
+  let truncated = false;
+  try {
+    let ci: string | null = null, cs: string | null = null, mi = true, ms = true;
+    for (let page = 0; page < HISTORY_PAGES && (mi || ms); page++) {
+      const r = await graphql(repo, HISTORY_QUERY, ["-f", `idx=${INDEX_PATH}`, "-f", `spec=${spec.path}`,
+        ...(ci ? ["-f", `ci=${ci}`] : ["-F", "ci=null"]), ...(cs ? ["-f", `cs=${cs}`] : ["-F", "cs=null"]), "-F", `mi=${mi}`, "-F", `ms=${ms}`]);
+      branch = typeof r.defaultBranchRef?.name === "string" ? r.defaultBranchRef.name : branch;
+      const t = r.defaultBranchRef?.target ?? {};
+      for (const h of [t.indexHistory, t.specHistory]) {
+        for (const c of nodes(h)) if (sha(c.oid) && isoOrNull(c.committedDate)) commits.set(c.oid, { oid: sha(c.oid)!, at: isoOrNull(c.committedDate)!, url: httpsUrl(c.url) });
+      }
+      mi = mi && !!t.indexHistory?.pageInfo?.hasNextPage; ci = t.indexHistory?.pageInfo?.endCursor ?? null;
+      ms = ms && !!t.specHistory?.pageInfo?.hasNextPage; cs = t.specHistory?.pageInfo?.endCursor ?? null;
+    }
+    truncated = mi || ms;
+  } catch {
+    return { planned: UNKNOWN_GATE, specified: UNKNOWN_GATE, incomplete: ["history-error"] };
+  }
+  // Älteste zuerst (bei gleicher Zeit bleibt die Reihenfolge von GitHub, umgekehrt)
+  const list = [...commits.values()].reverse().sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+  if (!list.length) return { planned: UNKNOWN_GATE, specified: UNKNOWN_GATE, incomplete: truncated ? ["history-truncated"] : [] };
+  let found: (number | undefined)[];
+  try {
+    found = await firstWhere(list.length, [(p) => p.listed, (p) => p.complete], async (idx) => {
+      const out = new Map<number, Probe>();
+      if (!idx.length) return out;
+      const { query, vars } = probeQuery(idx.map((i) => list[i].oid), spec.path);
+      const r = await graphql(repo, query, vars);
+      idx.forEach((i, k) => {
+        const text = typeof r[`probeIndex${k}`]?.text === "string" ? r[`probeIndex${k}`].text : "";
+        const row = text ? indexRowOf(text, spec.id) : null;
+        out.set(i, { listed: !!row, complete: specListed(row) && Number.isInteger(r[`probeSpec${k}`]?.byteSize) });
+      });
+      return out;
+    });
+  } catch {
+    return { planned: UNKNOWN_GATE, specified: UNKNOWN_GATE, incomplete: ["history-error"] };
+  }
+  // Mit welchem PR kam der Commit auf den Standard-Branch? Dessen Merge ist die Zeit des Gates.
+  const hits = [...new Set(found.filter((i): i is number => i !== undefined && i < list.length && !(i === 0 && truncated)))];
+  const landing = new Map<number, { at: string; url: string | null } | null>();
+  if (hits.length) {
+    try {
+      const { query, vars } = landingQuery(hits.map((i) => list[i].oid));
+      const r = await graphql(repo, query, vars);
+      hits.forEach((i, k) => {
+        const p = nodes(r[`landing${k}`]?.associatedPullRequests)
+          .find((x) => isoOrNull(x.mergedAt) && (!branch || x.baseRefName === branch) && Date.parse(x.mergedAt) >= Date.parse(list[i].at));
+        landing.set(i, p ? { at: isoOrNull(p.mergedAt)!, url: httpsUrl(p.url) } : null);
+      });
+    } catch { /* ohne Merge-Zeit: Commit-Zeit, ungefähr */ }
+  }
+  const gate = (i: number | undefined): Gate => {
+    if (i === undefined) { incomplete.push("history-search"); return UNKNOWN_GATE; }
+    if (i >= list.length) return UNKNOWN_GATE;
+    const c = list[i];
+    if (i === 0 && truncated) { incomplete.push("history-truncated"); return { at: c.at, quality: "observed", source: "commit", url: c.url, commit: c.oid, firstObserved: true }; }
+    const l = landing.get(i);
+    if (l) return { at: l.at, quality: "source", source: "pr-merge", url: l.url, commit: c.oid };
+    // Kein PR: direkt auf dem Standard-Branch (Commit-Zeit). Abfrage gescheitert: ungefähr.
+    return { at: c.at, quality: landing.has(i) ? "source" : "approx", source: "commit", url: c.url, commit: c.oid };
+  };
+  const planned = gate(found[0]);
+  const specified = gate(found[1]);
+  return { planned, specified, incomplete: [...new Set(incomplete)] };
+}
+
+/** Gates je Spec: gefunden und vollständig bleiben sie bis zum Neustart (sie ändern sich nicht mehr), sonst 10 Minuten */
+const GATES_TTL_MS = 10 * 60_000;
+const gatesCache = new Map<string, { at: number; gates: FeatureGates }>();
+async function cachedGates(repo: string, spec: { id: string; path: string }, now: number): Promise<FeatureGates> {
+  const k = `${repo}|${spec.path}`;
+  const hit = gatesCache.get(k);
+  const final = (g: FeatureGates) => !g.incomplete.length && g.planned.at !== null && g.specified.at !== null;
+  if (hit && (final(hit.gates) || now - hit.at < (hit.gates.incomplete.includes("history-error") ? TIMELINE_TTL_MS : GATES_TTL_MS))) return hit.gates;
+  const gates = await featureGates(repo, spec);
+  gatesCache.set(k, { at: now, gates });
+  return gates;
 }
 
 // ---------- GitHub (lesend) ----------
 
 export const ISSUE_QUERY = `query($owner: String!, $name: String!, $number: Int!, $head: String!) {
+  viewer { login }
   repository(owner: $owner, name: $name) {
+    defaultBranchRef { name }
     issue(number: $number) {
-      title url createdAt closedAt
+      title url createdAt closedAt body
       labels(first: 20) { nodes { name } }
       timelineItems(itemTypes: [LABELED_EVENT, ISSUE_COMMENT], first: 250) {
+        pageInfo { hasNextPage }
         nodes { __typename ... on LabeledEvent { createdAt label { name } } ... on IssueComment { createdAt url body author { login } } }
       }
     }
-    pullRequests(headRefName: $head, first: 5, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { number url state mergedAt } }
+    pullRequests(headRefName: $head, first: 5, orderBy: {field: CREATED_AT, direction: DESC}) {
+      nodes {
+        number url state mergedAt headRefOid baseRefName mergeCommit { oid }
+        reviews(first: 100) { pageInfo { hasNextPage } nodes { databaseId state submittedAt url author { login } commit { oid } } }
+      }
+    }
   }
 }`;
 
@@ -256,6 +550,9 @@ export function parseIssueGraph(data: any): IssueGraph | null {
   const i = r?.issue;
   if (!i) return null;
   const items = nodes(i.timelineItems);
+  // Teilantwort (z. B. Reviews ohne Berechtigung): was da ist, zählt; die Lücke wird genannt
+  const partial = (Array.isArray(data?.errors) ? data.errors : []).map((e: any) =>
+    (Array.isArray(e?.path) && e.path.includes("reviews") ? "reviews-error" : "github-partial"));
   return {
     title: i.title, url: i.url, createdAt: i.createdAt, closedAt: i.closedAt ?? null,
     labels: nodes(i.labels).map((l: any) => String(l.name ?? "")),
@@ -264,15 +561,45 @@ export function parseIssueGraph(data: any): IssueGraph | null {
       at: n.createdAt, login: String(n.author?.login ?? ""), url: n.url ?? null,
       marked: String(n.body ?? "").includes("<!-- software-factory"), body: String(n.body ?? "").slice(0, 20_000),
     })),
-    prs: nodes(r.pullRequests).map((p: any) => ({ number: p.number, url: p.url, state: p.state, mergedAt: p.mergedAt ?? null })),
+    prs: nodes(r.pullRequests).map((p: any) => ({
+      number: p.number, url: p.url, state: p.state, mergedAt: p.mergedAt ?? null,
+      head: p.headRefOid ?? null, base: p.baseRefName ?? null, mergeCommit: p.mergeCommit?.oid ?? null,
+      reviews: nodes(p.reviews).map((v: any) => ({
+        id: Number.isSafeInteger(v.databaseId) ? v.databaseId : null, login: String(v.author?.login ?? ""), state: String(v.state ?? ""),
+        at: isoOrNull(v.submittedAt) ?? null, url: v.url ?? null, commit: v.commit?.oid ?? null,
+      })),
+      reviewsTruncated: !!p.reviews?.pageInfo?.hasNextPage,
+    })),
+    body: typeof i.body === "string" ? i.body.slice(0, 50_000) : "",
+    viewer: typeof data?.data?.viewer?.login === "string" ? data.data.viewer.login : null,
+    defaultBranch: typeof r.defaultBranchRef?.name === "string" ? r.defaultBranchRef.name : null,
+    timelineTruncated: !!i.timelineItems?.pageInfo?.hasNextPage,
+    partial: [...new Set<string>(partial)],
   };
 }
 
 const TIMELINE_TTL_MS = 60_000;
 const graphCache = new Map<string, { at: number; graph: IssueGraph | null; error?: string }>();
-export const resetTimelineCache = () => graphCache.clear();
+export const resetTimelineCache = () => { graphCache.clear(); gatesCache.clear(); deliveryCache.clear(); };
 
-/** Zeitleiste eines Issues. GitHub nicht erreichbar: aus den Dateien des Servers, mit Hinweis. */
+/** Auslieferung je Merge-Commit (#88): Status von Deploys ändern sich, daher 5 Minuten; nicht lesbar: 60 s */
+const DELIVERY_TTL_MS = 5 * 60_000;
+const deliveryCache = new Map<string, { at: number; delivery: Delivery }>();
+async function cachedDelivery(repo: string, m: MergeFacts, now: number): Promise<Delivery> {
+  const k = `${repo}@${m.commit}`;
+  const hit = deliveryCache.get(k);
+  if (hit && now - hit.at < (hit.delivery.state === "read" ? DELIVERY_TTL_MS : TIMELINE_TTL_MS)) return hit.delivery;
+  const delivery = await readDelivery(repo, m);
+  deliveryCache.set(k, { at: now, delivery });
+  return delivery;
+}
+
+/**
+ * Zeitleiste eines Issues. GitHub nicht erreichbar: aus den Dateien des Servers, mit Hinweis.
+ * Aufrufe an GitHub (nur lesend, nur für das gewählte Issue): 1 Abfrage für Issue, PR und Reviews (60 s im Cache); mit einer
+ * Spec dazu die Gates: 1 bis HISTORY_PAGES für die Geschichte, bis PROBE_ROUNDS für die Suche, 1 für den Merge der Funde
+ * (gefunden: bis zum Neustart im Cache). Gemergt (#88): 1 Abfrage für Deployments und Releases des Merge-Commits (5 min im Cache).
+ */
 export async function issueTimeline(cfg: Config, repo: string, issue: number, preview: string | null = null, now = Date.now()): Promise<Timeline> {
   const key = `${repo}#${issue}`;
   let hit = graphCache.get(key);
@@ -288,8 +615,15 @@ export async function issueTimeline(cfg: Config, repo: string, issue: number, pr
     }
     graphCache.set(key, hit);
   }
+  const ref = specRefOf(hit.graph?.body);
+  const gates = ref && ref !== "ambiguous" ? await cachedGates(repo, ref, now) : null;
+  const merged = hit.graph?.prs.find((p) => p.mergedAt && sha(p.mergeCommit));
+  const delivery = merged ? await cachedDelivery(repo, { commit: sha(merged.mergeCommit)!, pr: merged.number, mergedAt: merged.mergedAt!,
+    feature: ref && ref !== "ambiguous" ? ref.id : null }, now) : null;
+  const viewer = hit.graph?.viewer ?? "";
+  const trusted = (login: string) => !!login && (login === viewer || (cfg.allowedUsers ?? []).some((u) => u.toLowerCase() === login.toLowerCase()));
   const t = buildTimeline({ repo, issue, label: cfg.label, events: eventsAll(cfg), runs: metricsOf(cfg), details: runDetails(cfg, repo, issue),
-    graph: hit.graph, now, preview });
+    graph: hit.graph, now, preview, gates, trusted, delivery });
   return hit.error ? { ...t, error: hit.error } : t;
 }
 

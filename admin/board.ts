@@ -56,6 +56,8 @@ export type BoardItem = {
   summary?: ReviewSummary;
   preview?: string;
   environment?: string;
+  /** Freigabe: Commit des wartenden Laufs (#88), damit das Detail sie dem Merge-Commit eines Issues zuordnen kann */
+  sha?: string;
   label?: string;
   /** Incident, das schon das Label der Factory trägt: übergeben, kein Knopf "An die Factory übergeben" (#48) */
   handed?: boolean;
@@ -342,6 +344,115 @@ export function deploysOf(graph: any, waiting: WaitingRun[]): { deploys: Deploy[
   return { deploys, lastGreen };
 }
 
+// ---------- Auslieferung eines Issues (#88): nur mit Beleg ----------
+// Der Deploy-Stand oben (deploysOf) gehört dem Repo, nicht einem Feature: "der letzte Deploy nach staging" kann der eines
+// anderen Issues sein. Eine Zeile geht über den Merge hinaus nur, wenn ein Release oder Deploy nachweislich aus dieser
+// Änderung kommt: derselbe SHA wie der Merge-Commit des PRs, oder Release, Tag bzw. Deployment nennen PR oder Feature
+// ausdrücklich. Dass der Commit in der Geschichte eines späteren Sammel-Releases liegt, reicht nicht.
+
+export type DeliveryLink = "sha" | "reference";
+export type DeployResult = "success" | "failure" | "rolled-back" | "running" | "waiting" | "unknown";
+export type DeployFact = {
+  environment: string; startedAt: string | null; result: DeployResult; resultAt: string | null;
+  /** Zeit des erfolgreichen Status; bleibt auch nach einem späteren Fehlschlag oder Rollback erkennbar (EC-6) */
+  successAt: string | null; url: string | null; link: DeliveryLink;
+};
+export type ReleaseFact = { tag: string; at: string | null; url: string | null; link: DeliveryLink };
+/** state unknown: nicht lesbar (Berechtigung, Fehler); die Seite sagt "unbekannt" und nennt die Lücke */
+export type Delivery = { state: "read" | "unknown"; releases: ReleaseFact[]; deploys: DeployFact[]; incomplete: string[] };
+export type MergeFacts = { commit: string; pr: number; mergedAt: string; feature: string | null };
+
+export const DELIVERY_QUERY = `query($owner: String!, $name: String!, $oid: GitObjectID!) {
+  repository(owner: $owner, name: $name) {
+    deliveries: object(oid: $oid) { ... on Commit {
+      deployments(first: 30, orderBy: {field: CREATED_AT, direction: DESC}) { pageInfo { hasNextPage } nodes { ...DD } }
+    } }
+    recentDeployments: deployments(first: 30, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { ...DD } }
+    releases(first: 30, orderBy: {field: CREATED_AT, direction: DESC}) {
+      pageInfo { hasNextPage } nodes { tagName name url publishedAt isDraft tagCommit { oid } description }
+    }
+  }
+}
+fragment DD on Deployment {
+  databaseId environment createdAt description commitOid ref { name }
+  statuses(first: 20) { pageInfo { hasNextPage } nodes { state createdAt description logUrl } }
+}`;
+
+const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+/** Nennt der Text den PR (#12, …/pull/12) oder das Feature (PROJ-3) ausdrücklich? PROJ-30 und #120 zählen nicht. */
+export function namesChange(text: unknown, m: Pick<MergeFacts, "pr" | "feature">): boolean {
+  const t = String(text ?? "");
+  if (new RegExp(`(^|[^\\w&])#${m.pr}(?!\\d)|/pull/${m.pr}(?!\\d)`).test(t)) return true;
+  return !!m.feature && new RegExp(`(^|[^A-Za-z0-9])${escapeRe(m.feature)}(?!\\d)`, "i").test(t);
+}
+
+const ROLLBACK = /roll(?:ed)?[\s_-]?back/i;
+/** Ergebnis eines Deployments aus seinen Status (älteste zuerst): nur was ein Status belegt */
+export function deployResult(statuses: any[]): { result: DeployResult; resultAt: string | null; successAt: string | null } {
+  const list = statuses.filter((s) => isStr(s?.state)).sort((a, b) => Date.parse(a.createdAt ?? "") - Date.parse(b.createdAt ?? ""));
+  const success = list.find((s) => s.state === "SUCCESS");
+  const successAt = success?.createdAt ?? null;
+  const rolled = list.find((s) => ROLLBACK.test(String(s.description ?? "")));
+  if (rolled) return { result: "rolled-back", resultAt: rolled.createdAt ?? null, successAt };
+  const last = list[list.length - 1];
+  const state = last?.state;
+  if (!state) return { result: "unknown", resultAt: null, successAt };
+  // INACTIVE: von einem späteren Deploy derselben Umgebung abgelöst; erfolgreich war er nur, wenn ein Status das belegt
+  if (state === "INACTIVE") return success ? { result: "success", resultAt: successAt, successAt } : { result: "unknown", resultAt: null, successAt };
+  const result: DeployResult = state === "SUCCESS" ? "success" : state === "FAILURE" || state === "ERROR" ? "failure"
+    : state === "WAITING" ? "waiting" : ["PENDING", "QUEUED", "IN_PROGRESS"].includes(state) ? "running" : "unknown";
+  return { result, resultAt: last.createdAt ?? null, successAt };
+}
+
+/** Releases und Deploys, die nachweislich aus dieser Änderung kommen. Rein, ohne GitHub. */
+export function deliveryOf(data: any, m: MergeFacts, errors: any[] = []): Delivery {
+  const incomplete: string[] = [];
+  for (const e of errors) incomplete.push(Array.isArray(e?.path) && e.path.includes("releases") ? "releases-error" : "deployments-error");
+  const commit = m.commit.toLowerCase();
+  const own = nodes(data?.deliveries?.deployments);
+  if (data?.deliveries?.deployments?.pageInfo?.hasNextPage) incomplete.push("deployments-truncated");
+  const seen = new Set<number>();
+  const deploys: DeployFact[] = [];
+  const add = (d: any, link: DeliveryLink) => {
+    if (Number.isSafeInteger(d?.databaseId)) { if (seen.has(d.databaseId)) return; seen.add(d.databaseId); }
+    if (d?.statuses?.pageInfo?.hasNextPage) incomplete.push("deployments-truncated");
+    const r = deployResult(nodes(d?.statuses));
+    const log = [...nodes(d?.statuses)].reverse().map((s) => httpsUrl(s.logUrl)).find(Boolean) ?? null;
+    deploys.push({ environment: short(d?.environment ?? "", 60) || "?", startedAt: d?.createdAt ?? null, ...r, url: log, link });
+  };
+  for (const d of own) if (String(d?.commitOid ?? "").toLowerCase() === commit) add(d, "sha");
+  for (const d of nodes(data?.recentDeployments)) {
+    if (String(d?.commitOid ?? "").toLowerCase() === commit) add(d, "sha");
+    else if (namesChange(d?.description, m) || namesChange(d?.ref?.name, m)) add(d, "reference");
+  }
+  deploys.sort((a, b) => Date.parse(a.startedAt ?? "") - Date.parse(b.startedAt ?? ""));
+  const releases: ReleaseFact[] = [];
+  const rels = nodes(data?.releases);
+  for (const r of rels) {
+    if (r.isDraft || !isStr(r.tagName)) continue;
+    const link: DeliveryLink | null = String(r.tagCommit?.oid ?? "").toLowerCase() === commit ? "sha"
+      : [r.tagName, r.name, r.description].some((t) => namesChange(t, m)) ? "reference" : null;
+    if (link) releases.push({ tag: short(r.tagName, 80), at: r.publishedAt ?? null, url: httpsUrl(r.url), link });
+  }
+  releases.sort((a, b) => Date.parse(a.at ?? "") - Date.parse(b.at ?? ""));
+  // Weitere Seiten mit Releases, die nach dem Merge erschienen sein könnten: nicht gelesen
+  const oldest = rels[rels.length - 1]?.publishedAt;
+  if (data?.releases?.pageInfo?.hasNextPage && (!oldest || Date.parse(oldest) > Date.parse(m.mergedAt))) incomplete.push("releases-truncated");
+  return { state: "read", releases, deploys, incomplete: [...new Set(incomplete)] };
+}
+
+/** Auslieferung eines gemergten PRs lesen: eine GraphQL-Abfrage. Nicht lesbar: unbekannt, mit Hinweis. */
+export async function readDelivery(repo: string, m: MergeFacts): Promise<Delivery> {
+  const [owner, name] = repo.split("/");
+  try {
+    const d = JSON.parse(await gh(["api", "graphql", "-f", `owner=${owner}`, "-f", `name=${name}`, "-f", `oid=${m.commit}`, "-f", `query=${DELIVERY_QUERY}`]));
+    if (!d?.data?.repository) return { state: "unknown", releases: [], deploys: [], incomplete: ["deployments-error"] };
+    return deliveryOf(d.data.repository, m, Array.isArray(d.errors) ? d.errors : []);
+  } catch {
+    return { state: "unknown", releases: [], deploys: [], incomplete: ["deployments-error"] };
+  }
+}
+
 // ---------- Abhängigkeits-Updates von Bots (#79) ----------
 
 /** Dependabot oder Renovate (eine Quelle mit dem Runner, der eine Triage-Anfrage noch einmal prüft) */
@@ -483,8 +594,9 @@ export function deriveRepo(repo: string, input: RepoInput, now = Date.now()): { 
     for (const env of w.environments.filter((e) => APPROVAL_ENVIRONMENTS.includes(e))) {
       const url = httpsUrl(w.run?.html_url);
       if (!url) continue;
+      const head = String(w.run?.head_sha ?? "").toLowerCase();
       items.push({ kind: "approval", since: w.run.updated_at ?? w.run.created_at ?? null, environment: env,
-        title: short(w.run.display_title ?? w.run.name ?? "", 200), url });
+        title: short(w.run.display_title ?? w.run.name ?? "", 200), url, ...(/^[0-9a-f]{40}$/.test(head) ? { sha: head } : {}) });
     }
   }
 
