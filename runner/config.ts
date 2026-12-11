@@ -89,6 +89,9 @@ export type Container = {
   name: string; repo: string; issue: number; phase: Phase; mode: string; running: boolean; startedAt: string; finishedAt: string; exitCode: number;
   /** Modell und Aufwand, mit denen der Lauf gestartet wurde (Labels sf.model, sf.effort; fehlen bei Läufen von vor #61) */
   model?: string; effort?: string;
+  /** Fakten des Versuchs (#86, Labels sf.attempt, sf.origin, sf.continues, sf.origin-mode, sf.answer-at, sf.ready-at, sf.head);
+   *  fehlen bei Containern von vor #86 */
+  attempt?: string; origin?: string; continues?: string; originMode?: string; answerAt?: string; readyAt?: string; head?: string;
 };
 export type Phase = "check" | "build" | "accept";
 /** Schlüssel in `models`: die drei Phasen, die kurzen Update-Läufe und die Triage von Abhängigkeits-Updates (#79) */

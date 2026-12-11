@@ -96,11 +96,13 @@ When a build run ends with `accepting` or `review`, the runner (`checkBuild`) re
 
 A build that passes starts the CI gate for the commit in `verify.json` (state file `ci`, from the time of `verify.json`).
 
+The result is kept with the run (#86): `buildCheck {result, sha, at}` in its `metrics.jsonl` line and run summary, with the full SHA from `verify.json` and the time of the check (`passed`, `failed`, or `reverify` when others pushed after the verification). "Built" in the timeline needs `passed` for that commit.
+
 ## CI gate
 
 No agent waits for CI. The runner (`runner/ci.ts`, `ciGate`) reads the checks of the PR's head commit on every tick while the issue is `accepting`, or `working` with the marker `updated`:
 - **Which checks:** the required checks of the default branch (rulesets, `GET repos/{repo}/rules/branches/{base}`, and classic branch protection, `GET repos/{repo}/branches/{base}`); a required check that does not exist yet counts as running. Without required checks: all check runs and commit statuses of the head commit. No checks at all: passes, but only 5 minutes after the push (CI may not have registered it yet).
-- **Results:** green (all relevant checks success, neutral or skipped), red (one relevant check failed, even while others still run), pending, none (no checks), timeout (pending longer than `ciWaitMinutes`). A result is kept per commit in `state/<repo>__<n>.json` → `ci` and written once to `metrics.jsonl` (`"kind":"ci"`, seconds from the push to the result; the push time is the earlier of `verify.json` and the first check's start).
+- **Results:** green (all relevant checks success, neutral or skipped), red (one relevant check failed, even while others still run), pending, none (no checks), timeout (pending longer than `ciWaitMinutes`). A result is kept per commit in `state/<repo>__<n>.json` → `ci` and written once to `metrics.jsonl` (`"kind":"ci"`, seconds from the push to the result; the push time is the earlier of `verify.json` and the first check's start; since #86 with `head`, the full SHA, so the result survives the deletion of the state file at merge and never counts for another head).
 - **Review** only with a passed run (marker `passed`, `unresolved` or `updated`) and a green or empty gate. Until then the board field `Step` shows "waiting for CI" (where a board is configured; the admin page shows it in any case); no slot is held.
 - **Platform specs** (`**Type:** Platform` in the spec named by the issue's `Spec:` line): the acceptance starts only when the gate has a result, because it reads the CI run as evidence.
 - **The runner's own rebase (#60):** after GitHub rebased a PR in review, the new head counts as the runner's own if the commits on the branch (compare with the default branch) are all by the factory; the state file keeps it as `rebased`. Green required checks replace `factory-verify` for exactly that commit. Commits pushed by others in between are not taken as the rebase.
@@ -121,6 +123,8 @@ No agent waits for CI. The runner (`runner/ci.ts`, `ciGate`) reads the checks of
 | `ci-failed` | marker `cifailed` (CI gate red) | read `/work/ci-failed.log`, fix (or re-run a check that failed outside the branch), verify; report `built` (acceptance runs again) |
 | `dependencies-merged` | all needs merged | check again against the merged code |
 | `resume` | after the usage limit | continue with the same working state and Claude session |
+
+Recorded per run (#86): every run has an attempt key (container label `sf.attempt`, env `ATTEMPT`) that ties its `metrics.jsonl` line, its run summary and its status changes together; a `resume` names the paused attempt (`continues`) and its mode (`originMode`). An acceptance records its decision for the PR head it started on: `acceptance {decision: passed | unresolved | rework, sha, at}` (an accepted run that still needs an update counts as `passed` for the old head). The timeline shows "Accepted" only with `passed` and a green or empty CI gate for the same full SHA; `unresolved` never. These facts change no transition.
 
 Acceptance rounds: `maxReworks` (default 2) returns are counted since the last `approved` or `review` marker; the round after the last return may only report `accepted` or `unresolved`. CI returns: at most 2 `cifailed` markers since the last `approved` marker; the third red gate goes to the human as `failed`.
 

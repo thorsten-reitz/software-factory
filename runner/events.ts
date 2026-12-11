@@ -11,7 +11,9 @@ import { log } from "./shell.ts";
 // Mensch) es geändert hat. Der zuletzt bekannte Status je Issue kommt nach einem Neustart aus der Datei: kein Wechsel,
 // keine Zeile. Ein Issue ohne bekannten Status (älter als diese Datei) bekommt erst beim nächsten echten Wechsel eine Zeile.
 
-export type StatusEvent = { t: string; repo: string; issue: number; from: string | null; to: string; needs?: number[] };
+// Seit #86 mit "attempt", wenn der Wechsel zu einem Versuch gehört (vom Runner beim Start oder Auswerten gesetzt, oder während
+// eines Laufs beobachtet). Zeilen ohne "attempt" bleiben gültig.
+export type StatusEvent = { t: string; repo: string; issue: number; from: string | null; to: string; needs?: number[]; attempt?: string };
 export const eventsFile = (cfg: Config) => join(cfg.dataDir, "events.jsonl");
 const knownStatus = new Map<string, Map<string, string>>(); // Datenordner → "repo#issue" → Status
 /** Für Tests: Wirkung eines Neustarts (bekannte Status neu aus der Datei lesen) */
@@ -34,12 +36,13 @@ function statusMap(cfg: Config): Map<string, string> {
  * Status eines Issues festhalten. `before`: Status laut Label unmittelbar vor dem Setzen (null: keiner); fehlt er, ist
  * das eine Beobachtung beim Durchlauf. Schreibt nur bei einem Wechsel gegenüber dem zuletzt bekannten Status.
  */
-export function recordStatus(cfg: Config, repo: string, issue: number, to: string, opts: { before?: string | null; needs?: number[] } = {}) {
+export function recordStatus(cfg: Config, repo: string, issue: number, to: string, opts: { before?: string | null; needs?: number[]; attempt?: string } = {}) {
   try {
     const known = statusMap(cfg);
     const key = `${repo}#${issue}`;
     const append = (from: string | null, status: string, needs?: number[]) => {
-      const e: StatusEvent = { t: new Date().toISOString(), repo, issue, from, to: status, ...(needs?.length ? { needs } : {}) };
+      const e: StatusEvent = { t: new Date().toISOString(), repo, issue, from, to: status, ...(needs?.length ? { needs } : {}),
+        ...(opts.attempt ? { attempt: opts.attempt } : {}) };
       mkdirSync(cfg.dataDir, { recursive: true });
       appendFileSync(eventsFile(cfg), JSON.stringify(e) + "\n");
       known.set(key, status);

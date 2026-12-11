@@ -164,9 +164,13 @@ ARGS=(--add-label "factory:$LABEL")
 for L in $CURRENT; do [ "$L" != "factory:$LABEL" ] && ARGS+=(--remove-label "$L"); done
 gh issue edit "$ISSUE" -R "$REPO" "${ARGS[@]}" >/dev/null
 
-# Time per build step: one line per step report, the runner sums them up into metrics.jsonl
+# Time per build step: one line per step report, in order (#59, #86). The runner copies the sequence with its times into
+# metrics.jsonl and the run summary before the job folder is cleaned up; ATTEMPT (set by the runner) ties a line to its run.
+ATTEMPT_KEY=""
+[[ "${ATTEMPT:-}" =~ ^[A-Za-z0-9._-]{1,200}$ ]] && ATTEMPT_KEY="$ATTEMPT"
 if [ -n "$STEP" ]; then
-  jq -cn --arg step "$STEP" '{step:$step, at:(now|todate)}' >> "${FACTORY_WORK:-/work}/steps.jsonl" || true
+  jq -cn --arg step "$STEP" --arg attempt "$ATTEMPT_KEY" '{step:$step, at:(now|todate)} + (if $attempt != "" then {attempt:$attempt} else {} end)' \
+    >> "${FACTORY_WORK:-/work}/steps.jsonl" || true
 fi
 comment() { gh issue comment "$ISSUE" -R "$REPO" --body-file - >/dev/null; }
 
@@ -261,10 +265,12 @@ jlist() { if [ $# -eq 0 ]; then printf '[]'; else printf '%s\n' "$@" | jq -R . |
 jq -n --arg status "$STATUS" --arg step "$STEP" --arg phase "$PHASE" --arg summary "$SUMMARY" --arg question "$QUESTION" --arg pr "$PR_URL" --argjson unresolved "$UNRESOLVED" --arg needs "$NEEDS" --argjson behind "$BEHIND" \
   --argjson options "$(jlist "${OPTIONS[@]}")" --arg recommend "$RECOMMEND" --arg assessment "$ASSESSMENT" --arg reason "$ASSESSMENT_REASON" \
   --arg cpassed "$CRIT_PASSED" --arg ctotal "$CRIT_TOTAL" --argjson assumptions "$(jlist "${ASSUMPTIONS[@]}")" --argjson secrets "$(jlist "${SECRETS[@]}")" \
+  --arg attempt "$ATTEMPT_KEY" \
   '{status:$status, step:$step, phase:$phase, summary:$summary, question:$question, pr:$pr, unresolved:$unresolved, needs:($needs | split(" ") | map(select(. != "") | tonumber)), update:($behind > 0), at:(now|todate)}
    + (if ($options | length) > 0 then {options:$options} + (if $recommend != "" then {recommend:($recommend | tonumber)} else {} end) else {} end)
    + (if $assessment != "" then {assessment:$assessment, assessmentReason:$reason} else {} end)
    + (if $cpassed != "" then {criteria:{passed:($cpassed | tonumber), total:($ctotal | tonumber)}} else {} end)
    + (if ($assumptions | length) > 0 then {assumptions:$assumptions} else {} end)
-   + (if ($secrets | length) > 0 then {secrets:($secrets | unique)} else {} end)' > "${FACTORY_WORK:-/work}/status.json"
+   + (if ($secrets | length) > 0 then {secrets:($secrets | unique)} else {} end)
+   + (if $attempt != "" then {attempt:$attempt} else {} end)' > "${FACTORY_WORK:-/work}/status.json"
 echo "Reported: $STAGE"
