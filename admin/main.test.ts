@@ -46,6 +46,21 @@ let deliveryAnswers: Record<string, { repository?: any; errors?: any[]; fail?: s
 function historyAnswer(repo: string, cmd: string[], query: string): any {
   const h = histories[repo] ?? { commits: [] };
   const byOid = (oid: string) => h.commits.find((c) => c.oid === oid);
+  const nodesOf = (cs: HistCommit[]) => [...cs].reverse().map((c) => ({ oid: c.oid, committedDate: c.at, url: `https://github.com/${repo}/commit/${c.oid}` }));
+  // Abfrage je Repo (Übersicht): INDEX.md seitenweise, auf der ersten Seite die Geschichte jeder Spec-Datei (hier nur PROJ-3)
+  if (query.includes("indexHistory") && !query.includes("$spec")) {
+    const first = argValue(cmd, "ci") === "null";
+    const target: any = { indexHistory: { pageInfo: { hasNextPage: !!h.truncated, endCursor: "cursor" }, nodes: first ? nodesOf(h.commits) : [] } };
+    for (let k = 0; argValue(cmd, `p${k}`); k++) {
+      target[`specHistory${k}`] = { pageInfo: { hasNextPage: false }, nodes: argValue(cmd, `p${k}`) === "features/PROJ-3-export/spec.md" ? nodesOf(h.commits.filter((c) => c.spec)) : [] };
+    }
+    return { defaultBranchRef: { name: "main", target } };
+  }
+  if (query.includes("indexText0")) {
+    const out: any = {};
+    for (let k = 0; argValue(cmd, `t${k}`); k++) { const c = byOid(argValue(cmd, `t${k}`)!.split(":")[0]); out[`indexText${k}`] = c?.index ? { text: c.index } : null; }
+    return out;
+  }
   if (query.includes("indexHistory")) {
     const first = argValue(cmd, "ci") === "null" && argValue(cmd, "cs") === "null";
     const page = (on: boolean) => (on ? { pageInfo: { hasNextPage: !!h.truncated, endCursor: "cursor" },
@@ -108,7 +123,7 @@ const streamOf = (s: string) => new Blob([s]).stream();
         if (!d || d.fail) { code = 1; out = d?.fail ?? "HTTP 403: Resource not accessible by integration"; }
         else out = JSON.stringify({ data: { repository: d.repository }, ...(d.errors ? { errors: d.errors } : {}) });
       }
-      else if (/indexHistory|probeIndex|landing0/.test(query)) {
+      else if (/indexHistory|probeIndex|landing0|indexText0/.test(query)) {
         if (histories[repo]?.fail) { code = 1; out = histories[repo].fail!; } else out = JSON.stringify({ data: { repository: historyAnswer(repo, cmd, query) } });
       }
       else if (query.includes("LABELED_EVENT, ISSUE_COMMENT")) out = JSON.stringify({ data: { repository: issueAnswers[`${repo}#${argValue(cmd, "number")}`] ?? null } });
@@ -138,7 +153,7 @@ const {
   titleHasId, BOARD_QUERY, depLevel, isDepBot, isSecurityUpdate, parseDepTitle,
 } = await import("./board.ts");
 const { ADMIN_TEXT } = await import("./strings.ts");
-const { PAGE_JS } = await import("./page.ts");
+const { PAGE_JS, pageHtml } = await import("./page.ts");
 const { resetReleaseCache } = await import("./health.ts");
 const {
   addRepoLabels, attachableFrom, codeownersCovers, knownOwners, operatingMode, plannedHere, repoCommand, resetRepoCaches, setupCheck,
@@ -2953,4 +2968,160 @@ test("#88 Freigabe einer Umgebung: Eintrag 'Freigabe' trägt den Commit des wart
   const appr = items.find((i) => i.kind === "approval")!;
   assert.deepEqual([appr.environment, appr.sha, appr.since], ["production", MERGE, "2026-12-10T09:00:00Z"]);
   assert.ok(PAGE_JS.includes("i.sha !== ev.merged.commit"));
+});
+
+test("Stufen-Verlauf: eine Wartezeit ist eine Zeile, mit Ende; Grund 'kein Platz' nur mit Beleg; laufender Lauf ist kein Warten", () => {
+  // Wie PROJ-12: übergeben (new), Runner setzt checking und startet sofort; der Container läuft noch
+  const evs = [ev("2026-12-11T08:26:00.000Z", null, "new"), ev("2026-12-11T08:26:20.000Z", "new", "checking")];
+  const base = { repo: "a/b", issue: 7, label: "factory", events: evs as any, details: [], graph: null, now: at("2026-12-11T08:30:00Z") };
+  const gaps = (t: any) => t.entries.filter((e: any) => e.kind === "gap");
+  // Ohne laufenden Container: eine Zeile (nicht je Status), sie dauert an, kein erfundener Grund
+  let t = buildTimeline({ ...base, runs: [] });
+  assert.equal(gaps(t).length, 1);
+  assert.equal(gaps(t)[0].until, undefined);
+  assert.equal(gaps(t)[0].reason, undefined);
+  // Mit dem laufenden Prüf-Lauf (sofort gestartet): kein Warten mehr, der Lauf steht als laufend da
+  t = buildTimeline({ ...base, runs: [], live: { phase: "check", mode: "new", startedAt: "2026-12-11T08:26:28Z", readyAt: "2026-12-11T08:26:21Z", slotWait: false } });
+  assert.equal(gaps(t).length, 1, "new und checking: eine Zeile");
+  assert.equal(gaps(t)[0].until, "2026-12-11T08:26:20.000Z", "endet, wo die Zeile des Laufs beginnt (Takt zählt zum Lauf)");
+  assert.equal(gaps(t)[0].reason, undefined, "sofort gestartet: kein 'kein freier Platz'");
+  assert.deepEqual(t.entries.filter((e: any) => e.kind === "run").map((e: any) => e.result), ["running"]);
+  // Längere Wartezeit, die mit dem Start endet: eine Zeile mit Ende; Grund nur, wenn der Lauf ihn belegt
+  const later = { phase: "check", mode: "new", startedAt: "2026-12-11T08:29:00Z" };
+  t = buildTimeline({ ...base, runs: [], live: { ...later, slotWait: false } });
+  assert.equal(gaps(t).length, 1);
+  assert.equal(gaps(t)[0].until, "2026-12-11T08:29:00.000Z");
+  assert.equal(gaps(t)[0].ms, 3 * 60_000);
+  assert.equal(gaps(t)[0].reason, undefined);
+  t = buildTimeline({ ...base, runs: [], live: { ...later, slotWait: true } });
+  assert.equal(gaps(t)[0].reason, "slot");
+  // Ältere Zeilen ohne sf.slot-wait: readyAt weit vor dem Start schreibt nur markReady; kurz davor: unbekannt
+  const done = (readyAt: string) => ({ t: "2026-12-11T08:29:30Z", repo: "a/b", issue: 7, phase: "check", mode: "new", status: "approved", seconds: 30,
+    startedAt: "2026-12-11T08:29:00Z", endedAt: "2026-12-11T08:29:30Z", readyAt });
+  t = buildTimeline({ ...base, runs: [done("2026-12-11T08:26:20Z")] as any });
+  assert.equal(gaps(t)[0].reason, "slot");
+  assert.equal(gaps(t)[0].until, "2026-12-11T08:29:00.000Z");
+  t = buildTimeline({ ...base, runs: [done("2026-12-11T08:28:59Z")] as any });
+  assert.equal(gaps(t)[0].reason, undefined);
+  // Seite: Grund nur aus reason, Ende als Text in beiden Sprachen
+  assert.match(PAGE_JS, /e\.reason === "slot" \? T\.gapNoSlot : ""/);
+  for (const k of ["gapUntil", "gapOngoing", "result_running"]) { assert.ok((ADMIN_TEXT as any).de[k] && (ADMIN_TEXT as any).en[k], k); }
+});
+
+test("Wartet auf dich: Karten bewegen sich, ohne dass eine Karte oder die Seite höher wird", () => {
+  const rule = (sel: string) => PAGE_CSS.match(new RegExp(sel.replace(/[.*>]/g, "\\$&") + "\\s*\\{([^}]*)\\}"))?.[1] ?? "";
+  // Eine Karte klappt auf Breite 0 zusammen; ihr Inhalt behält die Breite von vorher, statt in eine schmale Spalte umzubrechen
+  assert.match(rule(".qcard.leaving"), /flex-basis:\s*0/);
+  assert.match(rule(".qcard.leaving > *"), /width:\s*var\(--w\)/);
+  assert.match(PAGE_JS, /n\.style\.setProperty\("--w", /);
+  // Eine neue Karte blendet nur ein: kein Versatz, der eine Scrollleiste (und damit Höhe) erzeugen könnte
+  assert.ok(!/transform/.test(rule(".qcard.entering")), rule(".qcard.entering"));
+  // Während der Bewegung: Höhe der Reihe festgehalten, keine neue Scrollleiste; danach wieder frei
+  assert.match(PAGE_JS, /function holdQueue\(box\)/);
+  assert.match(PAGE_JS, /box\.style\.minHeight = box\.offsetHeight \+ "px"/);
+  assert.match(rule(".queue.moving.noscroll"), /overflow-x:\s*hidden/);
+  // Reduzierte Bewegung: keine Übergänge, Karten gehen sofort, nichts wird festgehalten
+  assert.match(PAGE_CSS, /prefers-reduced-motion: reduce\) \{ \.qcard \{ transition: none; \} \}/);
+  assert.match(PAGE_JS, /if \(n\.isConnected && !reducedMotion\.matches\) \{\s*holdQueue\(box\);/);
+  assert.match(PAGE_JS, /"qcard" \+ \(queueDrawn && !reducedMotion\.matches \? " entering" : ""\)/);
+});
+
+test("Zeitleiste: Planung und Spec auf der Zeile, mit denselben Zeiten wie der Stufen-Verlauf; je Repo gelesen, nicht je Issue", async () => {
+  const { issueLane } = await import("./overview.ts");
+  const { knownGates, refreshRepoGates } = await import("./timeline.ts");
+  reset(); resetTimelineCache();
+  // Montag 10 Uhr in den Index (Commit ohne PR), Dienstag 9 Uhr Spec vollständig (PR #5, gemergt 11 Uhr)
+  const listed = 24 + 10, complete = 48 + 9;
+  histories["a/b"] = { commits: history(24 * 6, listed, complete, { [complete]: { number: 5, mergedAt: "2026-12-08T11:00:00Z" } }) };
+  const spec = { id: "PROJ-3", path: "features/PROJ-3-export/spec.md" };
+  const detail = await featureGates("a/b", spec);
+  calls.length = 0;
+  assert.equal(knownGates("a/b", spec.path), null, "vorher unbekannt");
+  await refreshRepoGates("a/b", [spec], at("2026-12-11T08:00:00Z"));
+  const g = knownGates("a/b", spec.path)!;
+  assert.deepEqual([g.planned.at, g.planned.source, g.planned.commit], [detail.planned.at, detail.planned.source, detail.planned.commit]);
+  assert.deepEqual([g.specified.at, g.specified.source, g.specified.url], [detail.specified.at, detail.specified.source, detail.specified.url]);
+  assert.ok(evidenceCalls().length + calls.filter((x) => /indexText0/.test(argValue(x.cmd, "query") ?? "")).length <= 8, "wenige Abfragen je Repo");
+  assert.equal(refreshRepoGates("a/b", [spec], at("2026-12-11T08:01:00Z")), null, "endgültig: keine weitere Abfrage");
+  // Zeile: übergeben Mittwoch 08:26, Prüfung läuft. Planung Montag 10 Uhr bis Dienstag 11 Uhr, Spec bis zur Übergabe.
+  const evs = indexByIssue([ev("2026-12-09T08:26:00.000Z", null, "new"), ev("2026-12-09T08:26:20.000Z", "new", "checking")] as any, []);
+  const row = { number: 7, title: "PROJ-3 Export", url: "https://github.com/a/b/issues/7", status: "checking", since: "2026-12-09T08:26:20Z", open: true };
+  const lane = issueLane("a/b", row, evs.get("a/b#7"), at("2026-12-09T09:00:00Z"), g);
+  const span = (phase: string) => lane.segs.filter((s) => s.phase === phase).map((s) => [new Date(s.from).toISOString(), new Date(s.to).toISOString()]);
+  assert.deepEqual(span("plan"), [["2026-12-07T10:00:00.000Z", "2026-12-08T11:00:00.000Z"]]);
+  assert.deepEqual(span("spec"), [["2026-12-08T11:00:00.000Z", "2026-12-09T08:26:00.000Z"]]);
+  assert.deepEqual(lane.marks.filter((m) => m.type === "gate").map((m) => m.phase), ["plan", "spec"]);
+  // Ohne Gates: wie bisher, keine geratene Spanne
+  const bare = issueLane("a/b", row, evs.get("a/b#7"), at("2026-12-09T09:00:00Z"), null);
+  assert.ok(!bare.segs.some((s) => s.phase === "plan" || s.phase === "spec"));
+  // Nur "zuerst gesehen" (Geschichte abgeschnitten): keine Planungs-Spanne
+  const seen = { ...g, planned: { ...g.planned, quality: "observed" as const, firstObserved: true } };
+  assert.ok(!issueLane("a/b", row, evs.get("a/b#7"), at("2026-12-09T09:00:00Z"), seen).segs.some((s) => s.phase === "plan"));
+  // Seite: eine Spanne, die vor dem Fenster beginnt, wird links abgeschnitten und nennt ihre Länge
+  assert.match(PAGE_JS, /if \(s\.from < start && !clipped\) clipped = s;/);
+});
+
+test("Status: Gates je Repo im Hintergrund; danach Planung und Spec auf der Zeile; keine Abfrage je Issue", async () => {
+  reset(); resetTimelineCache();
+  const c = cfg();
+  histories["a/b"] = { commits: history(24 * 4, 10, 30, { 30: { number: 5, mergedAt: "2026-12-07T08:00:00Z" } }) };
+  graphs["a/b"] = { url: "https://github.com/a/b", defaultBranchRef: { name: "main" }, index: { text: indexText("In Progress") },
+    factory: { nodes: [ghIssue(7, "PROJ-3 Export", "checking", "2026-12-10T08:00:00Z")] },
+    closedFactory: { nodes: [] }, incidents: { nodes: [] }, prs: { nodes: [] }, merged: { nodes: [] }, deployments: { nodes: [] } };
+  writeFileSync(join(c.dataDir, "events.jsonl"), JSON.stringify({ t: new Date(Date.now() - 3600_000).toISOString(), repo: "a/b", issue: 7, from: null, to: "new" }) + "\n");
+  const first: any = await status(c, "thorsten-reitz");
+  const lane = (s: any) => s.board.repos.find((r: any) => r.repo === "a/b").lanes.find((l: any) => l.number === 7);
+  assert.ok(!lane(first).segs.some((x: any) => x.phase === "plan"), "noch nicht gelesen: wie bisher");
+  for (let i = 0; i < 100 && !lane(await status(c, "thorsten-reitz")).segs.some((x: any) => x.phase === "plan"); i++) await new Promise((r) => setTimeout(r, 5));
+  const later: any = await status(c, "thorsten-reitz");
+  assert.deepEqual(lane(later).segs.filter((x: any) => x.phase === "spec").map((x: any) => new Date(x.from).toISOString()), ["2026-12-07T08:00:00.000Z"]);
+  assert.equal(calls.filter((x) => x.cmd[0] === "gh" && (argValue(x.cmd, "query") ?? "").includes("LABELED_EVENT, ISSUE_COMMENT")).length, 0, "keine Abfrage je Issue");
+});
+
+test("Repos: Reihenfolge nach Name oder letzter Aktivität (jüngste oben), stabil zwischen zwei Aktualisierungen", () => {
+  const repoActivity = pageFn("repoActivity");
+  const orderRepos = new Function("const repoActivity = " + repoActivity.toString() + ";\n" + PAGE_JS.match(/\nfunction orderRepos\([^]*?\n}\n/)![0] + "; return orderRepos;")();
+  const now = at("2026-12-11T10:00:00Z");
+  const lane = (from: string, extra: Record<string, unknown> = {}) => ({ segs: [{ from: at(from), to: now, phase: "wait" }], marks: [{ at: now, type: "head" }], since: null, ...extra });
+  const repos = [
+    { repo: "z/old", lanes: [lane("2026-12-09T08:00:00Z")], items: [] },
+    { repo: "a/quiet", lanes: [], items: [{ since: "2026-12-10T08:00:00Z" }] },
+    { repo: "m/busy", lanes: [lane("2026-12-08T08:00:00Z"), lane("2026-12-11T09:30:00Z")], items: [] },
+    { repo: "b/none", lanes: [], items: [] },
+  ];
+  const names = (rs: any[]) => rs.map((r) => r.repo);
+  assert.deepEqual(names(orderRepos(repos, "name", now)), ["a/quiet", "b/none", "m/busy", "z/old"]);
+  assert.deepEqual(names(orderRepos(repos, "activity", now)), ["m/busy", "a/quiet", "z/old", "b/none"]);
+  // "jetzt" (Marke head, offenes Ende einer Spanne) zählt nicht, sonst wäre jedes offene Repo gleich aktiv
+  assert.equal(repoActivity(repos[0], now), at("2026-12-09T08:00:00Z"));
+  // Laufender Lauf und Gate zählen
+  assert.equal(repoActivity({ lanes: [lane("2026-12-01T00:00:00Z", { run: { startedAt: "2026-12-11T09:59:00Z" } })] }, now), at("2026-12-11T09:59:00Z"));
+  // Nächste Aktualisierung 5 s später, dieselben Daten: dieselbe Reihenfolge, auch bei Gleichstand (nach Name)
+  const tie = [{ repo: "y/two", lanes: [lane("2026-12-10T08:00:00Z")] }, { repo: "x/one", lanes: [lane("2026-12-10T08:00:00Z")] }];
+  assert.deepEqual(names(orderRepos([...repos, ...tie], "activity", now + 5000)), names(orderRepos([...tie, ...repos].reverse(), "activity", now)));
+  assert.deepEqual(names(orderRepos(tie, "activity", now)), ["x/one", "y/two"]);
+  // Seite: Wahl neben Suche und Statusgruppen, in localStorage; Statusleiste und Queue unberührt
+  assert.match(pageHtml(ADMIN_TEXT.de as any, "u", "c", "de"), /<\/fieldset>\s*<label class="order">[^]*?<select id="order" data-k="order">[^]*?<label class="search">/);
+  assert.match(PAGE_JS, /store\.set\("sf-order", repoOrder\)/);
+  assert.match(PAGE_JS, /orderRepos\(s\.board\.repos, repoOrder, now\)/);
+  assert.ok(!/orderRepos|folded/.test(PAGE_JS.match(/\nfunction renderQueue\([^]*?\n}\n/)![0] + PAGE_JS.match(/\nfunction queueItems\([^]*?\n}\n/)![0]));
+  for (const k of ["orderLabel", "order_name", "order_activity", "foldAll", "unfoldAll", "foldRepo", "unfoldRepo", "foldForced", "foldCount"]) assert.ok((ADMIN_TEXT as any).de[k] && (ADMIN_TEXT as any).en[k], k);
+});
+
+test("Repos: einklappbar; Kopfzeile bleibt; gewählte Zeile oder Treffer der Suche halten offen; alle ein- und ausklappen", () => {
+  const groupOpen = pageFn("groupOpen");
+  const f = new Set(["a/b"]);
+  assert.equal(groupOpen("c/d", f, false, false, 3), true);
+  assert.equal(groupOpen("a/b", f, false, false, 3), false, "eingeklappt");
+  assert.equal(groupOpen("a/b", f, true, false, 3), true, "enthält die gewählte Zeile");
+  assert.equal(groupOpen("a/b", f, false, true, 2), true, "Treffer der Suche");
+  assert.equal(groupOpen("a/b", f, false, true, 0), false, "Suche ohne Treffer hier");
+  // Kopfzeile: Knopf mit aria-expanded vor dem Namen, Fakten (Einrichtung, Pipelines, Updates) bleiben; nur die Zeilen gehen
+  assert.match(PAGE_JS, /function groupHead\(c, open, n\)/);
+  assert.match(PAGE_JS, /"aria-expanded": open \? "true" : "false"/);
+  assert.match(PAGE_JS, /g\.rows\.hidden = !open;/);
+  assert.match(PAGE_JS, /g\.head\.replaceChildren\(\.\.\.groupHead\(c, open, f\.shown\.length\)\)/);
+  assert.match(PAGE_JS, /store\.set\("sf-folded", JSON\.stringify\(\[\.\.\.folded\]\)\)/);
+  assert.match(PAGE_JS, /b\.onclick = \(\) => setFolded\(repos, !all\);/);
+  assert.match(pageHtml(ADMIN_TEXT.en as any, "u", "c", "en"), /<button id="fold-all" type="button" class="fold-all" data-k="fold-all"><\/button>/);
 });

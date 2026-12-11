@@ -41,6 +41,8 @@ export type MetricRun = {
   startedAt?: string | null; endedAt?: string | null; reportedAt?: string | null;
   /** Zeit der berechtigten Antwort (letzter Kommentar vor dem Start) und seit wann der Lauf nur noch auf einen Platz wartete */
   answerAt?: string; readyAt?: string;
+  /** Seit dem Label sf.slot-wait: Der Lauf wartete vor dem Start auf einen freien Platz (readyAt von markReady). Fehlt: unbekannt. */
+  slotWait?: boolean;
   /** Schrittwechsel in Reihenfolge, wiederholte einzeln */
   stepLog?: { step: string; at: string }[];
   /** Bauprüfung nach einem Bau-Lauf: Ergebnis, geprüfter voller SHA, Zeitpunkt der Bestätigung */
