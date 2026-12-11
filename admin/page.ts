@@ -81,6 +81,7 @@ export function pageHtml(t: AdminText, login: string, csrf: string, lang: string
     <h2 id="needs-h">${h(t.board)}</h2><span id="needs-count" class="muted"></span>
     <fieldset class="groups" aria-describedby="grp-hidden"><legend class="vh">${h(t.grp_label)}</legend>${(["closed", "planned", "active"] as const).map((g) =>
       `<label><input type="checkbox" data-group="${g}" data-k="grp:${g}"> ${h(t[`grp_${g}`])}</label>`).join("")}</fieldset>
+    <label class="order">${h(t.orderLabel)} <select id="order" data-k="order"><option value="name">${h(t.order_name)}</option><option value="activity">${h(t.order_activity)}</option></select></label>
     <label class="search">${SEARCH_ICON}<span class="vh">${h(t.searchLabel)}</span><input id="search" type="search" autocomplete="off" spellcheck="false" placeholder="${h(t.searchPlaceholder)}" data-k="search"><kbd>/</kbd></label>
   </div>
   <div id="queue" class="queue" role="list"></div>
@@ -90,6 +91,7 @@ export function pageHtml(t: AdminText, login: string, csrf: string, lang: string
     <h2 id="tl-h">${h(t.tl_title)}</h2>
     <div id="windows" class="windows" role="group" aria-label="${h(t.windowLabel)}"></div>
     <div id="legend" class="legend s muted" aria-label="${h(t.legendLabel)}"></div>
+    <button id="fold-all" type="button" class="fold-all" data-k="fold-all"></button>
   </div>
   <div class="grid2 axis-row"><div></div><div id="axis" class="trk axis s muted"></div></div>
   <div id="groups"></div>
@@ -205,7 +207,13 @@ ul { margin: 0; padding-left: 20px; } li { margin: 4px 0; overflow-wrap: anywher
 .search input::-webkit-search-cancel-button { display: none; }
 .groups { margin: 0 0 0 auto; padding: 0; border: 0; display: flex; gap: 14px; align-items: center; }
 .groups label { display: inline-flex; gap: 4px; align-items: center; white-space: nowrap; cursor: pointer; }
-.groups + .search { margin-left: 0; }
+.groups + .search, .order + .search { margin-left: 0; }
+.order { display: inline-flex; gap: 4px; align-items: center; white-space: nowrap; }
+.order select { font-size: 12px; }
+.fold-all { margin-left: auto; font-size: 12px; padding: 0 8px; }
+.ghead .fold { border: 0; background: transparent; padding: 0 4px 0 0; color: var(--muted); }
+.ghead .fold:hover { color: var(--fg); }
+.ghead .fcount { color: var(--muted); font-weight: 400; }
 .grp-hidden:empty { display: none; }
 .grp-hidden { display: flex; flex-direction: column; gap: 4px; padding: 8px 14px; border-bottom: 1px solid var(--line); }
 .grp-hidden p { margin: 0; display: flex; gap: 8px; align-items: center; }
@@ -1298,9 +1306,13 @@ function sync(parent, nodes) {
   parent.replaceChildren(...nodes);
 }
 const groupNodes = new Map();
-function groupHead(c) {
+function groupHead(c, open, n) {
   const checks = c.checks ?? [];
-  return [el("div", {}, el("b", {}, el("a", { href: c.url }, c.repo))),
+  const forced = open && folded.has(c.repo);
+  const fold = el("button", { type: "button", class: "fold", "data-k": "fold:" + c.repo, "aria-expanded": open ? "true" : "false",
+    "aria-label": fmt(open ? "foldRepo" : "unfoldRepo", { repo: c.repo }), title: forced ? T.foldForced : fmt(open ? "foldRepo" : "unfoldRepo", { repo: c.repo }),
+    onclick: () => setFolded([c.repo], !folded.has(c.repo)) }, open ? "▾" : "▸");
+  return [el("div", {}, fold, el("b", {}, el("a", { href: c.url }, c.repo)), open ? null : el("span", { class: "fcount" }, " · " + fmt("foldCount", { n }))),
     el("div", { class: "facts" },
       c.deploys.map(deployNode),
       c.grafana ? el("a", { href: c.grafana }, T.grafana) : null,
@@ -1312,13 +1324,64 @@ function groupHead(c) {
       c.error ? el("p", { class: "banner bad" }, fmt("repoError", { error: c.error })) : null,
       actNotesNode(c))];
 }
+// ---------- Reihenfolge der Repos (Name oder letzte Aktivität) und eingeklappte Repos; beides in localStorage ----------
+let repoOrder = store.get("sf-order") === "activity" ? "activity" : "name";
+let folded = new Set();
+try { const f = JSON.parse(store.get("sf-folded") || "null"); if (Array.isArray(f)) folded = new Set(f.filter((x) => typeof x === "string")); } catch {}
+/**
+ * Letzte Aktivität eines Repos aus dem, was der Status schon enthält (keine Abfrage): jüngster Statuswechsel, Lauf oder
+ * Gate seiner Zeilen (Beginn einer Spanne, Marken außer "jetzt", Label-Wechsel, Start des laufenden Laufs), sonst der
+ * jüngste Eintrag seiner Karte. Nichts bekannt: 0.
+ */
+function repoActivity(c, now) {
+  let t = 0;
+  const see = (x) => { const v = typeof x === "number" ? x : Date.parse(x ?? ""); if (Number.isFinite(v) && v <= now && v > t) t = v; };
+  for (const l of c.lanes ?? []) {
+    for (const s of l.segs ?? []) see(s.from);
+    for (const m of l.marks ?? []) if (m.type !== "head") see(m.at);
+    see(l.since); if (l.run) see(l.run.startedAt);
+  }
+  if (!t) for (const i of c.items ?? []) see(i.since);
+  return t;
+}
+/** Repos nach Name, oder nach letzter Aktivität (jüngste oben, bei Gleichstand nach Name). Hängt nur an den Daten: stabil. */
+function orderRepos(repos, mode, now) {
+  const name = (a, b) => (a.repo < b.repo ? -1 : a.repo > b.repo ? 1 : 0);
+  if (mode !== "activity") return [...repos].sort(name);
+  const act = new Map(repos.map((c) => [c.repo, repoActivity(c, now)]));
+  return [...repos].sort((a, b) => act.get(b.repo) - act.get(a.repo) || name(a, b));
+}
+/** Offen, wenn nicht eingeklappt, oder solange es die gewählte Zeile oder einen Treffer der Suche enthält */
+function groupOpen(repo, foldedSet, hasSel, searching, matches) {
+  return !foldedSet.has(repo) || hasSel || (searching && matches > 0);
+}
+function setOrder(v) { repoOrder = v === "activity" ? "activity" : "name"; store.set("sf-order", repoOrder); if (last) render(last); }
+function setFolded(repos, on) {
+  for (const r of repos) if (on) folded.add(r); else folded.delete(r);
+  store.set("sf-folded", JSON.stringify([...folded]));
+  if (last) render(last);
+}
+const orderSel = document.getElementById("order");
+orderSel.value = repoOrder;
+orderSel.addEventListener("change", () => setOrder(orderSel.value));
+function renderFoldAll(s) {
+  const repos = s.board.repos.map((c) => c.repo);
+  const all = repos.length > 0 && repos.every((r) => folded.has(r));
+  const b = document.getElementById("fold-all");
+  b.hidden = !repos.length;
+  b.textContent = all ? T.unfoldAll : T.foldAll;
+  b.setAttribute("aria-pressed", all ? "true" : "false");
+  b.onclick = () => setFolded(repos, !all);
+}
+
 let visibleLanes = new Set();
 function renderGroups(s, q) {
   const now = Date.parse(s.now) || Date.now();
   const used = new Set();
   visibleLanes = new Set();
   const hidden = { closed: 0, planned: 0, active: 0 };
-  const groups = s.board.repos.map((c) => {
+  renderFoldAll(s);
+  const groups = orderRepos(s.board.repos, repoOrder, now).map((c) => {
     let g = groupNodes.get(c.repo);
     if (!g) {
       const head = el("div", { class: "ghead grid2" }), rows = el("div", {});
@@ -1327,9 +1390,12 @@ function renderGroups(s, q) {
     }
     const f = filterLanes(c.lanes ?? [], (l) => !q.length || matches(q, laneHay(c.repo, l)), groupsOn, sel);
     for (const g of GROUPS) hidden[g] += f.hidden[g];
-    const lanes = f.shown;
-    g.head.replaceChildren(...groupHead(c));
+    const open = groupOpen(c.repo, folded, f.shown.some((l) => l.key === sel), q.length > 0, f.shown.length);
+    const lanes = open ? f.shown : [];
+    g.head.replaceChildren(...groupHead(c, open, f.shown.length));
+    g.rows.hidden = !open;
     sync(g.rows, lanes.map((l) => { used.add(l.key); visibleLanes.add(l.key); return rowNode(l, now); }));
+    for (const l of open ? [] : f.shown) used.add(l.key);
     g.wrap.hidden = q.length > 0 && !lanes.length;
     return g.wrap;
   });

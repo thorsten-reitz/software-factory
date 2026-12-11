@@ -153,7 +153,7 @@ const {
   titleHasId, BOARD_QUERY, depLevel, isDepBot, isSecurityUpdate, parseDepTitle,
 } = await import("./board.ts");
 const { ADMIN_TEXT } = await import("./strings.ts");
-const { PAGE_JS } = await import("./page.ts");
+const { PAGE_JS, pageHtml } = await import("./page.ts");
 const { resetReleaseCache } = await import("./health.ts");
 const {
   addRepoLabels, attachableFrom, codeownersCovers, knownOwners, operatingMode, plannedHere, repoCommand, resetRepoCaches, setupCheck,
@@ -3076,4 +3076,52 @@ test("Status: Gates je Repo im Hintergrund; danach Planung und Spec auf der Zeil
   const later: any = await status(c, "thorsten-reitz");
   assert.deepEqual(lane(later).segs.filter((x: any) => x.phase === "spec").map((x: any) => new Date(x.from).toISOString()), ["2026-12-07T08:00:00.000Z"]);
   assert.equal(calls.filter((x) => x.cmd[0] === "gh" && (argValue(x.cmd, "query") ?? "").includes("LABELED_EVENT, ISSUE_COMMENT")).length, 0, "keine Abfrage je Issue");
+});
+
+test("Repos: Reihenfolge nach Name oder letzter Aktivität (jüngste oben), stabil zwischen zwei Aktualisierungen", () => {
+  const repoActivity = pageFn("repoActivity");
+  const orderRepos = new Function("const repoActivity = " + repoActivity.toString() + ";\n" + PAGE_JS.match(/\nfunction orderRepos\([^]*?\n}\n/)![0] + "; return orderRepos;")();
+  const now = at("2026-12-11T10:00:00Z");
+  const lane = (from: string, extra: Record<string, unknown> = {}) => ({ segs: [{ from: at(from), to: now, phase: "wait" }], marks: [{ at: now, type: "head" }], since: null, ...extra });
+  const repos = [
+    { repo: "z/old", lanes: [lane("2026-12-09T08:00:00Z")], items: [] },
+    { repo: "a/quiet", lanes: [], items: [{ since: "2026-12-10T08:00:00Z" }] },
+    { repo: "m/busy", lanes: [lane("2026-12-08T08:00:00Z"), lane("2026-12-11T09:30:00Z")], items: [] },
+    { repo: "b/none", lanes: [], items: [] },
+  ];
+  const names = (rs: any[]) => rs.map((r) => r.repo);
+  assert.deepEqual(names(orderRepos(repos, "name", now)), ["a/quiet", "b/none", "m/busy", "z/old"]);
+  assert.deepEqual(names(orderRepos(repos, "activity", now)), ["m/busy", "a/quiet", "z/old", "b/none"]);
+  // "jetzt" (Marke head, offenes Ende einer Spanne) zählt nicht, sonst wäre jedes offene Repo gleich aktiv
+  assert.equal(repoActivity(repos[0], now), at("2026-12-09T08:00:00Z"));
+  // Laufender Lauf und Gate zählen
+  assert.equal(repoActivity({ lanes: [lane("2026-12-01T00:00:00Z", { run: { startedAt: "2026-12-11T09:59:00Z" } })] }, now), at("2026-12-11T09:59:00Z"));
+  // Nächste Aktualisierung 5 s später, dieselben Daten: dieselbe Reihenfolge, auch bei Gleichstand (nach Name)
+  const tie = [{ repo: "y/two", lanes: [lane("2026-12-10T08:00:00Z")] }, { repo: "x/one", lanes: [lane("2026-12-10T08:00:00Z")] }];
+  assert.deepEqual(names(orderRepos([...repos, ...tie], "activity", now + 5000)), names(orderRepos([...tie, ...repos].reverse(), "activity", now)));
+  assert.deepEqual(names(orderRepos(tie, "activity", now)), ["x/one", "y/two"]);
+  // Seite: Wahl neben Suche und Statusgruppen, in localStorage; Statusleiste und Queue unberührt
+  assert.match(pageHtml(ADMIN_TEXT.de as any, "u", "c", "de"), /<\/fieldset>\s*<label class="order">[^]*?<select id="order" data-k="order">[^]*?<label class="search">/);
+  assert.match(PAGE_JS, /store\.set\("sf-order", repoOrder\)/);
+  assert.match(PAGE_JS, /orderRepos\(s\.board\.repos, repoOrder, now\)/);
+  assert.ok(!/orderRepos|folded/.test(PAGE_JS.match(/\nfunction renderQueue\([^]*?\n}\n/)![0] + PAGE_JS.match(/\nfunction queueItems\([^]*?\n}\n/)![0]));
+  for (const k of ["orderLabel", "order_name", "order_activity", "foldAll", "unfoldAll", "foldRepo", "unfoldRepo", "foldForced", "foldCount"]) assert.ok((ADMIN_TEXT as any).de[k] && (ADMIN_TEXT as any).en[k], k);
+});
+
+test("Repos: einklappbar; Kopfzeile bleibt; gewählte Zeile oder Treffer der Suche halten offen; alle ein- und ausklappen", () => {
+  const groupOpen = pageFn("groupOpen");
+  const f = new Set(["a/b"]);
+  assert.equal(groupOpen("c/d", f, false, false, 3), true);
+  assert.equal(groupOpen("a/b", f, false, false, 3), false, "eingeklappt");
+  assert.equal(groupOpen("a/b", f, true, false, 3), true, "enthält die gewählte Zeile");
+  assert.equal(groupOpen("a/b", f, false, true, 2), true, "Treffer der Suche");
+  assert.equal(groupOpen("a/b", f, false, true, 0), false, "Suche ohne Treffer hier");
+  // Kopfzeile: Knopf mit aria-expanded vor dem Namen, Fakten (Einrichtung, Pipelines, Updates) bleiben; nur die Zeilen gehen
+  assert.match(PAGE_JS, /function groupHead\(c, open, n\)/);
+  assert.match(PAGE_JS, /"aria-expanded": open \? "true" : "false"/);
+  assert.match(PAGE_JS, /g\.rows\.hidden = !open;/);
+  assert.match(PAGE_JS, /g\.head\.replaceChildren\(\.\.\.groupHead\(c, open, f\.shown\.length\)\)/);
+  assert.match(PAGE_JS, /store\.set\("sf-folded", JSON\.stringify\(\[\.\.\.folded\]\)\)/);
+  assert.match(PAGE_JS, /b\.onclick = \(\) => setFolded\(repos, !all\);/);
+  assert.match(pageHtml(ADMIN_TEXT.en as any, "u", "c", "en"), /<button id="fold-all" type="button" class="fold-all" data-k="fold-all"><\/button>/);
 });
