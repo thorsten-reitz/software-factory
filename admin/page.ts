@@ -1,6 +1,11 @@
 // HTML, CSS und JavaScript der Admin-Seite. Kein Build-Schritt, keine externen Dateien (CSP: nur 'self').
 // Alle Werte aus Status und Log kommen per textContent auf die Seite, nie als HTML. Kein Markdown, keine Bilder von außen;
-// Links nur mit https (el()).
+// Links nur mit https (el()). Icons sind Zeichen oder inline SVG im HTML. Stile nur per CSSOM (style.setProperty), weil
+// die CSP Stil-Attribute im Markup sperrt.
+//
+// Layout (#85): Statusleiste, "Wartet auf dich" mit Suche, eine Zeitleiste für alle Repos (eine Gruppe je Repo, eine
+// Zeile je Issue bzw. nicht übergebener Spec), das Detail der gewählten Zeile, darunter die Drilldowns Statistik,
+// System und Log. Alle 5 s an Ort und Stelle aktualisiert: Auswahl, Fokus, Suche, Entwürfe und offene Drilldowns bleiben.
 
 import type { AdminText } from "./strings.ts";
 
@@ -8,162 +13,300 @@ const escapeHtml = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", 
 /** JSON in einem <script type="application/json">: "<" maskieren, damit kein </script> den Block beendet */
 const safeJson = (v: unknown) => JSON.stringify(v).replace(/</g, "\\u003c");
 
+/**
+ * Design-Tokens (#85). Die Tabelle des Issues, dazu Textfarben, die auf den Flächen 4,5:1 erreichen (okText, warnText,
+ * failText; die Phasenfarben selbst sind als Text zu hell) und die Schrift auf gefüllten Status-Icons (onStrong, onBright).
+ */
+export const TOKENS = {
+  light: {
+    ground: "#E9ECF0", tile: "#FFFFFF", soft: "#F5F6F8", line: "#D8DCE2", fg: "#1A1F2B", muted: "#566072",
+    accent: "#2F5BD3", accentFg: "#FFFFFF", sel: "#EAF0FF", selLine: "#BFD0F5", urgent: "#FFF5DE", urgentLine: "#EBCB86", foot: "#DCE1E8",
+    plan: "#C3CAD6", spec: "#A3B3D8", clar: "#7C99C9", build: "#2F5BD3", accept: "#6A45C4", review: "#D97A1E", human: "#F0B429",
+    wait: "#9AA1AD", fail: "#C4352B", ship: "#1D8A5A",
+    okText: "#16704A", warnText: "#8A5A00", failText: "#B3261E", onStrong: "#FFFFFF", onBright: "#1A1F2B",
+  },
+  navy: {
+    ground: "#08101E", tile: "#0F1A2E", soft: "#0C1627", line: "#22314C", fg: "#E4E9F3", muted: "#98A6C0",
+    accent: "#7FA2FF", accentFg: "#08101E", sel: "#17284A", selLine: "#2C4170", urgent: "#221F17", urgentLine: "#5A4A22", foot: "#050B16",
+    plan: "#3B4B68", spec: "#4C6290", clar: "#5F7EB8", build: "#5B84F0", accept: "#9D7EEC", review: "#F0A04B", human: "#F5C451",
+    wait: "#6B7790", fail: "#F06A5E", ship: "#3FB884",
+    okText: "#3FB884", warnText: "#F5C451", failText: "#F06A5E", onStrong: "#08101E", onBright: "#08101E",
+  },
+} as const;
+/** Phasen mit gefülltem Icon (Schrift onStrong bzw. onBright); die anderen haben nur einen Rand in der Phasenfarbe */
+export const FILLED_ICONS = { build: "onStrong", accept: "onStrong", fail: "onStrong", human: "onBright", review: "onBright" } as const;
+
+const vars = (t: Record<string, string>) => Object.entries(t).map(([k, v]) => `--${k}: ${v};`).join(" ");
+
+const SEARCH_ICON = `<svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-4-4"></path></svg>`;
+
 export function pageHtml(t: AdminText, login: string, csrf: string, lang: string): string {
+  const h = escapeHtml;
+  const other = lang === "en" ? "de" : "en";
   return `<!doctype html>
-<html lang="${escapeHtml(lang)}">
+<html lang="${h(lang)}">
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<meta name="csrf" content="${escapeHtml(csrf)}">
+<meta name="csrf" content="${h(csrf)}">
 <meta name="robots" content="noindex, nofollow">
-<title>${escapeHtml(t.title)}</title>
+<title>${h(t.title)}</title>
 <link rel="stylesheet" href="/app.css">
 <script type="application/json" id="texts">${safeJson(t)}</script>
 <script src="/app.js" defer></script>
 </head>
 <body>
-<header>
-  <h1>${escapeHtml(t.title)}</h1>
-  <div class="who"><span>${escapeHtml(t.loggedInAs.replace("{login}", login))}</span> · <a href="/oauth2/sign_out">${escapeHtml(t.logout)}</a></div>
-  <div id="updated" class="muted"></div>
-  <div id="needs" class="needs"></div>
+<div id="app">
+<header class="bar" aria-label="${h(t.runner)}">
+  <div class="cell" id="bar-brand"><h1>${h(t.title)}</h1><div class="s muted" id="bar-version"></div></div>
+  <div class="cells" id="bar-live"></div>
+  <div class="cell prefs">
+    <button type="button" id="theme" aria-label="${h(t.themeToggle)}" data-k="theme"></button>
+    <button type="button" id="lang" data-lang="${h(other)}" aria-label="${h(t.langToggle)}" data-k="lang"><span${lang === "de" ? ' class="on"' : ""}>DE</span> · <span${lang === "en" ? ' class="on"' : ""}>EN</span></button>
+    <span class="s muted who">${h(login)} · <a href="/oauth2/sign_out">${h(t.logout)}</a></span>
+  </div>
 </header>
-<main>
-  <p id="error" class="banner bad" hidden></p>
-  <section id="board" class="wide"><h2>${escapeHtml(t.board)}</h2><div class="body"></div></section>
-  <section id="stats" class="wide">
-    <h2>${escapeHtml(t.stats)}</h2>
+<p id="error" class="banner bad" hidden></p>
+<div id="strips"></div>
+<section id="needs" class="area" aria-labelledby="needs-h">
+  <div class="sec-head">
+    <h2 id="needs-h">${h(t.board)}</h2><span id="needs-count" class="muted"></span>
+    <label class="search">${SEARCH_ICON}<span class="vh">${h(t.searchLabel)}</span><input id="search" type="search" autocomplete="off" spellcheck="false" placeholder="${h(t.searchPlaceholder)}" data-k="search"><kbd>/</kbd></label>
+  </div>
+  <div id="queue" class="queue" role="list"></div>
+</section>
+<section id="board" class="area" aria-labelledby="tl-h">
+  <div class="sec-head">
+    <h2 id="tl-h">${h(t.tl_title)}</h2>
+    <div id="windows" class="windows" role="group" aria-label="${h(t.windowLabel)}"></div>
+    <div id="legend" class="legend s muted" aria-label="${h(t.legendLabel)}"></div>
+  </div>
+  <div class="grid2 axis-row"><div></div><div id="axis" class="trk axis s muted"></div></div>
+  <div id="groups"></div>
+  <div id="detail" hidden></div>
+  <p id="nomatch" class="muted pad" hidden></p>
+</section>
+<footer id="drills">
+  <nav class="drill-heads" aria-label="Drilldowns">
+    <button type="button" data-drill="stats" aria-controls="stats" aria-expanded="false" data-k="drill:stats"><b>${h(t.stats)}</b> <span class="s muted">${h(t.drill_stats)}</span></button>
+    <button type="button" data-drill="system" aria-controls="system" aria-expanded="false" data-k="drill:system"><b>${h(t.drill_system)}</b> <span class="s muted">${h(t.drill_systemSub)}</span></button>
+    <button type="button" data-drill="log" aria-controls="log" aria-expanded="false" data-k="drill:log"><b>${h(t.log)}</b> <span class="s muted">${h(t.drill_logSub)}</span></button>
+  </nav>
+  <section id="stats" class="drill" hidden>
     <div class="controls">
-      <select id="stats-repo"><option value="">${escapeHtml(t.allRepos)}</option></select>
+      <select id="stats-repo" aria-label="${h(t.repos)}"><option value="">${h(t.allRepos)}</option></select>
       <select id="stats-days"></select>
-      <select id="stats-mode"><option value="previous">${escapeHtml(t.statsVsPrevious)}</option><option value="date">${escapeHtml(t.statsVsDate)}</option></select>
+      <select id="stats-mode"><option value="previous">${h(t.statsVsPrevious)}</option><option value="date">${h(t.statsVsDate)}</option></select>
       <input type="date" id="stats-date" hidden>
     </div>
     <div class="body"></div>
   </section>
-  <section id="capacity"><h2>${escapeHtml(t.capacity)}</h2><div class="body"></div></section>
-  <section id="runner"><h2>${escapeHtml(t.runner)}</h2><div class="body"></div></section>
-  <section id="actions"><h2>${escapeHtml(t.actions)}</h2><div class="body"></div></section>
-  <section id="attach"><h2>${escapeHtml(t.repos)}</h2><div class="body"></div></section>
-  <section id="runs"><h2>${escapeHtml(t.runs)}</h2><div class="body"></div></section>
-  <section id="version"><h2>${escapeHtml(t.version)}</h2><div class="body"></div></section>
-  <section id="state"><h2>${escapeHtml(t.state)}</h2><div class="body"></div></section>
-  <section id="log" class="wide">
-    <h2>${escapeHtml(t.log)}</h2>
+  <section id="system" class="drill" hidden>
+    <div class="tiles">
+      <section id="runner" class="tile"><h3>${h(t.runner)}</h3><div class="body"></div></section>
+      <section id="capacity" class="tile"><h3>${h(t.capacity)}</h3><div class="body"></div></section>
+      <section id="version" class="tile"><h3>${h(t.version)}</h3><div class="body"></div></section>
+      <section id="runs" class="tile"><h3>${h(t.runs)}</h3><div class="body"></div></section>
+      <section id="state" class="tile"><h3>${h(t.state)}</h3><div class="body"></div></section>
+      <section id="attach" class="tile"><h3>${h(t.repos)}</h3><div class="body"></div></section>
+      <section id="unassigned" class="tile" hidden><h3>${h(t.checksUnassignedTitle)}</h3><div class="body"></div></section>
+    </div>
+  </section>
+  <section id="log" class="drill" hidden>
     <div class="controls">
-      <label><input type="checkbox" id="log-errors"> ${escapeHtml(t.errorsOnly)}</label>
-      <select id="log-repo"><option value="">${escapeHtml(t.allRepos)}</option></select>
-      <button type="button" id="log-pause">${escapeHtml(t.pause)}</button>
+      <label><input type="checkbox" id="log-errors"> ${h(t.errorsOnly)}</label>
+      <select id="log-repo" aria-label="${h(t.repos)}"><option value="">${h(t.allRepos)}</option></select>
+      <button type="button" id="log-pause">${h(t.pause)}</button>
       <span id="log-state" class="muted"></span>
     </div>
     <pre id="log-lines" class="log"></pre>
   </section>
-</main>
+</footer>
+</div>
 </body>
 </html>
 `;
 }
 
+// Zwei Schriftgrößen (14 und 12 px), Hierarchie über Gewicht und Farbe. Abstände 4 · 8 · 14 · 20 px. Kacheln stoßen auf
+// 1-px-Fugen (der Grund scheint durch), kein Außenrand, keine Schatten außer Auswahl-Kanten. Radius 4 px nur an Controls.
 export const PAGE_CSS = `
-:root { --bg: #f7f7f5; --card: #fff; --fg: #1d1d1b; --muted: #6b6b66; --line: #e2e2dc; --ok: #1b7f3b; --warn: #9a6700; --bad: #b3261e; --accent: #2f5bd3; }
-@media (prefers-color-scheme: dark) {
-  :root { --bg: #161615; --card: #1f1f1d; --fg: #ececea; --muted: #a0a09a; --line: #34342f; --ok: #5cc27c; --warn: #e0b341; --bad: #ff7b72; --accent: #8fb0ff; }
-}
+:root { ${vars(TOKENS.light)} color-scheme: light; }
+@media (prefers-color-scheme: dark) { :root:not([data-theme="light"]) { ${vars(TOKENS.navy)} color-scheme: dark; } }
+:root[data-theme="navy"] { ${vars(TOKENS.navy)} color-scheme: dark; }
 * { box-sizing: border-box; }
-body { margin: 0; background: var(--bg); color: var(--fg); font: 15px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif; }
-header { padding: 16px; border-bottom: 1px solid var(--line); background: var(--card); }
-h1 { font-size: 18px; margin: 0 0 4px; }
-h2 { font-size: 14px; margin: 0 0 8px; text-transform: uppercase; letter-spacing: .04em; color: var(--muted); }
-main { display: grid; gap: 12px; padding: 12px 16px 32px; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); max-width: 1400px; margin: 0 auto; }
-section { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 12px 14px; min-width: 0; }
-section.wide, #error { grid-column: 1 / -1; }
-a { color: var(--accent); }
-.muted { color: var(--muted); font-size: 13px; }
-.who { font-size: 13px; }
-.pill { display: inline-block; padding: 2px 10px; border-radius: 999px; font-weight: 600; font-size: 13px; border: 1px solid currentColor; }
-.ok { color: var(--ok); } .warn { color: var(--warn); } .bad { color: var(--bad); }
-.banner { margin: 0; padding: 8px 12px; border-radius: 6px; border: 1px solid currentColor; }
-ul { margin: 0; padding-left: 18px; } li { margin: 2px 0; overflow-wrap: anywhere; }
-.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 6px 0; }
-button { font: inherit; padding: 6px 12px; border-radius: 6px; border: 1px solid var(--line); background: var(--bg); color: var(--fg); cursor: pointer; }
-button.primary { background: var(--accent); color: #fff; border-color: var(--accent); }
-button:disabled { opacity: .45; cursor: not-allowed; }
-code, pre { font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
-pre.log, pre.output { margin: 8px 0 0; padding: 8px; background: var(--bg); border: 1px solid var(--line); border-radius: 6px; max-height: 420px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
-.controls { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; }
-.line-error { color: var(--bad); }
-details summary { cursor: pointer; }
-.notes { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 13px; margin: 4px 0; }
-details.release { margin: 4px 0; }
-#actions .banner, #version .banner { margin-top: 6px; }
-h2.sub { margin-top: 10px; }
-.needs { font-weight: 700; margin-top: 4px; }
-.card { border-top: 1px solid var(--line); padding: 8px 0; }
-.card:first-child { border-top: 0; padding-top: 0; }
-.card-head { display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: baseline; }
-.card-head .repo { font-weight: 700; }
-.setup ul { margin: 4px 0; padding-left: 18px; }
-.setup summary, .repo-actions { font-size: 13px; }
-.deploy { font-size: 13px; }
-.items { margin: 6px 0 0; }
-.item { display: grid; grid-template-columns: 6.5em 7.5em 1fr; gap: 2px 10px; align-items: baseline; padding: 2px 0; }
-.item .wait { text-align: right; color: var(--muted); font-size: 13px; white-space: nowrap; }
-.item .kind { font-size: 11px; padding: 0 8px; text-align: center; }
-.item .what { min-width: 0; overflow-wrap: anywhere; }
-.item .more { grid-column: 3; color: var(--muted); font-size: 13px; }
-details.review > summary { list-style: none; }
-details.review > summary::-webkit-details-marker { display: none; }
-details.review > summary .what::after { content: " ▸"; color: var(--muted); }
-details.review[open] > summary .what::after { content: " ▾"; }
-.summary-card { grid-column: 1 / -1; margin: 4px 0 6px calc(14em + 20px); padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); font-size: 13px; }
-.summary-card div { margin: 2px 0; overflow-wrap: anywhere; }
-.summary-card .indent { padding-left: 14px; }
-.item .tl-toggle, .issue-row .tl-toggle { font-size: 12px; padding: 0 6px; margin-left: 6px; }
-.act { margin: 2px 0 6px calc(14em + 20px); font-size: 13px; }
-.act-form { display: grid; gap: 4px; max-width: 46em; padding: 6px 8px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); }
+[hidden] { display: none !important; }
+html, body { background: var(--ground); }
+body { margin: 0; color: var(--fg); font: 14px/1.4 system-ui, -apple-system, "Segoe UI", sans-serif; min-width: 1100px; }
+#app { display: flex; flex-direction: column; gap: 1px; min-height: 100vh; }
+h1, h2, h3 { font-size: 14px; font-weight: 650; margin: 0; }
+h3 { margin-bottom: 8px; }
+.s, small, .muted.s { font-size: 12px; }
+.muted { color: var(--muted); }
+.ok { color: var(--okText); } .warn { color: var(--warnText); } .bad { color: var(--failText); }
+a { color: var(--accent); text-underline-offset: 2px; }
+code, kbd, pre, .mono { font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; }
+.vh { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; }
+button, select, input, textarea { font: inherit; color: var(--fg); }
+button { padding: 4px 8px; border: 1px solid var(--line); border-radius: 4px; background: var(--soft); cursor: pointer; }
+button.primary { background: var(--accent); border-color: var(--accent); color: var(--accentFg); }
+button:disabled { opacity: .5; cursor: not-allowed; }
+select, input[type="date"], textarea { background: var(--soft); border: 1px solid var(--line); border-radius: 4px; padding: 4px 8px; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
+ul { margin: 0; padding-left: 20px; } li { margin: 4px 0; overflow-wrap: anywhere; }
+.row { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin: 4px 0; }
+.controls { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; margin-bottom: 8px; }
+.banner { margin: 0; padding: 8px 14px; background: var(--tile); }
+.pad { margin: 0; padding: 14px; background: var(--tile); }
+/* Statusleiste */
+.bar { display: grid; grid-template-columns: auto auto auto auto auto minmax(0, 1fr) auto; gap: 1px; }
+.bar .cells { display: contents; }
+.cell { background: var(--tile); padding: 8px 14px; min-width: 0; }
+.cell .lbl { font-size: 12px; color: var(--muted); white-space: nowrap; }
+.cell .val { font-weight: 650; white-space: nowrap; }
+.cell.ops, .cell.prefs { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.cell.needs .val { color: var(--warnText); }
+.dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 4px; background: var(--muted); }
+.dot.ok { background: var(--ship); } .dot.warn { background: var(--human); } .dot.bad { background: var(--fail); }
+.slots { display: inline-flex; gap: 4px; margin-left: 8px; vertical-align: middle; }
+.slots span { width: 14px; height: 8px; border: 1px solid var(--muted); }
+.slots span.on { background: var(--build); border-color: var(--build); }
+#lang .on { font-weight: 650; text-decoration: underline; }
+#strips > * { margin: 0; }
+#strips details { background: var(--tile); padding: 8px 14px; }
+/* Bereiche */
+.area { background: var(--tile); }
+.sec-head { display: flex; flex-wrap: wrap; align-items: center; gap: 14px; padding: 8px 14px; border-bottom: 1px solid var(--line); }
+.search { margin-left: auto; display: flex; align-items: center; gap: 8px; width: 360px; padding: 0 8px; background: var(--soft); border: 1px solid var(--line); border-radius: 4px; color: var(--muted); }
+.search input { flex: 1; min-width: 0; border: 0; background: transparent; padding: 4px 0; outline: none; }
+.search input::-webkit-search-cancel-button { display: none; }
+kbd { color: var(--muted); border: 1px solid var(--line); border-radius: 4px; padding: 0 4px; }
+/* Wartet auf dich: Karten in einer Reihe, höchstens fünf im Blick, die nächste rückt von rechts nach */
+.queue { display: flex; overflow-x: auto; background: var(--urgent); border-bottom: 1px solid var(--urgentLine); min-height: 64px; }
+.qcard { flex: 0 0 20%; min-width: 0; overflow: hidden; display: flex; flex-direction: column; gap: 4px; padding: 8px 14px;
+  border-right: 1px solid var(--urgentLine); transition: flex-basis .45s ease, opacity .45s ease, padding .45s ease, transform .45s ease; }
+.qcard.picked { box-shadow: inset 0 0 0 2px var(--accent); }
+.qcard.leaving { flex-basis: 0; opacity: 0; padding-left: 0; padding-right: 0; border-right-width: 0; }
+.qcard.entering { transform: translateX(40px); opacity: 0; }
+.qcard .top { display: flex; align-items: center; gap: 4px; font-size: 12px; white-space: nowrap; }
+.qcard .what { text-align: left; border: 0; border-radius: 0; background: transparent; padding: 0; overflow-wrap: anywhere; }
+.qcard .why { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
+.qcard .go { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-top: auto; font-size: 12px; }
+.qcard .go button { background: var(--tile); border-color: var(--urgentLine); }
+.queue .empty { padding: 14px; color: var(--muted); }
+/* Zeitleiste */
+.windows { display: flex; }
+.windows button { border-radius: 0; margin-left: -1px; font-size: 12px; }
+.windows button:first-child { border-radius: 4px 0 0 4px; margin-left: 0; }
+.windows button:last-child { border-radius: 0 4px 4px 0; }
+.windows button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: var(--accentFg); }
+.legend { display: flex; flex-wrap: wrap; gap: 4px 14px; }
+.legend span { display: inline-flex; align-items: center; gap: 4px; }
+.sw { display: inline-block; width: 18px; height: 10px; }
+.sw.p-unknown { height: 0; border-top: 1px dashed var(--muted); }
+.grid2 { display: grid; grid-template-columns: 400px minmax(0, 1fr); }
+.axis-row { border-bottom: 1px solid var(--line); }
+.trk { position: relative; height: 26px; margin-right: 20px; }
+.axis { height: 22px; }
+.tick { position: absolute; top: 4px; transform: translateX(-50%); white-space: nowrap; }
+.tick.now { transform: translateX(-100%); color: var(--fg); }
+.ghead { background: var(--soft); border-bottom: 1px solid var(--line); }
+.ghead > div { padding: 4px 14px; min-width: 0; }
+.ghead .facts { display: flex; flex-wrap: wrap; gap: 4px 14px; align-items: baseline; font-size: 12px; color: var(--muted); padding-left: 0; padding-right: 20px; }
+.ghead .facts > details[open] { flex-basis: 100%; }
+.ghead .facts b, .ghead .facts .fg { color: var(--fg); }
+.ghead .banner { flex-basis: 100%; padding: 4px 0; background: transparent; }
+.lane { background: var(--tile); border-bottom: 1px solid var(--line); }
+.lane.sel { background: var(--sel); box-shadow: inset 3px 0 0 var(--accent); }
+.lane-btn { display: grid; grid-template-columns: 22px 72px minmax(0, 1fr); gap: 8px; align-items: center; text-align: left;
+  border: 0; border-radius: 0; background: transparent; padding: 4px 14px; min-width: 0; }
+.lane-btn .ttl { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.lane.sel .ttl { font-weight: 650; }
+.lane-btn .mono { color: var(--muted); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.sg { position: absolute; top: 8px; height: 10px; }
+.sg.p-unknown { top: 12px; height: 0; border-top: 1px dashed var(--muted); }
+.p-plan { background: var(--plan); } .p-spec { background: var(--spec); } .p-clar { background: var(--clar); }
+.p-build { background: var(--build); } .p-accept { background: var(--accept); } .p-ship { background: var(--ship); }
+.p-review { background: repeating-linear-gradient(135deg, var(--review) 0 5px, transparent 5px 8px); }
+.p-human { background: repeating-linear-gradient(135deg, var(--human) 0 5px, transparent 5px 8px); }
+.p-wait { background: radial-gradient(circle, var(--wait) 1.5px, transparent 1.8px) 0 0 / 5px 5px; }
+.p-fail { background: repeating-linear-gradient(45deg, var(--fail) 0 5px, transparent 5px 7px); }
+.mk { position: absolute; top: 50%; transform: translate(-50%, -50%); border-radius: 50%; }
+.mk-start, .mk-end { width: 14px; height: 14px; background: var(--c); border: 3px solid var(--tile); }
+.mk-head { width: 14px; height: 14px; background: var(--tile); border: 3px solid var(--c); }
+.mk-gate { width: 9px; height: 9px; background: var(--c); border: 2px solid var(--tile); }
+.mk-open { width: 9px; height: 9px; background: var(--tile); border: 2px solid var(--c); }
+.mk-tri { width: 0; height: 0; border-radius: 0; border-left: 8px solid var(--fg); border-top: 5px solid transparent; border-bottom: 5px solid transparent; }
+.clip { position: absolute; left: 0; top: 4px; padding-right: 4px; font-size: 12px; color: var(--muted); background: var(--tile); }
+.lane.sel .clip { background: var(--sel); }
+/* Status-Icon: Zeichen plus Farbe; gefüllt nur, wo die Schrift darauf 4,5:1 erreicht */
+.ic { width: 18px; height: 18px; display: inline-flex; align-items: center; justify-content: center; flex: none; font-size: 12px; font-weight: 700;
+  border: 2px solid var(--c, var(--line)); border-radius: 4px; color: var(--fg); }
+.ic.f { background: var(--c); }
+.ic.f-onStrong { color: var(--onStrong); } .ic.f-onBright { color: var(--onBright); }
+/* Detail: dieselbe Tönung und Kante wie die gewählte Zeile */
+#detail { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 1px; background: var(--selLine); box-shadow: inset 3px 0 0 var(--accent); border-bottom: 1px solid var(--line); }
+#detail > div { background: var(--sel); padding: 14px 14px 14px 20px; display: flex; flex-direction: column; gap: 8px; min-width: 0; }
+.d-head { display: flex; flex-wrap: wrap; gap: 8px; align-items: baseline; }
+dl.facts { display: grid; grid-template-columns: 120px minmax(0, 1fr); gap: 4px 8px; margin: 0; }
+dl.facts dt { color: var(--muted); } dl.facts dd { margin: 0; overflow-wrap: anywhere; }
+.links { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; align-items: center; }
+.links button { font-size: 12px; }
+.hist { display: grid; grid-template-columns: 96px 14px 120px minmax(0, 1fr) 96px; gap: 4px 8px; align-items: center; }
+.hist .when, .hist .q { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
+.hist .ph { font-size: 12px; }
+.hist .txt { overflow-wrap: anywhere; }
+.hdot { width: 10px; height: 10px; border-radius: 50%; border: 2px solid var(--c, var(--muted)); background: var(--c, var(--muted)); }
+.hdot.hollow { background: transparent; }
+.act-form { display: grid; gap: 4px; padding: 8px; border: 1px solid var(--selLine); background: var(--tile); }
 .act-form label.opt { display: block; overflow-wrap: anywhere; }
-.act-form textarea { width: 100%; min-height: 3.2em; font: inherit; box-sizing: border-box; }
-.act-form .row { display: flex; flex-wrap: wrap; gap: 6px; align-items: baseline; }
-.act-state { overflow-wrap: anywhere; }
-.act-notes { font-size: 13px; margin: 4px 0 0 14px; }
-details.list { margin: 6px 0 0; }
-.health { font-size: 13px; margin: 2px 0; overflow-wrap: anywhere; }
-.health .check { margin-right: 10px; white-space: nowrap; }
-table.cap { border-collapse: collapse; font-size: 14px; }
-table.cap td { padding: 1px 12px 1px 0; vertical-align: baseline; }
-table.cap td.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
-table.cap tr.sum td { border-top: 1px solid var(--line); font-weight: 600; }
-details.list > summary { color: var(--muted); font-size: 13px; }
-.issue-row { display: flex; flex-wrap: wrap; gap: 2px 10px; align-items: baseline; padding: 2px 0 2px 14px; font-size: 14px; }
-.issue-row .state { color: var(--muted); font-size: 13px; }
-details.deps .issue-row { color: var(--muted); font-size: 13px; }
-details.deps .triage-row { padding-left: 28px; color: var(--fg); }
-details.deps .triage .reason { overflow-wrap: anywhere; }
-details.deps .triage.outdated { opacity: 0.75; }
-.timeline { margin: 4px 0 8px 14px; padding: 8px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); font-size: 13px; }
-.timeline .tl-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 12px; font-weight: 600; }
-.tl-line { display: grid; grid-template-columns: 7.5em 12em 6em 1fr; gap: 2px 10px; align-items: baseline; padding: 1px 0; }
+.act-form textarea { width: 100%; min-height: 3.2em; }
+.act-state { overflow-wrap: anywhere; font-size: 12px; }
+.act { display: flex; flex-direction: column; gap: 4px; }
+.summary-card { display: flex; flex-direction: column; gap: 4px; padding: 8px; border: 1px solid var(--selLine); background: var(--tile); font-size: 12px; }
+.summary-card .indent { padding-left: 14px; }
+.more div { overflow-wrap: anywhere; }
+.timeline { padding: 8px; border: 1px solid var(--selLine); background: var(--tile); font-size: 12px; }
+.timeline .tl-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 14px; font-weight: 650; }
+.tl-line { display: grid; grid-template-columns: 96px 12em 6em 1fr; gap: 4px 8px; align-items: baseline; }
 .tl-line .when, .tl-line .len { color: var(--muted); white-space: nowrap; }
 .tl-line .len { text-align: right; }
 .tl-line .rest { min-width: 0; overflow-wrap: anywhere; }
 .tl-line .full { grid-column: 2 / -1; overflow-wrap: anywhere; }
-.tl-you { color: var(--warn); font-weight: 600; }
-.tl-totals { margin-top: 6px; border-top: 1px solid var(--line); padding-top: 4px; }
-table.stats { border-collapse: collapse; margin-top: 8px; font-size: 14px; }
-table.stats th, table.stats td { text-align: left; padding: 2px 14px 2px 0; vertical-align: baseline; }
-table.stats td.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.tl-you { color: var(--warnText); font-weight: 650; }
+.tl-totals { margin-top: 4px; border-top: 1px solid var(--line); padding-top: 4px; }
+/* Gruppenkopf: Abhängigkeits-Updates, Einrichtung */
+.issue-row { display: flex; flex-wrap: wrap; gap: 4px 8px; align-items: baseline; padding: 4px 0 4px 14px; }
+.issue-row .state { color: var(--muted); }
+.triage-row { padding-left: 28px; color: var(--fg); }
+.triage .reason { overflow-wrap: anywhere; }
+.triage.outdated { opacity: .75; }
+details > summary { cursor: pointer; }
+.setup ul { margin: 4px 0; }
+.check { margin-right: 8px; white-space: nowrap; }
+.notes { white-space: pre-wrap; overflow-wrap: anywhere; font-size: 12px; margin: 4px 0; }
+/* Drilldowns: eigener, dunklerer Grund */
+footer { background: var(--foot); display: flex; flex-direction: column; gap: 1px; margin-top: auto; }
+.drill-heads { display: flex; gap: 1px; background: var(--ground); }
+.drill-heads button { flex: 1; text-align: left; padding: 8px 14px; border: 0; border-radius: 0; background: var(--foot); }
+.drill-heads button[aria-expanded="true"] { background: var(--tile); }
+.drill { background: var(--foot); padding: 14px 20px; }
+.drill > .controls, .drill > .body { background: var(--tile); padding: 8px 14px; margin: 0; }
+.tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 1px; }
+.tile { background: var(--tile); padding: 14px; min-width: 0; }
+.tile .banner { padding: 4px 0; }
+pre.log, pre.output { margin: 8px 0 0; padding: 8px; background: var(--soft); border: 1px solid var(--line); max-height: 420px; overflow: auto; white-space: pre-wrap; overflow-wrap: anywhere; }
+#log pre.log { background: var(--tile); margin: 1px 0 0; }
+.line-error { color: var(--failText); }
+details.release { margin: 4px 0; }
+table.cap, table.stats { border-collapse: collapse; }
+table.cap td { padding: 0 14px 0 0; vertical-align: baseline; }
+table.cap td.num, table.stats td.num { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+table.cap tr.sum td { border-top: 1px solid var(--line); font-weight: 650; }
+table.stats th, table.stats td { text-align: left; padding: 4px 14px 4px 0; vertical-align: baseline; }
 table.stats td.prev { color: var(--muted); }
-table.stats td.indent { padding-left: 16px; }
-@media (max-width: 640px) {
-  .tl-line { grid-template-columns: 6em 1fr; }
-  .tl-line .len { text-align: left; }
-  .tl-line .rest, .tl-line .full { grid-column: 1 / -1; }
-  .item { grid-template-columns: 5em 1fr; }
-  .item .kind { grid-column: 2; justify-self: start; }
-  .item .what, .item .more { grid-column: 1 / -1; }
-  .summary-card { margin-left: 0; }
-  .act { margin-left: 0; }
-}
+table.stats td.indent { padding-left: 20px; }
+@media (prefers-reduced-motion: reduce) { .qcard { transition: none; } }
 `;
 
 export const PAGE_JS = `
@@ -171,6 +314,16 @@ export const PAGE_JS = `
 const T = JSON.parse(document.getElementById("texts").textContent);
 const CSRF = document.querySelector('meta[name="csrf"]').content;
 const LANG = document.documentElement.lang;
+const store = {
+  get(k) { try { return localStorage.getItem(k); } catch { return null; } },
+  set(k, v) { try { if (v === null) localStorage.removeItem(k); else localStorage.setItem(k, v); } catch {} },
+};
+// Sprache: Die gespeicherte Wahl gilt, solange die Adresse keine nennt
+(function () {
+  const asked = new URLSearchParams(location.search).get("lang");
+  const saved = store.get("sf-lang");
+  if (!asked && (saved === "de" || saved === "en") && saved !== LANG) location.replace("/?lang=" + saved);
+})();
 const fmt = (key, vars = {}) => String(T[key] ?? key).replace(/\\{(\\w+)\\}/g, (_, n) => (vars[n] ?? ""));
 const time = (iso) => (iso ? new Date(iso).toLocaleString(LANG) : "–");
 function duration(iso) {
@@ -178,12 +331,13 @@ function duration(iso) {
   if (m >= 2880) return Math.floor(m / 1440) + " d " + Math.floor((m % 1440) / 60) + " h";
   return m >= 60 ? Math.floor(m / 60) + " h " + (m % 60) + " min" : m + " min";
 }
-/** Element bauen. Texte immer als Textknoten, Links nur https. */
+/** Element bauen. Texte immer als Textknoten, Links nur https, Stile nur per CSSOM. */
 function el(tag, attrs = {}, ...children) {
   const e = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs)) {
     if (v === undefined || v === null || v === false) continue;
     if (k === "class") e.className = v;
+    else if (k === "style") { for (const [p, x] of Object.entries(v)) e.style.setProperty(p, x); }
     else if (k === "href") { if (/^https:\\/\\//.test(v)) { e.href = v; e.rel = "noreferrer"; e.target = "_blank"; } }
     else if (k.startsWith("on")) e.addEventListener(k.slice(2), v);
     else e.setAttribute(k, v === true ? "" : v);
@@ -193,6 +347,18 @@ function el(tag, attrs = {}, ...children) {
 }
 const body = (id) => document.querySelector("#" + id + " .body");
 const fill = (id, ...nodes) => body(id).replaceChildren(...nodes.flat(Infinity).filter(Boolean));
+const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+
+/** Fokus über das Neuzeichnen retten: Elemente mit data-k finden ihren Nachfolger */
+function keepFocus(fn) {
+  const a = document.activeElement;
+  const k = a && a.getAttribute ? a.getAttribute("data-k") : null;
+  fn();
+  if (k && (!a.isConnected || document.activeElement !== a)) {
+    const n = document.querySelector('[data-k="' + CSS.escape(k) + '"]');
+    if (n && n !== document.activeElement) n.focus({ preventScroll: true });
+  }
+}
 
 let last = null;
 let repoOptionsFilled = false;
@@ -210,22 +376,39 @@ async function post(path, payload) {
   return data;
 }
 
+// ---------- Theme und Sprache ----------
+const prefersDark = window.matchMedia("(prefers-color-scheme: dark)");
+const currentTheme = () => store.get("sf-theme") || (prefersDark.matches ? "navy" : "light");
+function applyTheme() {
+  const t = store.get("sf-theme");
+  if (t === "light" || t === "navy") document.documentElement.dataset.theme = t; else delete document.documentElement.dataset.theme;
+  document.getElementById("theme").textContent = currentTheme() === "navy" ? T.themeLight : T.themeNavy;
+}
+applyTheme();
+prefersDark.addEventListener("change", applyTheme);
+document.getElementById("theme").addEventListener("click", () => { store.set("sf-theme", currentTheme() === "navy" ? "light" : "navy"); applyTheme(); });
+document.getElementById("lang").addEventListener("click", (ev) => {
+  const to = ev.currentTarget.getAttribute("data-lang");
+  store.set("sf-lang", to);
+  location.assign("/?lang=" + to);
+});
+
+// ---------- Runner und Version (System) ----------
 function renderRunner(s) {
   const r = s.runner;
   const cls = r.health === "running" ? "ok" : r.health === "restarting" ? "warn" : "bad";
-  const stale = r.health === "running" && r.tickAt && Date.now() - Date.parse(r.tickAt) > Math.max(10 * 60000, 5 * r.pollSeconds * 1000);
   fill("runner",
-    el("div", { class: "row" }, el("span", { class: "pill " + cls }, T["health_" + r.health] ?? r.health),
+    el("div", { class: "row" }, el("b", { class: cls }, T["health_" + r.health] ?? r.health),
       el("span", { class: "muted" }, r.since ? fmt("since", { time: time(r.since) }) : "")),
     r.restarts ? el("div", { class: "muted" }, fmt("restarts", { n: r.restarts })) : null,
     r.health === "running" ? el("div", {}, r.tickAt ? fmt("lastTick", { time: time(r.tickAt) }) : T.noTick) : null,
-    stale ? el("p", { class: "banner warn" }, T.staleTick) : null,
+    staleTick(r) ? el("p", { class: "banner warn" }, T.staleTick) : null,
     r.configError ? el("div", { class: "banner bad" }, el("div", {}, r.configError.error),
       r.configError.fix ? el("div", {}, T.fix + ": ", el("code", {}, r.configError.fix)) : null) : null,
   );
 }
+const staleTick = (r) => r.health === "running" && r.tickAt && Date.now() - Date.parse(r.tickAt) > Math.max(10 * 60000, 5 * r.pollSeconds * 1000);
 
-// ---------- Version (#69) ----------
 // Notizen der Veröffentlichungen kommen von GitHub und erscheinen nur als Text (textContent), nie als HTML.
 const openReleases = new Set();
 function notReversibleNode(tag, text) {
@@ -263,6 +446,7 @@ function renderVersion(s) {
     v.back ? el("div", {}, T.versionPrevious + ": ", el("code", {}, v.back.target)) : null,
     backWarnings(v.back),
     el("div", { class: v.imageCreated ? "muted" : "bad" }, v.imageCreated ? T.image + ": " + time(v.imageCreated) : T.imageMissing),
+    el("p", { class: "muted s" }, T.rolloutHint), v.back ? el("p", { class: "muted s" }, T.backHint) : null,
   );
 }
 
@@ -279,7 +463,7 @@ function renderRuns(s) {
     el("a", { href: r.url }, r.repo + "#" + r.issue), " · ", T["phase_" + r.phase] ?? r.phase, " · ", r.mode, " · ",
     el("span", { class: "muted" }, fmt("runningFor", { duration: duration(r.startedAt) })), " ",
     r.stopping ? el("span", { class: "warn" }, T.stopping)
-      : el("button", { type: "button", disabled: !s.can.stop, onclick: async () => {
+      : el("button", { type: "button", disabled: !s.can.stop, "data-k": "stop:" + r.name, onclick: async () => {
           if (!confirm(fmt("confirmStop", { issue: r.repo + "#" + r.issue }))) return;
           if (await post("/api/stop", { name: r.name })) load();
         } }, T.stop)));
@@ -291,11 +475,20 @@ function renderRuns(s) {
     items.length ? el("ul", {}, items) : el("p", { class: "muted" }, T.noRuns));
 }
 
-// ---------- Board: eine Karte pro Repo ----------
-const KIND_CLASS = { question: "warn", rejected: "bad", failed: "bad", paused: "warn", review: "ok", approval: "warn", incident: "bad", pr: "", todo: "warn", spec: "" };
+// ---------- Einträge des Boards ----------
+const KIND_GLYPH = { question: ["?", "human"], rejected: ["✕", "human"], failed: ["!", "fail"], paused: ["⏸", "wait"], review: ["R", "review"],
+  approval: ["D", "ship"], incident: ["⚠", "fail"], pr: ["P", "review"], todo: ["T", "human"], spec: ["S", "spec"] };
+const STATUS_GLYPH = { question: "?", rejected: "✕", failed: "!", paused: "⏸", review: "R", new: "N", checking: "C", approved: "…",
+  working: "B", accepting: "A", waiting: "⧗", done: "✓", spec: "S" };
+const FILLED = { build: "onStrong", accept: "onStrong", fail: "onStrong", human: "onBright", review: "onBright" };
+const ATTN = new Set(["question", "rejected", "failed", "paused", "review"]);
+function icon(glyph, phase, title) {
+  const f = FILLED[phase];
+  return el("span", { class: "ic" + (f ? " f f-" + f : ""), title, style: { "--c": "var(--" + phase + ")" } }, glyph);
+}
 const DEPLOY_CLASS = { ok: "ok", failed: "bad", running: "warn", waiting: "warn", unknown: "muted" };
+const DEPLOY_GLYPH = { ok: "✓", failed: "✕", running: "⧗", waiting: "⏸", unknown: "?" };
 /** Offene Review-Karten bleiben beim Neuladen offen */
-const openReviews = new Set();
 const since = (iso) => (iso ? duration(iso) : "–");
 const kindText = (i) => (i.kind === "incident" && i.label === "deploy-failed" ? T.kind_deployFailed : T["kind_" + i.kind] ?? i.kind);
 const checksText = (c) => (c && c.state ? T["checks_" + c.state] : null);
@@ -305,16 +498,6 @@ function mergeText(pr, long) {
   if (pr.mergeState === "BLOCKED") return T.merge_blocked;
   if (pr.mergeable === "MERGEABLE") return long ? T.merge_yesUpToDate : T.merge_yes;
   return T.merge_unknown;
-}
-function itemWhat(i) {
-  switch (i.kind) {
-    case "todo":
-      return i.secret ? [el("a", { href: i.url }, fmt("todoSecret", { name: i.secret.name, envs: i.secret.environments.join(", ") }))]
-        : [el("a", { href: i.url }, i.spec), ": ", i.title];
-    case "spec": return [el("a", { href: i.url }, i.title), " ", el("span", { class: "muted" }, "· " + T.specNotHandedOver)];
-    case "approval": return [el("a", { href: i.url }, fmt("approvalFor", { env: i.environment })), " ", i.title];
-    default: return [el("a", { href: i.url }, i.number ? "#" + i.number : "↗"), " ", i.title];
-  }
 }
 function itemMore(i) {
   const parts = [];
@@ -328,18 +511,22 @@ function itemMore(i) {
   if (i.summary && i.summary.assessment) parts.push(T["assessment_" + i.summary.assessment]);
   return parts.length ? parts.join(" · ") : null;
 }
+/** Grund eines Eintrags in einer Zeile: was ihn auf "Wartet auf dich" bringt */
+function itemReason(i) {
+  switch (i.kind) {
+    case "question": return (i.question && i.question.text) || T.reason_question;
+    case "review": return itemMore(i) || T.reason_review;
+    case "pr": return itemMore(i) || i.title;
+    case "approval": return fmt("approvalFor", { env: i.environment }).replace(/:$/, "");
+    case "incident": return T.reason_incident;
+    case "todo": return i.secret ? fmt("todoSecret", { name: i.secret.name, envs: i.secret.environments.join(", ") }) : fmt("reason_todo", { spec: i.spec });
+    case "spec": return T.specNotHandedOver;
+    default: return T["reason_" + i.kind] ?? kindText(i);
+  }
+}
 function questionNode(q) {
   return el("div", { class: "more" }, q.text ? el("div", {}, q.text) : null,
     q.options.map((o, n) => el("div", {}, String.fromCharCode(65 + n) + "  " + o + (q.recommend === n + 1 ? " " + T.recommended : ""))));
-}
-function itemRow(i, tag) {
-  const more = itemMore(i);
-  return el(tag || "div", { class: "item" },
-    el("span", { class: "wait" }, since(i.since)),
-    el("span", { class: "pill kind " + (KIND_CLASS[i.kind] ?? "") }, kindText(i)),
-    el("span", { class: "what" }, itemWhat(i)),
-    more ? el("span", { class: "more" }, more) : null,
-    i.question && !canAnswer(i) ? questionNode(i.question) : null);
 }
 function summaryCard(i) {
   const s = i.summary, pr = i.pr;
@@ -360,26 +547,21 @@ function summaryCard(i) {
   if (pr) lines.push(el("div", { class: "row" }, el("a", { href: pr.url + "/files" }, T.openDiff), el("a", { href: pr.url }, T.openPr)));
   return el("div", { class: "summary-card" }, lines);
 }
-function reviewNode(repo, i) {
-  const key = repo + "#" + i.number;
-  return el("details", { class: "review", open: openReviews.has(key) || undefined,
-    ontoggle: (ev) => { if (ev.target.open) openReviews.add(key); else openReviews.delete(key); } },
-    itemRow(i, "summary"), summaryCard(i));
-}
 function deployNode(d) {
   const waitingOnly = d.state === "waiting" && !d.version && d.approval;
-  return el("span", { class: "deploy" }, el("b", {}, d.environment), " ",
-    waitingOnly ? null : el("span", { class: DEPLOY_CLASS[d.state] ?? "" }, T["deploy_" + d.state] ?? d.state),
+  const state = T["deploy_" + d.state] ?? d.state;
+  return el("span", { class: "deploy" }, el("span", { class: "fg" }, d.environment), " ",
+    el("b", { class: DEPLOY_CLASS[d.state] ?? "", title: state, "aria-label": state }, DEPLOY_GLYPH[d.state] ?? "?"),
     d.version ? [" ", el("code", {}, d.version)] : null,
-    d.at ? " (" + fmt("ago", { duration: duration(d.at) }) + ")" : null,
+    d.at ? " · " + fmt("ago", { duration: duration(d.at) }) : null,
     d.url ? [" ", el("a", { href: d.url }, T.runLink)] : null,
-    d.approval ? [waitingOnly ? null : " · ", el("span", { class: "warn" }, fmt("approvalWaiting", { duration: since(d.approval.since) })),
+    d.approval ? [waitingOnly ? " " : " · ", el("span", { class: "warn" }, fmt("approvalWaiting", { duration: since(d.approval.since) })),
       " ", el("a", { href: d.approval.url }, T.runLink)] : null);
 }
-// ---------- Verlauf eines Issues (#50) ----------
-/** Offene Verläufe: "repo#nr" → { data, error, at }. Bleiben beim Neuladen offen; Daten höchstens eine Minute alt. */
+
+// ---------- Verlauf eines Issues (#50): nur für die gewählte Zeile, einmal je Aktualisierung ----------
 const openTimelines = new Map();
-const FACTORY_KINDS = new Set(["question", "rejected", "failed", "paused", "review"]);
+let statusAt = 0;
 function span(ms) {
   const m = Math.max(0, Math.round(ms / 60000));
   if (m >= 2880) return Math.floor(m / 1440) + " d " + Math.floor((m % 1440) / 60) + " h";
@@ -388,8 +570,9 @@ function span(ms) {
 const clock = (iso) => new Date(iso).toLocaleString(LANG, { day: "2-digit", month: "2-digit", hour: "2-digit", minute: "2-digit" });
 async function fetchTimeline(repo, number) {
   const key = repo + "#" + number;
-  const t = openTimelines.get(key);
-  if (!t || t.loading) return;
+  let t = openTimelines.get(key);
+  if (!t) openTimelines.set(key, (t = { data: null, error: null, at: 0, loading: false }));
+  if (t.loading) return;
   t.loading = true;
   try {
     const res = await fetch("/api/timeline?" + new URLSearchParams({ repo, issue: String(number) }), { credentials: "same-origin" });
@@ -397,19 +580,13 @@ async function fetchTimeline(repo, number) {
     t.data = await res.json(); t.error = null;
   } catch (e) { t.error = String(e.message ?? e); }
   t.at = Date.now(); t.loading = false;
-  if (last && openTimelines.has(key)) renderBoard(last);
+  if (last && sel === key) renderDetail(last);
 }
-function toggleTimeline(ev, repo, number) {
-  ev.preventDefault(); ev.stopPropagation();
-  const key = repo + "#" + number;
-  if (openTimelines.has(key)) openTimelines.delete(key);
-  else { openTimelines.set(key, { data: null, error: null, at: 0 }); fetchTimeline(repo, number); }
-  if (last) renderBoard(last);
-}
-function timelineButton(repo, number) {
-  const open = openTimelines.has(repo + "#" + number);
-  return el("button", { type: "button", class: "tl-toggle", "aria-expanded": open ? "true" : "false",
-    onclick: (ev) => toggleTimeline(ev, repo, number) }, T.timeline + (open ? " ▾" : " ▸"));
+/** Daten des Verlaufs; lädt neu, wenn sie älter als die letzte Aktualisierung des Status sind */
+function timelineOf(repo, number) {
+  const t = openTimelines.get(repo + "#" + number);
+  if (!t || (t.at < statusAt && !t.loading)) fetchTimeline(repo, number);
+  return openTimelines.get(repo + "#" + number);
 }
 function gapText(e) {
   if (e.category === "you") return T["kind_" + e.status] ?? (e.status === "waiting" ? T.prog_waitingNone : e.status ?? "");
@@ -443,51 +620,40 @@ function entryNode(e) {
   }
   return null;
 }
-function timelineNode(repo, number) {
-  const t = openTimelines.get(repo + "#" + number);
-  if (!t) return null;
-  if (t.at && Date.now() - t.at > 60000) fetchTimeline(repo, number);
-  if (!t.data) return el("div", { class: "timeline" + (t.error ? " bad" : " muted") }, t.error ? fmt("timelineError", { error: t.error }) : T.timelineLoading);
-  const d = t.data, s = d.totals;
+/** Der ganze Verlauf wie bisher: jede Zeile, Summen, Links */
+function fullHistoryNode(d) {
+  const s = d.totals;
   return el("div", { class: "timeline" },
     el("div", { class: "tl-head" }, el("span", {}, "#" + d.issue + " " + d.title),
       el("span", {}, d.start ? fmt(d.open ? "tl_soFar" : "tl_total", { duration: span(s.total) }) : "")),
     d.source === "github" ? el("div", { class: "muted" }, T.timelineGithub) : null,
     d.error ? el("div", { class: "warn" }, fmt("timelinePartial", { error: d.error })) : null,
     d.entries.map(entryNode),
-    d.start ? el("div", { class: "tl-totals" }, fmt("tl_totals", { agent: span(s.agent), you: span(s.you), queued: span(s.queued), ci: span(s.ci ?? 0), other: span(s.other) })) : null,
-    el("div", { class: "row" }, el("a", { href: d.url }, T.link_issue), d.links.pr ? el("a", { href: d.links.pr }, T.link_pr) : null,
-      d.links.checks ? el("a", { href: d.links.checks }, T.link_checks) : null, d.links.preview ? el("a", { href: d.links.preview }, T.link_preview) : null));
+    d.start ? el("div", { class: "tl-totals" }, fmt("tl_totals", { agent: span(s.agent), you: span(s.you), queued: span(s.queued), ci: span(s.ci ?? 0), other: span(s.other) })) : null);
+}
+/** Stufen-Verlauf: eine Zeile je Ereignis mit Zeit, Phase, Text und Güte des Belegs */
+const RUN_PHASE = { check: "clar", build: "build", accept: "accept" };
+const GAP_PHASE = { you: "human", queued: "wait", ci: "wait", dependencies: "wait", paused: "wait", other: "wait" };
+function stageLine(e) {
+  let phase = "wait", text = "", q = "source";
+  switch (e.kind) {
+    case "start": phase = "clar"; text = T.tl_start; break;
+    case "end": phase = "ship"; text = T.tl_end; break;
+    case "run": phase = RUN_PHASE[e.phase] ?? "build";
+      text = (T["mode_" + e.mode] ?? e.mode) + " · " + (T["result_" + e.result] ?? e.result) + " · " + span(e.ms) + (e.problem ? " – " + e.problem : ""); break;
+    case "gap": phase = e.category === "you" && e.status === "review" ? "review" : e.category === "you" && e.status === "failed" ? "fail" : GAP_PHASE[e.category] ?? "wait";
+      text = (T["gap_" + e.category] ?? e.category) + " · " + span(e.ms) + (gapText(e) ? " · " + gapText(e) : ""); q = "observed"; break;
+    case "ci": phase = "accept"; text = fmt("tl_ci", { result: T["ci_" + e.result] ?? e.result, sha: e.sha }); q = "observed"; break;
+    case "comment": phase = "human"; text = fmt("tl_comment", { login: e.login }); break;
+    default: return [];
+  }
+  return [el("span", { class: "when" }, clock(e.at)),
+    el("span", { class: "hdot" + (q === "source" ? "" : " hollow"), "aria-hidden": "true", style: { "--c": "var(--" + phase + ")" } }),
+    el("span", { class: "ph" }, T["ph_" + phase] ?? phase), el("span", { class: "txt" }, text), el("span", { class: "q" }, T["q_" + q])];
 }
 
-// ---------- In Arbeit und fertig (#50) ----------
+// ---------- Abhängigkeits-Updates von Bots (#79): eingeklappt im Kopf der Gruppe ----------
 const openLists = new Set();
-function progressText(p) {
-  const parts = [];
-  if (p.status === "waiting") parts.push(p.needs && p.needs.length ? fmt("prog_waiting", { needs: p.needs.map((n) => "#" + n).join(", ") }) : T.prog_waitingNone);
-  else parts.push(T["prog_" + p.status] ?? p.status);
-  if (p.step) parts.push(fmt("stepLine", { step: p.step }));
-  if (!p.run && p.ci) parts.push(T.waitingCi);
-  else if (!p.run && ["checking", "working", "accepting"].includes(p.status)) parts.push(T.queuedSlot);
-  return parts.join(", ");
-}
-function issueRow(repo, p, done) {
-  return [el("div", { class: "issue-row" },
-    el("a", { href: p.url }, "#" + p.number), el("span", {}, p.title),
-    el("span", { class: "state" }, done ? fmt("doneAgo", { duration: since(p.since) })
-      : progressText(p) + (p.run ? " · " + fmt("runLine", { n: p.run.n, duration: duration(p.run.startedAt) }) : " · " + since(p.since))),
-    timelineButton(repo, p.number)), timelineNode(repo, p.number)];
-}
-function listNode(c, kind) {
-  const list = kind === "progress" ? c.progress : c.done;
-  if (!list || !list.length) return null;
-  const key = c.repo + ":" + kind;
-  return el("details", { class: "list", open: openLists.has(key) || undefined,
-    ontoggle: (ev) => { if (ev.target.open) openLists.add(key); else openLists.delete(key); } },
-    el("summary", {}, fmt(kind === "progress" ? "progressList" : "doneList", { n: list.length })),
-    list.map((p) => issueRow(c.repo, p, kind === "done")));
-}
-// ---------- Abhängigkeits-Updates von Bots (#79): eine eingeklappte, gedämpfte Zeile pro Karte ----------
 const VERDICT_CLASS = { merge: "ok", reject: "bad", delay: "warn" };
 const pending = (d) => d.triage && (d.triage.status === "queued" || d.triage.status === "running");
 /** Triage anfordern (#79): ein Update oder alle eines Repos. Die Seite schreibt nur die Anfrage. */
@@ -514,11 +680,11 @@ function triageNode(t) {
 function depRow(c, d) {
   const what = d.level === "unknown" || !d.to ? d.title : d.dependency + " " + (d.from ? d.from + " → " : "→ ") + d.to;
   return [el("div", { class: "issue-row" },
-    el("a", { href: d.url }, "#" + d.number), el("span", {}, what),
+    el("a", { href: d.url }, "#" + d.number), el("span", { class: "fg" }, what),
     el("span", { class: "state" }, [T["level_" + d.level] ?? d.level, fmt("ago", { duration: since(d.since) }),
       checksText(d.checks) ?? T.depNoChecks, d.draft ? T.draft : null].filter(Boolean).join(" · ")),
     last && last.can.triage && !pending(d)
-      ? el("button", { type: "button", class: "tl-toggle", onclick: () => requestTriage(c.repo, { pr: d.number }) }, T.triage) : null,
+      ? el("button", { type: "button", "data-k": "triage:" + c.repo + "#" + d.number, onclick: () => requestTriage(c.repo, { pr: d.number }) }, T.triage) : null,
     d.triage && pending(d) ? triageNode(d.triage) : null),
     d.triage && !pending(d) ? el("div", { class: "issue-row triage-row" }, triageNode(d.triage)) : null];
 }
@@ -535,6 +701,7 @@ function depsNode(c) {
     } }, T.triageAll)) : null,
     list.map((d) => depRow(c, d)));
 }
+
 // ---------- Aktionen auf dem Board (#48) ----------
 // Die Seite schreibt nur eine Anfrage (POST /api/board); der Runner führt sie aus und schreibt mit seinem Login nach
 // GitHub. Mergen, Deploys freigeben, Issues schließen und Specs ändern gibt es hier nicht: dafür die Links nach GitHub.
@@ -560,8 +727,8 @@ function actStateNode(a) {
   return el("div", { class: "act-state bad" }, T["act_" + a.status] ?? a.status, ": ", T["actReason_" + code] ?? code,
     a.reason && a.reason.detail ? " (" + a.reason.detail + ")" : "");
 }
-function textArea(d, placeholder) {
-  return el("textarea", { maxlength: "2000", placeholder, oninput: (ev) => { d.text = ev.target.value; } }, d.text);
+function textArea(d, placeholder, key) {
+  return el("textarea", { maxlength: "2000", placeholder, "data-k": key + ":text", oninput: (ev) => { d.text = ev.target.value; } }, d.text);
 }
 /** Antwort auf eine Rückfrage: Option wählen (falls es welche gibt), Notiz, oder freier Text */
 function answerForm(repo, i) {
@@ -577,29 +744,38 @@ function answerForm(repo, i) {
     q && q.text ? el("div", {}, q.text) : null,
     opts.map((o, n) => {
       const letter = "ABCD".charAt(n);
-      return el("label", { class: "opt" }, el("input", { type: "radio", name: key, value: letter, checked: d.option === letter || undefined,
+      return el("label", { class: "opt" }, el("input", { type: "radio", name: key, value: letter, checked: d.option === letter || undefined, "data-k": key + ":" + letter,
         onchange: () => { d.option = letter; } }), " ", el("b", {}, letter), " " + o + (q.recommend === n + 1 ? " " + T.recommended : ""));
     }),
-    textArea(d, opts.length ? T.act_noteOrOther : T.act_answerText),
-    el("div", { class: "row" }, el("button", { type: "button", class: "primary", onclick: send }, T.act_sendAnswer),
+    textArea(d, opts.length ? T.act_noteOrOther : T.act_answerText, key),
+    el("div", { class: "row" }, el("button", { type: "button", class: "primary", "data-k": key + ":send", onclick: send }, T.act_sendAnswer),
       opts.length && d.option ? el("button", { type: "button", onclick: () => { d.option = ""; load(); } }, T.act_clearOption) : null));
 }
 /** Änderungswunsch (Review) und neuer Versuch (Fehlschlag): Knopf, dann Text */
 function textForm(repo, i, action, status, required) {
   const key = repo + "#" + i.number + ":" + action;
   const d = draftOf(key);
-  if (!d.open) return el("button", { type: "button", onclick: () => { d.open = true; load(); } }, T["act_" + action]);
+  if (!d.open) return el("button", { type: "button", "data-k": key, onclick: () => { d.open = true; if (last) renderDetail(last); } }, T["act_" + action]);
   const send = () => {
     if (required && !d.text.trim()) { alert(T.actEmptyText); return; }
     sendAction(key, { action, repo, issue: i.number, status, comment: i.comment, text: d.text.trim() || undefined });
   };
-  return el("div", { class: "act-form" }, textArea(d, T["act_" + action + "Text"]),
-    el("div", { class: "row" }, el("button", { type: "button", class: "primary", onclick: send }, T.act_send),
+  return el("div", { class: "act-form" }, textArea(d, T["act_" + action + "Text"], key),
+    el("div", { class: "row" }, el("button", { type: "button", class: "primary", "data-k": key + ":send", onclick: send }, T.act_send),
       el("button", { type: "button", onclick: () => { drafts.delete(key); load(); } }, T.act_cancel)));
 }
-const confirmButton = (label, question, payload) => el("button", { type: "button", onclick: () => {
+const confirmButton = (label, question, payload, cls) => el("button", { type: "button", class: cls || null,
+  "data-k": "confirm:" + payload.repo + ":" + payload.action + ":" + (payload.issue ?? payload.spec), onclick: () => {
   if (confirm(question)) sendAction(payload.repo + ":" + payload.action + ":" + (payload.issue ?? payload.spec), payload);
 } }, label);
+/** Steuerelement einer Aktion ohne Formular (Incident, Voraussetzung, Spec übergeben) oder null */
+function directControl(repo, i, cls) {
+  if (i.kind === "incident" && i.number && !i.handed) return confirmButton(T.act_incident, fmt("confirmIncident", { n: i.number }), { action: "incident", repo, issue: i.number }, cls);
+  if (i.kind === "todo" && i.issue && !i.secret) return confirmButton(T.act_confirm, fmt("confirmTodo", { item: i.title, n: i.issue.number }),
+    { action: "confirm", repo, issue: i.issue.number, status: "question", comment: i.issue.comment, spec: i.spec, item: i.title }, cls);
+  if (i.kind === "spec" && i.spec) return confirmButton(T.act_handover, fmt("confirmHandover", { spec: i.spec }), { action: "handover", repo, spec: i.spec }, cls);
+  return null;
+}
 /** Steuerelemente und Stand einer Aktion an einem Eintrag. Ohne Recht (can.act) nur der Stand, keine Knöpfe. */
 function actNode(repo, i) {
   let control = null;
@@ -608,10 +784,8 @@ function actNode(repo, i) {
     if (i.kind === "question" && i.comment) control = answerForm(repo, i);
     else if (i.kind === "review" && i.comment && i.pr) control = textForm(repo, i, "change", "review", true);
     else if (i.kind === "failed" && i.comment) control = textForm(repo, i, "retry", "failed", false);
-    else if (i.kind === "incident" && i.number && !i.handed) control = confirmButton(T.act_incident, fmt("confirmIncident", { n: i.number }), { action: "incident", repo, issue: i.number });
-    else if (i.kind === "todo" && i.issue && !i.secret) control = confirmButton(T.act_confirm, fmt("confirmTodo", { item: i.title, n: i.issue.number }),
-      { action: "confirm", repo, issue: i.issue.number, status: "question", comment: i.issue.comment, spec: i.spec, item: i.title });
-    else if (i.kind === "spec" && i.spec) control = confirmButton(T.act_handover, fmt("confirmHandover", { spec: i.spec }), { action: "handover", repo, spec: i.spec });
+    // Incident übergeben (i.kind === "incident" && i.number && !i.handed), Voraussetzung bestätigen, Spec übergeben
+    else control = directControl(repo, i, "primary");
   }
   const state = actStateNode(i.act);
   return control || state ? el("div", { class: "act" }, state, control) : null;
@@ -619,44 +793,31 @@ function actNode(repo, i) {
 /** Ergebnisse von Aktionen, deren Eintrag das Board nicht mehr zeigt */
 function actNotesNode(c) {
   if (!c.actions || !c.actions.length) return null;
-  return el("div", { class: "act-notes" }, c.actions.map((n) => el("div", {}, fmt("actNote", { action: T["actName_" + n.action] ?? n.action, target: n.target }), " ", actStateNode(n.view))));
+  return el("div", { class: "banner" }, c.actions.map((n) => el("div", {}, fmt("actNote", { action: T["actName_" + n.action] ?? n.action, target: n.target }), " ", actStateNode(n.view))));
 }
-function itemNode(repo, i) {
-  const node = i.kind === "review" && i.summary ? reviewNode(repo, i) : itemRow(i);
-  const act = actNode(repo, i);
-  if (!FACTORY_KINDS.has(i.kind) || !i.number) return act ? [node, act] : node;
-  const what = node.querySelector(".what");
-  if (what) what.append(timelineButton(repo, i.number));
-  return [node, act, timelineNode(repo, i.number)];
-}
+
 // ---------- Gesundheit (#51) ----------
 const CHECK_CLASS = { up: "ok", late: "warn", down: "bad", paused: "muted", never: "muted", unknown: "warn" };
-const BAD_CHECK = new Set(["late", "down", "unknown", "never"]);
 function checkNode(c) {
-  return el("span", { class: "check" }, el("span", { class: CHECK_CLASS[c.state] ?? "" }, "● "), c.name, " ",
+  return el("span", { class: "check" }, el("span", { class: CHECK_CLASS[c.state] ?? "" }, "● "), el("span", { class: "fg" }, c.name), " ",
     el("span", { class: CHECK_CLASS[c.state] ?? "" }, T["check_" + c.state] ?? c.state),
     c.lastPing ? el("span", { class: "muted" }, " (" + fmt("lastPing", { duration: duration(c.lastPing) }) + ")") : null);
 }
 function pipelinesNode(p) {
   const latest = p.latest ? (p.outdated ? fmt("pipelinesLatest", { latest: p.latest }) : T.pipelinesCurrent) : T.pipelinesLatestUnknown;
-  return el("div", { class: "health" + (p.outdated ? " warn" : "") }, fmt("pipelines", { versions: p.versions.join(", ") || "–" }), " · ", latest,
+  return el("span", { class: p.outdated ? "warn" : "" }, fmt("pipelines", { versions: p.versions.join(", ") || "–" }), " · ", latest,
     p.unknown ? el("span", { class: "muted" }, " · " + fmt("pipelinesRefs", { refs: p.unknown.join(", ") })) : null,
     p.bump ? [" · ", el("a", { href: p.bump.url }, fmt("bumpPr", { n: p.bump.number }))] : null);
 }
-/** Checks und Pipelines-Version. Eingeklappte Karten (nichts offen) zeigen sie nur, wenn etwas nicht stimmt. */
-function healthNodes(c, empty) {
-  const checks = c.checks ?? [];
-  const showChecks = checks.length && (!empty || checks.some((x) => BAD_CHECK.has(x.state)));
-  const showPipes = c.pipelines && (!empty || c.pipelines.outdated);
-  return [showChecks ? el("div", { class: "health" }, T.checks + ": ", checks.map(checkNode)) : null, showPipes ? pipelinesNode(c.pipelines) : null];
-}
-function unassignedNode(h) {
+function renderUnassigned(h) {
   const ch = h && h.checks;
-  if (!ch) return null;
-  const stale = ch.at && Date.now() - Date.parse(ch.at) > 10 * 60000;
-  return el("div", { class: "card" },
+  const tile = document.getElementById("unassigned");
+  const stale = ch && ch.at && Date.now() - Date.parse(ch.at) > 10 * 60000;
+  tile.hidden = !ch || (!ch.error && !stale && !ch.unassigned.length);
+  if (tile.hidden) return;
+  fill("unassigned",
     ch.error ? el("p", { class: "warn" }, fmt("checksError", { error: ch.error, time: time(ch.at) })) : stale ? el("p", { class: "warn" }, fmt("checksStale", { time: time(ch.at) })) : null,
-    ch.unassigned.length ? el("div", { class: "health" }, el("b", {}, T.checksUnassigned + ": "),
+    ch.unassigned.length ? el("div", {}, el("b", {}, T.checksUnassigned + ": "),
       ch.unassigned.map((x) => [checkNode(x), x.project ? el("span", { class: "muted" }, "(" + x.project + (x.repo ? " → " + x.repo : "") + ") ") : null])) : null);
 }
 const gb = (b, min = 1) => (b / 1073741824).toLocaleString(LANG, { minimumFractionDigits: min, maximumFractionDigits: 1 });
@@ -684,27 +845,16 @@ function renderCapacity(s) {
     c.environmentsUnknown ? el("p", { class: "warn" }, T.capEnvUnknown) : null);
 }
 
-function cardNode(c) {
-  const empty = !c.items.length;
-  return el("div", { class: "card" + (empty ? " empty" : "") },
-    el("div", { class: "card-head" }, el("a", { href: c.url, class: "repo" }, c.repo), c.deploys.map(deployNode),
-      empty && !c.error ? el("span", { class: "muted" }, T.nothingOpen) : null,
-      c.grafana ? el("a", { href: c.grafana, class: "deploy" }, T.grafana) : null),
-    healthNodes(c, empty),
-    c.paused ? el("p", { class: "banner warn" }, fmt("repoPaused", { login: c.paused.by ?? "?", time: time(c.paused.at) })) : null,
-    c.error ? el("p", { class: "bad muted" }, fmt("repoError", { error: c.error })) : null,
-    empty ? null : el("div", { class: "items" }, c.items.map((i) => itemNode(c.repo, i))),
-    actNotesNode(c), listNode(c, "progress"), listNode(c, "done"), depsNode(c), setupNode(c), repoActionsNode(c));
-}
-
 // ---------- Repos: Einrichtung, anbinden, pausieren, abhängen (#49) ----------
 // Die Seite schreibt nichts selbst: POST /api/repos startet add-repo.sh bzw. repo-control.sh als eigene Unit; die
-// Ausgabe steht wie beim Rollout unter "Aktionen".
+// Ausgabe steht wie beim Rollout unter der Statusleiste.
 const openSetups = new Set();
 const SETUP_CLASS = { ok: "ok", open: "warn", na: "muted", unknown: "bad" };
 function setupNode(c) {
   const s = c.setup;
-  if (!s) return null;
+  const actions = repoActionsNode(c);
+  if (!s) return el("details", { class: "setup", open: openSetups.has(c.repo) || undefined,
+    ontoggle: (ev) => { if (ev.target.open) openSetups.add(c.repo); else openSetups.delete(c.repo); } }, el("summary", {}, T.repos), actions);
   const open = s.items.filter((i) => i.state === "open" || i.state === "unknown").length;
   return el("details", { class: "setup", open: openSetups.has(c.repo) || undefined,
       ontoggle: (ev) => { if (ev.target.open) openSetups.add(c.repo); else openSetups.delete(c.repo); } },
@@ -714,7 +864,7 @@ function setupNode(c) {
       i.detail ? " · " + (T["setupDetail_" + i.detail] ?? i.detail) : "",
       i.state !== "ok" && i.state !== "na" && i.fix ? " · " + T["setupFix_" + i.fix] : "",
       i.state !== "ok" && i.state !== "na" && i.command ? [" ", el("code", {}, i.command)] : null))),
-    el("div", { class: "muted" }, fmt("setupMode", { mode: T["mode_" + s.mode] ?? s.mode })));
+    el("div", { class: "muted" }, fmt("setupMode", { mode: T["mode_" + s.mode] ?? s.mode })), actions);
 }
 async function repoPost(action, repo) {
   const data = await post("/api/repos", { action, repo });
@@ -724,10 +874,10 @@ async function repoPost(action, repo) {
 }
 function repoActionsNode(c) {
   const can = !!(last && last.can && last.can.repos);
-  const btn = (action, label, question) => el("button", { type: "button", disabled: !can,
+  const btn = (action, label, question) => el("button", { type: "button", disabled: !can, "data-k": "repo:" + action + ":" + c.repo,
     onclick: () => { if (confirm(question)) repoPost(action, c.repo); } }, label);
   const mapped = c.incidentProjects && c.incidentProjects.length ? "\\n\\n" + fmt("detachIncidents", { projects: c.incidentProjects.join(", ") }) : "";
-  return el("div", { class: "row repo-actions" },
+  return el("div", { class: "row" },
     btn("repair", T.repoRepair, fmt("confirmRepair", { repo: c.repo })),
     c.paused ? btn("resume", T.repoResume, fmt("confirmResume", { repo: c.repo })) : btn("pause", T.repoPause, fmt("confirmPause", { repo: c.repo })),
     btn("detach", T.repoDetach, fmt("confirmDetach", { repo: c.repo }) + mapped),
@@ -759,27 +909,18 @@ function renderRepos(s) {
     form = el("div", {},
       attachList.repos.length ? el("div", { class: "row" },
         el("select", { id: "attach-repo", onchange: (ev) => { attachChoice = ev.target.value; } }, options),
-        el("button", { type: "button", class: "primary", disabled: !can || !attachChoice,
+        el("button", { type: "button", class: "primary", disabled: !can || !attachChoice, "data-k": "attach",
           onclick: () => { if (attachChoice && confirm(fmt("confirmAttach", { repo: attachChoice }))) repoPost("attach", attachChoice); } }, T.repoAttach))
         : el("p", { class: "muted" }, T.noAttachable),
       el("div", { class: "muted" }, fmt("attachOwners", { owners: attachList.owners.join(", ") || "–" })),
-      attachList.errors.map((e) => el("div", { class: "bad muted" }, e.owner + ": " + e.error)));
+      attachList.errors.map((e) => el("div", { class: "bad" }, e.owner + ": " + e.error)));
   }
   fill("attach",
     el("div", { class: "muted" }, fmt("reposWatched", { n: s.repos.length })),
-    el("div", { class: "row" }, el("button", { type: "button", disabled: attachLoading, onclick: loadAttachable },
+    el("div", { class: "row" }, el("button", { type: "button", disabled: attachLoading, "data-k": "attach-show", onclick: loadAttachable },
       attachLoading ? T.attachLoading : attachList ? T.attachReload : T.attachShow)),
     form,
-    el("div", { class: "muted" }, T.reposHint));
-}
-function renderBoard(s) {
-  const b = s.board;
-  document.getElementById("needs").textContent = fmt("needsYou", { n: b.total });
-  document.title = (b.total ? "(" + b.total + ") " : "") + T.title;
-  // Während jemand in einem Formular des Boards schreibt, nicht neu aufbauen (Fokus und Cursor blieben sonst nicht)
-  const f = document.activeElement;
-  if (f && f.closest && f.closest("#board .act-form") && (f.tagName === "TEXTAREA" || f.tagName === "INPUT")) return;
-  fill("board", b.repos.length ? b.repos.map(cardNode) : el("p", { class: "muted" }, T.noRepos), unassignedNode(s.health));
+    el("div", { class: "muted s" }, T.reposHint));
 }
 
 /** GitHub-Projects-Board (#77): optional; nicht erreichbar heißt, die Factory arbeitet ohne es weiter */
@@ -800,57 +941,93 @@ function renderState(s) {
       !hb.configured ? T.heartbeatOff : !hb.at ? T.heartbeatNone : fmt(hb.ok ? "heartbeatOk" : "heartbeatFailed", { time: time(hb.at) })),
     el("div", { class: "muted" }, s.incidents ? T.incidentsOn : T.incidentsOff),
     projectBoardNode(s.projectBoard),
-    el("h2", { class: "sub" }, T.previews),
+    el("h3", {}, T.previews),
     s.previews.length ? el("ul", {}, s.previews.map((p) => el("li", {}, el("a", { href: p.link }, p.repo + "#" + p.issue))))
       : el("p", { class: "muted" }, T.noPreviews));
 }
 
+// ---------- Statusleiste: Runner, Plätze, Zähler, Version, Aktionen ----------
 let actionSource = null;
-function renderActions(s) {
+function blockedText(s) {
   const a = s.action;
-  const busy = a && !a.result;
-  const blocked = busy ? T.blockedBusy
-    : s.dockerError ? T.blockedDocker
-    : (s.runs.length || s.improve) ? fmt("blockedRuns", { n: s.runs.length + (s.improve ? 1 : 0),
-        list: s.runs.map((r) => r.repo + "#" + r.issue + " " + (T["phase_" + r.phase] ?? r.phase)).concat(s.improve ? [T.improveRun] : []).join(", ") })
-    : null;
-  const action = (kind, label, question, primary) => el("button", { type: "button", class: primary ? "primary" : "", disabled: !s.can[kind],
-    onclick: async () => { if (confirm(question()) && await post("/api/action/" + kind)) load(); } }, label);
-  const v = s.version;
-  // Weg zurück: Was nicht umkehrbar ist, steht unter dem Knopf und noch einmal in der Rückfrage
+  if (a && !a.result) return T.blockedBusy;
+  if (s.dockerError) return T.blockedDocker;
+  if (s.runs.length || s.improve || (s.triage ?? []).length) {
+    const n = s.runs.length + (s.improve ? 1 : 0) + (s.triage ?? []).length;
+    return fmt("blockedRuns", { n, list: s.runs.map((r) => r.repo + "#" + r.issue + " " + (T["phase_" + r.phase] ?? r.phase))
+      .concat(s.improve ? [T.improveRun] : []).concat((s.triage ?? []).map((t) => fmt("triageRun", { repo: t.repo }))).join(", ") });
+  }
+  return null;
+}
+function cell(cls, label, value, title) {
+  return el("div", { class: "cell " + cls, title: title || null }, el("div", { class: "lbl" }, label), el("div", { class: "val" }, value));
+}
+function renderBar(s, counts) {
+  const r = s.runner, v = s.version;
+  document.getElementById("bar-version").textContent = v.current ?? v.running ?? T.unknown;
+  document.getElementById("bar-brand").title = fmt("updated", { time: new Date().toLocaleTimeString(LANG) });
+  const rc = r.health === "running" ? (staleTick(r) ? "warn" : "ok") : r.health === "restarting" ? "warn" : "bad";
+  const tick = r.tickAt ? fmt("sb_tick", { duration: duration(r.tickAt) }) : T.noTick;
+  const runner = el("div", { class: "cell", title: [tick, r.since ? fmt("since", { time: time(r.since) }) : null, staleTick(r) ? T.staleTick : null].filter(Boolean).join(" · ") },
+    el("div", { class: "lbl" }, T.runner), el("div", { class: "val" }, el("span", { class: "dot " + rc, "aria-hidden": "true" }), T["health_" + r.health] ?? r.health));
+  // Läufe für Issues, Verbesserungs- und Triage-Läufe belegen Plätze; Warten auf CI und Vorschauen nicht
+  const used = s.dockerError ? null : s.runs.length + (s.improve ? 1 : 0) + (s.triage ?? []).length;
+  const total = s.slots ?? null;
+  const slots = el("div", { class: "cell" }, el("div", { class: "lbl" }, T.sb_slots),
+    el("div", { class: "val" }, used === null || total === null ? T.unknown : used + " / " + total,
+      used !== null && total ? el("span", { class: "slots", role: "img", "aria-label": fmt("sb_slotsAria", { used, total }) },
+        Array.from({ length: Math.max(total, used) }, (_, n) => el("span", { class: n < used ? "on" : "" }))) : null));
+  const partial = counts.unreachable.length ? fmt("sb_partial", { repos: counts.unreachable.join(", ") }) : null;
+  const shown = (n) => (counts.unreachable.length && (n === 0 || counts.unreachable.length === s.board.repos.length) ? T.unknown : String(n) + (counts.unreachable.length ? "+" : ""));
+  const needs = cell("needs", T.sb_needs, shown(counts.needs), partial);
+  const prereq = cell("prereq", T.sb_prereq, shown(counts.prereq), partial);
+  const blocked = blockedText(s);
+  const action = (kind, label, question, primary) => el("span", { title: !s.can[kind] && blocked ? blocked : null },
+    el("button", { type: "button", class: primary ? "primary" : "", disabled: !s.can[kind], "data-k": "op:" + kind,
+      onclick: async () => { if (confirm(question()) && await post("/api/action/" + kind)) load(); } }, label));
+  // Weg zurück: Was nicht umkehrbar ist, steht in der Rückfrage und unter System → Version
   const backQuestion = () => {
     const b = last?.version?.back ?? v.back;
     if (!b) return T.noPrevious;
     const warn = b.notReversible.map((n) => fmt("notReversibleIn", { version: n.tag }) + (n.text ? "\\n" + n.text : "")).join("\\n\\n");
     return (warn ? T.backWarning + "\\n\\n" + warn + "\\n\\n" : "") + fmt("confirmBack", { from: v.current ?? v.running ?? "?", to: b.target });
   };
+  const ops = el("div", { class: "cell ops", role: "group", "aria-label": T.sb_actions },
+    action("rollout", v.latest ? fmt("rolloutTo", { version: v.latest.tag }) : T.rollout,
+      () => v.latest ? fmt("confirmRolloutTo", { version: v.latest.tag }) : T.confirmRollout, true),
+    v.back ? action("back", fmt("backTo", { version: v.back.target }), backQuestion) : null,
+    action("restart", T.restart, () => T.confirmRestart),
+    el("button", { type: "button", disabled: !s.can.improve, title: s.can.improve ? null : T.noFactoryRepo, "data-k": "op:improve",
+      onclick: async () => { if (await post("/api/action/improve")) alert(T.improveRequested); } }, T.improve));
+  document.getElementById("bar-live").replaceChildren(runner, slots, needs, prereq, ops);
+}
+/** Streifen unter der Leiste: Konfigurationsfehler, Docker, laufende bzw. letzte Aktion mit Ausgabe */
+let actionOpen = null;
+function renderStrips(s) {
+  const r = s.runner, a = s.action;
+  const busy = a && !a.result;
   let status = null;
   if (a) {
     const vars = { action: (T["action_" + a.kind] ?? a.kind) + (a.repo ? " " + a.repo : ""), time: time(a.endedAt ?? a.startedAt), login: a.login, code: a.exitCode ?? "?" };
     const versions = (a.kind === "rollout" || a.kind === "back") && (a.from || a.to || a.installed)
       ? " · " + fmt("actionVersions", { from: a.from ?? "?", to: a.installed ?? a.to ?? "?" }) : "";
-    status = el("details", { open: busy || undefined, ontoggle: (ev) => { if (ev.target.open) openActionLog(); } },
-      el("summary", { class: busy ? "warn" : a.result === "success" ? "ok" : "bad" }, (busy ? fmt("actionRunning", vars) : fmt("action_" + a.result, vars)) + versions),
+    const open = busy || actionOpen === a.id;
+    status = el("details", { open: open || undefined, ontoggle: (ev) => { actionOpen = ev.target.open ? a.id : null; if (ev.target.open) openActionLog(); } },
+      el("summary", { class: busy ? "warn" : a.result === "success" ? "ok" : "bad" }, T.lastAction + ": " + (busy ? fmt("actionRunning", vars) : fmt("action_" + a.result, vars)) + versions),
       el("pre", { class: "output", id: "action-output" }));
   }
-  fill("actions",
-    el("div", { class: "row" },
-      action("rollout", v.latest ? fmt("rolloutTo", { version: v.latest.tag }) : T.rollout,
-        () => v.latest ? fmt("confirmRolloutTo", { version: v.latest.tag }) : T.confirmRollout, true),
-      v.back ? action("back", fmt("backTo", { version: v.back.target }), backQuestion) : null,
-      action("restart", T.restart, () => T.confirmRestart),
-      el("button", { type: "button", disabled: !s.can.improve, title: s.can.improve ? null : T.noFactoryRepo,
-        onclick: async () => { if (await post("/api/action/improve")) alert(T.improveRequested); } }, T.improve)),
-    el("div", { class: "muted" }, T.rolloutHint),
-    v.back ? el("div", { class: "muted" }, T.backHint) : null,
-    backWarnings(v.back),
-    blocked ? el("p", { class: "warn" }, blocked) : null,
-    status);
-  if (busy) openActionLog();
+  const f = document.activeElement;
+  if (f && f.closest && f.closest("#strips summary")) { if (busy) openActionLog(); return; }
+  document.getElementById("strips").replaceChildren(...[
+    r.configError ? el("div", { class: "banner bad" }, el("div", {}, r.configError.error),
+      r.configError.fix ? el("div", {}, T.fix + ": ", el("code", {}, r.configError.fix)) : null) : null,
+    staleTick(r) ? el("p", { class: "banner warn" }, T.staleTick) : null,
+    status].filter(Boolean));
+  if (busy || actionOpen === (a && a.id)) openActionLog();
 }
-
 /** Ausgabe der laufenden bzw. letzten Aktion. Nach einem Rollout startet auch dieser Dienst neu: dann neu verbinden. */
 let actionLogId = null;
+let actionText = "";
 function openActionLog() {
   const pre = document.getElementById("action-output");
   if (!pre || !last?.action) return;
@@ -862,7 +1039,314 @@ function openActionLog() {
   actionSource.onmessage = (ev) => { actionText += ev.data + "\\n"; const p = document.getElementById("action-output"); if (p) { p.textContent = actionText; p.scrollTop = p.scrollHeight; } };
   actionSource.addEventListener("end", () => { actionSource.close(); });
 }
-let actionText = "";
+
+// ---------- Suche ----------
+const search = document.getElementById("search");
+const words = () => search.value.trim().toLowerCase().split(/\\s+/).filter(Boolean);
+const matches = (q, hay) => q.every((w) => hay.includes(w));
+search.addEventListener("input", () => { if (last) render(last); });
+search.addEventListener("keydown", (ev) => { if (ev.key === "Escape") { search.value = ""; if (last) render(last); } });
+document.addEventListener("keydown", (ev) => {
+  if (ev.key !== "/" || ev.ctrlKey || ev.metaKey || ev.altKey) return;
+  const t = ev.target;
+  if (t && (t.isContentEditable || ["INPUT", "TEXTAREA", "SELECT"].includes(t.tagName))) return;
+  ev.preventDefault(); search.focus(); search.select();
+});
+
+// ---------- Zeilen der Zeitleiste ----------
+const WINDOWS = [6, 12, 24, 72, 144];
+let windowH = WINDOWS.includes(Number(store.get("sf-window"))) ? Number(store.get("sf-window")) : 6;
+let sel = null;
+const laneId = (l) => (l.kind === "spec" ? l.spec : "#" + l.number);
+const laneTitle = (l) => (l.kind === "spec" && l.title.startsWith(l.spec + " ") ? l.title.slice(l.spec.length + 1) : l.title);
+function progressText(p) {
+  const parts = [];
+  if (p.status === "waiting") parts.push(p.needs && p.needs.length ? fmt("prog_waiting", { needs: p.needs.map((n) => "#" + n).join(", ") }) : T.prog_waitingNone);
+  else parts.push(T["prog_" + p.status] ?? p.status);
+  if (p.step) parts.push(fmt("stepLine", { step: p.step }));
+  if (!p.run && p.ci) parts.push(T.waitingCi);
+  else if (!p.run && ["checking", "working", "accepting"].includes(p.status)) parts.push(T.queuedSlot);
+  if (p.run) parts.push(fmt("runLine", { n: p.run.n, duration: duration(p.run.startedAt) }));
+  return parts.join(", ");
+}
+function laneStatus(l) {
+  if (l.kind === "spec") return T.status_spec;
+  if (l.status === "done") return T.status_done;
+  if (ATTN.has(l.status)) return T["kind_" + l.status] ?? l.status;
+  return progressText(l);
+}
+function lanePhase(l) {
+  if (l.kind === "spec") return "spec";
+  if (l.status === "done") return "ship";
+  const head = l.marks.find((m) => m.type === "head");
+  return head ? head.phase : "wait";
+}
+const laneHay = (repo, l) => [repo, laneId(l), l.title, laneStatus(l), (l.needs ?? []).map((n) => "#" + n).join(" ")].join(" ").toLowerCase();
+function itemOf(c, l) {
+  return c.items.find((i) => (l.kind === "spec" ? i.kind === "spec" && i.spec === l.spec : ATTN.has(i.kind) && i.number === l.number)) ?? null;
+}
+function select(key) {
+  sel = sel === key ? null : key;
+  if (last) render(last);
+  if (sel) { const d = document.getElementById("detail"); if (!d.hidden) d.scrollIntoView({ block: "nearest" }); }
+}
+function trackNodes(l, now) {
+  const W = windowH * 3600000, start = now - W;
+  const pos = (t) => Math.max(0, Math.min(100, ((t - start) / W) * 100));
+  const out = [];
+  let clipped = null;
+  for (const s of l.segs) {
+    if (s.to <= start) continue;
+    if (s.from < start && !clipped) clipped = s;
+    const a = pos(s.from), b = pos(s.to);
+    if (b <= a) continue;
+    out.push(el("span", { class: "sg p-" + s.phase, style: { left: a + "%", width: b - a + "%" } }));
+  }
+  for (const m of l.marks) if (m.at >= start) out.push(el("span", { class: "mk mk-" + m.type, style: { left: pos(m.at) + "%", "--c": "var(--" + m.phase + ")" } }));
+  // Eine Wartezeit, die vor dem Fenster begann, nennt ihre ganze Länge
+  if (clipped) out.push(el("span", { class: "clip" }, "‹ " + span(Math.min(clipped.to, now) - clipped.from)));
+  return out;
+}
+const rowNodes = new Map();
+function rowNode(l, now) {
+  let r = rowNodes.get(l.key);
+  if (!r) {
+    const btn = el("button", { type: "button", class: "lane-btn", "data-k": "row:" + l.key, onclick: () => select(l.key) });
+    const track = el("div", { class: "trk", "aria-hidden": "true" });
+    r = { wrap: el("div", { class: "lane grid2" }, btn, track), btn, track };
+    rowNodes.set(l.key, r);
+  }
+  const st = laneStatus(l), id = laneId(l), title = laneTitle(l), on = sel === l.key;
+  r.wrap.classList.toggle("sel", on);
+  r.btn.setAttribute("aria-pressed", on ? "true" : "false");
+  r.btn.setAttribute("aria-label", fmt("rowAria", { id, title, status: st, duration: since(l.since) }));
+  r.btn.replaceChildren(icon(l.kind === "spec" ? "S" : STATUS_GLYPH[l.status] ?? "·", lanePhase(l), st), el("span", { class: "mono" }, id), el("span", { class: "ttl" }, title));
+  r.track.replaceChildren(...trackNodes(l, now));
+  return r.wrap;
+}
+function sync(parent, nodes) {
+  const cur = parent.children;
+  if (cur.length === nodes.length && nodes.every((n, i) => cur[i] === n)) return;
+  parent.replaceChildren(...nodes);
+}
+const groupNodes = new Map();
+function groupHead(c) {
+  const checks = c.checks ?? [];
+  return [el("div", {}, el("b", {}, el("a", { href: c.url }, c.repo))),
+    el("div", { class: "facts" },
+      c.deploys.map(deployNode),
+      c.grafana ? el("a", { href: c.grafana }, T.grafana) : null,
+      checks.length ? el("span", {}, T.checks + ": ", checks.map(checkNode)) : null,
+      c.pipelines ? pipelinesNode(c.pipelines) : null,
+      depsNode(c), setupNode(c),
+      !c.lanes || !c.lanes.length ? el("span", {}, T.nothingOpen) : null,
+      c.paused ? el("p", { class: "banner warn" }, fmt("repoPaused", { login: c.paused.by ?? "?", time: time(c.paused.at) })) : null,
+      c.error ? el("p", { class: "banner bad" }, fmt("repoError", { error: c.error })) : null,
+      actNotesNode(c))];
+}
+let visibleLanes = new Set();
+function renderGroups(s, q) {
+  const now = Date.parse(s.now) || Date.now();
+  const used = new Set();
+  visibleLanes = new Set();
+  const groups = s.board.repos.map((c) => {
+    let g = groupNodes.get(c.repo);
+    if (!g) {
+      const head = el("div", { class: "ghead grid2" }), rows = el("div", {});
+      g = { wrap: el("div", { class: "group" }, head, rows), head, rows };
+      groupNodes.set(c.repo, g);
+    }
+    const lanes = (c.lanes ?? []).filter((l) => !q.length || matches(q, laneHay(c.repo, l)));
+    g.head.replaceChildren(...groupHead(c));
+    sync(g.rows, lanes.map((l) => { used.add(l.key); visibleLanes.add(l.key); return rowNode(l, now); }));
+    g.wrap.hidden = q.length > 0 && !lanes.length;
+    return g.wrap;
+  });
+  sync(document.getElementById("groups"), groups);
+  for (const k of [...rowNodes.keys()]) if (!used.has(k)) rowNodes.delete(k);
+  return visibleLanes.size;
+}
+function renderAxis(s) {
+  const now = Date.parse(s.now) || Date.now();
+  const W = windowH * 3600000, start = now - W, step = { 6: 1, 12: 2, 24: 4, 72: 12, 144: 24 }[windowH];
+  const ticks = [];
+  const d = new Date(start); d.setMinutes(0, 0, 0); d.setHours(d.getHours() + 1);
+  for (; d.getTime() < now - W * 0.08; d.setHours(d.getHours() + 1)) {
+    if (d.getHours() % step) continue;
+    const label = windowH > 24 ? d.toLocaleString(LANG, { weekday: "short", hour: "2-digit", minute: "2-digit" }) : d.toLocaleTimeString(LANG, { hour: "2-digit", minute: "2-digit" });
+    ticks.push(el("span", { class: "tick", style: { left: ((d.getTime() - start) / W) * 100 + "%" } }, label));
+  }
+  // Die Zeitzone steht nur einmal: am rechten Rand beim "jetzt"
+  const zone = new Intl.DateTimeFormat(LANG, { hour: "2-digit", minute: "2-digit", timeZoneName: "short" }).format(new Date(now));
+  ticks.push(el("span", { class: "tick now", style: { left: "100%" } }, fmt("nowAt", { time: zone })));
+  document.getElementById("axis").replaceChildren(...ticks);
+}
+function renderWindows() {
+  keepFocus(() => document.getElementById("windows").replaceChildren(...WINDOWS.map((n) => el("button", { type: "button", "aria-pressed": n === windowH ? "true" : "false",
+    "data-k": "win:" + n, onclick: () => { windowH = n; store.set("sf-window", String(n)); renderWindows(); if (last) render(last); } }, fmt("windowHours", { n })))));
+}
+function renderLegend() {
+  document.getElementById("legend").replaceChildren(...["plan", "spec", "clar", "build", "accept", "review", "human", "wait", "fail", "ship", "unknown"]
+    .map((p) => el("span", {}, el("span", { class: "sw p-" + p, "aria-hidden": "true" }), T["ph_" + p])));
+}
+
+// ---------- Wartet auf dich: Karten, die nächste rückt nach ----------
+/** Einträge, die eine Handlung von dir brauchen; was der Runner als erledigt bestätigt hat, verlässt die Reihe */
+function queueItems(s) {
+  const out = [];
+  for (const c of s.board.repos) for (const i of c.items) {
+    if (i.act && i.act.status === "done") continue;
+    const lane = (c.lanes ?? []).find((l) => (i.kind === "spec" ? l.kind === "spec" && l.spec === i.spec : ATTN.has(i.kind) && l.number === i.number && l.kind === "issue"));
+    const key = lane ? lane.key : c.repo + ":" + i.kind + ":" + (i.number ?? i.environment ?? i.spec ?? "") + ":" + i.title;
+    out.push({ c, i, lane, key });
+  }
+  return out.sort((a, b) => (a.i.since && b.i.since ? Date.parse(a.i.since) - Date.parse(b.i.since) : a.i.since ? -1 : b.i.since ? 1 : 0));
+}
+const itemRef = (x) => x.c.repo + (x.i.kind === "spec" ? " " + x.i.spec : x.i.kind === "approval" ? " " + x.i.environment : x.i.number ? "#" + x.i.number : "");
+const itemTitle = (x) => (x.lane ? laneTitle(x.lane) : x.i.kind === "todo" && !x.i.secret ? x.i.title : x.i.title);
+const itemHay = (x) => [itemRef(x), x.i.spec ?? "", itemTitle(x), kindText(x.i), itemReason(x.i), x.lane ? laneStatus(x.lane) : ""].join(" ").toLowerCase();
+function cardContent(x) {
+  const i = x.i;
+  const [g, ph] = KIND_GLYPH[i.kind] ?? ["·", "wait"];
+  const pick = () => select(x.lane.key);
+  let go;
+  if (x.lane) go = el("button", { type: "button", "data-k": "go:" + x.key, onclick: () => { if (sel !== x.lane.key) pick(); else document.getElementById("detail").scrollIntoView({ block: "nearest" }); } }, T["cta_" + i.kind] ?? T.cta_open);
+  else go = (canAct() && !(i.act && i.act.status === "queued") ? directControl(x.c.repo, i) : null)
+    ?? el("a", { href: i.url }, i.kind === "approval" ? T.cta_approval : i.kind === "pr" ? T.cta_pr : T.cta_open);
+  const queued = i.act && i.act.status === "queued";
+  const failed = i.act && i.act.status !== "queued" && i.act.status !== "done";
+  return [el("div", { class: "top" }, icon(g, ph, kindText(i)), el("b", {}, kindText(i)), el("span", { class: "muted" }, "· " + since(i.since))),
+    x.lane ? el("button", { type: "button", class: "what", "data-k": "card:" + x.key, onclick: pick }, el("span", { class: "mono muted" }, itemRef(x)), " ", itemTitle(x))
+      : el("div", { class: "what" }, el("span", { class: "mono muted" }, itemRef(x)), " ", itemTitle(x)),
+    el("div", { class: "why" }, itemReason(i)),
+    el("div", { class: "go" }, go, queued ? el("span", { class: "muted" }, T.requested) : failed ? actStateNode(i.act) : null)];
+}
+const cardNodes = new Map();
+let queueDrawn = false;
+function renderQueue(items, q) {
+  const box = document.getElementById("queue");
+  const present = new Set(items.map((x) => x.key));
+  const shown = items.filter((x) => !q.length || matches(q, itemHay(x)));
+  const nodes = [];
+  for (const x of shown) {
+    let n = cardNodes.get(x.key);
+    if (!n) { n = el("div", { class: "qcard" + (queueDrawn && !reducedMotion.matches ? " entering" : ""), role: "listitem" }); cardNodes.set(x.key, n); }
+    n.replaceChildren(...cardContent(x));
+    n.classList.toggle("picked", !!x.lane && sel === x.lane.key);
+    nodes.push(n);
+  }
+  // Erledigt (oder vom Runner bestätigt): Karte blendet aus, klappt zusammen, die anderen rücken nach
+  for (const [k, n] of [...cardNodes]) {
+    if (present.has(k)) { if (!shown.some((x) => x.key === k)) n.remove(); continue; }
+    cardNodes.delete(k);
+    if (n.isConnected && !reducedMotion.matches) { n.classList.add("leaving"); setTimeout(() => n.remove(), 450); } else n.remove();
+  }
+  for (const e of [...box.children]) if (!e.classList.contains("qcard")) e.remove();
+  let ref = box.firstChild;
+  for (const n of nodes) {
+    while (ref && ref.classList.contains("leaving")) ref = ref.nextSibling;
+    if (ref === n) { ref = ref.nextSibling; continue; }
+    box.insertBefore(n, ref);
+  }
+  if (!items.length) box.append(el("div", { class: "empty" }, T.queueEmpty));
+  for (const n of nodes) if (n.classList.contains("entering")) requestAnimationFrame(() => requestAnimationFrame(() => n.classList.remove("entering")));
+  queueDrawn = true;
+  return shown.length;
+}
+
+// ---------- Detail der gewählten Zeile ----------
+function nextText(l, i) {
+  if (l.kind === "spec") return T.next_spec;
+  if (!i && !l.run && l.ci) return T.waitingCi;
+  if (l.status === "waiting") return fmt("next_waiting", { needs: (l.needs ?? []).map((n) => "#" + n).join(", ") || "–" });
+  return T["next_" + l.status] ?? "–";
+}
+function detailNodes(c, l) {
+  const i = itemOf(c, l);
+  const tl = l.kind === "issue" ? timelineOf(c.repo, l.number) : null;
+  const d = tl && tl.data;
+  const full = openFull.has(l.key);
+  const links = el("div", { class: "links" },
+    el("a", { href: l.url }, l.kind === "spec" ? T.link_spec : T.link_issue),
+    (i && i.pr && i.pr.url) || (d && d.links.pr) ? el("a", { href: (i && i.pr && i.pr.url) || d.links.pr }, T.link_pr) : null,
+    d && d.links.checks ? el("a", { href: d.links.checks }, T.link_checks) : null,
+    i && i.comment ? el("a", { href: i.comment }, T.link_summary) : null,
+    (i && i.preview) || (d && d.links.preview) ? el("a", { href: (i && i.preview) || d.links.preview }, T.link_preview) : null,
+    l.kind === "issue" ? el("button", { type: "button", "aria-expanded": full ? "true" : "false", "data-k": "full:" + l.key,
+      onclick: () => { if (full) openFull.delete(l.key); else openFull.add(l.key); renderDetail(last); } }, T.link_full + (full ? " ▾" : " ▸")) : null);
+  const left = el("div", {},
+    el("div", { class: "d-head" }, el("span", { class: "mono muted" }, c.repo + " " + laneId(l)), el("b", {}, laneTitle(l))),
+    el("dl", { class: "facts" },
+      el("dt", {}, T.d_handoff), el("dd", {}, i ? el("b", {}, kindText(i)) : T.nothingForYou),
+      el("dt", {}, T.d_reason), el("dd", {}, i ? itemReason(i) : l.status === "done" ? fmt("doneAgo", { duration: since(l.since) }) : laneStatus(l)),
+      el("dt", {}, T.d_actor), el("dd", {}, i ? T.actor_you : l.status === "done" ? "–" : T.actor_factory),
+      el("dt", {}, T.d_since), el("dd", {}, l.since ? time(l.since) + " · " + since(l.since) : "–"),
+      el("dt", {}, T.d_next), el("dd", {}, nextText(l, i))),
+    i && i.question && !canAnswer(i) ? questionNode(i.question) : null,
+    i && i.kind === "review" && i.summary ? summaryCard(i) : null,
+    i ? actNode(c.repo, i) : null,
+    links);
+  const history = l.kind === "spec" ? el("p", { class: "muted" }, T.hist_none)
+    : !tl || !tl.data ? el("p", { class: tl && tl.error ? "bad" : "muted" }, tl && tl.error ? fmt("timelineError", { error: tl.error }) : T.timelineLoading)
+    : el("div", { class: "hist", role: "list", "aria-label": T.hist_title }, d.entries.map(stageLine));
+  const right = el("div", {}, el("h3", {}, T.hist_title),
+    d && d.source === "github" ? el("p", { class: "muted s" }, T.timelineGithub) : null,
+    d && d.error ? el("p", { class: "warn s" }, fmt("timelinePartial", { error: d.error })) : null,
+    history, full && d ? fullHistoryNode(d) : null);
+  return [left, right];
+}
+const openFull = new Set();
+function findLane(s, key) {
+  for (const c of s.board.repos) for (const l of c.lanes ?? []) if (l.key === key) return { c, l };
+  return null;
+}
+function renderDetail(s) {
+  const box = document.getElementById("detail");
+  // Während jemand im Formular schreibt, nicht neu aufbauen (Fokus und Cursor blieben sonst nicht)
+  const f = document.activeElement;
+  if (f && f.closest && f.closest("#board .act-form") && (f.tagName === "TEXTAREA" || f.tagName === "INPUT")) return;
+  const found = sel ? findLane(s, sel) : null;
+  if (!found || !visibleLanes.has(sel)) { box.hidden = true; box.replaceChildren(); return; }
+  box.hidden = false;
+  keepFocus(() => box.replaceChildren(...detailNodes(found.c, found.l)));
+}
+function renderBoard(s) {
+  const q = words();
+  const items = queueItems(s);
+  const unreachable = s.board.repos.filter((c) => c.error).map((c) => c.repo);
+  const prereq = s.board.repos.reduce((n, c) => n + c.progress.filter((p) => p.status === "waiting").length, 0);
+  renderBar(s, { needs: items.length, prereq, unreachable });
+  document.getElementById("needs-count").textContent = String(items.length);
+  document.title = (items.length ? "(" + items.length + ") " : "") + T.title;
+  const cards = renderQueue(items, q);
+  renderAxis(s);
+  const rows = s.board.repos.length ? renderGroups(s, q) : 0;
+  if (!s.board.repos.length) document.getElementById("groups").replaceChildren(el("p", { class: "pad muted" }, T.noRepos));
+  renderDetail(s);
+  const none = q.length > 0 && !rows && !cards;
+  const nm = document.getElementById("nomatch");
+  nm.hidden = !none;
+  nm.textContent = none ? fmt("noMatch", { q: search.value.trim() }) : "";
+}
+
+// ---------- Drilldowns (zu beim ersten Besuch; die Wahl bleibt in localStorage) ----------
+let drillsOpen = new Set();
+try { drillsOpen = new Set(JSON.parse(store.get("sf-drills") || "[]").filter((d) => ["stats", "system", "log"].includes(d))); } catch {}
+function applyDrills() {
+  for (const b of document.querySelectorAll("[data-drill]")) {
+    const id = b.getAttribute("data-drill"), on = drillsOpen.has(id);
+    b.setAttribute("aria-expanded", on ? "true" : "false");
+    document.getElementById(id).hidden = !on;
+  }
+}
+for (const b of document.querySelectorAll("[data-drill]")) b.addEventListener("click", () => {
+  const id = b.getAttribute("data-drill");
+  if (drillsOpen.has(id)) drillsOpen.delete(id); else drillsOpen.add(id);
+  store.set("sf-drills", JSON.stringify([...drillsOpen]));
+  applyDrills();
+  if (id === "stats" && drillsOpen.has(id) && statsFilled) loadStats();
+});
+applyDrills();
 
 // ---------- Statistik (#50) ----------
 const statsCtl = { repo: document.getElementById("stats-repo"), days: document.getElementById("stats-days"),
@@ -879,7 +1363,7 @@ function fillStatsControls(s) {
 }
 async function loadStats() {
   statsCtl.date.hidden = statsCtl.mode.value !== "date";
-  const params = new URLSearchParams({ days: statsCtl.days.value || "14" });
+  const params = new URLSearchParams({ days: statsCtl.days.value || "14", lang: LANG });
   if (statsCtl.repo.value) params.set("repo", statsCtl.repo.value);
   if (statsCtl.mode.value === "date") { if (!statsCtl.date.value) return; params.set("split", statsCtl.date.value); }
   statsAt = Date.now();
@@ -900,17 +1384,19 @@ function renderStats(d) {
   fill("stats",
     el("table", { class: "stats" }, el("thead", {}, head), el("tbody", {}, rows)),
     noEvents ? el("p", { class: "muted" }, d.eventsSince ? fmt("statsNoEvents", { date: time(d.eventsSince) }) : T.statsNoEventsYet) : null,
-    el("p", { class: "muted" }, T.statsCommand, el("br"), el("code", {}, d.current.command), el("br"), el("code", {}, d.previous.command)));
+    el("p", { class: "muted s" }, T.statsCommand, el("br"), el("code", {}, d.current.command), el("br"), el("code", {}, d.previous.command)));
 }
 for (const c of [statsCtl.repo, statsCtl.days, statsCtl.mode, statsCtl.date]) c.addEventListener("change", loadStats);
 
 function render(s) {
   last = s;
-  document.getElementById("error").hidden = true;
-  document.getElementById("updated").textContent = fmt("updated", { time: new Date().toLocaleTimeString(LANG) });
-  renderBoard(s); renderCapacity(s); renderRunner(s); renderActions(s); renderRepos(s); renderRuns(s); renderVersion(s); renderState(s); renderRepoOptions(s);
-  fillStatsControls(s);
-  if (Date.now() - statsAt > 60000) loadStats();
+  keepFocus(() => {
+    document.getElementById("error").hidden = true;
+    renderBoard(s); renderStrips(s);
+    renderCapacity(s); renderRunner(s); renderRepos(s); renderRuns(s); renderVersion(s); renderState(s); renderUnassigned(s.health); renderRepoOptions(s);
+    fillStatsControls(s);
+  });
+  if (drillsOpen.has("stats") && Date.now() - statsAt > 60000) loadStats();
 }
 
 async function load() {
@@ -918,7 +1404,9 @@ async function load() {
     const res = await fetch("/api/status", { credentials: "same-origin", headers: { accept: "application/json" } });
     if (res.redirected || res.status === 401 || res.status === 403) { location.reload(); return; }
     if (!res.ok) throw new Error("HTTP " + res.status);
-    render(await res.json());
+    const s = await res.json();
+    statusAt = Date.now();
+    render(s);
   } catch (e) {
     const box = document.getElementById("error");
     box.textContent = fmt("loadError", { error: e.message ?? e });
@@ -969,6 +1457,7 @@ document.getElementById("log-pause").addEventListener("click", (ev) => {
   if (!logPaused) { for (const l of logBuffer.splice(0)) append(l); }
 });
 
+renderWindows(); renderLegend();
 load();
 openLog();
 setInterval(load, 5000);

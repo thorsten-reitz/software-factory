@@ -30,6 +30,7 @@ import { listTriageContainers, triagePending, triageRequestDir, triageRequestFil
 import { comparePeriods, computeStats, statRows, statsCommand, type Lang } from "./stats.ts";
 import { ciWaiting, currentStep, eventsAll, issueTimeline, metricsOf, needsOf } from "./timeline.ts";
 import { checksView, grafanaLinks, serverCapacity } from "./health.ts";
+import { indexByIssue, repoLanes } from "./overview.ts";
 import { fetchReleases, highestTag, readReleaseState, repoFromRemote, rollbackTarget, versionView } from "./release.ts";
 import { REPO_ACTIONS, attachableRepos, repoCommand, resetRepoCaches, type RepoActionKind } from "./repos.ts";
 
@@ -622,8 +623,8 @@ export function withRepoState(cfg: Config, card: RepoCard): RepoCard {
 export const STAT_DAYS = [7, 14, 30, 90];
 
 /** Kennzahlen für Repo und Zeitraum neben dem Vergleichszeitraum, mit dem Aufruf von factory-stats für dieselben Zahlen */
-export function statsFor(cfg: Config, opts: { repo?: string; days: number; split?: string | null }, now = Date.now()) {
-  const lang: Lang = textLang(cfg.language) === "en" ? "en" : "de";
+export function statsFor(cfg: Config, opts: { repo?: string; days: number; split?: string | null; lang?: Lang }, now = Date.now()) {
+  const lang: Lang = opts.lang ?? (textLang(cfg.language) === "en" ? "en" : "de");
   const runs = metricsOf(cfg);
   const events = eventsAll(cfg);
   const { current, previous } = comparePeriods(opts.days, opts.split ?? null, now);
@@ -654,14 +655,20 @@ export async function status(cfg: Config, login: string) {
   const idle = !!maybeActive && active.runs.length === 0 && !active.improve && active.triage.length === 0;
   const busy = !!action && !action.result;
   const stopping = new Set(stopRequests(cfg).keys());
-  // Nur lesen, wenn eine Karte Issues in Arbeit hat
-  const progressData = cards.repos.some((c) => c.progress.length) ? { metrics: metricsOf(cfg), events: eventsAll(cfg) } : { metrics: [], events: [] };
+  // Nur lesen, wenn eine Karte Issues zeigt (in Arbeit, wartet auf dich, fertig)
+  const progressData = cards.repos.some((c) => c.progress.length || c.done.length || c.items.some((i) => i.number))
+    ? { metrics: metricsOf(cfg), events: eventsAll(cfg) } : { metrics: [], events: [] };
+  // Zeitleiste der Seite (#85): ein "jetzt" für alle Repos, Zeilen aus dem, was schon gelesen ist; kein Aufruf je Issue
+  const now = Date.now();
+  const index = indexByIssue(progressData.events, progressData.metrics as any);
+  const withLanes = (c: RepoCard) => ({ ...c, lanes: repoLanes(c, index, now) });
   return {
+    now: new Date(now).toISOString(),
     login, language: textLang(cfg.language),
     runner: { ...runner, pid: state.pid ?? null, startedAt: state.startedAt ?? null, tickAt: state.tickAt ?? null, pollSeconds: cfg.pollSeconds },
-    version, repos: cfg.repos, statDays: STAT_DAYS, dockerError,
+    version, repos: cfg.repos, statDays: STAT_DAYS, dockerError, slots: cfg.maxParallel,
     runs: active.runs.map((r) => ({ ...r, stopping: stopping.has(r.name) })), improve: active.improve, triage: active.triage,
-    board: { total: cards.total, repos: cards.repos.map((c) => withRepoState(cfg, withHealth(withActions(cfg, withTriage(cfg, withProgress(cfg, withPreviews(cfg, c, previews), active.runs, progressData)))))) },
+    board: { total: cards.total, repos: cards.repos.map((c) => withLanes(withRepoState(cfg, withHealth(withActions(cfg, withTriage(cfg, withProgress(cfg, withPreviews(cfg, c, previews), active.runs, progressData))))))) },
     health: {
       checks: checks ? { at: checks.at, error: checks.error, errorAt: checks.errorAt, unassigned: checks.unassigned } : null,
       capacity, grafana: grafana?.host ?? null,
@@ -761,10 +768,13 @@ export function createHandler(getConfig: () => Config) {
     }
     const secret = adminSecret(cfg);
     const url = new URL(req.url);
-    const t = ADMIN_TEXT[textLang(cfg.language)];
+    // Sprache der Seite: ?lang=de|en (Umschalter der Seite), sonst die der Factory
+    const asked = url.searchParams.get("lang");
+    const lang = asked === "de" || asked === "en" ? asked : textLang(cfg.language);
+    const t = ADMIN_TEXT[lang];
     if (req.method === "GET") {
       switch (url.pathname) {
-        case "/": return text(200, pageHtml(t, login, csrfToken(secret, login), textLang(cfg.language)), "text/html");
+        case "/": return text(200, pageHtml(t, login, csrfToken(secret, login), lang), "text/html");
         case "/app.js": return text(200, PAGE_JS, "text/javascript");
         case "/app.css": return text(200, PAGE_CSS, "text/css");
         case "/api/status": return json(200, await status(cfg, login));
@@ -789,7 +799,7 @@ export function createHandler(getConfig: () => Config) {
           if (!STAT_DAYS.includes(days)) return json(400, { error: "bad-days" });
           const split = url.searchParams.get("split") || null;
           if (split && (!/^\d{4}-\d{2}-\d{2}$/.test(split) || !Number.isFinite(Date.parse(split)))) return json(400, { error: "bad-date" });
-          return json(200, statsFor(cfg, { repo, days, split }));
+          return json(200, statsFor(cfg, { repo, days, split, ...(asked === "de" || asked === "en" ? { lang: asked } : {}) }));
         }
         case "/api/repos/attachable": {
           // Erst beim Öffnen des Formulars geladen, nicht mit jedem Status (Aufrufe an GitHub, 5 min im Cache)
