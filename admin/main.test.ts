@@ -703,7 +703,7 @@ test("Abhängigkeits-Updates: die Seite rendert die Gruppe eingeklappt und hält
   assert.match(PAGE_JS, /function depsNode\(c\)/);
   assert.match(PAGE_JS, /c\.repo \+ ":deps"/);
   assert.match(PAGE_JS, /openLists\.has\(key\)/);
-  assert.match(PAGE_JS, /listNode\(c, "done"\), depsNode\(c\)/);
+  assert.match(PAGE_JS, /c\.pipelines \? pipelinesNode\(c\.pipelines\) : null,\s*depsNode\(c\)/);
   for (const lang of ["de", "en"] as const) for (const k of ["depsList", "level_patch", "level_minor", "level_major", "level_unknown", "depNoChecks"]) {
     assert.ok((ADMIN_TEXT[lang] as Record<string, string>)[k], `${lang}.${k}`);
   }
@@ -1972,7 +1972,7 @@ test("Seite: Steuerelemente nur mit can.act, Formulare überstehen das Neuladen,
   assert.match(PAGE_JS, /post\("\/api\/board", payload\)/);
   assert.match(PAGE_JS, /closest\("#board \.act-form"\)/);
   assert.match(PAGE_JS, /i\.kind === "incident" && i\.number && !i\.handed/);
-  for (const bad of ["/api/merge", "pr merge", "/api/close", "approve"]) assert.ok(!PAGE_JS.includes(bad), bad);
+  for (const bad of [/\/api\/merge/, /pr merge/, /\/api\/close/, /\bapprove\b/]) assert.ok(!bad.test(PAGE_JS), String(bad));
   const keys = ["act_sendAnswer", "act_noteOrOther", "act_answerText", "act_change", "act_changeText", "act_retry", "act_retryText", "act_send",
     "act_cancel", "act_incident", "act_confirm", "act_handover", "confirmIncident", "confirmTodo", "confirmHandover", "act_queued", "act_refused",
     "act_failed", "actLink", "actNote", ...["answer", "change", "retry", "incident", "confirm", "handover"].flatMap((a) => [`actDone_${a}`, `actName_${a}`]),
@@ -2356,4 +2356,153 @@ test("#86 AK-14/15: alte Zeilen bleiben sichtbar und gelten als ungefähr; unbek
   const s = computeStats([old, fresh] as any, null, {}, at("2026-12-09T00:00:00.000Z"));
   assert.equal(s.laeufe, 2);
   assert.equal(s.schritte.implementing?.laeufe, 1);
+});
+
+// ---------- Neues Layout: Statusleiste, Wartet auf dich, Zeitleiste, Detail, Drilldowns (#85) ----------
+
+const { indexByIssue, issueLane, repoLanes, specLane } = await import("./overview.ts");
+const { FILLED_ICONS, PAGE_CSS, TOKENS } = await import("./page.ts");
+
+test("Zeitleiste (#85): Phasen aus Statuswechseln und Läufen, Gates mit Beleg, Kopf jetzt; vor dem ersten Ereignis nichts", () => {
+  const evs = finishedEvents().slice(0, 8); // bis accepting → review, noch offen
+  const now = at("2026-12-08T15:00:00.000Z");
+  const index = indexByIssue(evs as any, [...finishedRuns(), { t: "2026-12-08T14:30:00.000Z", repo: "a/b", issue: 7, kind: "ci", result: "green" }] as any);
+  const l = issueLane("a/b", { number: 7, title: "X", url: "https://github.com/a/b/issues/7", status: "review", since: evs[7].t, open: true }, index.get("a/b#7"), now);
+  assert.equal(l.history, "events");
+  assert.deepEqual(l.segs.map((s: any) => s.phase), ["wait", "clar", "wait", "build", "wait", "human", "wait", "build", "wait", "accept", "wait", "review"]);
+  // Lückenlos vom ersten Ereignis bis jetzt, keine Minute davor
+  assert.equal(l.segs[0].from, at(evs[0].t));
+  assert.equal(l.segs.at(-1).to, now);
+  for (let i = 1; i < l.segs.length; i++) assert.equal(l.segs[i].from, l.segs[i - 1].to);
+  assert.deepEqual(l.marks.map((m: any) => `${m.type}:${m.phase}:${new Date(m.at).toISOString().slice(11, 19)}`), [
+    "start:clar:09:02:00", "tri:clar:09:03:15", "gate:clar:09:07:15", "tri:build:09:18:05", "open:build:09:49:05",
+    "tri:build:13:30:05", "gate:build:14:00:05", "tri:accept:14:10:05", "gate:accept:14:20:05", "head:review:15:00:00"]);
+  // Fertig: Ende als großer Kreis, kein Kopf, nichts nach dem Ende
+  const done = issueLane("a/b", { number: 7, title: "X", url: "https://github.com/a/b/issues/7", status: "done", since: "2026-12-09T09:00:00.000Z", open: false },
+    indexByIssue(finishedEvents() as any, finishedRuns() as any).get("a/b#7"), at("2026-12-10T00:00:00.000Z"));
+  assert.equal(done.marks.at(-1).type, "end");
+  assert.ok(!done.marks.some((m: any) => m.type === "head"));
+  assert.ok(done.segs.at(-1).to <= at("2026-12-09T09:00:00.000Z"));
+});
+
+test("Zeitleiste (#85): ohne events.jsonl nur der aktuelle Status seit dem Label; Spec ohne Beleg gestrichelt; laufender Lauf", () => {
+  const now = at("2026-12-10T12:00:00.000Z");
+  const q = issueLane("a/b", { number: 85, title: "Q", url: "https://github.com/a/b/issues/85", status: "question", since: "2026-12-10T08:20:00Z", open: true }, undefined, now);
+  assert.equal(q.history, "label");
+  assert.deepEqual(q.segs, [{ from: at("2026-12-10T08:20:00Z"), to: now, phase: "human" }]);
+  assert.deepEqual(q.marks.map((m: any) => m.type), ["head"]);
+  const w = issueLane("a/b", { number: 95, title: "W", url: "https://github.com/a/b/issues/95", status: "working", since: "2026-12-10T09:00:00Z", open: true,
+    run: { n: 2, startedAt: "2026-12-10T11:00:00Z", phase: "build" } }, undefined, now);
+  assert.deepEqual(w.segs.map((s: any) => s.phase), ["wait", "build"]);
+  assert.equal(w.marks.at(-1).phase, "build");
+  const old = issueLane("a/b", { number: 5, title: "D", url: "https://github.com/a/b/issues/5", status: "done", since: "2026-12-09T00:00:00Z", open: false }, undefined, now);
+  assert.deepEqual(old.segs, []);
+  assert.deepEqual(old.marks.map((m: any) => m.type), ["end"]);
+  const sp = specLane("a/b", { spec: "PROJ-4", title: "PROJ-4 Deploy", url: "https://github.com/a/b/blob/main/features/x", since: "2026-12-05T12:00:00Z" }, now);
+  assert.deepEqual(sp.segs.map((s: any) => s.phase), ["unknown"]);
+  assert.equal(specLane("a/b", { spec: "PROJ-5", title: "PROJ-5 X", url: "https://x", since: null }, now).segs.length, 0);
+});
+
+test("Zeitleiste (#85): eine Zeile je Factory-Issue (wartet auf dich, in Arbeit, fertig) und je nicht übergebener Spec", () => {
+  const d = derive();
+  const lanes = repoLanes({ repo: "a/b", url: "https://github.com/a/b", ...d } as any, new Map(), at("2026-12-10T12:00:00Z"));
+  const ids = lanes.map((l: any) => l.kind === "spec" ? l.spec : l.number);
+  assert.deepEqual([...ids].sort(), [85, 91, 92, 93, 94, 95, "PROJ-15", "PROJ-4"].sort((a: any, b: any) => String(a).localeCompare(String(b))));
+  assert.equal(new Set(lanes.map((l: any) => l.key)).size, lanes.length);
+  assert.ok(lanes.every((l: any) => /^https:\/\//.test(l.url)));
+  assert.equal(lanes.find((l: any) => l.number === 85).url, "https://github.com/a/b/issues/85");
+});
+
+test("Status (#85): 10 Repos × 100 Issues ohne Abfrage je Issue; ein 'jetzt' und Plätze; Projektion schnell", async () => {
+  reset();
+  const repos = Array.from({ length: 10 }, (_, i) => `o/r${i}`);
+  const c = cfg({ repos });
+  const statuses = ["question", "review", "failed", "working", "accepting", "waiting", "approved", "checking", "new", "paused"];
+  const events: string[] = [];
+  for (const r of repos) {
+    graphs[r] = { url: `https://github.com/${r}`, defaultBranchRef: { name: "main" }, index: null,
+      factory: { nodes: Array.from({ length: 100 }, (_, n) => ghIssue(n + 1, `PROJ-${n + 1} Aufgabe ${n + 1}`, statuses[n % 10], "2026-12-10T08:00:00Z", { url: `https://github.com/${r}/issues/${n + 1}` })) },
+      closedFactory: { nodes: [] }, incidents: { nodes: [] }, prs: { nodes: [] }, merged: { nodes: [] }, deployments: { nodes: [] } };
+    for (let n = 1; n <= 100; n++) {
+      events.push(JSON.stringify({ t: "2026-12-10T06:00:00.000Z", repo: r, issue: n, from: null, to: "new" }));
+      events.push(JSON.stringify({ t: "2026-12-10T08:00:00.000Z", repo: r, issue: n, from: "new", to: statuses[(n - 1) % 10] }));
+    }
+  }
+  writeFileSync(join(c.dataDir, "events.jsonl"), events.join("\n") + "\n");
+  const s: any = await status(c, "thorsten-reitz");
+  assert.ok(Number.isFinite(Date.parse(s.now)));
+  assert.equal(s.slots, c.maxParallel);
+  assert.equal(s.board.repos.length, 10);
+  for (const card of s.board.repos) {
+    assert.equal(card.lanes.length, 100, card.repo);
+    for (const l of card.lanes) assert.equal(l.marks.at(-1).at, Date.parse(s.now), "ein 'jetzt' für alle Zeilen");
+  }
+  const perIssue = calls.filter((x) => x.cmd[0] === "gh" && (argValue(x.cmd, "query") ?? "").includes("LABELED_EVENT, ISSUE_COMMENT"));
+  assert.equal(perIssue.length, 0, "keine Abfrage je Issue");
+  assert.ok(calls.filter((x) => x.cmd[0] === "gh").length <= 10 * 6, "wenige Aufrufe je Repo");
+  // Die Projektion selbst: 1000 Zeilen aus 2000 Ereignissen
+  const t0 = performance.now();
+  const index = indexByIssue(events.map((l) => JSON.parse(l)), []);
+  for (const card of s.board.repos) repoLanes(card, index, Date.now());
+  assert.ok(performance.now() - t0 < 500, `Projektion ${Math.round(performance.now() - t0)} ms`);
+});
+
+/** Kontrast nach WCAG 2 */
+const luminance = (hex: string) => {
+  const [r, g, b] = [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16) / 255).map((v) => (v <= 0.03928 ? v / 12.92 : ((v + 0.055) / 1.055) ** 2.4));
+  return 0.2126 * r + 0.7152 * g + 0.0722 * b;
+};
+const contrast = (a: string, b: string) => { const [x, y] = [luminance(a), luminance(b)].sort((p, q) => q - p); return (x + 0.05) / (y + 0.05); };
+
+test("Design-Tokens (#85): Werte aus dem Issue, Text in beiden Themes mindestens 4,5:1, gefüllte Icons lesbar", () => {
+  assert.equal(TOKENS.light.ground, "#E9ECF0"); assert.equal(TOKENS.navy.ground, "#08101E");
+  assert.equal(TOKENS.light.build, "#2F5BD3"); assert.equal(TOKENS.navy.ship, "#3FB884");
+  assert.deepEqual(Object.keys(TOKENS.light).sort(), Object.keys(TOKENS.navy).sort());
+  for (const [name, t] of Object.entries(TOKENS) as [string, Record<string, string>][]) {
+    const pairs: [string, string][] = [];
+    for (const fg of ["fg", "muted"]) for (const bg of ["tile", "soft", "sel", "urgent", "foot", "ground"]) pairs.push([fg, bg]);
+    for (const bg of ["tile", "soft", "sel", "urgent"]) pairs.push(["accent", bg]);
+    for (const fg of ["okText", "warnText", "failText"]) for (const bg of ["tile", "soft", "sel"]) pairs.push([fg, bg]);
+    pairs.push(["accentFg", "accent"]);
+    for (const [phase, glyph] of Object.entries(FILLED_ICONS)) pairs.push([glyph, phase]);
+    for (const [fg, bg] of pairs) assert.ok(contrast(t[fg], t[bg]) >= 4.5, `${name}: ${fg} auf ${bg} ${contrast(t[fg], t[bg]).toFixed(2)}`);
+  }
+});
+
+test("Seite (#85): zwei Schriftgrößen, Theme und Drilldowns in localStorage, Suche mit / und Esc, keine Statustext-Spalte in Zeilen", () => {
+  const sizes = new Set([...PAGE_CSS.matchAll(/font(?:-size)?:\s*(\d+)px/g)].map((m) => m[1]));
+  assert.deepEqual([...sizes].sort(), ["12", "14"]);
+  assert.ok(!/box-shadow:\s*0\s+\d/.test(PAGE_CSS), "keine Schlagschatten");
+  for (const k of ['"sf-theme"', '"sf-drills"', '"sf-window"', '"sf-lang"', "prefers-color-scheme", "prefers-reduced-motion"]) assert.ok(PAGE_JS.includes(k) || PAGE_CSS.includes(k), k);
+  assert.match(PAGE_JS, /ev\.key !== "\/"/);
+  assert.match(PAGE_JS, /ev\.key === "Escape"/);
+  // Zeile: Icon (Status als Tooltip und Name), ID, Titel. Kein sichtbarer Status nach dem Titel.
+  assert.match(PAGE_JS, /r\.btn\.replaceChildren\(icon\([^\n]*\), el\("span", \{ class: "mono" \}, id\), el\("span", \{ class: "ttl" \}, title\)\);/);
+  assert.match(PAGE_JS, /"aria-label", fmt\("rowAria"/);
+  // Übersicht aus /api/status; /api/timeline nur für die gewählte Zeile
+  assert.equal((PAGE_JS.match(/"\/api\/timeline\?"/g) ?? []).length, 1);
+  assert.match(PAGE_JS, /const tl = l\.kind === "issue" \? timelineOf\(c\.repo, l\.number\) : null;/);
+  assert.ok(!/setAttribute\("style"|style=/.test(PAGE_JS), "Stile nur per CSSOM (CSP)");
+  assert.ok(!/innerHTML|insertAdjacentHTML|document\.write/.test(PAGE_JS));
+});
+
+test("Seite (#85): Aufbau, Sprache über ?lang, Statistik in der Sprache der Seite, CSP unverändert", async () => {
+  reset();
+  const h = createHandler(() => cfg());
+  const de = await (await h(req("/", { user: "thorsten-reitz" }))).text();
+  for (const id of ['id="needs"', 'id="queue"', 'id="search"', '<section id="board"', 'id="groups"', 'id="detail"', 'id="drills"', 'data-drill="stats"', 'data-drill="system"', 'data-drill="log"'])
+    assert.ok(de.includes(id), id);
+  assert.match(de, /<html lang="de">/);
+  assert.ok(de.includes('<section id="stats" class="drill" hidden>') && de.includes('<section id="log" class="drill" hidden>'), "Drilldowns zu");
+  const resEn = await h(req("/?lang=en", { user: "thorsten-reitz" }));
+  const en = await resEn.text();
+  assert.match(en, /<html lang="en">/);
+  assert.ok(en.includes(ADMIN_TEXT.en.searchPlaceholder) && en.includes('data-lang="de"'));
+  assert.equal(resEn.headers.get("content-security-policy"),
+    "default-src 'self'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'none'; form-action 'none'");
+  assert.match(await (await h(req("/?lang=xx", { user: "thorsten-reitz" }))).text(), /<html lang="de">/);
+  const stats = await (await h(req("/api/stats?days=14&lang=en", { user: "thorsten-reitz" }))).json();
+  assert.ok(stats.current.rows.length > 0);
+  for (const k of ["sb_needs", "sb_slots", "sb_prereq", "cta_question", "noMatch", "rowAria", "hist_title", "q_source", "q_observed", "ph_wait", "nowAt", "drill_system"])
+    assert.ok((ADMIN_TEXT.de as any)[k] && (ADMIN_TEXT.en as any)[k], k);
 });
