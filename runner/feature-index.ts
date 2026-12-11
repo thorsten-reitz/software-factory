@@ -100,6 +100,24 @@ export function parseIndex(text: string): IndexRow[] {
   return rows;
 }
 
+/**
+ * Die eine Spec eines Issues (#87): Pfad und Feature-ID aus der Zeile "Spec: features/<ID>-…/spec.md". Nennt der Text
+ * keine oder mehrere verschiedene Specs, gibt es keine eindeutige Verbindung: null bzw. "ambiguous".
+ */
+export function specRefOf(body: string | undefined): { id: string; path: string } | "ambiguous" | null {
+  const paths = new Set<string>();
+  for (const m of (body ?? "").matchAll(/Spec:\s*`?(features\/[^/\s`]+\/spec\.md)/g)) paths.add(m[1]);
+  if (paths.size > 1) return "ambiguous";
+  const path = [...paths][0];
+  const id = path?.match(/^features\/([A-Za-z][A-Za-z0-9]*-\d+)(?:-[^/]*)?\/spec\.md$/)?.[1];
+  return path && id && /^[A-Za-z0-9._\/-]+$/.test(path) ? { id, path } : null;
+}
+
+/** Zeile eines Features in INDEX.md, über die ID in der ersten Spalte */
+export const indexRowOf = (text: string, id: string): IndexRow | null => parseIndex(text).find((r) => r.id === id) ?? null;
+/** Spec vollständig im Sinne der Schreibkonvention (#87): Zeile mit einem Status nach "Roadmap" (Planned, Done, …) */
+export const specListed = (row: IndexRow | null) => !!row && !!row.status && row.status.toLowerCase() !== "roadmap";
+
 /** Hat die Factory ein Issue, dessen Titel mit der Feature-ID beginnt? (PROJ-2 passt nicht zu "PROJ-27 …") */
 export const titleHasId = (title: string, id: string) =>
   title.trim().toLowerCase().startsWith(id.toLowerCase()) && !/^\d/.test(title.trim().slice(id.length));

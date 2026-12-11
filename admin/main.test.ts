@@ -35,6 +35,35 @@ let repoLists: Record<string, any[]> = {};
 let originUrl = "";
 let tagsAtCommit = "";
 let releaseList: any[] | null = null;
+/**
+ * Aufgezeichnete Geschichte des Standard-Branches je Repo (#87): Commits älteste zuerst, je Commit INDEX.md (oder null), ob die
+ * Spec-Datei da ist und der PR, mit dem er kam. truncated: GitHub meldet weitere Seiten. fail: Abfrage scheitert.
+ */
+type HistCommit = { oid: string; at: string; index: string | null; spec: boolean; pr?: { number: number; mergedAt: string; base?: string } };
+let histories: Record<string, { commits: HistCommit[]; truncated?: boolean; fail?: string }> = {};
+function historyAnswer(repo: string, cmd: string[], query: string): any {
+  const h = histories[repo] ?? { commits: [] };
+  const byOid = (oid: string) => h.commits.find((c) => c.oid === oid);
+  if (query.includes("indexHistory")) {
+    const first = argValue(cmd, "ci") === "null" && argValue(cmd, "cs") === "null";
+    const page = (on: boolean) => (on ? { pageInfo: { hasNextPage: !!h.truncated, endCursor: "cursor" },
+      nodes: first ? [...h.commits].reverse().map((c) => ({ oid: c.oid, committedDate: c.at, url: `https://github.com/${repo}/commit/${c.oid}` })) : [] } : undefined);
+    return { defaultBranchRef: { name: "main", target: { indexHistory: page(argValue(cmd, "mi") === "true"), specHistory: page(argValue(cmd, "ms") === "true") } } };
+  }
+  const out: any = {};
+  for (let k = 0; argValue(cmd, `i${k}`) || argValue(cmd, `o${k}`); k++) {
+    if (query.includes("probeIndex")) {
+      const c = byOid(argValue(cmd, `i${k}`)!.split(":")[0]);
+      out[`probeIndex${k}`] = c?.index ? { text: c.index } : null;
+      out[`probeSpec${k}`] = c?.spec ? { byteSize: 1200 } : null;
+    } else {
+      const c = byOid(argValue(cmd, `o${k}`)!);
+      out[`landing${k}`] = { associatedPullRequests: { nodes: c?.pr ? [{ number: c.pr.number, url: `https://github.com/${repo}/pull/${c.pr.number}`,
+        mergedAt: c.pr.mergedAt, baseRefName: c.pr.base ?? "main" }] : [] } };
+    }
+  }
+  return out;
+}
 const argValue = (cmd: string[], name: string) => cmd.find((a) => a.startsWith(`${name}=`))?.slice(name.length + 1);
 const streamOf = (s: string) => new Blob([s]).stream();
 (globalThis as any).Bun = {
@@ -72,6 +101,9 @@ const streamOf = (s: string) => new Blob([s]).stream();
       const query = argValue(cmd, "query") ?? "";
       if (ghFails[repo]) { code = 1; out = ghFails[repo]; }
       else if (query.includes("closedFactory")) out = JSON.stringify({ data: { repository: graphs[repo] ?? null } });
+      else if (/indexHistory|probeIndex|landing0/.test(query)) {
+        if (histories[repo]?.fail) { code = 1; out = histories[repo].fail!; } else out = JSON.stringify({ data: { repository: historyAnswer(repo, cmd, query) } });
+      }
       else if (query.includes("LABELED_EVENT, ISSUE_COMMENT")) out = JSON.stringify({ data: { repository: issueAnswers[`${repo}#${argValue(cmd, "number")}`] ?? null } });
       else out = JSON.stringify({ data: { repository: specAnswers[repo] ?? {} } });
     }
@@ -120,7 +152,7 @@ const cfg = (extra: Partial<Config> = {}): Config => ({
 });
 const reset = () => {
   calls.length = 0; containers = {}; improveRunning = false; triageRunning = null; dockerDown = false;
-  graphs = {}; specAnswers = {}; waitingRuns = {}; pendingDeployments = {}; ghFails = {}; issueAnswers = {}; releases = {}; resetBoardCache(); resetReleaseCache();
+  graphs = {}; specAnswers = {}; waitingRuns = {}; pendingDeployments = {}; ghFails = {}; issueAnswers = {}; histories = {}; releases = {}; resetBoardCache(); resetReleaseCache();
   originUrl = ""; tagsAtCommit = ""; releaseList = null; resetReleasesCache(); repoLists = {}; resetRepoCaches();
 };
 const req = (path: string, init: RequestInit & { user?: string } = {}) => {
@@ -2439,6 +2471,8 @@ test("Status (#85): 10 Repos × 100 Issues ohne Abfrage je Issue; ein 'jetzt' un
   }
   const perIssue = calls.filter((x) => x.cmd[0] === "gh" && (argValue(x.cmd, "query") ?? "").includes("LABELED_EVENT, ISSUE_COMMENT"));
   assert.equal(perIssue.length, 0, "keine Abfrage je Issue");
+  assert.equal(calls.filter((x) => x.cmd[0] === "gh" && /indexHistory|probeIndex|landing0|deliveries/.test(argValue(x.cmd, "query") ?? "")).length, 0,
+    "keine Belege (#87, #88) beim Laden der Übersicht");
   assert.ok(calls.filter((x) => x.cmd[0] === "gh").length <= 10 * 6, "wenige Aufrufe je Repo");
   // Die Projektion selbst: 1000 Zeilen aus 2000 Ereignissen
   const t0 = performance.now();
@@ -2505,4 +2539,169 @@ test("Seite (#85): Aufbau, Sprache über ?lang, Statistik in der Sprache der Sei
   assert.ok(stats.current.rows.length > 0);
   for (const k of ["sb_needs", "sb_slots", "sb_prereq", "cta_question", "noMatch", "rowAria", "hist_title", "q_source", "q_observed", "ph_wait", "nowAt", "drill_system"])
     assert.ok((ADMIN_TEXT.de as any)[k] && (ADMIN_TEXT.en as any)[k], k);
+});
+
+// ---------- Belege aus git und GitHub (#87) ----------
+
+const { evidenceOf, featureGates, reviewFacts } = await import("./timeline.ts");
+const { specRefOf } = await import("../runner/feature-index.ts");
+
+const indexText = (status: string | null) => ["# Features", "", "| ID | Feature | Status | Ordner |", "|---|---|---|---|",
+  "| PROJ-1 | Login | Done | features/PROJ-1-login/ |", ...(status ? [`| PROJ-3 | Export | ${status} | features/PROJ-3-export/ |`] : []), ""].join("\n");
+const oid = (n: number) => n.toString(16).padStart(40, "0");
+/**
+ * Geschichte mit `n` Commits (je einer pro Stunde ab Sonntag): ab `listed` steht PROJ-3 als Roadmap im Index, ab `complete`
+ * als Planned mit Spec-Datei; spätere Commits ändern nur Text. `pr`: Commit → PR, mit dem er kam.
+ */
+function history(n: number, listed: number, complete: number, prs: Record<number, HistCommit["pr"]> = {}): HistCommit[] {
+  return Array.from({ length: n }, (_, i) => ({
+    oid: oid(i + 1), at: new Date(at("2026-12-06T00:00:00Z") + i * 3600_000).toISOString(),
+    index: indexText(i >= complete ? "Planned" : i >= listed ? "Roadmap" : null), spec: i >= complete, ...(prs[i] ? { pr: prs[i] } : {}),
+  }));
+}
+const evidenceCalls = () => calls.filter((x) => x.cmd[0] === "gh" && /indexHistory|probeIndex|landing0/.test(argValue(x.cmd, "query") ?? ""));
+const specIssue = (extra: Record<string, unknown> = {}, prs: any[] = []) => ({
+  defaultBranchRef: { name: "main" },
+  issue: { title: "PROJ-3 Export", url: "https://github.com/a/b/issues/7", createdAt: "2026-12-08T09:00:00Z", closedAt: null,
+    body: "Spec: features/PROJ-3-export/spec.md\n\nBitte bauen.", labels: { nodes: [{ name: "factory" }, { name: "factory:review" }] },
+    timelineItems: { pageInfo: { hasNextPage: false }, nodes: [] }, ...extra },
+  pullRequests: { nodes: prs },
+});
+const HEAD = "a".repeat(40), OLD = "b".repeat(40), MERGE = "c".repeat(40);
+const review = (id: number, login: string, state: string, t: string, commit = HEAD) =>
+  ({ databaseId: id, state, submittedAt: t, url: `https://github.com/a/b/pull/12#pullrequestreview-${id}`, author: { login }, commit: { oid: commit } });
+const pr12 = (reviews: any[], merged: string | null = null, extra: Record<string, unknown> = {}) => ({
+  number: 12, url: "https://github.com/a/b/pull/12", state: merged ? "MERGED" : "OPEN", mergedAt: merged, headRefOid: HEAD, baseRefName: "main",
+  mergeCommit: merged ? { oid: MERGE } : null, reviews: { pageInfo: { hasNextPage: false }, nodes: reviews }, ...extra,
+});
+
+test("#87 Spec-Verbindung: genau eine Zeile 'Spec:'; mehrere verschiedene sind mehrdeutig; Titel zählt nicht", () => {
+  assert.deepEqual(specRefOf("Spec: features/PROJ-3-export/spec.md"), { id: "PROJ-3", path: "features/PROJ-3-export/spec.md" });
+  assert.deepEqual(specRefOf("Spec: `features/PROJ-3-export/spec.md`\nsiehe Spec: features/PROJ-3-export/spec.md"), { id: "PROJ-3", path: "features/PROJ-3-export/spec.md" });
+  assert.equal(specRefOf("Spec: features/PROJ-3-a/spec.md\nSpec: features/PROJ-4-b/spec.md"), "ambiguous");
+  assert.equal(specRefOf("Bug ohne Spec"), null);
+  const e = evidenceOf(parseIssueGraph({ data: { repository: specIssue({ title: "Umbenannt", body: "Spec: features/PROJ-3-a/spec.md\nSpec: features/PROJ-4-b/spec.md" }) } }), null, () => true);
+  assert.equal(e.spec, null);
+  assert.ok(e.incomplete.includes("spec-ambiguous"));
+  assert.equal(e.planned.quality, "unknown");
+});
+
+test("#87 AK-1: im Index am Montag, Spec am Dienstag vollständig, Text am Donnerstag geändert: Specified bleibt Dienstag", async () => {
+  reset();
+  // 6 Tage Geschichte, ein Commit je Stunde: Montag 10 Uhr in den Index (Roadmap), Dienstag 9 Uhr Spec (per PR #5, gemergt 11 Uhr), danach Textänderungen
+  const listed = 24 + 10, complete = 48 + 9;
+  histories["a/b"] = { commits: history(24 * 6, listed, complete, { [complete]: { number: 5, mergedAt: "2026-12-08T11:00:00Z" } }) };
+  const g = await featureGates("a/b", { id: "PROJ-3", path: "features/PROJ-3-export/spec.md" });
+  assert.deepEqual(g.incomplete, []);
+  assert.equal(g.planned.at, "2026-12-07T10:00:00.000Z", "Montag: erster Commit mit der ID im Index");
+  assert.deepEqual([g.planned.quality, g.planned.source, g.planned.commit], ["source", "commit", oid(listed + 1)]);
+  assert.equal(g.planned.url, `https://github.com/a/b/commit/${oid(listed + 1)}`);
+  assert.equal(g.specified.at, "2026-12-08T11:00:00.000Z", "Dienstag: Merge des PRs, mit dem die Spec kam");
+  assert.deepEqual([g.specified.quality, g.specified.source, g.specified.url], ["source", "pr-merge", "https://github.com/a/b/pull/5"]);
+  const n = evidenceCalls().length;
+  assert.ok(n <= 6, `${n} Abfragen für 144 Commits`);
+  // Feature mit Spec in einem Commit: eine gemeinsame Zeit
+  reset();
+  histories["a/b"] = { commits: history(30, 12, 12) };
+  const same = await featureGates("a/b", { id: "PROJ-3", path: "features/PROJ-3-export/spec.md" });
+  assert.equal(same.planned.at, same.specified.at);
+  // Noch nicht im Index: unbekannt, ohne Zeit
+  reset();
+  histories["a/b"] = { commits: history(20, 99, 99) };
+  const none = await featureGates("a/b", { id: "PROJ-3", path: "features/PROJ-3-export/spec.md" });
+  assert.deepEqual([none.planned.at, none.planned.quality, none.specified.quality], [null, "unknown", "unknown"]);
+});
+
+test("#87 Gates: schon vor der gelesenen Geschichte da heißt 'zuerst gesehen' und unvollständig; Fehler: unbekannt", async () => {
+  reset();
+  histories["a/b"] = { commits: history(10, 0, 4), truncated: true };
+  const g = await featureGates("a/b", { id: "PROJ-3", path: "features/PROJ-3-export/spec.md" });
+  assert.deepEqual([g.planned.firstObserved, g.planned.quality, g.planned.at], [true, "observed", "2026-12-06T00:00:00.000Z"]);
+  assert.equal(g.specified.quality, "source", "die Spec kam später: belegt");
+  assert.deepEqual(g.incomplete, ["history-truncated"]);
+  reset();
+  histories["a/b"] = { commits: [], fail: "HTTP 403: Resource not accessible by integration" };
+  const f = await featureGates("a/b", { id: "PROJ-3", path: "features/PROJ-3-export/spec.md" });
+  assert.deepEqual([f.planned.at, f.specified.at, f.incomplete], [null, null, ["history-error"]]);
+});
+
+test("#87 AK-2: begonnenes Review ergibt kein Gate; Freigabe für den Head mit Review-ID; zurückgenommene und veraltete bleiben sichtbar", () => {
+  const trusted = (l: string) => ["alice", "bob"].includes(l);
+  const pending = reviewFacts(parseIssueGraph({ data: { repository: specIssue({}, [pr12([review(1, "alice", "PENDING", null as any)])]) } })!.prs[0], trusted);
+  assert.deepEqual(pending.map((r) => [r.state, r.counts, r.why]), [["pending", false, "pending"]]);
+  assert.equal(evidenceOf(parseIssueGraph({ data: { repository: specIssue({}, [pr12([review(1, "alice", "PENDING", null as any)])]) } }), null, trusted).approved, null);
+  const g = parseIssueGraph({ data: { repository: specIssue({}, [pr12([
+    review(10, "alice", "APPROVED", "2026-12-09T09:00:00Z", OLD),
+    review(11, "bob", "APPROVED", "2026-12-09T10:00:00Z"),
+    review(12, "bob", "CHANGES_REQUESTED", "2026-12-09T11:00:00Z"),
+    review(13, "mallory", "APPROVED", "2026-12-09T11:30:00Z"),
+    review(14, "carol", "DISMISSED", "2026-12-09T11:45:00Z"),
+    review(15, "alice", "COMMENTED", "2026-12-09T11:50:00Z"),
+    review(16, "alice", "APPROVED", "2026-12-09T12:00:00Z"),
+  ])]) } });
+  const e = evidenceOf(g, null, trusted);
+  assert.deepEqual(e.reviews.map((r) => `${r.id}:${r.state}:${r.counts ? "zählt" : r.why ?? ""}`),
+    ["10:approved:outdated", "11:approved:withdrawn", "12:changes:", "13:approved:untrusted", "14:dismissed:dismissed", "16:approved:zählt"]);
+  assert.deepEqual([e.approved!.review, e.approved!.at, e.approved!.login, e.approved!.quality, e.approved!.source],
+    [16, "2026-12-09T12:00:00.000Z", "alice", "source", "review"]);
+  assert.equal(e.approved!.url, "https://github.com/a/b/pull/12#pullrequestreview-16");
+  assert.equal(e.merged, null, "Freigabe ist kein Merge");
+});
+
+test("#87 AK-3 und EC-2: Merge ohne belegte Freigabe; geschlossen ohne Merge zählt weder als freigegeben noch als ausgeliefert", () => {
+  const merged = evidenceOf(parseIssueGraph({ data: { repository: specIssue({ closedAt: "2026-12-10T08:00:00Z" },
+    [pr12([review(20, "alex", "APPROVED", "2026-12-09T12:00:00Z")], "2026-12-10T07:59:00Z")]) } }), null, (l) => l === "alice");
+  assert.equal(merged.approved, null, "Freigabe eines nicht vertrauenswürdigen Logins");
+  assert.deepEqual(merged.merged, { at: "2026-12-10T07:59:00Z", url: "https://github.com/a/b/pull/12", commit: MERGE, pr: 12 });
+  assert.ok(PAGE_JS.includes('"ev_mergedUnproven"') && ADMIN_TEXT.en.ev_mergedUnproven.includes("approval not proven"));
+  const closed = evidenceOf(parseIssueGraph({ data: { repository: specIssue({ closedAt: "2026-12-10T08:00:00Z" },
+    [pr12([review(21, "alice", "APPROVED", "2026-12-09T12:00:00Z")], null, { state: "CLOSED" })]) } }), null, (l) => l === "alice");
+  assert.deepEqual([closed.approved, closed.merged, closed.closedUnmerged, closed.reviews[0].why], [null, null, true, "closed"]);
+});
+
+test("#87 AK-4/5: jedes Gate mit Güte, Quelle und Link; Fehler und gekürzte Listen zeigen 'unvollständig', die Zeile bleibt", async () => {
+  reset();
+  resetTimelineCache();
+  const c = cfg({ allowedUsers: ["alice"] });
+  histories["a/b"] = { commits: history(40, 5, 20) };
+  issueAnswers["a/b#7"] = specIssue({ timelineItems: { pageInfo: { hasNextPage: true }, nodes: [] } },
+    [pr12([review(30, "alice", "APPROVED", "2026-12-09T12:00:00Z")], "2026-12-10T07:59:00Z", { reviews: { pageInfo: { hasNextPage: true }, nodes: [review(30, "alice", "APPROVED", "2026-12-09T12:00:00Z")] } })]);
+  const t = await issueTimeline(c, "a/b", 7, null, at("2026-12-10T12:00:00Z"));
+  const e = t.evidence;
+  for (const g of [e.planned, e.specified, e.approved!]) {
+    assert.ok(["source", "observed", "approx", "unknown"].includes(g.quality));
+    assert.ok(g.source && g.source !== "none", JSON.stringify(g));
+    assert.match(g.url!, /^https:\/\/github\.com\/a\/b\//);
+  }
+  assert.deepEqual(e.incomplete.sort(), ["reviews-truncated", "timeline-truncated"]);
+  // Reviews ohne Berechtigung: Teilantwort mit Fehler; der Rest bleibt
+  const partial = parseIssueGraph({ data: { repository: specIssue({}, [{ ...pr12([]), reviews: null }]) },
+    errors: [{ path: ["repository", "pullRequests", "nodes", 0, "reviews"], message: "Resource not accessible" }] });
+  assert.deepEqual(evidenceOf(partial, null, () => true).incomplete, ["reviews-error"]);
+  // Geschichte nicht lesbar: Gates unbekannt, der übrige Verlauf und die Freigabe bleiben
+  resetTimelineCache();
+  histories["a/b"] = { commits: [], fail: "HTTP 403" };
+  const f = await issueTimeline(c, "a/b", 7, null, at("2026-12-10T12:00:00Z"));
+  assert.deepEqual([f.evidence.planned.at, f.evidence.planned.quality], [null, "unknown"]);
+  assert.ok(f.evidence.incomplete.includes("history-error"));
+  assert.equal(f.evidence.approved!.review, 30);
+  assert.equal(f.title, "PROJ-3 Export");
+});
+
+test("#87 Last: Belege nur für das gewählte Issue, gecacht; gefundene Gates fragen nie wieder", async () => {
+  reset();
+  resetTimelineCache();
+  const c = cfg({ allowedUsers: ["alice"] });
+  histories["a/b"] = { commits: history(40, 5, 20) };
+  issueAnswers["a/b#7"] = specIssue({}, [pr12([])]);
+  const t0 = at("2026-12-10T12:00:00Z");
+  await issueTimeline(c, "a/b", 7, null, t0);
+  const first = calls.filter((x) => x.cmd[0] === "gh").length;
+  assert.ok(first >= 2 && first <= 7, `erstes Öffnen: ${first} Aufrufe`);
+  await issueTimeline(c, "a/b", 7, null, t0 + 30_000);
+  assert.equal(calls.filter((x) => x.cmd[0] === "gh").length, first, "im Cache: kein Aufruf");
+  await issueTimeline(c, "a/b", 7, null, t0 + 3600_000);
+  assert.equal(calls.filter((x) => x.cmd[0] === "gh").length, first + 1, "später: nur Issue und PR neu, die Gates nicht");
+  assert.ok(calls.filter((x) => x.cmd[0] === "gh").every((x) => x.cmd[1] === "api" && x.cmd[2] === "graphql" && /^query\(/.test(argValue(x.cmd, "query") ?? "")),
+    "nur lesende Abfragen");
 });
