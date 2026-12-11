@@ -4,23 +4,61 @@ A software factory built on Claude Code that runs around the clock on your own s
 
 **You decide what gets built. The factory builds it.**
 
-1. You start a factory project, either fresh or from an existing repository.
+![The admin page: what needs you, and a timeline per issue with its phases](docs/images/admin-dashboard.webp)
+
+1. You start a factory project, fresh or from an existing repository.
 2. You write the spec locally with Claude Code (`/write-spec`), review it and push it.
-3. You hand it to the factory with `/to-factory`. This creates a GitHub issue labelled `factory` that points to the spec.
-4. An agent on your server checks the spec and writes test scenarios. A second agent develops: architecture, implementation, tests, and a pull request with evidence (checks, screenshots, assumptions made). A third, independent agent accepts the result against the test scenarios, which the developer never saw. If anything is unclear, the factory asks on the issue and continues as soon as you answer.
+3. You hand it over with `/to-factory`. This creates a GitHub issue labelled `factory` that points to the spec.
+4. Three agents work on your server, one after the other:
+   - one **checks** the spec and writes test scenarios;
+   - one **builds**: architecture, implementation, tests, and a pull request with evidence;
+   - one **accepts** the result against the test scenarios, which the builder never saw.
 5. You review the pull request and merge it. **Merging is always done by you.**
 
-Bugs work without a spec: open an issue labelled `factory` and describe what is wrong and what you expect.
+If anything is unclear, the factory asks on the issue and continues when you answer. Bugs work without a spec: open an issue labelled `factory` and describe what is wrong and what you expect.
 
-**Status** (label `factory:<status>`, shown on the admin page and, if configured, on the GitHub board): New → Checking → Question / Rejected / Waiting → Approved → In progress (architecture · implementation · tests) → Acceptance → Review → Done; on technical errors Failed; when the Claude Code usage limit is reached Paused (the factory resumes on its own afterwards). **Waiting** means the spec needs features that were handed over but are not merged yet; once they are merged, the factory builds on its own, so features that build on each other can be handed over at once. **Review:** The factory keeps the branch up to date itself (by rebase); please do not merge the default branch into factory branches. If a PR in review is merely out of date, the runner asks GitHub for the rebase (like "Update with rebase" on the PR page), without an agent run and without a comment; green required checks then count as the check of the new state. An agent run starts only on a conflict, on red CI afterwards, or in repos without required checks. Who sets which status when: [life of an issue](docs/architecture.md#31-the-life-of-an-issue).
+## Status of an issue
+
+The status is the label `factory:<status>`. The admin page shows it, and a GitHub board does too if one is configured.
+
+```mermaid
+flowchart LR
+  new[New] --> checking[Checking]
+  checking --> approved[Approved]
+  checking --> question[Question]
+  checking --> rejected[Rejected]
+  checking --> waiting[Waiting]
+  question -- your answer --> checking
+  rejected -- revised spec --> checking
+  waiting -- dependencies merged --> checking
+  approved --> working["In progress<br/>architecture · implementation · tests"]
+  working --> accepting[Acceptance]
+  accepting -- findings --> working
+  accepting -- passed, CI green --> review[Review]
+  review -- change request --> working
+  review -- you merge --> done[Done]
+```
+
+- **Waiting:** the spec needs features that are handed over but not merged yet. Once they are merged, the factory builds on its own, so features that build on each other can be handed over at once.
+- **Review:** the pull request is ready, up to date and green. The factory keeps the branch current by rebase; please do not merge the default branch into factory branches.
+- **Failed** (any phase): a technical error. A comment starts a new attempt.
+- **Paused:** the Claude Code usage limit is reached. The factory resumes on its own.
+
+Who sets which status when: [life of an issue](docs/architecture.md#31-the-life-of-an-issue).
 
 ## How it works
 
-A runner on your server polls the issues labelled `factory` every minute and starts a separate Docker container with Claude Code, playbook and workflow skills for each issue and phase. Checking, development and acceptance are separate runs: new issues are checked immediately, development starts as soon as a slot is free. The result is a pull request with evidence, which you review and merge. If something is unclear, the factory asks on the issue.
+A runner on your server polls the issues labelled `factory` every minute. For each issue and phase it starts a separate Docker container with Claude Code, the playbook and the workflow skills. New issues are checked at once; a build starts as soon as a slot is free.
 
-**The runner waits for CI, not the agent.** The build reports "built" as soon as `factory-verify` is green on the pushed commit; acceptance starts immediately and runs in parallel with the pull request's CI. The runner watches the checks of the head commit (the repo's required checks; without any, all checks of the PR; with no checks at all, it counts as passed) and sets **Review** only once acceptance has passed and the checks are green. Until then the issue stays in Acceptance with the step "Waiting for CI"; waiting does not occupy a slot. **CI red:** a running acceptance is stopped, the factory comments the red checks with links and starts a build run that receives the log and fixes the error; acceptance then runs again. This happens at most twice per approval; the third time, you decide. **CI without a result** after `ciWaitMinutes` (default 60 minutes): failed; a comment starts a new attempt. **Platform specs** keep the old order: their acceptance reads the CI run as evidence and therefore starts only once the checks have a result.
+**The runner waits for CI, not the agent.**
+- The build reports as soon as its own checks are green on the pushed commit. Acceptance starts immediately and runs in parallel with the pull request's CI.
+- The runner watches the checks of the head commit: the repo's required checks, or all checks if none are required. It sets **Review** only once acceptance has passed and the checks are green. Waiting occupies no slot.
+- **CI red:** the factory comments the red checks and starts a build run with the log. At most twice per approval; the third time, you decide.
+- **CI without a result** after `ciWaitMinutes` (default 60): failed; a comment starts a new attempt.
 
-How the parts fit together is described in the **[architecture document](docs/architecture.md)**: the building blocks (runner, job image with tools and git hooks, admin page, playbooks, workflow skills, local skills, operations conventions and the factory-pipelines repo), the life of an issue with all statuses and comment markers, the data folder `/var/lib/software-factory`, and the trust boundaries. The rules every change to the factory follows are recorded as decisions in [docs/decisions/](docs/decisions/).
+**Pull requests in review stay current.** If one is merely out of date, the runner asks GitHub to rebase it, without an agent run. An agent only runs on a conflict, on red CI afterwards, or in repos without required checks.
+
+The **[architecture document](docs/architecture.md)** describes how the parts fit together: the building blocks, the life of an issue with all statuses, the data folder and the trust boundaries. The rules every change to the factory follows are recorded in [docs/decisions/](docs/decisions/).
 
 Entry points to the individual parts:
 - **Workflow:** [workflows/starter-kit/workflow.md](workflows/starter-kit/workflow.md) (`architecture → build → qa`), exchangeable; stack packs in `workflows/starter-kit/stacks/` (Next.js, Supabase, Postgres, Java/Maven).
