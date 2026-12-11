@@ -2992,3 +2992,21 @@ test("Stufen-Verlauf: eine Wartezeit ist eine Zeile, mit Ende; Grund 'kein Platz
   assert.match(PAGE_JS, /e\.reason === "slot" \? T\.gapNoSlot : ""/);
   for (const k of ["gapUntil", "gapOngoing", "result_running"]) { assert.ok((ADMIN_TEXT as any).de[k] && (ADMIN_TEXT as any).en[k], k); }
 });
+
+test("Wartet auf dich: Karten bewegen sich, ohne dass eine Karte oder die Seite höher wird", () => {
+  const rule = (sel: string) => PAGE_CSS.match(new RegExp(sel.replace(/[.*>]/g, "\\$&") + "\\s*\\{([^}]*)\\}"))?.[1] ?? "";
+  // Eine Karte klappt auf Breite 0 zusammen; ihr Inhalt behält die Breite von vorher, statt in eine schmale Spalte umzubrechen
+  assert.match(rule(".qcard.leaving"), /flex-basis:\s*0/);
+  assert.match(rule(".qcard.leaving > *"), /width:\s*var\(--w\)/);
+  assert.match(PAGE_JS, /n\.style\.setProperty\("--w", /);
+  // Eine neue Karte blendet nur ein: kein Versatz, der eine Scrollleiste (und damit Höhe) erzeugen könnte
+  assert.ok(!/transform/.test(rule(".qcard.entering")), rule(".qcard.entering"));
+  // Während der Bewegung: Höhe der Reihe festgehalten, keine neue Scrollleiste; danach wieder frei
+  assert.match(PAGE_JS, /function holdQueue\(box\)/);
+  assert.match(PAGE_JS, /box\.style\.minHeight = box\.offsetHeight \+ "px"/);
+  assert.match(rule(".queue.moving.noscroll"), /overflow-x:\s*hidden/);
+  // Reduzierte Bewegung: keine Übergänge, Karten gehen sofort, nichts wird festgehalten
+  assert.match(PAGE_CSS, /prefers-reduced-motion: reduce\) \{ \.qcard \{ transition: none; \} \}/);
+  assert.match(PAGE_JS, /if \(n\.isConnected && !reducedMotion\.matches\) \{\s*holdQueue\(box\);/);
+  assert.match(PAGE_JS, /"qcard" \+ \(queueDrawn && !reducedMotion\.matches \? " entering" : ""\)/);
+});

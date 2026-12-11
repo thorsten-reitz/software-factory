@@ -216,8 +216,12 @@ kbd { color: var(--muted); border: 1px solid var(--line); border-radius: 4px; pa
 .qcard { flex: 0 0 20%; min-width: 0; overflow: hidden; display: flex; flex-direction: column; gap: 4px; padding: 8px 14px;
   border-right: 1px solid var(--urgentLine); transition: flex-basis .45s ease, opacity .45s ease, padding .45s ease, transform .45s ease; }
 .qcard.picked { box-shadow: inset 0 0 0 2px var(--accent); }
+/* Beim Zusammenklappen behält der Inhalt seine Breite (kein Umbruch in eine schmale Spalte, die Karte wird nicht höher) */
 .qcard.leaving { flex-basis: 0; opacity: 0; padding-left: 0; padding-right: 0; border-right-width: 0; }
-.qcard.entering { transform: translateX(40px); opacity: 0; }
+.qcard.leaving > * { flex: none; width: var(--w); }
+.qcard.entering { opacity: 0; }
+/* Während einer Bewegung: die Reihe wird nicht niedriger, und ohne Scrollleiste davor kommt keine hinzu */
+.queue.moving.noscroll { overflow-x: hidden; }
 .qcard .top { display: flex; align-items: center; gap: 4px; font-size: 12px; white-space: nowrap; }
 .qcard .what { text-align: left; border: 0; border-radius: 0; background: transparent; padding: 0; overflow-wrap: anywhere; }
 .qcard .why { font-size: 12px; color: var(--muted); overflow-wrap: anywhere; }
@@ -1391,6 +1395,17 @@ function cardContent(x) {
 }
 const cardNodes = new Map();
 let queueDrawn = false;
+/** Während Karten kommen oder gehen: Höhe der Reihe festhalten (nur nach oben offen), keine Scrollleiste, die es davor nicht gab */
+let queueSettle = null;
+function holdQueue(box) {
+  if (!box.classList.contains("moving")) {
+    box.style.minHeight = box.offsetHeight + "px";
+    box.classList.toggle("noscroll", box.scrollWidth <= box.clientWidth);
+    box.classList.add("moving");
+  }
+  clearTimeout(queueSettle);
+  queueSettle = setTimeout(() => { box.classList.remove("moving", "noscroll"); box.style.minHeight = ""; }, 500);
+}
 function renderQueue(items, q) {
   const box = document.getElementById("queue");
   const present = new Set(items.map((x) => x.key));
@@ -1407,8 +1422,13 @@ function renderQueue(items, q) {
   for (const [k, n] of [...cardNodes]) {
     if (present.has(k)) { if (!shown.some((x) => x.key === k)) n.remove(); continue; }
     cardNodes.delete(k);
-    if (n.isConnected && !reducedMotion.matches) { n.classList.add("leaving"); setTimeout(() => n.remove(), 450); } else n.remove();
+    if (n.isConnected && !reducedMotion.matches) {
+      holdQueue(box);
+      n.style.setProperty("--w", (n.firstChild ? n.firstChild.getBoundingClientRect().width : 0) + "px");
+      n.classList.add("leaving"); setTimeout(() => n.remove(), 450);
+    } else n.remove();
   }
+  if (nodes.some((n) => n.classList.contains("entering"))) holdQueue(box);
   for (const e of [...box.children]) if (!e.classList.contains("qcard")) e.remove();
   let ref = box.firstChild;
   for (const n of nodes) {
