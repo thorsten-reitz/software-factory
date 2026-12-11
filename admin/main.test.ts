@@ -2260,3 +2260,100 @@ test("Checkliste auf der Karte: mit der Abfrage des Boards, Zusatzabfragen gecac
     assert.ok((ADMIN_TEXT.de as any)[k] && (ADMIN_TEXT.en as any)[k], k);
   }
 });
+
+// ---------- Fakten je Versuch und je Head (#86) ----------
+
+const SHA_A = "a".repeat(40), SHA_B = "b".repeat(40);
+const { detailFor, runFacts } = await import("./timeline.ts");
+const { dedupeFacts, headFacts } = await import("./stats.ts");
+const attemptRun = (attempt: string, start: string, end: string, t: string, extra: Record<string, unknown> = {}) =>
+  metric(t, "build", "rework", "accepting", Math.round((at(end) - at(start)) / 1000), { attempt, origin: "build", startedAt: start, endedAt: end, reportedAt: end, ...extra });
+const ciLine = (t: string, head: string, result: string, extra: Record<string, unknown> = {}) =>
+  ({ t, kind: "ci", repo: "a/b", issue: 7, sha: head.slice(0, 7), head, result, seconds: 60, checks: "required", ...extra });
+
+test("#86 EC-5: zwei Korrekturen derselben Phase unter 2 Minuten: jede Zusammenfassung gehört zu genau einem Versuch", () => {
+  const runs = [
+    attemptRun("k1", "2026-12-08T10:00:00.000Z", "2026-12-08T10:01:00.000Z", "2026-12-08T10:01:10.000Z"),
+    attemptRun("k2", "2026-12-08T10:01:30.000Z", "2026-12-08T10:02:00.000Z", "2026-12-08T10:02:05.000Z"),
+  ];
+  // Über Kreuz: Die Datei von k1 liegt näher am Ende von k2 und umgekehrt; die alte Regel (Nähe) läge daneben
+  const details = [
+    { at: at("2026-12-08T10:02:04.000Z"), phase: "build", attempt: "k1", summary: "eins" },
+    { at: at("2026-12-08T10:01:11.000Z"), phase: "build", attempt: "k2", summary: "zwei" },
+    { at: at("2026-12-08T10:01:10.500Z"), phase: "build", summary: "alt, ohne Schlüssel" },
+  ];
+  assert.equal(detailFor(runs[0] as any, details)?.summary, "eins");
+  assert.equal(detailFor(runs[1] as any, details)?.summary, "zwei");
+  const t = buildTimeline({ repo: "a/b", issue: 7, label: "factory", events: [ev("2026-12-08T09:59:00.000Z", null, "working")] as any, runs: runs as any,
+    details, graph: null, now: at("2026-12-08T10:10:00.000Z") });
+  const entries: any[] = t.entries.filter((e) => e.kind === "run");
+  assert.deepEqual(entries.map((e) => [e.attempt, e.summary]), [["k1", "eins"], ["k2", "zwei"]]);
+  // Ein Lauf ohne Schlüssel (vor #86) nimmt nie die Zusammenfassung eines neuen Versuchs
+  assert.equal(detailFor(metric("2026-12-08T10:01:11.000Z", "build", "new", "accepting", 60) as any, details)?.summary, "alt, ohne Schlüssel");
+});
+
+test("#86 EC-6 und AK-10: CI eines alten Heads zählt nie für den neuen; unresolved ergibt kein Accepted", () => {
+  const built = attemptRun("k1", "2026-12-08T10:00:00.000Z", "2026-12-08T10:30:00.000Z", "2026-12-08T10:30:10.000Z",
+    { buildCheck: { result: "passed", sha: SHA_A, at: "2026-12-08T10:30:05.000Z" } });
+  const accept = (sha: string, decision: string, t: string) => metric(t, "accept", "new", decision === "passed" ? "review" : decision, 600,
+    { attempt: `acc-${t}`, startedAt: new Date(at(t) - 600_000).toISOString(), endedAt: t, acceptance: { decision, sha, at: t } });
+  // Grün für A, dann rebased der Runner auf B; die Abnahme für B ist bestanden, B hat noch kein Gate
+  const lines = [built, ciLine("2026-12-08T10:40:00.000Z", SHA_A, "green"), accept(SHA_B, "passed", "2026-12-08T11:00:00.000Z")];
+  let heads = headFacts(lines as any, "a/b", 7);
+  assert.deepEqual(heads.map((h) => [h.sha, h.built, h.ci?.result ?? null, h.acceptance?.decision ?? null, h.accepted]),
+    [[SHA_A, true, "green", null, false], [SHA_B, false, null, "passed", false]]);
+  // Erst ein grünes Gate für genau B macht B angenommen
+  heads = headFacts([...lines, ciLine("2026-12-08T11:05:00.000Z", SHA_B, "green", { rebase: true })] as any, "a/b", 7);
+  assert.deepEqual(heads.map((h) => h.accepted), [false, true]);
+  assert.equal(heads[1].ci?.rebase, true);
+  // Keine Checks gilt als gültiges Gate, rot und Zeitüberschreitung nicht
+  assert.equal(headFacts([accept(SHA_A, "passed", "2026-12-08T11:00:00.000Z"), ciLine("2026-12-08T11:05:00.000Z", SHA_A, "none")] as any, "a/b", 7)[0].accepted, true);
+  for (const r of ["red", "timeout"]) {
+    assert.equal(headFacts([accept(SHA_A, "passed", "2026-12-08T11:00:00.000Z"), ciLine("2026-12-08T11:05:00.000Z", SHA_A, r)] as any, "a/b", 7)[0].accepted, false, r);
+  }
+  // AK-10: unresolved bei grünem Gate
+  const unresolved = headFacts([accept(SHA_A, "unresolved", "2026-12-08T11:00:00.000Z"), ciLine("2026-12-08T11:05:00.000Z", SHA_A, "green")] as any, "a/b", 7);
+  assert.deepEqual([unresolved[0].acceptance?.decision, unresolved[0].accepted], ["unresolved", false]);
+  // In der Zeitleiste dieselben Fakten
+  const t = buildTimeline({ repo: "a/b", issue: 7, label: "factory", events: [ev("2026-12-08T09:59:00.000Z", null, "working")] as any, runs: lines as any,
+    details: [], graph: null, now: at("2026-12-08T12:00:00.000Z") });
+  assert.deepEqual(t.heads.map((h) => h.accepted), [false, false]);
+});
+
+test("#86 AK-13: doppelte Fakten zählen einmal; gleiche Zeitstempel verschiedener Quellen bleiben", () => {
+  const run = attemptRun("k1", "2026-12-08T10:00:00.000Z", "2026-12-08T10:30:00.000Z", "2026-12-08T10:30:10.000Z");
+  const later = { ...run, t: "2026-12-08T10:35:00.000Z" }; // dieselbe Auswertung nach einem Neustart erneut geschrieben
+  const ci1 = ciLine("2026-12-08T10:40:00.000Z", SHA_A, "green");
+  const sameTime = ciLine("2026-12-08T10:40:00.000Z", SHA_B, "green");
+  const old = metric("2026-12-08T11:00:00.000Z", "check", "new", "approved", 60);
+  const lines = [run, later, ci1, { ...ci1 }, sameTime, old, { ...old }];
+  assert.equal(dedupeFacts(lines as any).length, 5, "Versuch und CI-Ergebnis einmal; zwei alte Zeilen ohne Schlüssel bleiben beide");
+  const s = computeStats(lines as any, null, {}, at("2026-12-09T00:00:00.000Z"));
+  assert.equal(s.laeufe, 3);
+  assert.equal(s.ci.commits, 2);
+  const t = buildTimeline({ repo: "a/b", issue: 7, label: "factory", events: [ev("2026-12-08T09:59:00.000Z", null, "working")] as any, runs: lines as any,
+    details: [], graph: null, now: at("2026-12-08T12:00:00.000Z") });
+  assert.equal(t.entries.filter((e) => e.kind === "ci").length, 2, "zwei Heads mit derselben Zeit");
+  assert.equal(t.heads.length, 2);
+});
+
+test("#86 AK-14/15: alte Zeilen bleiben sichtbar und gelten als ungefähr; unbekannte Felder stören nicht", () => {
+  const old = metric("2026-12-08T10:30:00.000Z", "build", "new", "accepting", 1800, { steps: { implementing: 1200 } });
+  const fresh = attemptRun("k1", "2026-12-08T11:00:00.000Z", "2026-12-08T11:20:00.000Z", "2026-12-08T11:20:30.000Z",
+    { futureField: { x: 1 }, stepLog: [{ step: "implementing", at: "2026-12-08T11:01:00.000Z" }, { step: "Bad Step", at: "2026-12-08T11:02:00.000Z" }] });
+  assert.deepEqual(runFacts(old as any), { approximate: true });
+  const f = runFacts(fresh as any);
+  assert.equal(f.approximate, undefined);
+  assert.deepEqual(f.stepLog, [{ step: "implementing", at: "2026-12-08T11:01:00.000Z" }], "nur gültige Schritte");
+  assert.equal(f.evaluatedAt, "2026-12-08T11:20:30.000Z");
+  const t = buildTimeline({ repo: "a/b", issue: 7, label: "factory", events: [ev("2026-12-08T09:59:00.000Z", null, "working")] as any, runs: [old, fresh] as any,
+    details: [], graph: null, now: at("2026-12-08T12:00:00.000Z") });
+  const runs: any[] = t.entries.filter((e) => e.kind === "run");
+  // Die Minute vor dem alten Lauf ist eine kurze Lücke und zählt zum Lauf. Der neue Lauf endet mit dem Container (Docker), nicht
+  // mit seiner Auswertung: Die Zeit danach gehört hier zum Status (working ohne Container = Warteschlange)
+  assert.deepEqual(runs.map((r) => [r.at, r.approximate ?? false]), [["2026-12-08T09:59:00.000Z", true], ["2026-12-08T11:00:00.000Z", false]]);
+  assert.equal(t.totals.agent, (60 + 1800 + 1200) * 1000);
+  const s = computeStats([old, fresh] as any, null, {}, at("2026-12-09T00:00:00.000Z"));
+  assert.equal(s.laeufe, 2);
+  assert.equal(s.schritte.implementing?.laeufe, 1);
+});

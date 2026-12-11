@@ -144,13 +144,14 @@ export function ciReturnsSinceApproval(issue: Issue): number {
   return n;
 }
 
-/** Wartezeit auf CI festhalten: eine Zeile in metrics.jsonl je Commit und Ergebnis */
+/** Wartezeit auf CI festhalten: eine Zeile in metrics.jsonl je Commit und Ergebnis. `sha` bleibt kurz (alte Leser), `head` ist
+ *  der volle SHA (#86): Ein Ergebnis gilt nur für genau diesen Commit, auch nachdem state/ beim Merge gelöscht ist. */
 export function recordCiWait(cfg: Config, repo: string, issue: number, ci: CiState, result: string, at: number, checks: "required" | "all") {
   try {
     mkdirSync(cfg.dataDir, { recursive: true });
     const seconds = Math.max(0, Math.round((at - Date.parse(ci.since)) / 1000));
     appendFileSync(join(cfg.dataDir, "metrics.jsonl"), JSON.stringify({
-      t: new Date(at).toISOString(), kind: "ci", repo, issue, sha: ci.sha.slice(0, 7), result, seconds, checks, ...(ci.rebase ? { rebase: true } : {}),
+      t: new Date(at).toISOString(), kind: "ci", repo, issue, sha: ci.sha.slice(0, 7), head: ci.sha, result, seconds, checks, ...(ci.rebase ? { rebase: true } : {}),
     }) + "\n");
   } catch (e) { log("metrics:error", { error: String(e) }); }
 }

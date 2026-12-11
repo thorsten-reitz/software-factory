@@ -321,6 +321,8 @@ let rebaseReplyHead = "";
 const rawFiles: Record<string, string> = {};
 /** Laufende Factory-Container (docker ps/inspect): Name → [repo, issue, phase] */
 let runningContainers: Record<string, [string, number, string]> = {};
+/** Zusätzliche Labels und Zustand je Container für docker inspect (#86: Fakten des Versuchs nach einem Neustart) */
+const containerExtra: Record<string, { labels?: Record<string, string>; state?: Record<string, unknown> }> = {};
 /** Einzelne Issues für gh issue view (Abhängigkeiten wartender Issues): Nummer → Antwort. Fehlt: wie Issue 7 ohne Kommentare */
 const issueViews: Record<number, any> = {};
 /** Nummern, für die gh issue view "not found" meldet */
@@ -351,8 +353,9 @@ const ALL_STATUS_LABELS =["new", "checking", "question", "rejected", "waiting", 
     if (cmd[0] === "docker" && cmd[1] === "ps" && cmd.includes("label=software-factory=1")) out = Object.keys(runningContainers).join("\n");
     if (cmd[0] === "docker" && cmd[1] === "inspect" && runningContainers[cmd[2]]) {
       const [repo, n, phase] = runningContainers[cmd[2]];
-      out = JSON.stringify([{ Config: { Labels: { "sf.repo": repo, "sf.issue": String(n), "sf.phase": phase, "sf.mode": "new" } },
-        State: { Running: true, StartedAt: new Date().toISOString(), FinishedAt: "", ExitCode: 0 } }]);
+      const extra = containerExtra[cmd[2]] ?? {};
+      out = JSON.stringify([{ Config: { Labels: { "sf.repo": repo, "sf.issue": String(n), "sf.phase": phase, "sf.mode": "new", ...(extra.labels ?? {}) } },
+        State: { Running: true, StartedAt: new Date().toISOString(), FinishedAt: "", ExitCode: 0, ...(extra.state ?? {}) } }]);
     }
     if (cmd[0] === "docker" && cmd[1] === "image" && cmd[2] === "inspect") out = "2026-11-20T08:00:00Z\n";
     if (cmd[0] === "docker" && cmd[1] === "run" && cmd.includes("id")) out = "1001\n";
@@ -2592,13 +2595,14 @@ test("Triage: ein Lauf, dessen Container verschwunden ist, gilt als verloren und
 import { chosenLetter, chosenOption, questionOptions, reportData } from "./report.ts";
 
 /** factory-report mit echtem jq (status.json). Ohne jq auf dem Rechner: null (der Test wird übersprungen). */
-function reportStatus(args: string[], phase = "check"): { code: number | null; status: any; stderr: string } | null {
+function reportStatus(args: string[], phase = "check", extraEnv: Record<string, string> = {}): { code: number | null; status: any; stderr: string; steps: string } | null {
   if (spawnSync("jq", ["--version"]).status !== 0) return null;
   const d = tmp();
   writeFileSync(join(d, "gh"), "#!/usr/bin/env bash\ncat >/dev/null 2>&1 || true\nexit 0\n", { mode: 0o755 });
-  const env: Record<string, string> = { ...process.env as any, PATH: `${d}${process.platform === "win32" ? ";" : ":"}${process.env.PATH}`, REPO: "a/b", ISSUE: "7", PHASE: phase, FACTORY_WORK: d };
+  const env: Record<string, string> = { ...process.env as any, PATH: `${d}${process.platform === "win32" ? ";" : ":"}${process.env.PATH}`, REPO: "a/b", ISSUE: "7", PHASE: phase, FACTORY_WORK: d, ...extraEnv };
   const r = spawnSync("bash", [REPORT, ...args], { env, encoding: "utf8" });
-  return { code: r.status, status: existsSync(join(d, "status.json")) ? JSON.parse(readFileSync(join(d, "status.json"), "utf8")) : null, stderr: r.stderr };
+  return { code: r.status, status: existsSync(join(d, "status.json")) ? JSON.parse(readFileSync(join(d, "status.json"), "utf8")) : null, stderr: r.stderr,
+    steps: existsSync(join(d, "steps.jsonl")) ? readFileSync(join(d, "steps.jsonl"), "utf8") : "" };
 }
 const OPTS = ["--option", "In OFE aus dem Ergebnis des Runners", "--option", "Metrik-Port im Runner", "--option", "Nur loggen"];
 
@@ -2710,6 +2714,15 @@ test("factory-report schreibt die Felder in status.json; alte Form ohne sie (bra
   assert.deepEqual(b.status.secrets, ["MAIL_API_KEY"]);
   const old = reportStatus(["built", "PR steht", "--pr", "https://github.com/a/b/pull/3"], "build")!;
   assert.deepEqual(Object.keys(old.status).sort(), ["at", "needs", "phase", "pr", "question", "status", "step", "summary", "unresolved", "update"]);
+  // #86: ATTEMPT vom Runner steht in jeder Schrittzeile und in status.json; ein ungültiger Wert wird weggelassen
+  const step = reportStatus(["implementing", "Baue"], "build", { ATTEMPT: "a__b-7-build-20261211T100000000Z-abcdef" })!;
+  assert.equal(step.code, 0, step.stderr);
+  const line = JSON.parse(step.steps.trim());
+  assert.deepEqual([line.step, line.attempt], ["implementing", "a__b-7-build-20261211T100000000Z-abcdef"]);
+  assert.ok(Number.isFinite(Date.parse(line.at)));
+  assert.equal(step.status.attempt, "a__b-7-build-20261211T100000000Z-abcdef");
+  const bad = reportStatus(["implementing", "Baue"], "build", { ATTEMPT: "x; rm -rf /" })!;
+  assert.ok(!("attempt" in JSON.parse(bad.steps.trim())) && !("attempt" in bad.status));
 });
 
 test("Lauf-Zusammenfassung: Felder aus status.json oben, geprüft und ohne Zugangsdaten; Rückfrage mit Optionen und Empfehlung", async () => {
@@ -3334,4 +3347,155 @@ test("Bump-Durchlauf: pipelinesRepo leer schaltet ab; kein Aufruf bei GitHub", a
   P.resetBumpCheck();
   assert.deepEqual(await P.pipelinesPass(cfg({ repos: ["a/old"], pipelinesRepo: "" }), hub), {});
   assert.deepEqual(calls, []);
+});
+
+// ---------- Fakten je Versuch (#86) ----------
+
+const FULL_SHA = "0123456789abcdef0123456789abcdef01234567";
+const labelOf = (args: string[], name: string) => args.find((a, i) => args[i - 1] === "--label" && a.startsWith(`${name}=`))?.slice(name.length + 1);
+const lastRun = () => calls.filter((x) => x.cmd[0] === "docker" && x.cmd[1] === "run").pop()!.cmd;
+const jsonLines = (path: string) => readFileSync(path, "utf8").trim().split("\n").map((l) => JSON.parse(l));
+
+test("#86 Neustart mitten im Lauf und Aufräumen bei done: Versuch, Schritte, voller SHA und CI-Ergebnis bleiben lesbar", async () => {
+  const fs = await import("node:fs");
+  const J = await import("./jobs.ts");
+  const { recordCiWait } = await import("./ci.ts");
+  const { forgetKnownStatus } = await import("./events.ts");
+  const T = await import("../admin/timeline.ts");
+  const config = cfg();
+  const saved = headSha;
+  headSha = FULL_SHA;
+  try {
+    // Kein freier Platz: der Zeitpunkt, ab dem der Lauf starten konnte, bleibt der erste
+    J.markReady(config, "a/b", 7, "build", "new", new Date("2026-12-11T09:00:00Z"));
+    J.markReady(config, "a/b", 7, "build", "new", new Date("2026-12-11T09:05:00Z"));
+    calls.length = 0;
+    await launch(config, "a/b", issue([]) as any, "build", "new");
+    const run = lastRun();
+    const attempt = labelOf(run, "sf.attempt")!;
+    assert.match(attempt, /^a__b-7-build-\d{8}T\d{9}Z-[0-9a-f]{6}$/);
+    assert.ok(run.includes(`ATTEMPT=${attempt}`));
+    assert.equal(labelOf(run, "sf.origin"), "build");
+    assert.equal(labelOf(run, "sf.ready-at"), "2026-12-11T09:00:00.000Z");
+    assert.equal(JSON.parse(readFileSync(join(config.dataDir, "state", "a__b__7.json"), "utf8")).ready, undefined, "beim Start gelöscht");
+    const startEvent = jsonLines(join(config.dataDir, "events.jsonl")).pop();
+    assert.equal(startEvent.to, "working");
+    assert.equal(startEvent.attempt, attempt);
+
+    // Der Container meldet Schritte (implementing und verifying zweimal); eine fremde Zeile zählt nicht. Dann Neustart des Runners.
+    const dir = join(config.dataDir, "jobs", "a__b__7");
+    const steps = [["architecture", "10:01"], ["implementing", "10:05"], ["verifying", "10:20"], ["implementing", "10:25"], ["verifying", "10:40"]];
+    writeFileSync(join(dir, "steps.jsonl"), steps.map(([step, t]) => JSON.stringify({ step, at: `2026-12-11T${t}:00Z`, attempt })).join("\n") + "\n"
+      + JSON.stringify({ step: "implementing", at: "2026-12-11T10:30:00Z", attempt: "a__b-7-build-other" }) + "\n");
+    runningContainers = { "sf-a-b-7": ["a/b", 7, "build"] };
+    const labels = Object.fromEntries(run.filter((_, i) => run[i - 1] === "--label").map((l) => [l.slice(0, l.indexOf("=")), l.slice(l.indexOf("=") + 1)]));
+    containerExtra["sf-a-b-7"] = { labels, state: { StartedAt: "2026-12-11T10:00:00.123456789Z" } };
+    forgetKnownStatus();
+    const [c] = await J.listContainers();
+    assert.equal(c.attempt, attempt);
+    assert.equal(c.readyAt, "2026-12-11T09:00:00.000Z");
+
+    writeFileSync(join(dir, "status.json"), JSON.stringify({ status: "accepting", pr: "https://x/pull/1", at: "2026-12-11T10:44:00Z", attempt }));
+    writeFileSync(join(dir, "verify.json"), greenVerify(FULL_SHA));
+    writeFileSync(join(dir, "claude.jsonl"), result());
+    const ended = { ...c, running: false, exitCode: 0, finishedAt: "2026-12-11T10:45:00.5Z" };
+    await finish(config, ended);
+    await finish(config, ended); // dieselbe Auswertung noch einmal (Neustart, bevor der Container entfernt war)
+
+    const lines = jsonLines(join(config.dataDir, "metrics.jsonl"));
+    assert.equal(lines.length, 2);
+    const m = lines[0];
+    assert.equal(m.attempt, attempt);
+    assert.equal(m.origin, "build");
+    assert.equal(m.startedAt, "2026-12-11T10:00:00.123Z");
+    assert.equal(m.endedAt, "2026-12-11T10:45:00.500Z");
+    assert.equal(m.reportedAt, "2026-12-11T10:44:00.000Z");
+    assert.equal(m.readyAt, "2026-12-11T09:00:00.000Z");
+    assert.deepEqual(m.stepLog.map((s: any) => s.step), ["architecture", "implementing", "verifying", "implementing", "verifying"]);
+    assert.equal(m.stepLog[3].at, "2026-12-11T10:25:00.000Z");
+    assert.equal(m.buildCheck.result, "passed");
+    assert.equal(m.buildCheck.sha, FULL_SHA);
+    assert.ok(m.steps, "die Sekunden je Schritt bleiben für alte Leser");
+    const summary = JSON.parse(readFileSync(join(config.dataDir, "runs", fs.readdirSync(join(config.dataDir, "runs"))[0]), "utf8"));
+    assert.equal(summary.attempt, attempt);
+    assert.deepEqual(summary.stepLog, m.stepLog);
+
+    // CI-Gate für genau diesen Head, dann Merge: Job-Ordner und Zustand werden gelöscht
+    recordCiWait(config, "a/b", 7, { sha: FULL_SHA, since: "2026-12-11T10:44:00Z" }, "green", Date.parse("2026-12-11T10:52:00Z"), "required");
+    fs.rmSync(dir, { recursive: true, force: true });
+    fs.rmSync(join(config.dataDir, "state"), { recursive: true, force: true });
+    const runs = T.metricsOf(config);
+    assert.equal(runs.filter((r) => !r.kind).length, 1, "derselbe Versuch zählt einmal");
+    const t = T.buildTimeline({ repo: "a/b", issue: 7, label: "factory", events: [], runs, details: T.runDetails(config, "a/b", 7), graph: null,
+      now: Date.parse("2026-12-11T12:00:00Z") });
+    const entry: any = t.entries.find((e) => e.kind === "run");
+    assert.equal(entry.attempt, attempt);
+    assert.equal(entry.approximate, undefined);
+    assert.equal(entry.at, "2026-12-11T10:00:00.123Z", "Start laut Docker, nicht t − seconds");
+    assert.equal(entry.stepLog.length, 5);
+    assert.equal(entry.buildCheck.sha, FULL_SHA);
+    assert.equal((t.entries.find((e) => e.kind === "ci") as any).head, FULL_SHA);
+    assert.equal(t.heads.length, 1);
+    assert.deepEqual([t.heads[0].sha, t.heads[0].built, t.heads[0].ci?.result, t.heads[0].accepted], [FULL_SHA, true, "green", false]);
+  } finally {
+    headSha = saved;
+    runningContainers = {};
+    delete containerExtra["sf-a-b-7"];
+  }
+});
+
+test("#86 Fortsetzung nennt den unterbrochenen Versuch; Antwortzeit; Abnahme gilt für den Head beim Start", async () => {
+  const config = cfg({ allowedUsers: ["mensch"] });
+  mkdirSync(join(config.dataDir, "state"), { recursive: true });
+  writeFileSync(join(config.dataDir, "state", "a__b__7.json"), JSON.stringify({
+    resume: { at: "2026-12-11T09:00:00Z", phase: "build", count: 1, model: "opus", attempt: "a__b-7-build-20261211T080000000Z-abcdef", mode: "rework" } }));
+  calls.length = 0;
+  await launch(config, "a/b", issue([{ author: { login: "mensch" }, body: "weiter", createdAt: "2026-12-11T09:30:00Z" }]) as any, "build", "resume");
+  let run = lastRun();
+  assert.equal(labelOf(run, "sf.continues"), "a__b-7-build-20261211T080000000Z-abcdef");
+  assert.equal(labelOf(run, "sf.origin-mode"), "rework");
+  assert.equal(labelOf(run, "sf.origin"), "build");
+  assert.equal(labelOf(run, "sf.answer-at"), "2026-12-11T09:30:00.000Z");
+
+  calls.length = 0;
+  await launch(config, "a/b", issue([]) as any, "accept", "new", "https://x/pull/1", undefined, {}, { head: FULL_SHA });
+  run = lastRun();
+  assert.equal(labelOf(run, "sf.head"), FULL_SHA);
+  assert.equal(labelOf(run, "sf.answer-at"), undefined, "nur bei Antwort, Änderungswunsch, Wiederholung, Fortsetzung");
+
+  const cases: [Record<string, unknown>, string][] = [
+    [{ status: "review", unresolved: true }, "unresolved"], [{ status: "review" }, "passed"], [{ status: "working" }, "rework"], [{ status: "working", update: true }, "passed"],
+  ];
+  for (const [status, decision] of cases) {
+    const c2 = cfg();
+    const dir = join(c2.dataDir, "jobs", "a__b__7");
+    mkdirSync(dir, { recursive: true });
+    writeFileSync(join(dir, "status.json"), JSON.stringify(status));
+    writeFileSync(join(dir, "claude.jsonl"), result());
+    await finish(c2, { name: "sf-a-b-7", repo: "a/b", issue: 7, phase: "accept", mode: "new", running: false, attempt: "k-1", head: FULL_SHA,
+      startedAt: "2026-12-11T10:00:00Z", finishedAt: "2026-12-11T10:05:00Z", exitCode: 0 });
+    const m = jsonLines(join(c2.dataDir, "metrics.jsonl"))[0];
+    assert.equal(m.acceptance.decision, decision, JSON.stringify(status));
+    assert.equal(m.acceptance.sha, FULL_SHA);
+  }
+
+  // Container von vor #86 ohne Label: derselbe Schlüssel bei jeder Auswertung
+  const J = await import("./jobs.ts");
+  const old = { repo: "a/b", issue: 7, phase: "build" as const, startedAt: "2026-12-11T10:00:00Z" };
+  assert.equal(J.legacyAttempt(old), J.legacyAttempt({ ...old }));
+  assert.match(J.legacyAttempt(old), /-docker$/);
+});
+
+test("#86 CI-Zeile mit vollem Head; Statuswechsel im Lauf tragen den Versuch", async () => {
+  const { recordCiWait } = await import("./ci.ts");
+  const { recordStatus } = await import("./events.ts");
+  const config = cfg();
+  recordCiWait(config, "a/b", 7, { sha: FULL_SHA, since: "2026-12-11T10:00:00Z", rebase: true }, "red", Date.parse("2026-12-11T10:10:00Z"), "all");
+  const line = jsonLines(join(config.dataDir, "metrics.jsonl"))[0];
+  assert.deepEqual([line.sha, line.head, line.rebase, line.result], [FULL_SHA.slice(0, 7), FULL_SHA, true, "red"]);
+  recordStatus(config, "a/b", 7, "working", { before: null, attempt: "k-2" });
+  recordStatus(config, "a/b", 7, "accepting", { attempt: "k-2" });
+  recordStatus(config, "a/b", 7, "accepting", { attempt: "k-2" }); // wiederholter Durchlauf: keine zweite Zeile
+  const evs = jsonLines(join(config.dataDir, "events.jsonl"));
+  assert.deepEqual(evs.map((e) => [e.to, e.attempt]), [["working", "k-2"], ["accepting", "k-2"]]);
 });

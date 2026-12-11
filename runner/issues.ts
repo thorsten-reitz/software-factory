@@ -42,9 +42,12 @@ export type CiState = {
  *  Zeitpunkt; `sha` der neue Head, sobald er als eigener Rebase erkannt ist; `verified`: Pflicht-Checks darauf grün */
 /** noRebaseFor: Stand des Standard-Branches, für den der GitHub-Rebase nicht ging: dafür der Update-Lauf des Agents */
 export type RebaseState = { from: string; base: string; at: string; sha?: string; verified?: boolean };
+/** resume.attempt, resume.mode: Versuch und Modus des unterbrochenen Laufs (#86, die Fortsetzung nennt ihn als `continues`) */
+/** ready: seit wann der nächste Lauf (Phase, Modus) starten könnte und nur auf einen freien Platz wartet (#86); gelöscht beim Start */
 export type IssueState = {
-  lostRetries?: number; resume?: { at: string; phase: Phase; count: number; model?: string; effort?: string }; updatedFor?: string; ci?: CiState; platform?: boolean;
-  rebased?: RebaseState; noRebaseFor?: string;
+  lostRetries?: number; resume?: { at: string; phase: Phase; count: number; model?: string; effort?: string; attempt?: string; mode?: string };
+  updatedFor?: string; ci?: CiState; platform?: boolean;
+  rebased?: RebaseState; noRebaseFor?: string; ready?: { phase: Phase; mode: string; at: string };
 };
 /** Was nach einem beendeten Lauf vom Zustand bleibt: Update-Stand, CI-Gate, Art der Spec */
 export const keptState = (s: IssueState): IssueState => ({
@@ -65,12 +68,13 @@ export function setState(cfg: Config, repo: string, n: number, s: IssueState) {
 export const stageOf = (issue: { labels: { name: string }[] }) =>
   issue.labels.map((l) => l.name).find((n) => n.startsWith("factory:"))?.slice("factory:".length);
 
-export async function setStage(cfg: Config, repo: string, issue: Issue, stage: string) {
+/** `opts.attempt`: Versuch, zu dem der Wechsel gehört (#86); steht dann in der Zeile von events.jsonl */
+export async function setStage(cfg: Config, repo: string, issue: Issue, stage: string, opts: { attempt?: string } = {}) {
   const args = ["issue", "edit", String(issue.number), "-R", repo, "--add-label", `factory:${stage}`];
   for (const l of issue.labels) if (l.name.startsWith("factory:") && l.name !== `factory:${stage}`) args.push("--remove-label", l.name);
   const before = stageOf(issue) ?? null;
   await gh(args);
-  recordStatus(cfg, repo, issue.number, stage, { before });
+  recordStatus(cfg, repo, issue.number, stage, { before, ...(opts.attempt ? { attempt: opts.attempt } : {}) });
   issue.labels = issue.labels.filter((l) => !l.name.startsWith("factory:")).concat({ name: `factory:${stage}` });
 }
 

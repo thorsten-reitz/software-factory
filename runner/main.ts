@@ -22,7 +22,7 @@ import { waitingFor, type DependencyState, dependencyStates } from "./dependenci
 import { syncIndex } from "./feature-index.ts";
 import { pipelinesPass } from "./pipelines.ts";
 import { branchRules, isOwnRebase, reviewUpdateReason } from "./build-check.ts";
-import { jobDir, scenarioDir, listContainers, launch, finish, reusableVerify } from "./jobs.ts";
+import { jobDir, scenarioDir, listContainers, launch, finish, reusableVerify, markReady } from "./jobs.ts";
 import {
   type CiCheck, REBASE_WAIT_MS, ciGate, failingLog, gateRed, gateTimeout, gateToReview, isPlatformSpec, requestRebase, requiredChecks, startGate,
 } from "./ci.ts";
@@ -159,9 +159,10 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
 
   for (const issue of issues) {
     const status = stageOf(issue);
-    // Wechsel durch andere (factory-report im Lauf, ein Mensch) seit dem letzten Durchlauf
-    if (status) recordStatus(cfg, repo, issue.number, status, status === "waiting" ? { needs: waitingFor(issue) } : {});
     const running = containers.find((c) => c.repo === repo && c.issue === issue.number && openNumbers.has(c.issue));
+    // Wechsel durch andere (factory-report im Lauf, ein Mensch) seit dem letzten Durchlauf; im Lauf mit dessen Versuch (#86)
+    if (status) recordStatus(cfg, repo, issue.number, status, {
+      ...(status === "waiting" ? { needs: waitingFor(issue) } : {}), ...(running?.attempt ? { attempt: running.attempt } : {}) });
     if (running) {
       // Genauen Schritt aus dem laufenden Job aufs Board bringen
       const step = readJobJson(join(jobDir(cfg, repo, issue.number), "status.json"), 10_000)?.step || undefined;
@@ -297,7 +298,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     }
     if (!phase) continue;
     // Ein gemeinsamer Platz-Pool für alle Phasen. Ohne freien Platz bleibt das Issue in seinem Status und kommt beim nächsten Durchlauf dran.
-    if (slots.free <= 0) continue;
+    if (slots.free <= 0) { markReady(cfg, repo, issue.number, phase, mode); continue; }          // nur ein Fakt (#86), kein Einfluss auf den Ablauf
     if (lost && !(await lostJob(cfg, repo, issue))) continue;
 
     if (phase === "accept") {
@@ -310,7 +311,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
         `Acceptance round: ${reworks + 1}${last ? " (last round: no more returns. Passed → accepted, otherwise unresolved)" : ""}` +
         (reuse ? `\n- Verification: factory-verify was green on exactly this commit (${gatePr!.headRefOid.slice(0, 7)}) in the build run. ` +
           `Its result is in /work/verify.json and /work/verify.md. Do not run factory-verify again; say in your report that you reused it.` : ""),
-        reuse ?? {});
+        reuse ?? {}, { head: gatePr?.headRefOid });
     } else if (reviewUpdate) {
       setState(cfg, repo, issue.number, { ...getState(cfg, repo, issue.number), updatedFor: reviewUpdate.sha });
       await comment(repo, issue.number, "update:review", texts(await projectLanguage(repo)).updating(reviewUpdate.why, reviewUpdate.base));

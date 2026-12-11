@@ -12,6 +12,11 @@
 // metrics.jsonl hat drei Arten von Zeilen: Läufe (ohne "kind", eine je Agent-Lauf, bei Bau-Läufen mit "steps": Sekunden je
 // Schritt), Wartezeiten auf CI ("kind":"ci", eine je Commit und Ergebnis des Gates, "seconds" vom Push bis zum Ergebnis) und
 // Triage-Läufe ("kind":"triage", Phase "triage", #79): Sie gehören zu keinem Issue und zählen nur in ihrem eigenen Abschnitt.
+//
+// Fakten je Versuch und je Head-Commit (#86): Lauf-Zeilen seit #86 tragen "attempt" (Schlüssel des Versuchs) und die Zeiten
+// der Quellen (Docker-Start und -Ende, Meldung des Agents), die Schrittwechsel, die Bauprüfung und die Entscheidung der Abnahme;
+// CI-Zeilen tragen "head" (voller SHA). Ältere Zeilen haben das nicht: Ihre Spanne kommt aus t − seconds und gilt als ungefähr.
+// Doppelte Fakten (derselbe Versuch, dasselbe Ergebnis für denselben Head zweimal geschrieben) zählen einmal (dedupeFacts).
 
 import { readFileSync } from "node:fs";
 
@@ -27,6 +32,23 @@ export type MetricRun = {
   kind?: string; result?: string; sha?: string; checks?: string;
   /** Triage-Läufe: die eingeschätzten Pull Requests (statt issue) */
   prs?: number[];
+  // ----- seit #86 (fehlen in älteren Zeilen) -----
+  /** Schlüssel des Versuchs: verbindet die Zeile mit runs/ und events.jsonl */
+  attempt?: string;
+  /** Phase, aus der der Versuch kommt (bei resume die des unterbrochenen Laufs); continues/originMode: dessen Versuch und Modus */
+  origin?: string; continues?: string; originMode?: string;
+  /** Container-Start und -Ende laut Docker, Zeit der Meldung des Agents (status.json → at); t bleibt die Auswertung durch den Runner */
+  startedAt?: string | null; endedAt?: string | null; reportedAt?: string | null;
+  /** Zeit der berechtigten Antwort (letzter Kommentar vor dem Start) und seit wann der Lauf nur noch auf einen Platz wartete */
+  answerAt?: string; readyAt?: string;
+  /** Schrittwechsel in Reihenfolge, wiederholte einzeln */
+  stepLog?: { step: string; at: string }[];
+  /** Bauprüfung nach einem Bau-Lauf: Ergebnis, geprüfter voller SHA, Zeitpunkt der Bestätigung */
+  buildCheck?: { result: string; sha: string | null; at: string };
+  /** Abnahme: Entscheidung (passed, unresolved, rework) für genau diesen Head */
+  acceptance?: { decision: string; sha: string | null; at: string };
+  /** CI-Zeilen: voller SHA des Head-Commits */
+  head?: string;
 };
 /** Ein Agent-Lauf (keine Wartezeit auf CI) */
 export const isRun = (r: MetricRun) => !r.kind;
@@ -65,11 +87,73 @@ export function categoryOf(status: string | null, needs?: number[]): Category {
   return "other";
 }
 
-/** Anfang und Ende eines Laufs: metrics.jsonl hält das Ende (t) und die Dauer fest */
+/** Anfang und Ende eines Laufs: seit #86 Start und Ende laut Docker; ältere Zeilen nur das Ende (t) und die Dauer: ungefähr */
 export const runSpan = (r: MetricRun) => {
+  const s = Date.parse(r.startedAt ?? ""), e = Date.parse(r.endedAt ?? "");
+  if (isRun(r) && Number.isFinite(s) && Number.isFinite(e) && e >= s) return { start: s, end: e, approximate: false };
   const end = Date.parse(r.t);
-  return { start: end - (r.seconds ?? 0) * 1000, end };
+  return { start: end - (r.seconds ?? 0) * 1000, end, approximate: true };
 };
+
+/**
+ * Jeder Fakt einmal (#86): Läufe mit demselben Versuch und CI-Ergebnisse mit demselben Repo, Issue, Head und Ergebnis zählen nur
+ * mit ihrer ersten Zeile (ein Neustart oder wiederholter Durchlauf kann eine Zeile erneut schreiben). Zeilen ohne diese Schlüssel
+ * (vor #86) bleiben alle, auch zwei mit derselben Zeit.
+ */
+export function dedupeFacts<T extends MetricRun>(lines: T[]): T[] {
+  const seen = new Set<string>();
+  return lines.filter((r) => {
+    const key = isRun(r) && typeof r.attempt === "string" && r.attempt ? `run:${r.attempt}`
+      : isCiWait(r) && typeof r.head === "string" && r.head ? `ci:${r.repo}#${r.issue}:${r.head}:${r.result}` : null;
+    if (!key) return true;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
+}
+
+/** Was je Head-Commit eines Issues feststeht (#86). Ein Ergebnis gilt nur für genau seinen SHA, nie für einen späteren Head. */
+export type HeadFact = {
+  sha: string;
+  /** Bauprüfung bestanden für genau diesen Commit */
+  built: boolean; builtAt?: string;
+  ci?: { result: string; at: string; checks?: string; rebase?: boolean };
+  acceptance?: { decision: string; at: string };
+  /** Abnahme bestanden und gültiges CI-Gate (grün oder keine Checks) für denselben Head; unresolved nie */
+  accepted: boolean;
+  /** Erster Fakt zu diesem Head (für die Reihenfolge) */
+  firstAt: string;
+};
+const sameSha = (a: string, b: string) => a.length >= 7 && b.length >= 7 && (a.startsWith(b) || b.startsWith(a));
+/** Fakten je Head aus metrics.jsonl (nur Zeilen seit #86 mit vollem SHA), ältester Head zuerst; jeweils das letzte Ergebnis zählt */
+export function headFacts(lines: MetricRun[], repo: string, issue: number): HeadFact[] {
+  const heads: HeadFact[] = [];
+  const at = (sha: string, t: string) => {
+    let h = heads.find((x) => sameSha(x.sha, sha));
+    if (!h) { h = { sha, built: false, accepted: false, firstAt: t }; heads.push(h); }
+    else if (sha.length > h.sha.length) h.sha = sha;
+    return h;
+  };
+  const mine = dedupeFacts(lines).filter((r) => r.repo === repo && r.issue === issue)
+    .sort((a, b) => Date.parse(a.t) - Date.parse(b.t));
+  for (const r of mine) {
+    if (isCiWait(r) && typeof r.head === "string" && /^[0-9a-f]{7,64}$/i.test(r.head)) {
+      at(r.head.toLowerCase(), r.t).ci = { result: String(r.result ?? ""), at: r.t, ...(r.checks ? { checks: r.checks } : {}), ...((r as any).rebase ? { rebase: true } : {}) };
+    }
+    if (!isRun(r)) continue;
+    const b = r.buildCheck;
+    if (b?.result === "passed" && typeof b.sha === "string" && /^[0-9a-f]{7,64}$/i.test(b.sha)) {
+      const h = at(b.sha.toLowerCase(), b.at ?? r.t);
+      h.built = true; h.builtAt = b.at ?? r.t;
+    }
+    const a = r.acceptance;
+    if (a && typeof a.sha === "string" && /^[0-9a-f]{7,64}$/i.test(a.sha) && ["passed", "unresolved", "rework"].includes(a.decision)) {
+      at(a.sha.toLowerCase(), a.at ?? r.t).acceptance = { decision: a.decision, at: a.at ?? r.t };
+    }
+  }
+  for (const h of heads) h.accepted = h.acceptance?.decision === "passed" && (h.ci?.result === "green" || h.ci?.result === "none");
+  return heads.sort((a, b) => Date.parse(a.firstAt) - Date.parse(b.firstAt));
+}
 
 export type Change = { at: number; to: string; needs?: number[] };
 export type Segment = { start: number; end: number; category: Category; status: string | null; needs?: number[]; run?: MetricRun };
@@ -171,7 +255,7 @@ function modelTasks(runs: MetricRun[], f: Filter): Set<string> | null {
 
 /** Die Läufe des Zeitraums, genau wie factory-stats sie immer gefiltert hat */
 export function filterRuns(runs: MetricRun[], f: Filter, now = Date.now()): MetricRun[] {
-  let out = runs;
+  let out = dedupeFacts(runs);
   const tasks = modelTasks(runs, f);
   if (tasks) out = out.filter((r) => tasks.has(`${r.repo}#${r.issue}`));
   if (f.days && f.days > 0) out = out.filter((r) => now - Date.parse(r.t) <= f.days! * 86400000);
@@ -304,7 +388,7 @@ export function eventFigures(allRuns: MetricRun[], events: StatusEvent[] | null,
     const evs = eventsOf(events, d.repo, d.issue).filter((e) => Date.parse(e.t) <= at);
     if (!completeHistory(evs)) continue;
     const start = Date.parse(evs[0].t);
-    const runs = allRuns.filter((r) => r.repo === d.repo && r.issue === d.issue);
+    const runs = dedupeFacts(allRuns.filter((r) => r.repo === d.repo && r.issue === d.issue));
     const t = totals(classify(evs.map((e) => ({ at: Date.parse(e.t), to: e.to, needs: e.needs })), runs, start, at));
     lead.push(t.total / 1000); you.push(t.you / 1000); queued.push(t.queued / 1000); ci.push(t.ci / 1000);
   }
