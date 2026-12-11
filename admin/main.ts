@@ -28,7 +28,7 @@ import {
 import { OPTION_LETTERS } from "../runner/report.ts";
 import { listTriageContainers, triagePending, triageRequestDir, triageRequestFile, triageView } from "../runner/triage.ts";
 import { comparePeriods, computeStats, statRows, statsCommand, type Lang } from "./stats.ts";
-import { ciWaiting, currentStep, eventsAll, issueTimeline, metricsOf, needsOf } from "./timeline.ts";
+import { ciWaiting, currentStep, eventsAll, issueTimeline, knownGates, metricsOf, needsOf, refreshRepoGates } from "./timeline.ts";
 import { checksView, grafanaLinks, serverCapacity } from "./health.ts";
 import { indexByIssue, repoLanes } from "./overview.ts";
 import { fetchReleases, highestTag, readReleaseState, repoFromRemote, rollbackTarget, versionView } from "./release.ts";
@@ -661,7 +661,12 @@ export async function status(cfg: Config, login: string) {
   // Zeitleiste der Seite (#85): ein "jetzt" für alle Repos, Zeilen aus dem, was schon gelesen ist; kein Aufruf je Issue
   const now = Date.now();
   const index = indexByIssue(progressData.events, progressData.metrics as any);
-  const withLanes = (c: RepoCard) => ({ ...c, lanes: repoLanes(c, index, now) });
+  // Planung und Spec (#87) je Repo im Hintergrund gelesen; bis dahin zeigen die Zeilen, was die Dateien des Servers wissen
+  const withLanes = (c: RepoCard) => {
+    const specs = c.specs ?? {};
+    void refreshRepoGates(c.repo, Object.values(specs), now);
+    return { ...c, lanes: repoLanes(c, index, now, (n) => (specs[n] ? knownGates(c.repo, specs[n].path) : null)) };
+  };
   return {
     now: new Date(now).toISOString(),
     login, language: textLang(cfg.language),

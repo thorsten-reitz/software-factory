@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { gh } from "../runner/shell.ts";
 import { readJobFile, redact } from "../runner/jobfiles.ts";
 import { type Config } from "../runner/config.ts";
-import { indexRowOf, specListed, specRefOf } from "../runner/feature-index.ts";
+import { indexRowOf, parseIndex, specListed, specRefOf, type IndexRow } from "../runner/feature-index.ts";
 import { readDelivery, type Delivery, type MergeFacts } from "./board.ts";
 import {
   ABSORB_MS, classify, completeHistory, dedupeFacts, eventsOf, headFacts, readJsonl, runSpan, totals,
@@ -553,6 +553,158 @@ async function cachedGates(repo: string, spec: { id: string; path: string }, now
   return gates;
 }
 
+// ---------- Gates für die Zeilen der Übersicht: einmal je Repo, nicht je Issue ----------
+// Die Zeitleiste der Seite zeigt Planung und Spec mit denselben Zeiten wie der Stufen-Verlauf. Dafür liest der Server die
+// Geschichte von INDEX.md und der Spec-Dateien eines Repos auf einmal (im Hintergrund, nicht beim Laden des Status) und leitet
+// die Gates aller seiner Features daraus ab. Was die Detailansicht schon gelesen hat (gatesCache), geht vor. Unbekannt: nichts.
+
+export type SpecRef = { id: string; path: string };
+/** Höchstens so viele Spec-Dateien je Abfrage der Geschichte, so viele INDEX.md-Stände je Abfrage der Texte */
+const REPO_SPECS = 40;
+const TEXTS_PER_QUERY = 40;
+
+export function repoHistoryQuery(specs: string[], first: boolean): { query: string; vars: string[] } {
+  const decl = ["$owner: String!", "$name: String!", "$idx: String!", "$ci: String"];
+  const vars: string[] = [];
+  const fields = [`indexHistory: history(first: 100, path: $idx, after: $ci) { pageInfo { hasNextPage endCursor } nodes { oid committedDate url } }`];
+  if (first) specs.forEach((path, k) => {
+    decl.push(`$p${k}: String!`);
+    vars.push("-f", `p${k}=${path}`);
+    fields.push(`specHistory${k}: history(first: 100, path: $p${k}) { pageInfo { hasNextPage } nodes { oid committedDate url } }`);
+  });
+  return { query: `query(${decl.join(", ")}) { repository(owner: $owner, name: $name) { defaultBranchRef { name target { ... on Commit { ${fields.join(" ")} } } } } }`, vars };
+}
+export function indexTextsQuery(oids: string[]): { query: string; vars: string[] } {
+  const decl = ["$owner: String!", "$name: String!"];
+  const vars: string[] = [];
+  const fields = oids.map((oid, i) => {
+    decl.push(`$t${i}: String!`);
+    vars.push("-f", `t${i}=${oid}:${INDEX_PATH}`);
+    return `indexText${i}: object(expression: $t${i}) { ... on Blob { text } }`;
+  });
+  return { query: `query(${decl.join(", ")}) { repository(owner: $owner, name: $name) { ${fields.join(" ")} } }`, vars };
+}
+
+/**
+ * Roadmap- und Spec-Gate aller `specs` eines Repos, nach denselben Regeln wie featureGates: Roadmap = erster Commit, an dem die
+ * ID im Index steht; Spec = erster Commit, an dem die Zeile nach "Roadmap" steht und die Spec-Datei da ist (beides gilt danach
+ * dauerhaft, also der spätere der beiden ersten Commits); Zeit = Merge des PRs, mit dem er kam, sonst Commit-Zeit.
+ * Abfragen: 1 bis HISTORY_PAGES für die Geschichte, je TEXTS_PER_QUERY Stände von INDEX.md eine, 1 für die PRs. Unabhängig von
+ * der Zahl der Issues.
+ */
+export async function repoGates(repo: string, specs: SpecRef[]): Promise<Map<string, FeatureGates>> {
+  const out = new Map<string, FeatureGates>();
+  const list = [...new Map(specs.map((s) => [s.path, s])).values()].slice(0, REPO_SPECS);
+  if (!list.length) return out;
+  const failed = (code: string) => { for (const s of list) out.set(s.path, { planned: UNKNOWN_GATE, specified: UNKNOWN_GATE, incomplete: [code] }); return out; };
+  const index: Commit[] = [];
+  const specFirst = new Map<string, { c: Commit; truncated: boolean } | null>();
+  let branch: string | null = null, truncated = false;
+  try {
+    let ci: string | null = null, more = true;
+    for (let page = 0; page < HISTORY_PAGES && more; page++) {
+      const { query, vars } = repoHistoryQuery(list.map((s) => s.path), page === 0);
+      const r = await graphql(repo, query, ["-f", `idx=${INDEX_PATH}`, ...(ci ? ["-f", `ci=${ci}`] : ["-F", "ci=null"]), ...vars]);
+      branch = typeof r.defaultBranchRef?.name === "string" ? r.defaultBranchRef.name : branch;
+      const t = r.defaultBranchRef?.target ?? {};
+      for (const c of nodes(t.indexHistory)) if (sha(c.oid) && isoOrNull(c.committedDate)) index.push({ oid: sha(c.oid)!, at: isoOrNull(c.committedDate)!, url: httpsUrl(c.url) });
+      if (page === 0) list.forEach((s, k) => {
+        const h = t[`specHistory${k}`];
+        const cs = nodes(h).filter((c) => sha(c.oid) && isoOrNull(c.committedDate)).map((c) => ({ oid: sha(c.oid)!, at: isoOrNull(c.committedDate)!, url: httpsUrl(c.url) }));
+        const oldest = cs.sort((a, b) => Date.parse(a.at) - Date.parse(b.at))[0];
+        specFirst.set(s.path, oldest ? { c: oldest, truncated: !!h?.pageInfo?.hasNextPage } : null);
+      });
+      more = !!t.indexHistory?.pageInfo?.hasNextPage; ci = t.indexHistory?.pageInfo?.endCursor ?? null;
+    }
+    truncated = more;
+  } catch { return failed("history-error"); }
+  // Älteste zuerst (bei gleicher Zeit bleibt die Reihenfolge von GitHub, umgekehrt), wie in featureGates
+  const commits = [...new Map(index.map((c) => [c.oid, c])).values()].reverse().sort((a, b) => Date.parse(a.at) - Date.parse(b.at));
+  const rows = new Map<string, IndexRow[]>();
+  try {
+    for (let i = 0; i < commits.length; i += TEXTS_PER_QUERY) {
+      const part = commits.slice(i, i + TEXTS_PER_QUERY);
+      const { query, vars } = indexTextsQuery(part.map((c) => c.oid));
+      const r = await graphql(repo, query, vars);
+      part.forEach((c, k) => rows.set(c.oid, typeof r[`indexText${k}`]?.text === "string" ? parseIndex(r[`indexText${k}`].text) : []));
+    }
+  } catch { return failed("history-error"); }
+  type Hit = { c: Commit; first: boolean } | "unknown" | null;
+  const found = list.map((s) => {
+    const row = (c: Commit) => rows.get(c.oid)?.find((r) => r.id === s.id) ?? null;
+    const li = commits.findIndex((c) => !!row(c));
+    const listed: Hit = li < 0 ? null : { c: commits[li], first: li === 0 && truncated };
+    const ci = commits.findIndex((c) => specListed(row(c)));
+    const file = specFirst.get(s.path);
+    let complete: Hit = null;
+    if (ci >= 0 && file) {
+      // Die Datei kam später als die Zeile: deren erster Commit; früher: der der Zeile. Datei-Geschichte abgeschnitten: unbekannt.
+      const later = Date.parse(file.c.at) > Date.parse(commits[ci].at) ? file.c : commits[ci];
+      complete = later === file.c && file.truncated ? "unknown" : { c: later, first: later === commits[ci] && ci === 0 && truncated };
+    } else if (ci >= 0 && !file) complete = null;
+    return { s, listed, complete };
+  });
+  const hits = [...new Map(found.flatMap((f) => [f.listed, f.complete]).filter((h): h is { c: Commit; first: boolean } => !!h && h !== "unknown" && !h.first)
+    .map((h) => [h.c.oid, h.c])).values()];
+  const landing = new Map<string, { at: string; url: string | null } | null>();
+  if (hits.length) {
+    try {
+      const { query, vars } = landingQuery(hits.map((c) => c.oid));
+      const r = await graphql(repo, query, vars);
+      hits.forEach((c, k) => {
+        const p = nodes(r[`landing${k}`]?.associatedPullRequests)
+          .find((x) => isoOrNull(x.mergedAt) && (!branch || x.baseRefName === branch) && Date.parse(x.mergedAt) >= Date.parse(c.at));
+        landing.set(c.oid, p ? { at: isoOrNull(p.mergedAt)!, url: httpsUrl(p.url) } : null);
+      });
+    } catch { /* ohne Merge-Zeit: Commit-Zeit, ungefähr */ }
+  }
+  for (const f of found) {
+    const incomplete: string[] = [];
+    const gate = (h: Hit): Gate => {
+      if (h === "unknown") { incomplete.push("history-truncated"); return UNKNOWN_GATE; }
+      if (!h) return UNKNOWN_GATE;
+      if (h.first) { incomplete.push("history-truncated"); return { at: h.c.at, quality: "observed", source: "commit", url: h.c.url, commit: h.c.oid, firstObserved: true }; }
+      const l = landing.get(h.c.oid);
+      if (l) return { at: l.at, quality: "source", source: "pr-merge", url: l.url, commit: h.c.oid };
+      return { at: h.c.at, quality: landing.has(h.c.oid) ? "source" : "approx", source: "commit", url: h.c.url, commit: h.c.oid };
+    };
+    out.set(f.s.path, { planned: gate(f.listed), specified: gate(f.complete), incomplete: [...new Set(incomplete)] });
+  }
+  return out;
+}
+
+const finalGates = (g: FeatureGates) => !g.incomplete.length && g.planned.at !== null && g.specified.at !== null;
+/** Gates je Repo: Spec-Pfad → Gates; at: Zeit der Abfrage; pending: läuft gerade */
+const repoGatesCache = new Map<string, { at: number; byPath: Map<string, FeatureGates>; pending: boolean }>();
+
+/** Bekannte Gates einer Spec, ohne Abfrage: zuerst, was die Detailansicht gelesen hat, sonst die Abfrage je Repo */
+export function knownGates(repo: string, path: string): FeatureGates | null {
+  return gatesCache.get(`${repo}|${path}`)?.gates ?? repoGatesCache.get(repo)?.byPath.get(path) ?? null;
+}
+
+/**
+ * Gates eines Repos im Hintergrund auffrischen, wenn für eine der Specs noch keine endgültigen bekannt sind: höchstens alle
+ * GATES_TTL_MS (nach einem Fehler TIMELINE_TTL_MS), sofort nur für eine Spec, die noch nie gelesen wurde. Gibt das Versprechen
+ * zurück (für Tests), sonst null. Fehler bleiben in den Gates ("history-error"), nie als Ausnahme.
+ */
+export function refreshRepoGates(repo: string, specs: SpecRef[], now = Date.now()): Promise<void> | null {
+  const open = specs.filter((s) => { const g = knownGates(repo, s.path); return !g || !finalGates(g); });
+  if (!open.length) return null;
+  const hit = repoGatesCache.get(repo);
+  if (hit?.pending) return null;
+  if (hit) {
+    const error = [...hit.byPath.values()].some((g) => g.incomplete.includes("history-error"));
+    const unseen = open.some((s) => !hit.byPath.has(s.path));
+    if (!unseen && now - hit.at < (error ? TIMELINE_TTL_MS : GATES_TTL_MS)) return null;
+    if (unseen && !error && now - hit.at < TIMELINE_TTL_MS) return null;
+  }
+  const entry = { at: now, byPath: hit?.byPath ?? new Map<string, FeatureGates>(), pending: true };
+  repoGatesCache.set(repo, entry);
+  return repoGates(repo, open).then((m) => {
+    for (const [p, g] of m) if (!(entry.byPath.get(p) && finalGates(entry.byPath.get(p)!) && !finalGates(g))) entry.byPath.set(p, g);
+  }).catch(() => {}).finally(() => { entry.pending = false; });
+}
+
 // ---------- GitHub (lesend) ----------
 
 export const ISSUE_QUERY = `query($owner: String!, $name: String!, $number: Int!, $head: String!) {
@@ -611,7 +763,7 @@ export function parseIssueGraph(data: any): IssueGraph | null {
 
 const TIMELINE_TTL_MS = 60_000;
 const graphCache = new Map<string, { at: number; graph: IssueGraph | null; error?: string }>();
-export const resetTimelineCache = () => { graphCache.clear(); gatesCache.clear(); deliveryCache.clear(); };
+export const resetTimelineCache = () => { graphCache.clear(); gatesCache.clear(); deliveryCache.clear(); repoGatesCache.clear(); };
 
 /** Auslieferung je Merge-Commit (#88): Status von Deploys ändern sich, daher 5 Minuten; nicht lesbar: 60 s */
 const DELIVERY_TTL_MS = 5 * 60_000;

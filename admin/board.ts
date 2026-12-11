@@ -100,6 +100,8 @@ export type DepUpdate = {
 export type RepoCard = {
   repo: string; url: string; error: string | null; deploys: Deploy[]; items: BoardItem[];
   progress: IssueRow[]; done: IssueRow[];
+  /** Spec je Factory-Issue (Titel beginnt mit der ID einer Zeile in INDEX.md), für Planung und Spec auf der Zeitleiste */
+  specs?: Record<number, { id: string; path: string }>;
   /** Abhängigkeits-Updates von Bots, älteste zuerst (#79). Nicht in items, nicht in der Zahl, nicht in der Reihenfolge. */
   deps: DepUpdate[];
   /** factory-pipelines: aufgerufene Version, neueste, offener Bump-PR (#51, #68). null: kein Aufruf */
@@ -666,6 +668,20 @@ export function deriveRepo(repo: string, input: RepoInput, now = Date.now()): { 
   return { deploys, items, deps, ...issueLists(graph, now) };
 }
 
+/** Spec je Factory-Issue aus INDEX.md am Standard-Branch: Zeile, deren ID den Titel beginnt, mit Ordner */
+export function issueSpecs(graph: any): Record<number, { id: string; path: string }> {
+  const rows = isStr(graph?.index?.text) ? parseIndex(graph.index.text) : [];
+  const out: Record<number, { id: string; path: string }> = {};
+  if (!rows.length) return out;
+  for (const i of [...nodes(graph?.factory), ...nodes(graph?.closedFactory)]) {
+    if (!Number.isInteger(i?.number)) continue;
+    const r = rows.find((r) => r.folder && titleHasId(String(i.title ?? ""), r.id));
+    const path = r?.folder ? specPath(r.folder) : null;
+    if (r && path) out[i.number] = { id: r.id, path };
+  }
+  return out;
+}
+
 /** Listen "In Arbeit" (Status aus PROGRESS, längste zuerst) und "Fertig in den letzten 7 Tagen" (neueste zuerst) */
 export function issueLists(graph: any, now = Date.now()): { progress: IssueRow[]; done: IssueRow[] } {
   const progress: IssueRow[] = [];
@@ -758,7 +774,8 @@ export async function repoCard(cfg: Config, repo: string, now = Date.now()): Pro
   const pipelines = calls.length ? pipelinesView(calls, await latestRelease(calls[0].repo, now), nodes(graph?.prs)) : null;
   // Checkliste der Einrichtung (#49): Fehler der Zusatzabfragen bleiben in der Checkliste, nicht im Fehler der Karte
   const setup = graph ? setupCheck(cfg, repo, graph, await setupExtras(cfg, repo, graph, now), now) : null;
-  return { repo, url: httpsUrl(graph?.url) ?? `https://github.com/${repo}`, error: errors.length ? errors.join(" · ") : null, deploys, items, deps, progress, done, pipelines, setup };
+  return { repo, url: httpsUrl(graph?.url) ?? `https://github.com/${repo}`, error: errors.length ? errors.join(" · ") : null, deploys, items, deps, progress, done, pipelines, setup,
+    specs: issueSpecs(graph) };
 }
 
 const cache = new Map<string, { at: number; card: RepoCard }>();

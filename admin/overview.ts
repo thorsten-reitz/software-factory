@@ -6,6 +6,7 @@
 import type { RepoCard } from "./board.ts";
 import { ATTENTION } from "./board.ts";
 import { isRun, runSpan, type MetricRun, type StatusEvent } from "./stats.ts";
+import type { FeatureGates } from "./timeline.ts";
 
 export type LanePhase = "plan" | "spec" | "clar" | "build" | "accept" | "review" | "human" | "wait" | "fail" | "ship";
 /** unknown: Zeitraum ohne Beleg, gestrichelt statt eines Balkens */
@@ -94,7 +95,7 @@ function paint(intervals: { from: number; to: number; phase: LanePhase }[], runs
 type Row = { number: number; title: string; url: string; status: string; since: string | null; open: boolean;
   needs?: number[]; run?: { n: number; startedAt: string; phase: string }; step?: string; ci?: boolean };
 
-export function issueLane(repo: string, row: Row, data: IssueData | undefined, now: number): Lane {
+export function issueLane(repo: string, row: Row, data: IssueData | undefined, now: number, gates: FeatureGates | null = null): Lane {
   const lane: Lane = {
     key: repo + "#" + row.number, kind: "issue", number: row.number, title: row.title, url: row.url, status: row.status,
     since: row.since, open: row.open, history: "none", group: laneGroup("issue", row.status, row.open), segs: [], marks: [],
@@ -132,6 +133,7 @@ export function issueLane(repo: string, row: Row, data: IssueData | undefined, n
     if (row.open) lane.segs = paint([{ from: since, to: now, phase: STATUS_PHASE[row.status] ?? "wait" }], live);
     else lane.marks.push({ at: since, type: "end", phase: "ship" });
   }
+  earlyPhases(lane, gates, events[0]?.from === null ? Date.parse(events[0].t) : null);
   // Übergang: ein Lauf beginnt direkt nach einer Wartezeit (z. B. ein Platz wurde frei)
   for (let i = 1; i < lane.segs.length; i++) {
     const a = lane.segs[i - 1], b = lane.segs[i];
@@ -140,6 +142,24 @@ export function issueLane(repo: string, row: Row, data: IssueData | undefined, n
   if (row.open) lane.marks.push({ at: now, type: "head", phase: current });
   lane.marks.sort((a, b) => a.at - b.at);
   return lane;
+}
+
+/**
+ * Planung und Spec vor der Übergabe (#87), mit denselben Zeiten wie der Stufen-Verlauf: Planung vom Roadmap-Gate bis zum
+ * Spec-Gate (ohne Spec-Gate bis zur Übergabe), Spec vom Spec-Gate bis zur Übergabe. Nur Gates mit Quellzeit; eine Spanne nur,
+ * wenn beide Enden bekannt sind; ohne Übergabe (Issue älter als events.jsonl) keine Spec-Spanne, nur die Marke.
+ */
+function earlyPhases(lane: Lane, gates: FeatureGates | null, handover: number | null) {
+  const at = (g: FeatureGates["planned"] | undefined) => (g && g.quality === "source" && g.at && Number.isFinite(Date.parse(g.at)) ? Date.parse(g.at) : null);
+  const p = at(gates?.planned), s = at(gates?.specified);
+  const h = handover !== null && Number.isFinite(handover) ? handover : null;
+  const add: LaneSeg[] = [];
+  const planEnd = s ?? h;
+  if (p !== null && planEnd !== null && planEnd > p) add.push({ from: p, to: planEnd, phase: "plan" });
+  if (s !== null && h !== null && h > s) add.push({ from: s, to: h, phase: "spec" });
+  if (p !== null) lane.marks.push({ at: p, type: "gate", phase: "plan" });
+  if (s !== null) lane.marks.push({ at: s, type: "gate", phase: "spec" });
+  if (add.length) lane.segs = tidy([...add, ...lane.segs]);
 }
 
 /** Spec ohne Factory-Issue: Seit wann sie fertig ist, weiß der Status nicht (#87). Seit der letzten Änderung: gestrichelt. */
@@ -153,14 +173,15 @@ export function specLane(repo: string, spec: { spec: string; title: string; url:
 }
 
 /** Alle Zeilen eines Repos: Issues, die auf dich warten, in Arbeit, fertig; dann nicht übergebene Specs */
-export function repoLanes(card: Pick<RepoCard, "repo" | "url" | "items" | "progress" | "done">, index: Map<string, IssueData>, now: number): Lane[] {
+export function repoLanes(card: Pick<RepoCard, "repo" | "url" | "items" | "progress" | "done">, index: Map<string, IssueData>, now: number,
+  gatesOf: (issue: number) => FeatureGates | null = () => null): Lane[] {
   const lanes: Lane[] = [];
   const seen = new Set<number>();
   const issueUrl = (n: number) => `${card.url}/issues/${n}`;
   const add = (row: Row) => {
     if (seen.has(row.number)) return;
     seen.add(row.number);
-    lanes.push(issueLane(card.repo, row, index.get(card.repo + "#" + row.number), now));
+    lanes.push(issueLane(card.repo, row, index.get(card.repo + "#" + row.number), now, gatesOf(row.number)));
   };
   for (const i of card.items) {
     if (!ATTENTION.includes(i.kind) || !i.number) continue;
