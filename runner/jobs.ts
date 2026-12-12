@@ -4,12 +4,14 @@ import { appendFileSync, mkdirSync, rmSync, writeFileSync, chownSync } from "nod
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { type Config, type Issue, type Container, type Phase, type Mode, runModel } from "./config.ts";
-import { jobGitHub, jobGitIdentity, log, gh, docker } from "./shell.ts";
+import { log, gh, docker } from "./shell.ts";
+import { REFUSED_LOG, canPush, endRunToken, logRefusals, runGitHub } from "./run-tokens.ts";
+import { uploadScreenshots } from "./screenshots.ts";
 import { CONTAINER_UID, readJobFile, writeJobFile, readJobJson, redact } from "./jobfiles.ts";
 import { MAX_RESUMES, limitResumeAt, setLimitUntil } from "./limit.ts";
 import { texts, projectLanguage } from "./language.ts";
 import { MARK, getState, setState, setStage, comment, isFactoryComment, keptState, humanCommentsSinceFactory } from "./issues.ts";
-import { startGate } from "./ci.ts";
+import { isPlatformSpec, startGate } from "./ci.ts";
 import { syncBoard } from "./board.ts";
 import { type BranchCommit, checkBuild } from "./build-check.ts";
 import { buildPrompt } from "./prompt.ts";
@@ -20,7 +22,7 @@ import { redactDeep, reportData } from "./report.ts";
 const containerName = (repo: string, n: number) => `sf-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}-${n}`;
 export const jobDir = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "jobs", `${repo.replace("/", "__")}__${n}`);
 /** Dateien, die ein Lauf im Job-Ordner hinterlässt und die der Runner auswertet. Der Klon (repo/) bleibt. */
-export const JOB_OUTPUTS = ["status.json", "verify.json", "verify.md", "claude.jsonl", "claude.err", "setup.log", "steps.jsonl", "ci-failed.log"];
+export const JOB_OUTPUTS = ["status.json", "verify.json", "verify.md", "claude.jsonl", "claude.err", "setup.log", "steps.jsonl", "ci-failed.log", REFUSED_LOG];
 /** Prüfergebnis des letzten bestandenen Baus (Kopie von verify.json und verify.md): Die Abnahme übernimmt es für genau
  *  diesen Commit, statt factory-verify noch einmal laufen zu lassen (#60). Bleibt beim Aufräumen der Ausgaben erhalten. */
 export const BUILD_VERIFY = { json: "build-verify.json", md: "build-verify.md" };
@@ -155,8 +157,12 @@ export function stepSeconds(text: string | null, end: number): Record<string, nu
  *  `opts.head`: Head-Commit des PRs beim Start einer Abnahme (#86: für diesen Commit gilt ihre Entscheidung). */
 export async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string, files: Record<string, string> = {},
   opts: { head?: string } = {}) {
-  const github = await jobGitHub(cfg, repo);
   const name = containerName(repo, issue.number);
+  // Token nur für dieses Repo und diese Phase (#76). Fortsetzung nach dem Limit: Rechte des unterbrochenen Modus.
+  // Plattform-Spec entscheidet der Runner aus der Spec auf dem Standard-Branch, nicht der Agent.
+  const tokenMode = mode === "resume" ? (getState(cfg, repo, issue.number).resume?.mode as Mode | undefined) ?? mode : mode;
+  const platform = phase === "build" ? await isPlatformSpec(cfg, repo, issue) : false;
+  const github = await runGitHub(cfg, name, repo, { kind: "job", phase, mode: tokenMode, platform });
   const dir = jobDir(cfg, repo, issue.number);
   mkdirSync(dir, { recursive: true });
   chownSync(dir, CONTAINER_UID, CONTAINER_UID);
@@ -209,10 +215,12 @@ export async function launch(cfg: Config, repo: string, issue: Issue, phase: Pha
     "-e", `MODEL=${run.model}`, ...(run.effort ? ["-e", `EFFORT=${run.effort}`] : []),
     "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`, "-e", `FACTORY_LANGUAGE=${language}`, "-e", `ATTEMPT=${attempt}`,
     ...(mode === "resume" ? ["-e", "RESUME=1"] : []),
-    ...jobGitIdentity(github), "-e", "GH_TOKEN", "-e", authVar, // Werte kommen aus der Umgebung, nicht aus der Kommandozeile
+    // GitHub: im App-Modus Token als Datei (#76), sonst GH_TOKEN. Werte kommen aus der Umgebung, nicht aus der Kommandozeile.
+    ...github.args, ...(github.app && !canPush(github.permissions!) ? ["-e", "FACTORY_SCREENSHOT_UPLOAD=runner"] : []),
+    "-e", authVar,
     "-v", `${dir}:/work`, ...scenarioMount,
     await imageFor(cfg, repo),
-  ], { GH_TOKEN: github.token });
+  ], github.env).catch(async (e) => { await endRunToken(cfg, name); throw e; });
   log("job:started", { repo, issue: issue.number, phase, mode, container: name, model: run.model, effort: run.effort ?? null, attempt });
 }
 
@@ -223,6 +231,10 @@ export async function launch(cfg: Config, repo: string, issue: Issue, phase: Pha
  */
 export async function finish(cfg: Config, c: Container, reason?: string, opts: { stopped?: boolean } = {}) {
   const dir = jobDir(cfg, c.repo, c.issue);
+  // Der Lauf ist vorbei: seine Tokens widerrufen (#76), abgelehnte Aufrufe einmal melden, Screenshots einer lesenden Phase hochladen
+  await endRunToken(cfg, c.name).catch((e) => log("github:revoke-error", { container: c.name, error: String(e).slice(0, 200) }));
+  logRefusals(dir, { repo: c.repo, issue: c.issue, phase: c.phase, mode: c.mode });
+  await uploadScreenshots(c.repo, c.issue, dir).catch((e) => log("screenshot:error", { repo: c.repo, issue: c.issue, error: redact(String(e)).slice(0, 300) }));
   const status: { status?: string; step?: string; pr?: string; unresolved?: boolean; update?: boolean; at?: string } = readJobJson(join(dir, "status.json")) ?? {};
   let result: any = {};
   const tail = readJobFile(join(dir, "claude.jsonl"), 500_000) ?? "";

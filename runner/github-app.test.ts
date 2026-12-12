@@ -36,6 +36,9 @@ function fixture() {
   const wrongInstallation = new Set<string>();
   const revoked = new Set<string>();
   const missingSecrets = new Set<string>();
+  const widened: Record<string, string> = {};
+  const extraRepos: { name: string }[] = [];
+  const deleted: string[] = [];
   const owners = Object.entries(githubApps);
   const activeKeys = new Map(keys);
   const fetcher = (async (url: string, init: RequestInit) => {
@@ -56,6 +59,11 @@ function fixture() {
       return Response.json({ secret: { secretKey: p.split("/").at(-1), secretValue: p.endsWith("R2_KEY") ? sentinel : activeKeys.get(owner)?.pem } });
     }
     assert.equal(u.host, "api.github.com");
+    if (p === "/installation/token") {
+      assert.equal(init.method, "DELETE");
+      deleted.push(new Headers(init.headers).get("Authorization")!.slice("Bearer ".length));
+      return new Response(null, { status: 204 });
+    }
     if (p.startsWith("/users/")) {
       const login = decodeURIComponent(p.split("/").at(-1)!);
       return Response.json({ login, id: 900, type: "Bot" });
@@ -67,8 +75,12 @@ function fixture() {
     assert.ok(verify("RSA-SHA256", Buffer.from(`${header}.${payload}`), activeKeys.get(owner)!.publicKey, Buffer.from(signature, "base64url")));
     if (p.endsWith("/access_tokens")) {
       assert.equal(p, `/app/installations/${app.installationId}/access_tokens`);
-      assert.deepEqual(JSON.parse(String(init.body)), { repositories: ["sample"] });
-      return Response.json({ token: `token-${owner}-${++mints}`, expires_at: new Date(now + 60 * 60_000).toISOString() });
+      const body = JSON.parse(String(init.body));
+      assert.deepEqual(body.repositories, ["sample"]);
+      assert.deepEqual(Object.keys(body).filter((k) => k !== "permissions"), ["repositories"]);
+      const granted = body.permissions ? { metadata: "read", ...body.permissions, ...widened } : undefined;
+      return Response.json({ token: `token-${owner}-${++mints}`, expires_at: new Date(now + 60 * 60_000).toISOString(),
+        ...(granted ? { permissions: granted, repository_selection: "selected", repositories: [{ name: "sample" }, ...extraRepos] } : {}) });
     }
     assert.equal(p, `/repos/${owner}/sample/installation`);
     if (revoked.has(owner)) return Response.json({ error: sentinel }, { status: 404 });
@@ -82,7 +94,7 @@ function fixture() {
     assert.equal(path, "/etc/software-factory/tr.pem");
     return activeKeys.get("thorsten-reitz")!.pem;
   }, (cfg, service, fetcher) => credentialResolver(cfg, service, fetcher, readBootstrap));
-  return { issuer, paths, fetcher, readBootstrap, wrongInstallation, revoked, missingSecrets,
+  return { issuer, paths, fetcher, readBootstrap, wrongInstallation, revoked, missingSecrets, widened, extraRepos, deleted,
     advance: (minutes: number) => { now += minutes * 60_000; },
     rotate: (owner: string) => activeKeys.set(owner, rotatedKey) };
 }
@@ -193,4 +205,35 @@ test("GH routing keeps repo arguments, REST, GraphQL and project owners distinct
   assert.equal(githubTarget(["project", "view", "1", "--owner", "org"]), "org");
   assert.equal(githubTarget(["api", "user"]), undefined);
   assert.equal(redact("ghs_123456_aaa.bbb.ccc"), "[Zugangsdaten entfernt]");
+});
+
+test("run tokens (#76): limited to one repository and the requested permissions, mismatches are revoked", async () => {
+  const { issuer, widened, extraRepos, deleted } = fixture();
+  const cfg = { githubApps, infisical };
+  const permissions = { contents: "read", issues: "write" } as const;
+  const run = await issuer(cfg, "wetransform/sample", true, permissions);
+  assert.deepEqual(run?.permissions, permissions);
+  // A token with more than requested (e.g. a changed app) is not handed out and is revoked at once
+  widened.contents = "write";
+  await assert.rejects(issuer(cfg, "wetransform/sample", true, permissions), /differ from the requested/);
+  assert.equal(deleted.length, 1);
+  assert.notEqual(deleted[0], run?.token);
+  // A token that also reaches another repository is refused the same way
+  delete widened.contents;
+  extraRepos.push({ name: "other" });
+  await assert.rejects(issuer(cfg, "wetransform/sample", true, permissions), /differ from the requested/);
+  assert.equal(deleted.length, 2);
+});
+
+test("run tokens (#76): revocation accepts 204 and 401, other answers fail", async () => {
+  const { revokeInstallationToken } = await import("./github-app.ts");
+  const seen: string[] = [];
+  const answer = (status: number) => (async (url: string, init: RequestInit) => {
+    seen.push(`${init.method} ${url} ${new Headers(init.headers).get("Authorization")}`);
+    return new Response(null, { status });
+  }) as typeof fetch;
+  await revokeInstallationToken("t1", answer(204));
+  await revokeInstallationToken("t2", answer(401));
+  await assert.rejects(revokeInstallationToken("t3", answer(500)), /HTTP 500/);
+  assert.deepEqual(seen[0], "DELETE https://api.github.com/installation/token Bearer t1");
 });

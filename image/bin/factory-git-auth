@@ -1,0 +1,13 @@
+#!/usr/bin/env bash
+# Git-Zugang zu GitHub für einen Lauf einrichten.
+# App-Modus (#76): Das Token des Laufs liegt als Datei vor (FACTORY_GITHUB_TOKEN_FILE), die der Runner vor dem Ablauf
+# ersetzt. Git fragt es bei jedem Zugriff über git-credential-factory ab, nie aus einer Umgebungsvariable.
+# Login-Modus: wie bisher über gh (GH_TOKEN).
+set -euo pipefail
+if [ -n "${FACTORY_GITHUB_TOKEN_FILE:-}" ]; then
+  git config --global --unset-all credential.https://github.com.helper >/dev/null 2>&1 || true
+  git config --global --add credential.https://github.com.helper ""
+  git config --global --add credential.https://github.com.helper /usr/local/bin/git-credential-factory
+else
+  gh auth setup-git --hostname github.com --force >/dev/null
+fi

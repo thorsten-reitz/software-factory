@@ -83,7 +83,7 @@ COPY conventions/ /factory/conventions/
 # Hook-Namen: Es prüft bei pre-commit und pre-push und ruft danach den gleichnamigen Hook des Repos auf (husky, git-lfs).
 # entrypoint.sh schaltet den Ordner für die Git-Aufrufe des Agents ein.
 COPY image/hooks/ /factory/hooks/
-RUN chmod +x /usr/local/bin/factory-* /factory/entrypoint.sh /factory/preview.sh /factory/improve.sh /factory/triage.sh /factory/hooks/factory-hook \
+RUN chmod +x /usr/local/bin/factory-* /usr/local/bin/gh /usr/local/bin/git /usr/local/bin/git-credential-factory /factory/entrypoint.sh /factory/preview.sh /factory/improve.sh /factory/triage.sh /factory/hooks/factory-hook \
  && cd /factory/hooks \
  && for h in applypatch-msg pre-applypatch post-applypatch pre-commit pre-merge-commit prepare-commit-msg commit-msg \
              post-commit pre-rebase post-checkout post-merge pre-push pre-auto-gc post-rewrite; do ln -s factory-hook "$h"; done

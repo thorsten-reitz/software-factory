@@ -77,6 +77,8 @@ An arrow means "may depend on". A dependency that is not drawn is not allowed.
 | `prompt.ts` | The assignment to the agent (`prompt.md`) and the language rule |
 | `report.ts` | Structured report data (#46): validating the fields of `status.json` for the run summary (`reportData`), an answer of just a letter to a question with options (`chosenLetter`, `chosenOption`) |
 | `jobs.ts` | Job containers: project image, `launch`, `finish` (evaluation, `runs/`, `metrics.jsonl`, end status) |
+| `run-tokens.ts` | GitHub token per run in App mode (#76): permissions per phase and mode (`runPermissions`), the token file a container mounts (`runGitHub`), renewal before expiry and revocation at the end (`maintainRunTokens`, `endRunToken`), refused calls (`logRefusals`) |
+| `screenshots.ts` | Uploads the screenshots of a run that cannot push (acceptance) to `factory-assets` after the run |
 | `build-check.ts` | Check after a build: `verify.json`, protected paths, merge commits, commits of others; review update reason |
 | `ci.ts` | CI gate: required checks and checks of a PR's head commit, the gate result per commit, review / return to the build / failure at the gate, CI-wait metrics, platform-spec detection; the request to GitHub to rebase a PR in review (`REBASE` only) |
 | `previews.ts` | Previews per PR and the Caddy configuration; stops previews of repos no longer in `repos` (`pruneDetachedPreviews`) |
@@ -194,7 +196,7 @@ sequenceDiagram
   r->>g: list open issues with label factory
   r->>d: write jobs/.../prompt.md, clear old outputs
   r->>g: set factory:checking, working or accepting
-  r->>c: docker run with GH_TOKEN, Claude token, /work, /scenarios
+  r->>c: docker run with token file (App) or GH_TOKEN (login), Claude token, /work, /scenarios
   c->>g: clone, checkout factory/n, push, open PR
   c->>g: factory-report sets label and comment with marker
   c->>d: status.json, verify.json, claude.jsonl
@@ -336,7 +338,7 @@ Provided: the hand-over contract on GitHub (label `factory`, line `Spec: feature
 
 ### Security and trust boundaries
 
-The runner and admin host processes choose GitHub authentication from `githubApps`, keyed by repository owner. `runner/github-app.ts` verifies the configured app, installation, owner and repository before requesting a repository-scoped token. An owner entry takes precedence over the legacy `gh` login, including when the configured key or installation fails. GitHub Projects and installation discovery can use a separate owner-scoped token inside the host. Agent and clone containers receive a repository token only. The agent uses the bot's verified identity for Git commits.
+The runner and admin host processes choose GitHub authentication from `githubApps`, keyed by repository owner. `runner/github-app.ts` verifies the configured app, installation, owner and repository before requesting a repository-scoped token. An owner entry takes precedence over the legacy `gh` login, including when the configured key or installation fails. GitHub Projects and installation discovery can use a separate owner-scoped token inside the host. Agent and clone containers receive their own token per run (#76): limited to the run's repository and to the permissions of its phase, as a file mounted read-only at `/run/factory/github/token` (not in the environment), renewed by the runner before it expires and revoked when the run ends. The agent uses the bot's verified identity for Git commits.
 
 The host resolves signing-key references through `runner/credentials.ts`. The GitHub issuer and a future backup worker have distinct named reference sets and distinct Infisical machine identities. Infisical grants enforce each identity's access to its folders. Bootstrap credentials and explicit local PEM files live outside the factory data directory and all job mounts. The runner reads a fresh key when minting or renewing a token. Admin status exposes reference names and repository poll health. Project credentials for deployment continue to be configured in the target project's own CI and secret backend.
 
@@ -346,7 +348,8 @@ In App mode, status and board markers come from the matching app bot. Migration 
 |---|---|---|
 | Whose comments count | App repositories trust `allowedUsers` for human comments and the app bot for markers. An optional cutover preserves historical markers. Legacy repositories also trust the host's `gh` login. The prompt hides unauthorized comment bodies. A board marker represents its named human only when written by the trusted factory identity and that human is authorized. | `isTrusted`, `isFactoryComment`, `boardComment`, `speakerOf`, `buildPrompt` |
 | Who hands over | Whoever can set the label `factory` (triage rights) hands the issue to the agents. Title and body reach every prompt unfiltered, as they are at that moment, whoever wrote them (section 9). | `tickRepo`, `buildPrompt` |
-| Job container | Non-root user of the image, `--memory`/`--pids-limit`, no Docker socket, no daemon. Mounts only its job folder and, in check and acceptance, its scenarios. Network: Docker's default bridge without egress limit; it reaches the internet and what the host exposes publicly, not services bound to 127.0.0.1 (section 9). | `launch`, `agentLimits` |
+| Job container | Non-root user of the image, `--memory`/`--pids-limit`, no Docker socket, no daemon. Mounts only its job folder, in check and acceptance its scenarios, and in App mode its token folder (read-only). Network: Docker's default bridge without egress limit; it reaches the internet and what the host exposes publicly, not services bound to 127.0.0.1 (section 9). | `launch`, `agentLimits` |
+| GitHub access of a run (#76) | App mode: one token per container, for its repository only. Check: contents read, issues write. Build: contents, pull requests and issues write; workflows only for a platform spec (decided by the runner from the spec on the default branch); actions write only in modes CI failed and retry. Acceptance: contents and pull requests read, issues write, no push (the runner uploads its screenshots). Improvement run: the factory repository only. Clones: contents read. Checks, statuses and actions read where a run reads CI. A refused call is reported by the agent as a question and logged once per run (`github:refused`); the playbook forbids workarounds. Login mode is unchanged. | `runPermissions`, `runGitHub`, `maintainRunTokens`, `image/bin/gh`, `image/bin/git`, `image/bin/git-credential-factory` |
 | Runner as root | Reads files from job folders without following symlinks (`O_NOFOLLOW`, regular files only), writes them as the container user. | `readJobFile`, `writeJobFile` |
 | Preview container | Gets no credentials at all; the source is cloned by a separate short container; port bound to 127.0.0.1, reachable only through Caddy with basic auth. | `syncPreviews`, `image/preview.sh` |
 | Triage container | No GitHub token, only the Claude credential; standard job image, not the project image; inputs fetched by the runner and mounted read-only; Claude Code with an allow-list of tools and `Bash` denied, so nothing is installed or run; its only output is a file in a fixed form that the runner validates before it writes anything to GitHub ([record](decisions/opinion-runs-get-no-credentials.md)). | `startTriage`, `finishTriage`, `image/triage.sh` |
@@ -358,7 +361,7 @@ In App mode, status and board markers come from the matching app bot. Migration 
 | Secret | Stored in | Seen by |
 |---|---|---|
 | `CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY` | `secrets.env` | runner; every job, improvement and triage container (environment) |
-| GitHub installation token | Process memory and the container environment for its lifetime | Runner, admin host, and job or clone containers for the selected repository. Opinion and preview runtime containers receive no GitHub token. |
+| GitHub installation token | Runner and admin host: process memory. Runs (#76): a file per container under `<dataDir>/run-tokens/`, mounted read-only, replaced before expiry and revoked at the end of the run | Runner, admin host, and each job or clone container for its own repository and phase permissions. Opinion and preview runtime containers receive no GitHub token. |
 | GitHub App private key and factory Infisical bootstrap | Infisical secret or explicit root-only file, and host credential directory for bootstrap | Host GitHub token issuer. A backup worker has its own bootstrap and separate Infisical access. |
 | GitHub token of root's legacy `gh` login | `gh` config of root | Unmigrated repository operations on the host and legacy job or clone containers. |
 | `HEALTHCHECKS_API_KEY` (read-only), `GRAFANA_TOKEN` (viewer) | `secrets.env` | runner only |
@@ -406,5 +409,5 @@ The six records from `spec-is-the-contract` to `factory-branches-are-rebased`, a
 | A lost acceptance run is restarted without limit; check and build hand over to the human after one lost retry | `runner/main.ts` (`tickRepo`, `lostJob`) | not addressed yet | 2026-12-10 |
 | Issue title and body reach the agent unfiltered, also after the author edits them once the label is set | `runner/prompt.ts` (`buildPrompt`) | only people with triage rights can set the label, and the factory repos are private | 2026-12-10 |
 | Job containers have unrestricted outbound network | `runner/jobs.ts` (`launch`) | builds need package registries, an allow-list would break stacks; non-root user, memory and process limits, no Docker socket | 2026-12-10 |
-| Every container with GitHub access gets the full scope of the server's `gh` login, not only the issue's repo (the triage container gets none; only its short clone container does) | `runner/jobs.ts` (`launch`), `runner/previews.ts` (`syncPreviews`), `runner/improve.ts` (`maybeImprove`), `runner/triage.ts` (`startTriage`, clone container) | one login keeps the setup simple; separation via a dedicated GitHub account or a fine-grained token (README) | 2026-12-10 |
+| In login mode, every container with GitHub access gets the full scope of the server's `gh` login, not only the issue's repo (the triage container gets none; only its short clone container does). App mode limits each run to its repository and phase (#76) | `runner/run-tokens.ts` (`runGitHub`) | one login keeps the setup simple; repositories move to App mode per owner | 2026-12-10 |
 | `runs/` and `metrics.jsonl` are not backed up; a server loss deletes the run history | data folder | not built yet | 2026-12-10 |

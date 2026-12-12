@@ -1,0 +1,176 @@
+import assert from "node:assert/strict";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { test } from "node:test";
+import type { Config } from "./config.ts";
+import type { TokenPermissions } from "./github-app.ts";
+import { RENEW_BEFORE_MS, TOKEN_FILE, TOKEN_MOUNT, canPush, endRunToken, maintainRunTokens, refusedCalls, runGitHub, runPermissions,
+  type RunTokenDeps } from "./run-tokens.ts";
+import { pendingScreenshots } from "./screenshots.ts";
+
+const githubApps = { "app-owner": { appId: 1, installationId: 2, slug: "factory-x", keyFile: "/etc/software-factory/x.pem" } };
+const posix = process.platform !== "win32";
+
+function setup() {
+  const dataDir = mkdtempSync(join(tmpdir(), "sf-run-tokens-"));
+  const cfg = { dataDir, githubApps, repos: ["app-owner/app", "login-owner/app"] } as unknown as Config;
+  let now = Date.parse("2026-12-12T10:00:00Z"), n = 0;
+  const minted: { repo: string; permissions: TokenPermissions; token: string }[] = [];
+  const revoked: string[] = [];
+  const failRevoke = new Set<string>();
+  const states = new Map<string, "running" | "exited" | "missing">();
+  const deps: RunTokenDeps = {
+    mint: async (_cfg, repo, permissions) => {
+      const token = `ghs_run${++n}`;
+      minted.push({ repo, permissions, token });
+      return { token, expires: now + 60 * 60_000, login: "factory-x[bot]", email: "9+factory-x[bot]@users.noreply.github.com", permissions };
+    },
+    revoke: async (token) => { if (failRevoke.has(token)) throw new Error("HTTP 502"); revoked.push(token); },
+    containerState: async (name) => states.get(name) ?? "missing",
+    legacy: async () => "gho_legacylogin",
+    now: () => now,
+    uid: () => process.getuid?.() ?? 0,
+  };
+  const tokenOf = (name: string) => readFileSync(join(dataDir, "run-tokens", name, "token"), "utf8");
+  const meta = (name: string) => JSON.parse(readFileSync(join(dataDir, "run-tokens", `${name}.json`), "utf8"));
+  return { cfg, deps, minted, revoked, failRevoke, states, tokenOf, meta, dataDir, advance: (ms: number) => { now += ms; } };
+}
+
+test("Rechte je Lauf (#76): Tabelle für Phasen, Modi, Plattform-Specs, Verbesserung und Klonen", () => {
+  const ci = { checks: "read", statuses: "read" };
+  assert.deepEqual(runPermissions({ kind: "job", phase: "check", mode: "new", platform: false }),
+    { contents: "read", issues: "write", actions: "read", ...ci });
+  assert.deepEqual(runPermissions({ kind: "job", phase: "accept", mode: "new", platform: true }),
+    { contents: "read", pull_requests: "read", issues: "write", actions: "read", ...ci });
+  const build = { contents: "write", pull_requests: "write", issues: "write", actions: "read", ...ci };
+  for (const mode of ["new", "answer", "rework", "change-request", "update", "reverify", "dependencies-merged"] as const) {
+    assert.deepEqual(runPermissions({ kind: "job", phase: "build", mode, platform: false }), build, mode);
+  }
+  // Fehlgeschlagene Jobs neu starten (Playbook: CI failed, neuer Versuch)
+  assert.equal(runPermissions({ kind: "job", phase: "build", mode: "ci-failed", platform: false }).actions, "write");
+  assert.equal(runPermissions({ kind: "job", phase: "build", mode: "retry", platform: false }).actions, "write");
+  // Workflows nur beim Bau einer Plattform-Spec, nie in Prüfung oder Abnahme
+  assert.equal(runPermissions({ kind: "job", phase: "build", mode: "new", platform: false }).workflows, undefined);
+  assert.equal(runPermissions({ kind: "job", phase: "build", mode: "new", platform: true }).workflows, "write");
+  assert.equal(runPermissions({ kind: "job", phase: "check", mode: "new", platform: true }).workflows, undefined);
+  assert.deepEqual(runPermissions({ kind: "improve" }), { contents: "write", pull_requests: "write", issues: "write" });
+  assert.deepEqual(runPermissions({ kind: "clone" }), { contents: "read" });
+  // Prüfung und Abnahme können nicht pushen
+  assert.equal(canPush(runPermissions({ kind: "job", phase: "check", mode: "new", platform: true })), false);
+  assert.equal(canPush(runPermissions({ kind: "job", phase: "accept", mode: "new", platform: true })), false);
+  assert.equal(canPush(runPermissions({ kind: "job", phase: "build", mode: "new", platform: false })), true);
+});
+
+test("Token je Lauf (#76): Datei statt Umgebung, nur dieses Repo; im Login-Modus GH_TOKEN wie bisher", async () => {
+  const { cfg, deps, minted, tokenOf, meta, dataDir } = setup();
+  const run = await runGitHub(cfg, "sf-app-owner-app-7", "app-owner/app", { kind: "job", phase: "accept", mode: "new", platform: false }, deps);
+  assert.deepEqual(minted.map((m) => m.repo), ["app-owner/app"]);
+  assert.deepEqual(run.env, {});
+  assert.ok(run.args.includes(`${join(dataDir, "run-tokens", "sf-app-owner-app-7")}:${TOKEN_MOUNT}:ro`));
+  assert.ok(run.args.includes(`FACTORY_GITHUB_TOKEN_FILE=${TOKEN_FILE}`) && run.args.includes("FACTORY_GIT_NAME=factory-x[bot]"));
+  assert.ok(!run.args.some((a) => a.includes("ghs_") || /^(GH_TOKEN|GITHUB_TOKEN)(=|$)/.test(a)), run.args.join(" "));
+  assert.equal(tokenOf("sf-app-owner-app-7"), minted[0].token);
+  assert.deepEqual(meta("sf-app-owner-app-7").permissions, run.permissions);
+  if (posix) {
+    assert.equal(statSync(join(dataDir, "run-tokens", "sf-app-owner-app-7", "token")).mode & 0o777, 0o400);
+    assert.equal(statSync(join(dataDir, "run-tokens", "sf-app-owner-app-7.json")).mode & 0o777, 0o600);
+  }
+  // Login-Modus: unverändert
+  const legacy = await runGitHub(cfg, "sf-login-owner-app-1", "login-owner/app", { kind: "clone" }, deps);
+  assert.deepEqual(legacy, { args: ["-e", "GH_TOKEN"], env: { GH_TOKEN: "gho_legacylogin" }, app: false });
+  assert.ok(!existsSync(join(dataDir, "run-tokens", "sf-login-owner-app-1.json")));
+});
+
+test("Token je Lauf (#76): vor dem Ablauf erneuert, am Ende alle widerrufen, verwaiste aufgeräumt", async () => {
+  const { cfg, deps, minted, revoked, failRevoke, states, tokenOf, meta, dataDir, advance } = setup();
+  const name = "sf-app-owner-app-9";
+  await runGitHub(cfg, name, "app-owner/app", { kind: "job", phase: "build", mode: "new", platform: true }, deps);
+  states.set(name, "running");
+  await maintainRunTokens(cfg, deps);
+  assert.equal(minted.length, 1, "noch lange gültig: nicht erneuert");
+  // Ein Lauf über eine Stunde: rechtzeitig ein neues Token mit denselben Rechten, ohne Neustart (dieselbe Datei)
+  advance(60 * 60_000 - RENEW_BEFORE_MS + 60_000);
+  await maintainRunTokens(cfg, deps);
+  assert.equal(minted.length, 2);
+  assert.deepEqual(minted[1].permissions, minted[0].permissions);
+  assert.equal(minted[1].repo, "app-owner/app");
+  assert.equal(tokenOf(name), minted[1].token);
+  advance(40 * 60_000);
+  await maintainRunTokens(cfg, deps);
+  assert.equal(tokenOf(name), minted[2].token, "auch nach 100 Minuten gültig");
+  assert.deepEqual(meta(name).tokens, minted.map((m) => m.token));
+  // Lauf beendet: alle Tokens dieses Laufs widerrufen, keine Datei bleibt
+  states.set(name, "exited");
+  await maintainRunTokens(cfg, deps);
+  assert.deepEqual(revoked, minted.map((m) => m.token));
+  assert.deepEqual(readdirSync(join(dataDir, "run-tokens")), []);
+
+  // Gerade ausgegeben, Container noch nicht da: bleibt; danach gilt es als verwaist
+  const clone = "sf-preview-app-owner-app-3-clone";
+  await runGitHub(cfg, clone, "app-owner/app", { kind: "clone" }, deps);
+  await maintainRunTokens(cfg, deps);
+  assert.ok(existsSync(join(dataDir, "run-tokens", `${clone}.json`)));
+  advance(10 * 60_000);
+  await maintainRunTokens(cfg, deps);
+  assert.ok(!existsSync(join(dataDir, "run-tokens", `${clone}.json`)));
+
+  // Widerruf scheitert (GitHub nicht erreichbar): Token bleibt vermerkt und wird beim nächsten Durchlauf widerrufen
+  await runGitHub(cfg, name, "app-owner/app", { kind: "job", phase: "check", mode: "new", platform: false }, deps);
+  const last = minted.at(-1)!.token;
+  failRevoke.add(last);
+  await endRunToken(cfg, name, deps);
+  assert.ok(!existsSync(join(dataDir, "run-tokens", name)), "Datei für den Container ist trotzdem weg");
+  assert.deepEqual(meta(name).tokens, [last]);
+  failRevoke.clear();
+  await maintainRunTokens(cfg, deps);
+  assert.ok(revoked.includes(last));
+  assert.ok(!existsSync(join(dataDir, "run-tokens", `${name}.json`)));
+});
+
+test("Abgelehnte Aufrufe (#76): je Aufruf einmal, ohne Zugangsdaten, fremde Zeilen ignoriert", () => {
+  const lines = [
+    JSON.stringify({ call: "git push", reason: "refusing to allow a GitHub App to create or update workflow `.github/workflows/ci.yml` without `workflows` permission" }),
+    JSON.stringify({ call: "git push", reason: "again" }),
+    JSON.stringify({ call: "gh api repos/a/b/contents/x", reason: "HTTP 403: Resource not accessible by integration ghs_abcdefghijklmnopqrstuvwxyz0123" }),
+    "kein json",
+    JSON.stringify({ call: "rm -rf /", reason: "x" }),
+    ...Array.from({ length: 20 }, (_, i) => JSON.stringify({ call: `gh api repos/a/b/issues/${i}`, reason: "HTTP 403" })),
+  ].join("\n");
+  const calls = refusedCalls(lines);
+  assert.equal(calls.length, 10);
+  assert.deepEqual(calls[0], { call: "git push", reason: "refusing to allow a GitHub App to create or update workflow `.github/workflows/ci.yml` without `workflows` permission" });
+  assert.ok(!JSON.stringify(calls).includes("ghs_abc"));
+  assert.ok(!calls.some((c) => c.call.startsWith("rm")));
+  assert.deepEqual(refusedCalls(null), []);
+});
+
+test("Screenshots einer Abnahme (#76): nur abgelegte PNGs mit erwartetem Namen, keinen Verweisen folgen", () => {
+  const dir = mkdtempSync(join(tmpdir(), "sf-shots-"));
+  const upload = join(dir, "screenshots", "upload");
+  mkdirSync(upload, { recursive: true });
+  const png = Buffer.concat([Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]), Buffer.from("data")]);
+  writeFileSync(join(upload, "1765533600-login-form.png"), png);
+  writeFileSync(join(upload, "1765533601-not-png.png"), "PEM");
+  writeFileSync(join(upload, "../../escape.png"), png);
+  writeFileSync(join(upload, "Name.png"), png);
+  const secret = join(dir, "secret.png");
+  writeFileSync(secret, png);
+  try { symlinkSync(secret, join(upload, "1765533602-link.png")); } catch {}
+  assert.deepEqual(pendingScreenshots(dir).map((f) => f.name), ["1765533600-login-form.png"]);
+});
+
+test("Token je Lauf (#76): fehlt der App Actions schreibend, startet ein CI-failed-Lauf mit Actions lesend", async () => {
+  const { cfg, deps, minted } = setup();
+  const mint = deps.mint;
+  deps.mint = async (c, repo, permissions) => {
+    if (permissions.actions === "write") throw new Error("GitHub App: HTTP 422");
+    return mint(c, repo, permissions);
+  };
+  const run = await runGitHub(cfg, "sf-app-owner-app-4", "app-owner/app", { kind: "job", phase: "build", mode: "ci-failed", platform: false }, deps);
+  assert.equal(run.permissions?.actions, "read");
+  assert.equal(minted.length, 1);
+  // Andere fehlende Rechte: kein stilles Herabsetzen
+  deps.mint = async () => { throw new Error("GitHub App: HTTP 422"); };
+  await assert.rejects(runGitHub(cfg, "sf-app-owner-app-5", "app-owner/app", { kind: "job", phase: "build", mode: "new", platform: true }, deps), /422/);
+});

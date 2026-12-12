@@ -7,7 +7,7 @@ set -euo pipefail
 MODEL="${MODEL:-opus}"
 export PHASE=improve
 
-gh auth setup-git --hostname github.com --force >/dev/null
+factory-git-auth
 if [ -n "${FACTORY_GIT_NAME:-}" ] && [ -n "${FACTORY_GIT_EMAIL:-}" ]; then
   git config --global user.name "$FACTORY_GIT_NAME"
   git config --global user.email "$FACTORY_GIT_EMAIL"

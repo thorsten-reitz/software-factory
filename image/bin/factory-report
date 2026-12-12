@@ -173,6 +173,8 @@ if [ -n "$STEP" ]; then
     >> "${FACTORY_WORK:-/work}/steps.jsonl" || true
 fi
 comment() { gh issue comment "$ISSUE" -R "$REPO" --body-file - >/dev/null; }
+# Kommentar im PR über die Issue-API: Dafür reicht das Recht issues, das auch die Abnahme hat (#76, kein Schreibrecht am PR)
+pr_comment() { [[ "$1" =~ ^[0-9]+$ ]] || return 1; jq -Rs '{body: .}' | gh api -X POST "repos/$REPO/issues/$1/comments" --input - >/dev/null; }
 
 # Fixed texts in the project language
 case "$(printf '%s' "${FACTORY_LANGUAGE:-de}" | cut -d- -f1 | tr '[:upper:]' '[:lower:]')" in
@@ -246,13 +248,13 @@ case "$STAGE" in
       echo; echo "$NOTE"; } | comment
     if [ -n "$REPORT" ]; then
       PR_NR="${PR_URL##*/}"
-      { echo "<!-- software-factory:acceptance -->"; echo "$T_ACCEPTANCE_PR"; echo; echo "$REPORT"; } | gh pr comment "$PR_NR" -R "$REPO" --body-file - >/dev/null || true
+      { echo "<!-- software-factory:acceptance -->"; echo "$T_ACCEPTANCE_PR"; echo; echo "$REPORT"; } | pr_comment "$PR_NR" || true
     fi ;;
   unresolved)
     REPORT=$(cat "$BODY_FILE")
     { echo "$MARK"; echo "$T_UNRESOLVED $PR_URL"; echo; echo "$SUMMARY"; echo; echo "$REPORT"; echo; echo "$T_UNRESOLVED_NOTE"; } | comment
     PR_NR="${PR_URL##*/}"
-    { echo "<!-- software-factory:acceptance -->"; echo "$T_UNRESOLVED_PR"; echo; echo "$REPORT"; } | gh pr comment "$PR_NR" -R "$REPO" --body-file - >/dev/null || true ;;
+    { echo "<!-- software-factory:acceptance -->"; echo "$T_UNRESOLVED_PR"; echo; echo "$REPORT"; } | pr_comment "$PR_NR" || true ;;
   rework)
     { echo "$MARK"; echo "$T_REWORK"; echo; echo "$SUMMARY"; echo; cat "$BODY_FILE"; } | comment ;;
   failed)

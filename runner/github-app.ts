@@ -14,7 +14,9 @@ export type GitHubAppConfig = {
   reviewFallback?: string;
 };
 type AuthConfig = Pick<Config, "githubApps" | "infisical">;
-export type GitHubAuth = { token: string; expires: number; login: string; email?: string };
+/** Installation permissions a token may be limited to (#76). Metadata read is always included by GitHub. */
+export type TokenPermissions = Partial<Record<"contents" | "pull_requests" | "issues" | "workflows" | "actions" | "checks" | "statuses", "read" | "write">>;
+export type GitHubAuth = { token: string; expires: number; login: string; email?: string; permissions?: TokenPermissions };
 
 const OWNER = /^[a-z0-9][a-z0-9_-]{0,38}$/i;
 const REPOSITORY = /^(?!\.\.?$)[a-z0-9._-]{1,100}$/i;
@@ -64,7 +66,7 @@ export function appTokenIssuer(fetcher = fetch, now = Date.now, readKey = localK
     ...(body === undefined ? {} : { method: "POST", body: JSON.stringify(body) }),
   });
 
-  async function mint(cfg: AuthConfig, owner: string, repo: string | undefined, app: GitHubAppConfig): Promise<GitHubAuth> {
+  async function mint(cfg: AuthConfig, owner: string, repo: string | undefined, app: GitHubAppConfig, permissions?: TokenPermissions): Promise<GitHubAuth> {
     const { appId, installationId, slug, keyRef, keyFile } = app;
     if (!Number.isSafeInteger(appId) || appId <= 0 || !Number.isSafeInteger(installationId) || installationId <= 0 ||
         !slug || !/^[a-z0-9-]+$/.test(slug) || Boolean(keyRef) === Boolean(keyFile)) {
@@ -80,10 +82,26 @@ export function appTokenIssuer(fetcher = fetch, now = Date.now, readKey = localK
         installation.suspended_at) {
       throw new Error("GitHub App: installation does not match the configured app, owner and repository");
     }
-    const result = await request(`/app/installations/${installationId}/access_tokens`, jwt, repo ? { repositories: [repo] } : {});
+    const result = await request(`/app/installations/${installationId}/access_tokens`, jwt,
+      { ...(repo ? { repositories: [repo] } : {}), ...(permissions ? { permissions } : {}) });
     const expires = Date.parse(result?.expires_at);
     if (typeof result?.token !== "string" || !result.token || !Number.isFinite(expires) || expires <= now() + RENEW_MS) {
       throw new Error("GitHub App: missing or invalid installation token");
+    }
+    // A limited token must carry exactly the requested permissions (GitHub adds metadata read on its own).
+    if (permissions) {
+      const granted = { ...(result.permissions ?? {}) };
+      delete granted.metadata;
+      const same = Object.keys(granted).length === Object.keys(permissions).length &&
+        Object.entries(permissions).every(([name, level]) => granted[name] === level);
+      // ... and, where GitHub lists them, exactly the one repository
+      const repos = result.repositories;
+      const oneRepo = result.repository_selection !== "all" &&
+        (!Array.isArray(repos) || (repos.length === 1 && String(repos[0]?.name).toLowerCase() === repo));
+      if (!same || !oneRepo) {
+        await revokeInstallationToken(result.token, fetcher).catch(() => {});
+        throw new Error("GitHub App: token permissions or repositories differ from the requested ones");
+      }
     }
     const login = `${slug}[bot]`;
     // An agent can use the token with git without calling the user endpoint, which requires user authentication.
@@ -91,16 +109,18 @@ export function appTokenIssuer(fetcher = fetch, now = Date.now, readKey = localK
     if (!Number.isSafeInteger(bot?.id) || bot.type !== "Bot" || bot.login !== login) {
       throw new Error("GitHub App: could not verify the bot identity");
     }
-    return { token: result.token, expires, login, email: `${bot.id}+${login}@users.noreply.github.com` };
+    return { token: result.token, expires, login, email: `${bot.id}+${login}@users.noreply.github.com`, ...(permissions ? { permissions } : {}) };
   }
 
-  return async (cfg: AuthConfig, target: string, fresh = false): Promise<GitHubAuth | undefined> => {
+  /** `permissions`: a new token limited to them (for one run, #76); implies fresh. */
+  return async (cfg: AuthConfig, target: string, fresh = false, permissions?: TokenPermissions): Promise<GitHubAuth | undefined> => {
     const app = appFor(cfg, target);
     if (!app) return undefined;
     const [owner, repo, extra] = target.toLowerCase().split("/");
     if (!OWNER.test(owner) || (repo !== undefined && !REPOSITORY.test(repo)) || extra !== undefined) {
       throw new Error("GitHub App: invalid owner or repository");
     }
+    if (permissions) return mint(cfg, owner, repo, app, permissions);
     if (fresh) return mint(cfg, owner, repo, app);
     const cacheKey = target.toLowerCase();
     const fingerprint = JSON.stringify([app, cfg.infisical]);
@@ -119,4 +139,16 @@ export function appTokenIssuer(fetcher = fetch, now = Date.now, readKey = localK
       throw error;
     }
   };
+}
+
+/** Revokes an installation token with itself (DELETE /installation/token). An expired or revoked token counts as done. */
+export async function revokeInstallationToken(token: string, fetcher: typeof fetch = fetch) {
+  let response: Response;
+  try {
+    response = await fetcher(API + "/installation/token", {
+      method: "DELETE", redirect: "error", signal: AbortSignal.timeout(15_000),
+      headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json", "X-GitHub-Api-Version": "2022-11-28" },
+    });
+  } catch { throw new Error("GitHub App: revocation request failed"); }
+  if (response.status !== 204 && response.status !== 401) throw new Error(`GitHub App: revocation HTTP ${response.status}`);
 }
