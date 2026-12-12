@@ -4,7 +4,7 @@ import { test } from "node:test";
 import type { Config, Comment, Issue } from "./config.ts";
 import { credentialResolver } from "./credentials.ts";
 import { appTokenIssuer } from "./github-app.ts";
-import { humanCommentsSinceFactory, lastFactoryMarker, setFactoryLogin } from "./issues.ts";
+import { humanCommentsSinceFactory, lastFactoryMarker, sameLogin, setFactoryLogin } from "./issues.ts";
 import { buildPrompt } from "./prompt.ts";
 import { githubTarget, jobGitIdentity } from "./shell.ts";
 import { redact } from "./jobfiles.ts";
@@ -194,6 +194,16 @@ test("app status markers require the right bot, and legacy markers are bounded b
     assert.doesNotMatch(prompt, /hidden-text|forged/);
     issue.comments.push(make("factory-wt[bot]", "<!-- software-factory:approved:check -->", "06"));
     assert.deepEqual(lastFactoryMarker(issue, cfg), { status: "approved", phase: "check" });
+    // gh issue list/view and GraphQL name the bot without [bot] (omnomnomily#60: acceptance restarted every tick)
+    issue.comments.push(make("factory-wt", "<!-- software-factory:passed:accept -->", "07"));
+    assert.deepEqual(lastFactoryMarker(issue, cfg), { status: "passed", phase: "accept" });
+    issue.comments.push(make("app/factory-wt", "<!-- software-factory:review:accept -->", "08"));
+    assert.deepEqual(lastFactoryMarker(issue, cfg), { status: "review", phase: "accept" });
+    // ... but not another app's bot in any form, and not a lookalike
+    for (const login of ["factory-off", "app/factory-off", "factory-wt-x", "x-factory-wt[bot]"]) {
+      issue.comments.push(make(login, "<!-- software-factory:approved:build -->", "09"));
+    }
+    assert.deepEqual(lastFactoryMarker(issue, cfg), { status: "review", phase: "accept" });
   } finally { setFactoryLogin(""); }
 });
 
@@ -236,4 +246,14 @@ test("run tokens (#76): revocation accepts 204 and 401, other answers fail", asy
   await revokeInstallationToken("t2", answer(401));
   await assert.rejects(revokeInstallationToken("t3", answer(500)), /HTTP 500/);
   assert.deepEqual(seen[0], "DELETE https://api.github.com/installation/token Bearer t1");
+});
+
+test("sameLogin: bot forms only for app logins, humans exactly", () => {
+  assert.ok(sameLogin("tr-factory-controller", "tr-factory-controller[bot]"));
+  assert.ok(sameLogin("TR-Factory-Controller[bot]", "tr-factory-controller[bot]"));
+  assert.ok(sameLogin("app/tr-factory-controller", "tr-factory-controller[bot]"));
+  assert.ok(!sameLogin("tr-factory-controller2", "tr-factory-controller[bot]"));
+  assert.ok(sameLogin("Old-Login", "old-login"));
+  assert.ok(!sameLogin("old-login[bot]", "old-login"), "a human login never matches a bot");
+  assert.ok(!sameLogin("", "") && !sameLogin(undefined, "x[bot]"));
 });
