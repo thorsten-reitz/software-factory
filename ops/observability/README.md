@@ -1,6 +1,6 @@
 # Observability-Stack der Factory
 
-Grafana, Loki und Prometheus als Compose-Stack auf dem Factory-Server (Betriebskonventionen, Abschnitt 10). Einrichtung Schritt für Schritt: [docs/server-setup.md, Schritt 6c](../../docs/server-setup.md#6c-monitoring-und-alarme-optional). Hier stehen die technischen Details und die Namen, auf die sich Projekte beziehen.
+Grafana, Loki und Prometheus als Compose-Stack auf dem Factory-Server (Betriebskonventionen, Abschnitt 10). Einrichtung Schritt für Schritt: [docs/server-setup.md, Schritt 6c](../../docs/server-setup.md#6c-set-up-monitoring-and-alerts). Hier stehen die technischen Details und die Namen, auf die sich Projekte beziehen.
 
 ## Aufbau
 

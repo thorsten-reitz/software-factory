@@ -1,6 +1,6 @@
 // Software Factory – Runner: Warten auf Abhängigkeiten (Status waiting)
 
-import type { Issue } from "./config.ts";
+import type { Config, Issue } from "./config.ts";
 import { gh } from "./shell.ts";
 import { MARK, isFactoryComment, isIntakeComment } from "./issues.ts";
 
@@ -14,10 +14,10 @@ const NEEDS_MARK = /<!-- software-factory-needs:([\d\s,]*)-->/;
  * Issues (im selben Repo), auf die ein wartendes Issue wartet: aus dem letzten Kommentar der Factory, wenn er ein
  * Warte-Kommentar ist. Leer, wenn keiner da ist (z. B. ein altes factory:waiting): Dann wartet das Issue auf einen Menschen.
  */
-export function waitingFor(issue: Issue): number[] {
+export function waitingFor(issue: Issue, cfg?: Config, repo?: string): number[] {
   for (let i = issue.comments.length - 1; i >= 0; i--) {
     const c = issue.comments[i];
-    if (!isFactoryComment(c) || isIntakeComment(c)) continue;
+    if (!isFactoryComment(c, cfg, repo) || isIntakeComment(c)) continue;
     if (!c.body.includes(`${MARK}waiting:`)) return [];
     const m = c.body.match(NEEDS_MARK);
     if (!m) return [];

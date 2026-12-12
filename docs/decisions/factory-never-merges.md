@@ -18,6 +18,8 @@ No part of the factory merges a pull request, enables auto-merge or pushes to a 
 
 ## Consequences
 
+A factory GitHub App has no repository Administration permission and is never listed as a bypass actor in a branch ruleset. A protected default branch can receive the feature-index update through the existing docs pull request. A human reviews and merges it.
+
 - No runner code, tool, skill or playbook may call `gh pr merge`, enable auto-merge or push to the default branch.
 - The factory keeps a PR mergeable (rebase in review, required checks green) so the human's merge is one click.
 - Throughput is bounded by the human's reviews.

@@ -8,7 +8,7 @@ import { log, gh } from "./shell.ts";
 import { redact } from "./jobfiles.ts";
 import { type HealthcheckState, readRunnerState, updateRunnerState } from "./control.ts";
 import { texts, projectLanguage } from "./language.ts";
-import { MARK, FACTORY_LOGIN, stageOf } from "./issues.ts";
+import { MARK, factoryLoginFor, stageOf } from "./issues.ts";
 
 // ---------- Incident-Intake und Heartbeat ----------
 // Bei jedem Durchlauf: aktive Alarme von healthchecks.io (Checks mit Status "down") und Grafana (Alertmanager-API)
@@ -163,7 +163,7 @@ export async function syncIncidents(cfg: Config, results: { source: IncidentSour
         "--json", "number,body,author,createdAt,labels", "--limit", "100"]));
       // Nur Issues, die der Runner selbst angelegt hat (wie bei den Markern in Kommentaren)
       const byKey = new Map<string, IncidentIssue[]>();
-      for (const i of open.filter((i) => !!FACTORY_LOGIN && i.author?.login === FACTORY_LOGIN)) {
+      for (const i of open.filter((i) => i.author?.login === factoryLoginFor(cfg, repo))) {
         const key = (i.body ?? "").match(INCIDENT_MARK)?.[1];
         if (key) byKey.set(key, [...(byKey.get(key) ?? []), i].sort((x, y) => x.number - y.number));
       }

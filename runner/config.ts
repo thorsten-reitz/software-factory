@@ -1,3 +1,5 @@
+import type { GitHubAppConfig } from "./github-app.ts";
+import type { InfisicalConfig } from "./credentials.ts";
 // Software Factory – Runner: Konfiguration (config.json), gemeinsame Typen und Pfade
 
 import { readFileSync } from "node:fs";
@@ -5,6 +7,9 @@ import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 export type Config = {
+  /** Host-owned authentication policy, indexed by GitHub owner. */
+  githubApps?: Record<string, GitHubAppConfig>;
+  infisical?: InfisicalConfig;
   repos: string[];
   /**
    * Pausierte Repos (#49): bleiben angebunden und sichtbar, aber der Runner startet für sie nichts Neues (keine Läufe,
@@ -83,7 +88,7 @@ export type Config = {
   };
 };
 
-export type Comment = { author: { login: string } | null; body: string; createdAt: string; url?: string };
+export type Comment = { author: { login: string } | null; body: string; createdAt: string; updatedAt?: string; includesCreatedEdit?: boolean; url?: string };
 export type Issue = { number: number; title: string; body: string; url: string; labels: { name: string }[]; comments: Comment[] };
 export type Container = {
   name: string; repo: string; issue: number; phase: Phase; mode: string; running: boolean; startedAt: string; finishedAt: string; exitCode: number;
@@ -147,6 +152,16 @@ export const FACTORY_DIR = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 export function loadConfig(path = CONFIG_PATH): Config {
   const c = JSON.parse(readFileSync(path, "utf8"));
+  if (c.githubApps !== undefined) {
+    if (!c.githubApps || typeof c.githubApps !== "object" || Array.isArray(c.githubApps)) {
+      throw new Error("githubApps must map GitHub owners to app settings");
+    }
+    const owners = Object.keys(c.githubApps).map((owner) => owner.toLowerCase());
+    if (new Set(owners).size !== owners.length) throw new Error("githubApps contains duplicate owners");
+    const legacyUsers = Object.values(c.githubApps).flatMap((app: any) =>
+      typeof app?.legacyLogin === "string" && /^[a-z0-9][a-z0-9_-]{0,38}$/i.test(app.legacyLogin) ? [app.legacyLogin] : []);
+    if (legacyUsers.length) c.allowedUsers = [...new Set([...(c.allowedUsers ?? []), ...legacyUsers])];
+  }
   return {
     label: "factory", maxParallel: 2, model: "opus", workflow: "starter-kit", pollSeconds: 60,
     jobTimeoutMinutes: 90, image: "software-factory-job:latest", dataDir: "/var/lib/software-factory",

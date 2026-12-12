@@ -1,3 +1,7 @@
+import type { Config } from "./config.ts";
+import { appFor, appTokenIssuer, type GitHubAuth } from "./github-app.ts";
+import { redact } from "./jobfiles.ts";
+
 // Software Factory – Runner: Log-Zeilen und externe Befehle (gh, docker, git)
 
 export function log(event: string, data: Record<string, unknown> = {}) {
@@ -20,5 +24,73 @@ export async function run(cmd: string[], opts: { input?: string; env?: Record<st
   if (code !== 0) throw new Error(`${cmd.slice(0, 3).join(" ")}: ${err.trim() || out.trim()}`);
   return out;
 }
-export const gh = (args: string[], input?: string) => run(["gh", ...args], { input });
+const issueAppToken = appTokenIssuer();
+let githubConfig: Pick<Config, "githubApps" | "infisical"> = {};
+
+export function configureGitHub(cfg: Pick<Config, "githubApps" | "infisical">, audit = false) {
+  if (audit && JSON.stringify([githubConfig.githubApps, githubConfig.infisical]) !== JSON.stringify([cfg.githubApps, cfg.infisical])) {
+    const owners = Object.entries(cfg.githubApps ?? {}).map(([owner, app]) => ({
+      owner, appId: app?.appId, installationId: app?.installationId,
+      keySource: app?.keyRef ? "infisical" : "file", keyReference: app?.keyRef ?? null,
+    }));
+    log("github:policy", { owners });
+  }
+  githubConfig = cfg;
+}
+
+export function configuredAppLogin(repo: string) {
+  const slug = appFor(githubConfig, repo)?.slug;
+  return slug ? `${slug}[bot]` : undefined;
+}
+
+export function repositoryFromUrl(url: string) {
+  return url.match(/^https:\/\/github\.com\/([^/]+\/[^/]+)\/(?:pull|issues)\/\d+(?:$|[/?#])/)?.[1];
+}
+
+export function githubTarget(args: string[]): string | undefined {
+  const repoIndex = args.indexOf("-R");
+  if (repoIndex >= 0) return args[repoIndex + 1];
+  if (args[0] === "api" && args[1] === "graphql") {
+    const owner = args.find((arg) => arg.startsWith("owner="))?.slice(6);
+    const name = args.find((arg) => arg.startsWith("name="))?.slice(5);
+    return owner && name ? `${owner}/${name}` : undefined;
+  }
+  if (args[0] === "api") {
+    return args.find((arg) => /^\/?repos\/[a-z0-9_-]+\/[a-z0-9_.-]+(?:[/\?]|$)/i.test(arg))
+      ?.match(/^\/?repos\/([^/]+\/[^/?]+)/)?.[1];
+  }
+  if (args[0] === "pr" && args[2]) return repositoryFromUrl(args[2]);
+  if (args[0] === "project" && args.includes("--owner")) return args[args.indexOf("--owner") + 1];
+}
+
+export async function gh(args: string[], input?: string, target = githubTarget(args)) {
+  const auth = target ? await issueAppToken(githubConfig, target) : undefined;
+  if (!auth) return run(["gh", ...args], { input });
+  try {
+    return await run(["gh", ...args], { input, env: {
+      GH_TOKEN: auth.token, GITHUB_TOKEN: "", GH_ENTERPRISE_TOKEN: "", GITHUB_ENTERPRISE_TOKEN: "",
+      GH_HOST: "github.com", GH_DEBUG: "", GH_PROMPT_DISABLED: "1",
+    } });
+  } catch (e) {
+    throw new Error(redact(String(e).replaceAll(auth.token, "[removed]")));
+  }
+}
+
+export async function jobGitHub(cfg: Config, repo: string): Promise<GitHubAuth> {
+  const auth = await issueAppToken(cfg, repo, true);
+  return auth ?? { token: (await gh(["auth", "token"])).trim(), expires: 0, login: "" };
+}
+
+export function jobGitIdentity(auth: GitHubAuth) {
+  return auth.email
+    ? ["-e", `FACTORY_GIT_NAME=${auth.login}`, "-e", `FACTORY_GIT_EMAIL=${auth.email}`]
+    : [];
+}
+
+export function appGitIdentity(repo: string) {
+  return issueAppToken(githubConfig, repo).then((auth) => {
+    const identity = auth?.email ? { name: auth.login, email: auth.email } : undefined;
+    return identity ? { author: identity, committer: identity } : undefined;
+  });
+}
 export const docker = (args: string[], env?: Record<string, string>, timeoutMs?: number) => run(["docker", ...args], { env, timeoutMs });

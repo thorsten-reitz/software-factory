@@ -1,3 +1,4 @@
+import { appFor } from "./github-app.ts";
 // Software Factory – Runner
 // Läuft dauerhaft auf dem Server. Holt GitHub Issues mit dem Label "factory",
 // startet pro Issue einen Docker-Container mit Claude Code und hält Labels und Board aktuell.
@@ -6,7 +7,7 @@
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { type Config, type Issue, type Container, type Phase, type Mode, CONFIG_PATH, EFFORTS, FACTORY_DIR, isPaused, loadConfig, modelConfigErrors } from "./config.ts";
-import { log, run, gh, docker } from "./shell.ts";
+import { configureGitHub, log, run, gh, docker } from "./shell.ts";
 import { CONTAINER_UID, setContainerUid, readJobJson } from "./jobfiles.ts";
 import { limitUntil } from "./limit.ts";
 import { heldUntil, stopDir, stopRequests, updateRunnerState } from "./control.ts";
@@ -44,7 +45,7 @@ async function lostJob(cfg: Config, repo: string, issue: Issue): Promise<boolean
   if ((s.lostRetries ?? 0) < 1) { setState(cfg, repo, issue.number, { ...s, lostRetries: (s.lostRetries ?? 0) + 1 }); return true; }
   await setStage(cfg, repo, issue, "failed");
   await syncBoard(cfg, issue.url, "failed");
-  await comment(repo, issue.number, `failed:${lastFactoryMarker(issue)?.phase ?? "build"}`, texts(await projectLanguage(repo)).lost);
+  await comment(repo, issue.number, `failed:${lastFactoryMarker(issue, cfg, repo)?.phase ?? "build"}`, texts(await projectLanguage(repo)).lost);
   setState(cfg, repo, issue.number, {});
   return false;
 }
@@ -162,7 +163,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     const running = containers.find((c) => c.repo === repo && c.issue === issue.number && openNumbers.has(c.issue));
     // Wechsel durch andere (factory-report im Lauf, ein Mensch) seit dem letzten Durchlauf; im Lauf mit dessen Versuch (#86)
     if (status) recordStatus(cfg, repo, issue.number, status, {
-      ...(status === "waiting" ? { needs: waitingFor(issue) } : {}), ...(running?.attempt ? { attempt: running.attempt } : {}) });
+      ...(status === "waiting" ? { needs: waitingFor(issue, cfg, repo) } : {}), ...(running?.attempt ? { attempt: running.attempt } : {}) });
     if (running) {
       // Genauen Schritt aus dem laufenden Job aufs Board bringen
       const step = readJobJson(join(jobDir(cfg, repo, issue.number), "status.json"), 10_000)?.step || undefined;
@@ -181,8 +182,8 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     }
     if (!status) { await setStage(cfg, repo, issue, "new"); }
     const current = stageOf(issue)!;
-    const marker = lastFactoryMarker(issue);
-    const answered = humanCommentsSinceFactory(cfg, issue).length > 0;
+    const marker = lastFactoryMarker(issue, cfg, repo);
+    const answered = humanCommentsSinceFactory(cfg, issue, repo).length > 0;
 
     // CI-Gate (#59): Review erst, wenn die Abnahme bestanden hat (bzw. das Update fertig ist) und die Checks des
     // Head-Commits grün sind. Rot: zurück in die Entwicklung. Plattform-Specs: Abnahme erst mit einem Ergebnis.
@@ -238,7 +239,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     else if (current === "waiting") {
       if (answered) { phase = "check"; mode = "answer"; }                                       // der Mensch hat etwas ergänzt: neu prüfen
       else {
-        const needs = waitingFor(issue);
+        const needs = waitingFor(issue, cfg, repo);
         if (!needs.length) continue;                                                            // ohne Angabe: wartet wie eine Rückfrage
         let states: Record<number, DependencyState>;
         try { states = await dependencyStates(repo, needs); }
@@ -284,7 +285,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
         catch (e) { log("review:required-error", { repo, issue: issue.number, error: String(e).slice(0, 300) }); continue; }
         if (required.length) {
           try {
-            await requestRebase(pr);
+            await requestRebase(pr, repo);
             setState(cfg, repo, issue.number, { ...getState(cfg, repo, issue.number), updatedFor: sha,
               rebased: { from: pr.headRefOid, base: sha, at: new Date().toISOString() } });
             continue;
@@ -303,7 +304,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
 
     if (phase === "accept") {
       if (!prUrl) prUrl = (await findPr(repo, issue.number, "open"))?.url;
-      const reworks = reworksSinceApproval(issue);
+      const reworks = reworksSinceApproval(issue, cfg, repo);
       const last = reworks >= cfg.maxReworks;
       // Hat der Bau genau den Head des PRs geprüft, übernimmt die Abnahme dieses Ergebnis (#60)
       const reuse = reusableVerify(cfg, repo, issue.number, gatePr?.headRefOid);
@@ -339,6 +340,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
 }
 
 async function tick(cfg: Config) {
+  configureGitHub(cfg, true);
   // Board (#77): nur neu einrichten, wenn sich project in der Config geändert hat; ohne Board nichts
   await ensureBoard(cfg).catch((e) => log("board:error", { error: String(e).slice(0, 500) }));
   let containers = await listContainers();
@@ -384,14 +386,21 @@ async function tick(cfg: Config) {
   await boardActions(cfg).catch((e) => log("board:error", { error: String(e).slice(0, 500) }));
 
   // Ein fehlerhaftes Repo darf die anderen nicht blockieren
-  let allRepos = true;
+  const available = new Set<string>();
+  const githubHealth: Record<string, "ok" | "error"> = {};
   notePaused(cfg);
   for (const repo of cfg.repos) {
     // Pausiert (#49): nichts Neues für dieses Repo (Läufe, Folgen des CI-Gates, Rebase und Aktualisierung im Review,
     // Vorschauen). Laufende Läufe werden oben ausgewertet wie alle anderen.
     if (isPaused(cfg, repo)) continue;
-    try { await tickRepo(cfg, repo, containers, slots); }
-    catch (e) { allRepos = false; log("repo:error", { repo, error: String(e) }); }
+    try {
+      await tickRepo(cfg, repo, containers, slots);
+      available.add(repo);
+      if (appFor(cfg, repo)) githubHealth[repo] = "ok";
+    } catch (e) {
+      if (appFor(cfg, repo)) githubHealth[repo] = "error";
+      log("repo:error", { repo, error: String(e) });
+    }
   }
 
   // Bump-PRs für neue Veröffentlichungen von factory-pipelines (#68): höchstens einmal pro Stunde, ohne Lauf und ohne Platz
@@ -401,14 +410,13 @@ async function tick(cfg: Config) {
   await pruneDetachedPreviews(cfg).catch((e) => log("preview:error", { error: String(e).slice(0, 500) }));
 
   if (await maybeImprove(cfg, slots.free).catch((e) => { log("improve:error", { error: String(e) }); return false; })) slots.free--;
-  // Triage nur mit Plätzen, die in diesem Durchlauf kein Issue gebraucht hat: Jedes Issue, das einen Platz wollte, hat
-  // ihn oben bekommen, solange einer frei war. Brach ein Repo ab, ist das nicht sicher: dann in diesem Durchlauf keine.
-  if (triage && allRepos) await maybeTriage(cfg, slots, triage.repos).catch((e) => log("triage:error", { error: String(e).slice(0, 500) }));
+  // Triage bekommt freie Plätze in Repos, deren Issue-Abgleich in diesem Durchlauf gelang.
+  if (triage) await maybeTriage(cfg, slots, triage.repos, available).catch((e) => log("triage:error", { error: String(e).slice(0, 500) }));
 
   // Erst das Lebenszeichen, dann die Alarme: Nach einem Neustart steht der eigene Check sonst noch auf "down"
   await heartbeat(cfg);
   await incidentIntake(cfg).catch((e) => log("incident:error", { error: String(e) }));
-  updateRunnerState(cfg, { tickAt: new Date().toISOString() });
+  updateRunnerState(cfg, { tickAt: new Date().toISOString(), githubHealth });
 }
 
 /** Pause und Fortsetzung eines Repos einmal ins Log, nicht bei jedem Durchlauf */
@@ -532,7 +540,14 @@ async function main() {
   const image = await inspectJobImage(cfg);
   setContainerUid(image.uid);
   const efforts = await checkModelConfig(cfg);
-  setFactoryLogin((await gh(["api", "user", "--jq", ".login"])).trim());
+  configureGitHub(cfg, true);
+  if (!Object.keys(cfg.githubApps ?? {}).length || [...cfg.repos, cfg.factoryRepo, cfg.project?.owner].some((target) => target && !appFor(cfg, target))) {
+    try { setFactoryLogin((await gh(["api", "user", "--jq", ".login"])).trim()); }
+    catch (e) {
+      if (!Object.keys(cfg.githubApps ?? {}).length) throw e;
+      log("github:legacy-unavailable", { note: "Unmigrated repositories require gh auth login" });
+    }
+  }
   await ensureBoard(cfg);
   const version = await factoryVersion();
   // login: der Login der Factory, dem der Runner wie allowedUsers vertraut (die Admin-Seite zeigt ihm die Triage, #79)

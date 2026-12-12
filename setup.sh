@@ -137,7 +137,9 @@ systemctl enable software-factory >/dev/null 2>&1
 # Was fehlt noch?
 MISSING=()
 grep -qE '^(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY)=.' "$CONF_DIR/secrets.env" || MISSING+=("Claude-Login: Token in $CONF_DIR/secrets.env (siehe Anleitung)")
-gh auth status >/dev/null 2>&1 || MISSING+=("GitHub-Login: gh auth login")
+if ! jq -e '(.githubApps // {} | length) > 0' "$CONF_DIR/config.json" >/dev/null; then
+  gh auth status >/dev/null 2>&1 || MISSING+=("GitHub-Login: GitHub App einrichten oder gh auth login")
+fi
 jq -e '.repos | map(select(. != "DEIN-GITHUB-NAME/dein-repo")) | length > 0' "$CONF_DIR/config.json" >/dev/null || MISSING+=("Repo anbinden: ./scripts/add-repo.sh besitzer/repo")
 # Incident-Intake eingeschaltet, aber ohne Schlüssel: nur ein Hinweis, die Factory läuft trotzdem
 if jq -e '.incidents.enabled == true' "$CONF_DIR/config.json" >/dev/null 2>&1; then

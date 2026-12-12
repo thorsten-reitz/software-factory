@@ -38,6 +38,7 @@ export type RunnerState = {
   pid?: number; version?: string | null; startedAt?: string; tickAt?: string;
   /** GitHub-Login der Factory (gh des Runners). Ihm und allowedUsers vertraut der Runner Antworten und Triage-Anfragen an. */
   login?: string;
+  githubHealth?: Record<string, "ok" | "error">;
   heartbeat?: { at: string; ok: boolean };
   /** Alle Checks von healthchecks.io beim letzten Abruf des Incident-Intakes (für die Admin-Seite, die keinen Schlüssel hat) */
   healthchecks?: { at?: string; checks: HealthcheckState[]; error?: string; errorAt?: string };

@@ -3,7 +3,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { FACTORY_DIR } from "./config.ts";
-import { log, gh } from "./shell.ts";
+import { configuredAppLogin, log, gh } from "./shell.ts";
 import { readJobJson } from "./jobfiles.ts";
 import { texts } from "./language.ts";
 
@@ -45,7 +45,8 @@ export function reviewUpdateReason(pr: { mergeable?: string; mergeStateStatus?: 
 /** Ein Commit, wie ihn die Compare-API liefert: kurzer SHA, Autor, erste Zeile der Nachricht */
 export type BranchCommit = { sha: string; author: string; subject: string };
 /** Commits der Factory tragen den Autor "<login> (Software Factory)" (entrypoint.sh). Alles andere kommt von anderen. */
-export const isFactoryCommit = (c: BranchCommit) => /\(Software Factory\)\s*$/.test(c.author);
+export const isFactoryCommit = (c: BranchCommit, repo?: string) =>
+  /\(Software Factory\)\s*$/.test(c.author) || (!!repo && c.author === configuredAppLogin(repo));
 const COMMIT_JQ = `[.sha[0:7], .commit.author.name, (.commit.message | split("\\n")[0])] | @tsv`;
 const parseCommits = (lines: string[]): BranchCommit[] =>
   lines.filter(Boolean).map((l) => { const [sha = "", author = "", subject = ""] = l.split("\t"); return { sha, author, subject }; });
@@ -82,7 +83,7 @@ export async function isOwnRebase(repo: string, base: string, head: string): Pro
   try {
     const out = (await gh(["api", `repos/${repo}/compare/${base}...${head}`, "--jq", `.status, (.commits[] | ${COMMIT_JQ})`])).split("\n");
     const commits = parseCommits(out.slice(1));
-    return ["ahead", "diverged"].includes(out[0]?.trim() ?? "") && commits.length > 0 && commits.every(isFactoryCommit);
+    return ["ahead", "diverged"].includes(out[0]?.trim() ?? "") && commits.length > 0 && commits.every((c) => isFactoryCommit(c, repo));
   } catch (e) {
     log("review:rebase-compare-error", { repo, base, head, error: String(e) });
     return false;
@@ -108,7 +109,7 @@ export async function checkBuild(repo: string, issue: number, dir: string, t: Re
   if (verify.sha !== head) {
     // Nur Commits anderer seit der Prüfung: erneut prüfen. Eigene ungeprüfte Commits oder umgeschriebene Historie: Fehlschlag.
     const since = await commitsSince(repo, String(verify.sha), head);
-    if (since?.length && since.every((c) => !isFactoryCommit(c))) return { reverify: since };
+    if (since?.length && since.every((c) => !isFactoryCommit(c, repo))) return { reverify: since };
     return t.shaMismatch(String(verify.sha).slice(0, 7), head.slice(0, 7));
   }
   return branchRules(repo, issue, t, prUrl);
@@ -120,7 +121,7 @@ export async function checkBuild(repo: string, issue: number, dir: string, t: Re
  */
 export async function branchRules(repo: string, issue: number, t: ReturnType<typeof texts>, prUrl?: string): Promise<BuildCheck> {
   const merges = await mergeCommitsOnBranch(repo, `factory/${issue}`);
-  if (merges?.length) return merges.every((m) => !isFactoryCommit(m)) ? { reverify: merges } : t.mergeCommits(merges.map((m) => m.sha));
+  if (merges?.length) return merges.every((m) => !isFactoryCommit(m, repo)) ? { reverify: merges } : t.mergeCommits(merges.map((m) => m.sha));
   if (prUrl) {
     try {
       const files = (await gh(["pr", "diff", prUrl, "--name-only"])).split("\n").map((f) => f.trim());

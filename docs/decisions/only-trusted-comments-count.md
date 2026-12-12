@@ -1,5 +1,7 @@
 # Only trusted comments count
 
+The [GitHub App comment trust decision](github-app-comment-trust.md) supersedes this record for migrated repositories. The legacy behavior still applies to owners using the server's `gh` login.
+
 **Status:** in force
 **Date:** 2026-12-10
 **Source:** interview on 2026-12-10; `README.md` ("Sicherheit und Grenzen"), `runner/issues.ts` (`isTrusted`, `isFactoryComment`, `humanCommentsSinceFactory`, since #48 `boardComment`, `speakerOf`), `runner/prompt.ts` (`buildPrompt`)

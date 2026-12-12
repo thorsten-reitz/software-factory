@@ -2,7 +2,8 @@
 
 import { BOARD } from "./strings.ts";
 import type { Config } from "./config.ts";
-import { log, gh } from "./shell.ts";
+import { log, gh, repositoryFromUrl } from "./shell.ts";
+import { appFor } from "./github-app.ts";
 import { boardText } from "./language.ts";
 import { updateRunnerState } from "./control.ts";
 
@@ -47,7 +48,7 @@ function unreachable(cfg: Config, error: unknown) {
   const text = String(error).slice(0, 500);
   if (status?.state === "unreachable" && status.project === projectKey(cfg)) return;
   log("board:error", { project: projectKey(cfg), error: text, unreachable: true,
-    fix: "Board-Zugriff des Factory-Logins prüfen (gh auth refresh -s project) oder project aus der Config entfernen; die Factory arbeitet ohne Board weiter" });
+    fix: "Board-Rechte der GitHub App oder des Legacy-Logins prüfen oder project aus der Config entfernen; die Factory arbeitet ohne Board weiter" });
   setStatus(cfg, { state: "unreachable", project: projectKey(cfg), error: text });
 }
 
@@ -95,7 +96,7 @@ export async function initBoard(cfg: Config) {
         before = items.map((i: any) => ({ id: i.id, status: i.status ?? i.Status })); // gh liefert Felder unter ihrem Namen
       } catch (e) { log("board:item-list-error", { error: String(e) }); }
       const options = Object.entries(text.status).map(([key, s]) => `{name: ${JSON.stringify(s.name)}, color: ${STATUS_COLORS[key]}, description: ${JSON.stringify(s.description)}}`).join(", ");
-      await gh(["api", "graphql", "-f", `query=mutation { updateProjectV2Field(input: {fieldId: "${status.id}", singleSelectOptions: [${options}]}) { clientMutationId } }`]);
+      await gh(["api", "graphql", "-f", `query=mutation { updateProjectV2Field(input: {fieldId: "${status.id}", singleSelectOptions: [${options}]}) { clientMutationId } }`], undefined, owner);
       log("board:columns", { columns: Object.values(text.status).map((s) => s.name) });
       const renewed = toField((await fieldList(owner, number)).find((f) => f.name === "Status"));
       let restored = 0;
@@ -103,7 +104,7 @@ export async function initBoard(cfg: Config) {
         const optionId = renewed.options[item.name];
         if (!optionId) continue;
         try {
-          await gh(["project", "item-edit", "--id", item.id, "--project-id", project.id, "--field-id", renewed.id, "--single-select-option-id", optionId]);
+          await gh(["project", "item-edit", "--id", item.id, "--project-id", project.id, "--field-id", renewed.id, "--single-select-option-id", optionId], undefined, owner);
           restored++;
         } catch (e) { log("board:restore-error", { item: item.id, error: String(e) }); }
       }
@@ -115,7 +116,7 @@ export async function initBoard(cfg: Config) {
     for (const f of fields) {
       const otherLanguage = Object.values(BOARD).some((b) => b.stepField === f.name) && f.name !== text.stepField;
       const wrongOptions = f.name === text.stepField && stepNames.some((n) => !(f.options ?? []).some((o: any) => o.name === n));
-      if (f.name === "Factory" || otherLanguage || wrongOptions) await gh(["project", "field-delete", "--id", f.id]);
+      if (f.name === "Factory" || otherLanguage || wrongOptions) await gh(["project", "field-delete", "--id", f.id], undefined, owner);
     }
     fields = await fieldList(owner, number);
     if (!fields.find((f) => f.name === text.stepField)) {
@@ -148,6 +149,8 @@ export function boardStatusRestore(items: { id: string; status?: string }[], tex
 
 export async function syncBoard(cfg: Config, url: string, status: string, step?: string) {
   if (!board || !cfg.project) return;
+  const repo = repositoryFromUrl(url);
+  if (repo && appFor(cfg, repo) && repo.split("/")[0].toLowerCase() !== cfg.project.owner.toLowerCase()) return;
   const text = boardText(cfg);
   const optionId = board.status.options[text.status[status]?.name];
   if (!optionId) return;
@@ -160,11 +163,11 @@ export async function syncBoard(cfg: Config, url: string, status: string, step?:
       entry = { itemId: item.id };
       boardItems.set(url, entry);
     }
-    await gh(["project", "item-edit", "--id", entry.itemId, "--project-id", board.id, "--field-id", board.status.id, "--single-select-option-id", optionId]);
+    await gh(["project", "item-edit", "--id", entry.itemId, "--project-id", board.id, "--field-id", board.status.id, "--single-select-option-id", optionId], undefined, cfg.project.owner);
     // Schritt des Bau-Laufs bei "In Arbeit"; "Wartet auf CI" (Schritt ci) bei jedem Status, an dem das CI-Gate hängt
     const stepId = step && (status === "working" || step === "ci") ? board.step.options[text.steps[step]] : undefined;
-    if (stepId) await gh(["project", "item-edit", "--id", entry.itemId, "--project-id", board.id, "--field-id", board.step.id, "--single-select-option-id", stepId]);
-    else await gh(["project", "item-edit", "--id", entry.itemId, "--project-id", board.id, "--field-id", board.step.id, "--clear"]);
+    if (stepId) await gh(["project", "item-edit", "--id", entry.itemId, "--project-id", board.id, "--field-id", board.step.id, "--single-select-option-id", stepId], undefined, cfg.project.owner);
+    else await gh(["project", "item-edit", "--id", entry.itemId, "--project-id", board.id, "--field-id", board.step.id, "--clear"], undefined, cfg.project.owner);
     entry.key = key;
   } catch (e) {
     // Rechte verloren (z. B. Scope entzogen): einmal melden und ohne Board weiter, statt bei jedem Durchlauf zu scheitern

@@ -44,7 +44,7 @@ export const readJobJson = (path: string, maxBytes = 200_000): any => {
 export function redact(text: string): string {
   // Erst NAME=Wert, dann einzelne Tokens: sonst bliebe vom ersetzten Token ein Rest hinter NAME=
   return text
-    .replace(/(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|GH_TOKEN|GITHUB_TOKEN|ADMIN_OAUTH_CLIENT_SECRET|OAUTH2_PROXY_[A-Z_]*SECRET)=\S+/g, "$1=[entfernt]")
+    .replace(/(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY|GH_TOKEN|GITHUB_TOKEN|INFISICAL_CLIENT_SECRET|ADMIN_OAUTH_CLIENT_SECRET|OAUTH2_PROXY_[A-Z_]*SECRET)=\S+/g, "$1=[entfernt]")
     .replace(/sk-ant-[A-Za-z0-9_-]+/g, "[Zugangsdaten entfernt]")
-    .replace(/\b(gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, "[Zugangsdaten entfernt]");
+    .replace(/\b(ghs_\d+_[A-Za-z0-9_.-]+|gh[pousr]_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})\b/g, "[Zugangsdaten entfernt]");
 }

@@ -1,9 +1,10 @@
+import { appFor } from "./github-app.ts";
 // Software Factory – Runner: Issues auf GitHub (Status-Labels, Kommentare, Marker, Zustand pro Issue)
 
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Config, Comment, Issue, Phase } from "./config.ts";
-import { log, gh } from "./shell.ts";
+import { repositoryFromUrl, log, gh } from "./shell.ts";
 import { recordStatus } from "./events.ts";
 import { boardText } from "./language.ts";
 
@@ -83,11 +84,27 @@ export async function comment(repo: string, n: number, stage: string, text: stri
 }
 
 export const loginOf = (c: Comment) => c.author?.login ?? "";
-/** Kommentar der Factory selbst: Marker zählen nur, wenn sie vom Login der Factory stammen. */
-export const isFactoryComment = (c: Comment) => !!FACTORY_LOGIN && loginOf(c) === FACTORY_LOGIN && c.body.includes(MARK);
+/** A migrated repository trusts its bot and pre-cutover status comments from its previous login. */
+export function factoryLoginFor(cfg: Config | undefined, repo: string | undefined) {
+  const app = cfg && repo ? appFor(cfg, repo) : undefined;
+  return app ? (app.slug ? `${app.slug}[bot]` : "") : FACTORY_LOGIN;
+}
+export function isFactoryComment(c: Comment, cfg?: Config, repo?: string) {
+  if (!c.body.includes(MARK)) return false;
+  const login = factoryLoginFor(cfg, repo);
+  if (login && loginOf(c).toLowerCase() === login.toLowerCase()) return true;
+  return isLegacyFactoryComment(c, cfg, repo);
+}
+
+function isLegacyFactoryComment(c: Comment, cfg?: Config, repo?: string) {
+  const app = cfg && repo ? appFor(cfg, repo) : undefined;
+  return !!app?.legacyLogin && (c.updatedAt !== undefined || !c.includesCreatedEdit) && loginOf(c).toLowerCase() === app.legacyLogin.toLowerCase() &&
+    Date.parse(c.updatedAt ?? c.createdAt) < Date.parse(app.legacyMarkersBefore ?? "");
+}
 /** Darf diese Person der Factory antworten oder Änderungen wünschen? */
-export const isTrusted = (cfg: Config, login: string) =>
-  !!login && (login === FACTORY_LOGIN || (cfg.allowedUsers ?? []).some((u) => u.toLowerCase() === login.toLowerCase()));
+export const isTrusted = (cfg: Config, login: string, repo?: string) =>
+  !!login && ((!repo || !appFor(cfg, repo)) && login === FACTORY_LOGIN ||
+    (cfg.allowedUsers ?? []).some((u) => u.toLowerCase() === login.toLowerCase()));
 
 // ---------- Kommentare für Aktionen vom Board der Admin-Seite (#48) ----------
 // Der Runner schreibt sie mit seinem Login für einen Menschen, der auf dem Board gehandelt hat. Ganz vorn steht der
@@ -104,21 +121,23 @@ export const REQUEST_ID = /^[0-9a-f]{16}$/;
 export const boardMarker = (login: string, id: string) => `${BOARD_MARK} ${login} ${id} -->`;
 const BOARD_MARKER_RE = /^<!-- software-factory-board: ([A-Za-z0-9][A-Za-z0-9-]{0,38}) ([0-9a-f]{16}) -->/;
 /** Login und Anfrage eines Board-Kommentars, nur wenn der Runner ihn geschrieben hat (Login der Factory, Marker vorn) */
-export function boardComment(c: Comment): { login: string; id: string } | null {
-  if (!FACTORY_LOGIN || loginOf(c) !== FACTORY_LOGIN) return null;
+export function boardComment(c: Comment, cfg?: Config, repo?: string): { login: string; id: string } | null {
+  const login = factoryLoginFor(cfg, repo);
+  const current = !!login && loginOf(c).toLowerCase() === login.toLowerCase();
+  if (!current && !isLegacyFactoryComment(c, cfg, repo)) return null;
   const m = c.body.match(BOARD_MARKER_RE);
   return m ? { login: m[1], id: m[2] } : null;
 }
 /** Für wen ein Kommentar spricht: bei einem Board-Kommentar der Login, der ihn geschickt hat, sonst der Autor */
-export const speakerOf = (c: Comment) => boardComment(c)?.login ?? loginOf(c);
+export const speakerOf = (c: Comment, cfg?: Config, repo?: string) => boardComment(c, cfg, repo)?.login ?? loginOf(c);
 
 /** Kommentar des Incident-Intakes (Alarm vorbei, doppelt): kein Status der Factory und keine Antwort eines Menschen. */
 export const isIntakeComment = (c: Comment) => c.body.includes(`${MARK}incident:`);
 
 /** Letzter Kommentar der Factory: Status und Phase aus dem Marker. */
-export function lastFactoryMarker(issue: Issue): { status: string; phase?: Phase } | null {
+export function lastFactoryMarker(issue: Issue, cfg?: Config, repo = repositoryFromUrl(issue.url)): { status: string; phase?: Phase } | null {
   for (let i = issue.comments.length - 1; i >= 0; i--) {
-    if (!isFactoryComment(issue.comments[i]) || isIntakeComment(issue.comments[i])) continue;
+    if (!isFactoryComment(issue.comments[i], cfg, repo) || isIntakeComment(issue.comments[i])) continue;
     const m = issue.comments[i].body.match(/<!-- software-factory:(\w+)(?::(\w+))? -->/);
     if (m) return { status: m[1], phase: m[2] as Phase | undefined };
   }
@@ -126,9 +145,9 @@ export function lastFactoryMarker(issue: Issue): { status: string; phase?: Phase
 }
 
 /** Wie oft die Abnahme seit der letzten Freigabe bzw. dem letzten Review zurückgegeben hat. */
-export function reworksSinceApproval(issue: Issue): number {
+export function reworksSinceApproval(issue: Issue, cfg?: Config, repo = repositoryFromUrl(issue.url)): number {
   let n = 0;
-  for (const c of issue.comments.filter(isFactoryComment)) {
+  for (const c of issue.comments.filter((c) => isFactoryComment(c, cfg, repo))) {
     if (c.body.includes(`${MARK}approved:`) || c.body.includes(`${MARK}review:`)) n = 0;
     else if (c.body.includes(`${MARK}rework:`)) n++;
   }
@@ -136,18 +155,18 @@ export function reworksSinceApproval(issue: Issue): number {
 }
 
 /** Letzter Kommentar der Factory mit Status-Marker (ohne die des Incident-Intakes) */
-export function lastFactoryComment(issue: Issue): Comment | null {
+export function lastFactoryComment(issue: Issue, cfg?: Config, repo = repositoryFromUrl(issue.url)): Comment | null {
   for (let i = issue.comments.length - 1; i >= 0; i--) {
-    if (isFactoryComment(issue.comments[i]) && !isIntakeComment(issue.comments[i])) return issue.comments[i];
+    if (isFactoryComment(issue.comments[i], cfg, repo) && !isIntakeComment(issue.comments[i])) return issue.comments[i];
   }
   return null;
 }
 
 /** Kommentare berechtigter Menschen nach dem letzten Kommentar der Factory. Board-Kommentare zählen für ihren Absender. */
-export function humanCommentsSinceFactory(cfg: Config, issue: Issue): Comment[] {
+export function humanCommentsSinceFactory(cfg: Config, issue: Issue, repo = repositoryFromUrl(issue.url)): Comment[] {
   let last = -1;
-  issue.comments.forEach((c, i) => { if (isFactoryComment(c) && !isIntakeComment(c)) last = i; });
-  return issue.comments.slice(last + 1).filter((c) => !c.body.includes(MARK) && isTrusted(cfg, speakerOf(c)));
+  issue.comments.forEach((c, i) => { if (isFactoryComment(c, cfg, repo) && !isIntakeComment(c)) last = i; });
+  return issue.comments.slice(last + 1).filter((c) => !c.body.includes(MARK) && isTrusted(cfg, speakerOf(c, cfg, repo), repo));
 }
 
 export async function findPr(repo: string, n: number, state: "open" | "merged" | "all") {

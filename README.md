@@ -82,16 +82,16 @@ cd /opt/software-factory
 
 Then:
 1. **Claude login:** run `claude setup-token` on your own machine and put the token as `CLAUDE_CODE_OAUTH_TOKEN=...` into `/etc/software-factory/secrets.env`
-2. **GitHub login** on the server: `gh auth login -s workflow` (a GitHub board is optional; for one, add `-s project`)
+2. **GitHub access:** [Set up a private GitHub App per owner](docs/server-setup.md#github-apps-and-infisical). For owners without an app, the legacy setup is `gh auth login -s workflow`.
 3. **Start the factory:** `systemctl restart software-factory`
 4. **On your machine:** `./scripts/install-local-skills.sh`, then `FACTORY_SERVER=root@YOUR-IP ./scripts/new-project.sh my-project`. This creates the repo from the template and binds it, labels included, to the factory (with a GitHub board, if one is configured). An existing repo is bound on the admin page instead (same steps, with a setup checklist, pause and detach) or on the server with `./scripts/add-repo.sh your-name/your-repo`; `/document-architecture` then records in the project how it is built.
 5. In the project: briefing in `docs/briefing.md` → `/init` (also sets up operations and platform specs) → hand over the platform specs with `/to-factory` → per product feature `/write-spec` → `/to-factory`
 
-The detailed step-by-step guide (in German): [docs/server-setup.md](docs/server-setup.md).
+See the [English server setup guide](docs/server-setup.md) for a step-by-step walkthrough.
 
-**GitHub board (optional):** The factory does not need a GitHub Projects board. Status lives in the `factory:<status>` labels, and the admin page shows more than a board's columns: what is waiting for you, deploy state, timeline, health. If `project` is set in the config, the runner keeps the board up to date; if the factory's login cannot reach it, the runner reports this once in the log and on the admin page and continues without a board. `add-repo.sh` creates a board only with `--new-board`.
+**GitHub board (optional):** The factory does not need a GitHub Projects board. Status lives in the `factory:<status>` labels, and the admin page shows more than a board's columns: what is waiting for you, deploy state, timeline, health. If `project` is set in the config, the runner keeps the board up to date; if the factory's login cannot reach it, the runner reports this once in the log and on the admin page and continues without a board. In App mode, create an organization board in GitHub and enter it in `project`. With legacy authentication, `add-repo.sh --new-board` can create it.
 
-**Project operations (optional):** `add-repo.sh` also creates the GitHub environments `staging` and `production` and the labels `incident` and `deploy-failed` in the project repo. With `observability.domain` in the config, `setup.sh` sets up Grafana, Loki and Prometheus on the server ([ops/observability](ops/observability/README.md)). With `incidents.enabled`, the runner opens one issue labelled `incident` per alert from healthchecks.io and Grafana and closes it after recovery; these issues never get the `factory` label automatically, you hand them to the factory yourself by setting it. Guide: step 6c of the server guide.
+**Project operations (optional):** `add-repo.sh` creates the labels `incident` and `deploy-failed`. In App mode, create the `staging` and `production` environments with a human repository administrator. With legacy authentication, the script can also create them. With `observability.domain` in the config, `setup.sh` sets up Grafana, Loki and Prometheus on the server ([ops/observability](ops/observability/README.md)). With `incidents.enabled`, the runner opens one issue labelled `incident` per alert from healthchecks.io and Grafana and closes it after recovery; these issues never get the `factory` label automatically, you hand them to the factory yourself by setting it. Guide: step 6c of the server guide.
 
 ## Measure and improve
 
@@ -102,7 +102,7 @@ factory-stats            # everything
 factory-stats --tage 7   # last week
 ```
 
-Because every task goes through the same process, this shows whether a change to the playbook, the skills or the model makes a difference: run time per task, share of questions, how often acceptance passes the first time, time per build step and how long CI took. Model and effort can be set per phase (`models` in the config) and compared with `factory-stats --modell <phase>=<model>`: [server guide, settings](docs/server-setup.md#12-einstellungen).
+Because every task goes through the same process, this shows whether a change to the playbook, the skills or the model makes a difference: run time per task, share of questions, how often acceptance passes the first time, time per build step and how long CI took. Model and effort can be set per phase (`models` in the config) and compared with `factory-stats --modell <phase>=<model>`: [server guide, settings](docs/server-setup.md#12-configuration-reference).
 
 `factory-improve` (or the button on the admin page) starts an improvement run: an agent evaluates metrics, questions, acceptance findings and change requests, and proposes changes to playbooks and skills as a pull request to this repo (`factoryRepo` in the config).
 
@@ -158,7 +158,7 @@ Every project has a **project language** in which the factory writes everything 
 
 The instructions to the agents (playbook, skills, prompt) are in English so that nothing pulls the output towards one language. The **factory language** (`language` in `/etc/software-factory/config.json`, `de` or `en`) applies to the admin page, the columns of the GitHub board (if configured) and messages on the server. The project template [factory-template](https://github.com/thorsten-reitz/factory-template) is in German; for other project languages, `/init` translates its headings while filling them in. If you create many English projects, you can maintain your own English template and pass it to `new-project.sh` with `FACTORY_TEMPLATE`.
 
-Most of the remaining documentation (server guide, operations conventions, admin page) is in German; the architecture document and the decision records are in English.
+The server setup guide, architecture document and decision records are in English. The operations conventions are in German, and the admin page supports both languages.
 
 ## Claude subscription: what is allowed?
 
@@ -171,14 +171,14 @@ The factory runs the **unmodified, official Claude Code CLI** on your own server
 ## Security and limits
 
 - Every run has its own container with memory and process limits. Default: two agent runs at the same time (`maxParallel: 2`), suited to 8 GB RAM.
-- The factory accepts answers and change requests only from you (plus `allowedUsers`). The agent never sees other people's comments.
+- In App mode, only `allowedUsers` can answer or request changes. The legacy login also counts for unmigrated repos. The agent sees the bodies of authorized comments.
 - A build counts only if `factory-verify` is green on exactly the pushed commit and the spec stays unchanged. If acceptance does not pass after two rounds, the PR reaches you marked "Acceptance failed" (or "Abnahme nicht bestanden"), never as passed.
 - Previews run without credentials, behind a password, and over HTTPS with a domain.
-- The agents work with your GitHub login. For more separation: a separate GitHub account for the factory, or a fine-grained token that only reaches your factory repos.
+- App-mode agents receive a short-lived token scoped to the repository they are working on. Unmigrated repositories use the legacy `gh` login.
 - Tested: Ubuntu 24.04 on a VPS with 2 vCPU and 8 GB, Next.js projects. The other stack packs exist but have seen less use.
 - All trust boundaries, credentials and known risks: [architecture document, sections 6 and 9](docs/architecture.md#security-and-trust-boundaries).
 
-Tests for the runner, the admin page and the factory-pipelines version: `node --test runner/main.test.ts admin/main.test.ts scripts/pipelines-version.test.ts` (Node 22.6+, no GitHub, Docker or systemd needed).
+Tests for the runner, the admin page and the factory-pipelines version: `node --test runner/*.test.ts admin/main.test.ts scripts/pipelines-version.test.ts` (Node 22.6+, no GitHub, Docker or systemd needed).
 
 ## Credits
 

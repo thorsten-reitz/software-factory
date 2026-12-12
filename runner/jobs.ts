@@ -4,7 +4,7 @@ import { appendFileSync, mkdirSync, rmSync, writeFileSync, chownSync } from "nod
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { type Config, type Issue, type Container, type Phase, type Mode, runModel } from "./config.ts";
-import { log, gh, docker } from "./shell.ts";
+import { jobGitHub, jobGitIdentity, log, gh, docker } from "./shell.ts";
 import { CONTAINER_UID, readJobFile, writeJobFile, readJobJson, redact } from "./jobfiles.ts";
 import { MAX_RESUMES, limitResumeAt, setLimitUntil } from "./limit.ts";
 import { texts, projectLanguage } from "./language.ts";
@@ -155,6 +155,7 @@ export function stepSeconds(text: string | null, end: number): Record<string, nu
  *  `opts.head`: Head-Commit des PRs beim Start einer Abnahme (#86: für diesen Commit gilt ihre Entscheidung). */
 export async function launch(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string, files: Record<string, string> = {},
   opts: { head?: string } = {}) {
+  const github = await jobGitHub(cfg, repo);
   const name = containerName(repo, issue.number);
   const dir = jobDir(cfg, repo, issue.number);
   mkdirSync(dir, { recursive: true });
@@ -165,7 +166,7 @@ export async function launch(cfg: Config, repo: string, issue: Issue, phase: Pha
   writeJobFile(join(dir, "prompt.md"), buildPrompt(cfg, repo, issue, phase, mode, prUrl, extra, language));
   for (const [f, content] of Object.entries(files)) writeJobFile(join(dir, f), content);
 
-  if (phase === "check" && !issue.comments.some((c) => isFactoryComment(c) && c.body.includes(`${MARK}claimed`))) {
+  if (phase === "check" && !issue.comments.some((c) => isFactoryComment(c, cfg, repo) && c.body.includes(`${MARK}claimed`))) {
     await comment(repo, issue.number, "claimed", texts(language).claimed);
   }
   const status = phase === "check" ? "checking" : phase === "build" ? "working" : "accepting";
@@ -180,7 +181,7 @@ export async function launch(cfg: Config, repo: string, issue: Issue, phase: Pha
   const attempt = newAttempt(repo, issue.number, phase);
   const readyAt = before.ready?.phase === phase && before.ready.mode === mode ? sourceTime(before.ready.at) : null;
   if (before.ready) setState(cfg, repo, issue.number, { ...before, ready: undefined });
-  const answers = ["answer", "change-request", "retry", "resume"].includes(mode) ? humanCommentsSinceFactory(cfg, issue) : [];
+  const answers = ["answer", "change-request", "retry", "resume"].includes(mode) ? humanCommentsSinceFactory(cfg, issue, repo) : [];
   const answerAt = sourceTime(answers[answers.length - 1]?.createdAt);
   const head = shaOf(opts.head);
   const facts = [
@@ -197,7 +198,6 @@ export async function launch(cfg: Config, repo: string, issue: Issue, phase: Pha
   // Modell und Aufwand je Phase (#61); eine Fortsetzung nach dem Nutzungslimit nimmt die des unterbrochenen Laufs
   const run = paused?.model ? { model: paused.model, ...(paused.effort ? { effort: paused.effort } : {}) } : runModel(cfg, phase, mode);
 
-  const ghToken = (await gh(["auth", "token"])).trim();
   const authVar = process.env.CLAUDE_CODE_OAUTH_TOKEN ? "CLAUDE_CODE_OAUTH_TOKEN" : "ANTHROPIC_API_KEY";
   await docker(["rm", "-f", name]).catch(() => {});
   await docker([
@@ -209,10 +209,10 @@ export async function launch(cfg: Config, repo: string, issue: Issue, phase: Pha
     "-e", `MODEL=${run.model}`, ...(run.effort ? ["-e", `EFFORT=${run.effort}`] : []),
     "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`, "-e", `FACTORY_LANGUAGE=${language}`, "-e", `ATTEMPT=${attempt}`,
     ...(mode === "resume" ? ["-e", "RESUME=1"] : []),
-    "-e", "GH_TOKEN", "-e", authVar, // Werte kommen aus der Umgebung, nicht aus der Kommandozeile
+    ...jobGitIdentity(github), "-e", "GH_TOKEN", "-e", authVar, // Werte kommen aus der Umgebung, nicht aus der Kommandozeile
     "-v", `${dir}:/work`, ...scenarioMount,
     await imageFor(cfg, repo),
-  ], { GH_TOKEN: ghToken });
+  ], { GH_TOKEN: github.token });
   log("job:started", { repo, issue: issue.number, phase, mode, container: name, model: run.model, effort: run.effort ?? null, attempt });
 }
 
