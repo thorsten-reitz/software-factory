@@ -106,11 +106,12 @@ function writeMeta(cfg: Config, name: string, meta: Meta) {
 function writeToken(cfg: Config, name: string, token: string, uid: number) {
   const dir = tokenDir(cfg, name);
   mkdirSync(dir, { recursive: true });
+  // Nur für den Wechsel beschreibbar; danach liest der Container-Nutzer den Ordner nur noch
+  chmodSync(dir, 0o700);
   const tmp = join(dir, ".token.tmp");
   rmSync(tmp, { force: true });
   writeFileSync(tmp, token, { mode: 0o400, flag: "wx" });
   try { chownSync(tmp, uid, uid); chownSync(dir, uid, uid); } catch {}
-  chmodSync(dir, 0o500);
   try { renameSync(tmp, join(dir, "token")); }
   catch (e) {
     // Windows (Tests) ersetzt keine schreibgeschützte Datei per rename; unter Linux ist rename atomar
@@ -118,6 +119,13 @@ function writeToken(cfg: Config, name: string, token: string, uid: number) {
     rmSync(join(dir, "token"), { force: true });
     renameSync(tmp, join(dir, "token"));
   }
+  chmodSync(dir, 0o500);
+}
+
+/** Löscht den Token-Ordner eines Containers (schreibgeschützt: erst wieder beschreibbar machen) */
+function removeTokenDir(cfg: Config, name: string) {
+  try { chmodSync(tokenDir(cfg, name), 0o700); } catch {}
+  rmSync(tokenDir(cfg, name), { recursive: true, force: true });
 }
 
 export type RunGitHub = { args: string[]; env: Record<string, string>; app: boolean; permissions?: TokenPermissions };
@@ -166,7 +174,7 @@ export async function endRunToken(cfg: Config, name: string, deps = defaultDeps)
     try { await deps.revoke(token); }
     catch (e) { failed.push(token); log("github:revoke-error", { container: name, error: redact(String(e)).slice(0, 200) }); }
   }
-  rmSync(tokenDir(cfg, name), { recursive: true, force: true });
+  removeTokenDir(cfg, name);
   if (meta && failed.length) {
     // Nicht widerrufen (z. B. GitHub nicht erreichbar): beim nächsten Durchlauf erneut versuchen
     writeMeta(cfg, name, { ...meta, tokens: failed, createdAt: 0 });
@@ -185,7 +193,7 @@ export async function maintainRunTokens(cfg: Config, deps = defaultDeps) {
   const names = readdirSync(root(cfg)).filter((f) => f.endsWith(".json")).map((f) => f.slice(0, -5)).filter((n) => NAME.test(n));
   for (const name of names) {
     const meta = readMeta(cfg, name);
-    if (!meta) { rmSync(metaFile(cfg, name), { force: true }); rmSync(tokenDir(cfg, name), { recursive: true, force: true }); continue; }
+    if (!meta) { rmSync(metaFile(cfg, name), { force: true }); removeTokenDir(cfg, name); continue; }
     const state = await deps.containerState(name);
     if (state !== "running") {
       // Gerade ausgegeben, Container noch nicht gestartet (z. B. Klonen): nicht wegräumen
