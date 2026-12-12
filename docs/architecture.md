@@ -340,7 +340,7 @@ The runner and admin host processes choose GitHub authentication from `githubApp
 
 The host resolves signing-key references through `runner/credentials.ts`. The GitHub issuer and a future backup worker have distinct named reference sets and distinct Infisical machine identities. Infisical grants enforce each identity's access to its folders. Bootstrap credentials and explicit local PEM files live outside the factory data directory and all job mounts. The runner reads a fresh key when minting or renewing a token. Admin status exposes reference names and repository poll health. Project credentials for deployment continue to be configured in the target project's own CI and secret backend.
 
-In App mode, status and board markers come from the matching app bot. Migration can temporarily recognize markers from a named previous login with a fixed timestamp cutoff. Human actions are authorized through `allowedUsers`. See the [trust decision](decisions/github-app-comment-trust.md) and [server setup](server-setup.md#github-apps-und-infisical).
+In App mode, status and board markers come from the matching app bot. Migration can temporarily recognize markers from a named previous login with a fixed timestamp cutoff. Human actions are authorized through `allowedUsers`. See the [trust decision](decisions/github-app-comment-trust.md) and [server setup](server-setup.md#github-apps-and-infisical).
 
 | Boundary | Rule | Where |
 |---|---|---|

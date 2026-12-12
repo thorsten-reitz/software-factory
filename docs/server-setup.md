@@ -1,164 +1,114 @@
-# Software Factory auf einem eigenen Server einrichten
+# Set up Software Factory on your own server
 
-Schritt für Schritt vom leeren Server bis zum ersten Pull Request, den die Factory für dich entwickelt.
+This guide takes you from a fresh server to the first pull request the Factory builds for you. Allow about 30–45 minutes, including installation time.
 
-**Dauer:** etwa 30–45 Minuten, davon viel Warten auf Installationen.
+You need Ubuntu 24.04 with at least 2 vCPUs and 8 GB RAM, a Claude subscription or Anthropic API key, and a GitHub account. Install Git, the GitHub CLI (`gh`) and [Claude Code](https://code.claude.com) on your workstation.
 
-**Du brauchst:**
+## 1. Prepare the server
 
-- einen Server mit Ubuntu 24.04 (VPS oder eigene Maschine; empfohlen: 2 CPU-Kerne und 8 GB RAM)
-- ein Claude-Abo (Pro, Max, Team oder Enterprise) **oder** einen Anthropic-API-Key
-- einen GitHub-Account
-- auf deinem Rechner: [Claude Code](https://code.claude.com), `git` und die [GitHub CLI](https://cli.github.com) (`gh`)
+Use a VPS or your own Ubuntu server. The job image provides Claude Code for agents. For HTTPS previews and the admin page, give the server a public IP address and use a domain whose DNS records you can edit.
 
----
+## 2. Connect to the server
 
-## 1. Den Server bereitstellen
-
-Du kannst einen beliebigen Server mit Ubuntu 24.04 nehmen, bei einem Hoster deiner Wahl oder im eigenen Netz. Claude Code muss auf dem Server nicht installiert sein: Die Agents laufen in Containern, deren Image Claude Code mitbringt. Für die HTTPS-Vorschau und die Admin-Seite (Schritte 6b und 6d) braucht der Server eine öffentliche IP-Adresse und eine Domain, deren DNS-Einträge du setzen kannst.
-
-## 2. Mit dem Server verbinden
-
-Die IP-Adresse deines Servers findest du in der Verwaltungsoberfläche deines Hosters. Öffne auf deinem Rechner ein Terminal:
+Find the server's IP address in your provider's console. From your workstation, connect over SSH:
 
 ```bash
-ssh root@DEINE-SERVER-IP
+ssh root@SERVER_IP
 ```
 
-- Beim ersten Mal fragt das Terminal, ob du dem Server vertraust. Bestätige mit `yes`.
-- Dann gibst du das Root-Passwort ein. Beim Tippen siehst du nichts, das ist normal. Hast du einen SSH-Key hinterlegt, fragt dein Rechner stattdessen nach dessen Passphrase (oder gar nicht, wenn er sie gespeichert hat).
+On the first connection, verify the host key fingerprint against your provider's console. A browser terminal from your provider also works. Run steps 3 through 6 on the server in a root shell. If you connect as another user, use `sudo -i` and leave the root shell with `exit`.
 
-Kein Terminal zur Hand? Viele Hoster bieten ein **Browser-Terminal** an, damit geht alles Folgende direkt im Browser.
+## 3. Install the Factory
 
-Alle Befehle in den Schritten 3 bis 6 führst du **auf dem Server** aus, **als root**. Meldest du dich mit einem eigenen Benutzer an, wechselst du zuerst mit `sudo -i` in eine Root-Shell (zurück mit `exit`). Ein vorangestelltes `sudo` reicht bei den Befehlen mit `>` und `&&` nicht: Es gilt nur für den ersten Befehl, Umleitung und `mv` laufen dann ohne Root-Rechte.
-
-> Kopiere Befehle direkt in das Terminal. Manche Programme (Textverarbeitung, Notiz- und Chat-Apps) machen aus `'` und `"` typografische Anführungszeichen (`‘ ’ “ ”`); die Shell versteht sie nicht. Zeigt das Terminal solche Zeichen, den Befehl noch einmal direkt aus der Anleitung kopieren.
-
-## 3. Die Factory installieren
+Replace `FACTORY_REPOSITORY_URL` with the HTTPS or SSH clone URL from the **Code** button in the Factory repository. You can use your own fork, for example if you want improvement runs to open PRs there.
 
 ```bash
-git clone https://github.com/thorsten-reitz/software-factory.git /opt/software-factory
+git clone FACTORY_REPOSITORY_URL /opt/software-factory
 cd /opt/software-factory
 ./setup.sh
 ```
 
-Das Skript installiert Docker, die GitHub CLI und Bun, legt die Konfiguration unter `/etc/software-factory/` an, holt das Image für die Agent-Container und richtet den Runner als Systemdienst ein. Beim ersten Mal dauert das ein paar Minuten.
+The script installs Docker, the GitHub CLI and Bun, creates the configuration under `/etc/software-factory/`, prepares the job image and installs the runner as a systemd service. It uses the newest release tag and its registry image. If the repository has no release, it uses `main` and builds locally. When the release image cannot be pulled, it builds the image locally. Use `./setup.sh --main` to install from `main` explicitly. You can rerun the script to finish an incomplete setup.
 
-Installiert wird die **neueste Veröffentlichung** (Tag `vX.Y.Z`, Abschnitt 11b): Das Skript checkt sie aus und lädt ihr Job-Image aus der Registry. Gibt es noch keine Veröffentlichung, nimmt es den Stand von `main` und baut das Image auf dem Server; das sagt es dann. Ist das Image nicht ladbar (privat, Registry nicht erreichbar), baut es dasselbe Image auf dem Server. `./setup.sh --main` installiert immer `main`.
+## 4. Configure Claude authentication
 
-> **Verbesserungs-Vorschläge (Schritt 11):** Die Factory öffnet sie als Pull Request in dem Repo, aus dem der Server installiert wurde, wenn es dem GitHub-Login des Servers gehört. Gehört es einem anderen Account, forke es vorher und klone deinen Fork.
+For a Claude subscription, run `claude setup-token` on your workstation and follow the browser sign-in. Add the resulting token using `CLAUDE_CODE_OAUTH_TOKEN` in `/etc/software-factory/secrets.env` on the server. The runner shares your subscription's usage limits.
 
-Am Ende listet es auf, was noch fehlt. Das sind die nächsten drei Schritte. Du kannst `./setup.sh` jederzeit erneut ausführen; schon Installiertes wird übersprungen.
+For usage-based billing, generate an API key in the [Anthropic Console](https://console.anthropic.com) and use `ANTHROPIC_API_KEY` in that same file. Choose one of these settings.
 
-## 4. Claude anmelden
+Edit the file as root using a local editor, keep any existing settings, and verify its mode with `chmod 600 /etc/software-factory/secrets.env`. Paste the credential as a single line after the equals sign. See [Claude Code authentication](https://code.claude.com/docs/en/authentication) and [Legal and compliance](https://code.claude.com/docs/en/legal-and-compliance).
 
-Die Factory nutzt die offizielle Claude Code CLI mit deinem eigenen Login.
+## 5. Configure GitHub access
 
-**Variante A: dein Claude-Abo.** Führe **auf deinem Rechner** (nicht auf dem Server) aus:
+Use a private GitHub App per repository owner. You can migrate one owner at a time. Repositories owned by accounts without an app entry use the legacy server login.
 
-```bash
-claude setup-token
-```
+### GitHub Apps and Infisical
 
-Du meldest dich im Browser an und bekommst einen langen Token, der mit `sk-ant-oat` beginnt. Diesen Weg dokumentiert Anthropic für Skripte und Automatisierung.
+A repository owner can be an organization or a personal account. Register each app under the account that owns the repositories it will serve. An organization owner can approve the installation and later permission changes.
 
-Dann **auf dem Server** speichern, ohne dass der Token im Verlauf landet. Füge den Token ein, drück **Enter** und dann **Strg+D**:
+1. In the account's **Settings → Developer settings → GitHub Apps**, create an app with a unique name and a homepage URL. Under installation availability, select **Only on this account** and turn off webhooks. The runner polls GitHub. The admin page uses a separate OAuth App.
+2. Set the app permissions below. Leave **Administration** at **No access** and leave the app out of branch-ruleset bypass lists.
 
-```bash
-stty -echo; printf "Token einfügen, dann Enter und Strg+D: "; T=$(cat | tr -d '[:space:]'); stty echo; echo; printf 'CLAUDE_CODE_OAUTH_TOKEN=%s\n' "$T" > /etc/software-factory/secrets.env && chmod 600 /etc/software-factory/secrets.env && unset T && awk -F= '{print length($2) " Zeichen"}' /etc/software-factory/secrets.env
-```
-
-Der Befehl zeigt am Ende die Länge des Tokens. Sie sollte deutlich über 100 Zeichen liegen. Das Terminal bricht den langen Token oft auf zwei Zeilen um; der Befehl liest deshalb bis Strg+D und entfernt Zeilenumbrüche. Ist die Zahl trotzdem viel kleiner, wiederhol ihn einfach.
-
-**Wichtig zu den Limits:** Die Factory verbraucht dieselben Nutzungslimits wie deine normale Arbeit mit Claude. Wenn sie nachts entwickelt, hast du morgens entsprechend weniger übrig.
-
-**Variante B: API-Key.** Für Teams oder wenn du die Factory als Dienst für andere betreibst, nimm einen Anthropic-API-Key aus der [Console](https://console.anthropic.com). Abgerechnet wird dann nach Verbrauch:
-
-```bash
-stty -echo; printf "API-Key einfügen, dann Enter und Strg+D: "; K=$(cat | tr -d '[:space:]'); stty echo; echo; printf 'ANTHROPIC_API_KEY=%s\n' "$K" > /etc/software-factory/secrets.env && chmod 600 /etc/software-factory/secrets.env && unset K && echo "gespeichert"
-```
-
-Mehr dazu: [Authentication](https://code.claude.com/docs/en/authentication) und [Legal and Compliance](https://code.claude.com/docs/en/legal-and-compliance) in der Claude-Code-Doku. Anthropic kann die Regeln ändern; prüf die Doku, bevor du startest.
-
-## 5. GitHub anmelden
-
-Für eine neue Einrichtung und für die Umstellung bestehender Server verwende [GitHub Apps und Infisical](#github-apps-und-infisical). Die folgenden Befehle gelten für Besitzer im Legacy-Modus.
-
-```bash
-gh auth login -s workflow
-```
-
-Wähle **GitHub.com**, **HTTPS** und die Anmeldung über den Browser. Du bekommst einen Code angezeigt, den du auf deinem Rechner unter github.com/login/device eingibst.
-
-`workflow` braucht die Factory, um Pipeline-Dateien (`.github/workflows/`) zu pushen, etwa für die Plattform-Specs und für die Bump-PRs neuer Versionen von factory-pipelines (der Runner schreibt sie über die API). Ein bestehender Login bekommt es nachträglich mit `gh auth refresh -h github.com -s workflow`.
-
-**GitHub-Board (optional).** Ein Kanban-Board in GitHub Projects braucht die Factory nicht: Der Status jedes Issues steht im Label `factory:<status>`, und die Admin-Seite (Schritt 6d) zeigt pro Repo, was auf dich wartet, den Deploy-Stand, die Zeitleiste und die Gesundheit. Willst du zusätzlich ein Board, gib dem Login den Scope `project` (`gh auth refresh -h github.com -s project`) und lege es beim Anbinden mit `./scripts/add-repo.sh dein-name/dein-repo --new-board` an, oder trag ein vorhandenes als `"project": {"owner": "…", "number": 1}` in die Config ein. Ist das eingetragene Board mit dem Login der Factory nicht erreichbar, meldet der Runner das einmal im Log (`board:error` mit `unreachable`) und auf der Admin-Seite und arbeitet ohne Board weiter.
-
-### GitHub Apps und Infisical
-
-Richte für jeden GitHub-Besitzer eine eigene private App ein. Für diese Factory sind das `open-fitness-framework`, `wetransform` und der persönliche Account `thorsten-reitz`. Auf Organisationsebene richtet ein Owner die App ein oder genehmigt ihre Installation und spätere Berechtigungsänderungen. Eine persönliche App legst du in den Developer settings deines Kontos an.
-
-1. Erstelle die App unter **Settings → Developer settings → GitHub Apps** mit eigenem Namen, Homepage-URL und der Installationsoption **Only on this account**. Schalte Webhooks aus. Die Factory fragt GitHub regelmäßig ab. Die Anmeldung der Admin-Seite bleibt bei ihrer separaten OAuth-App.
-2. Vergib die folgenden App-Rechte. Lass **Administration** auf **No access**. Unter **Rulesets** bekommt die App keinen Bypass.
-
-   | Bereich | Rechte |
+   | Scope | Permissions |
    | --- | --- |
-   | Repository | Contents, Pull requests, Issues und Workflows jeweils Read and write |
-   | Repository | Actions, Checks, Commit statuses, Deployments, Environments und Variables jeweils Read-only |
-   | Repository | Metadata, automatisch Read-only |
-   | Organisation | Projects Read and write, falls du ein Organisationsboard in der Factory konfigurierst |
+   | Repository, read and write | Contents, Pull requests, Issues, Workflows |
+   | Repository, read only | Actions, Checks, Commit statuses, Deployments, Environments, Variables |
+   | Repository, automatic read only | Metadata |
+   | Organization, read and write | Projects, if you use an organization board |
 
-3. Installiere jede App über **Install App → Only select repositories**. Wähle die überwachten Repos und bei Bedarf das Repo für Verbesserungs-PRs sowie `factory-pipelines` oder das Factory-Repo, falls dieselbe App diese Zusatzfunktionen bedient. Wenn du keine automatischen Pipeline-Bump-PRs willst, setze `"pipelinesRepo": ""`. Die Installation gilt für den jeweiligen Besitzer und kann in dessen Einstellungen geändert werden.
-4. Notiere **App ID**, **Slug** und **Installation ID**. Der Slug steht in der App-URL `github.com/apps/<slug>`. Die Installations-ID steht am Ende der URL für die installierte App. Erzeuge pro App einen privaten Schlüssel. Die [GitHub-Dokumentation zur Installation](https://docs.github.com/en/apps/using-github-apps/installing-your-own-github-app) und [Berechtigungsreferenz](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps) beschreiben die Einstellungen.
-5. Richte für Deployments auf deinem Rechner mit einem Repo-Administrator die Umgebungen `staging` und `production` unter **Settings → Environments** ein. Erlaube dort den Standard-Branch und setze unter `production` die gewünschten Pflichtprüfer. Alternativ legt `./scripts/add-repo.sh BESITZER/REPO --environments-only` die Branch-Regeln an. Bei Organisationen ergänzst du die Pflichtprüfer in GitHub. Sobald die App konfiguriert ist, legt das Anbinden durch die Factory die Labels und den Host-Config-Eintrag an. Ein Organisations-Board legst du in GitHub an und trägst es als `project` ein. Im App-Modus synchronisiert die Factory nur Karten des Board-Besitzers.
+3. Choose **Install App → Only select repositories**. Include the repositories the Factory watches. Also include the improvement PR repository and any release or pipelines repository under that owner if the Factory should use the same app to access them. Set `"pipelinesRepo": ""` to disable automatic pipeline-version PRs.
+4. Record the **App ID**, **slug** (from `github.com/apps/APP_SLUG`) and **installation ID** (from the installed app's settings URL). Generate a private key for each app. See GitHub's [installation guide](https://docs.github.com/en/apps/using-github-apps/installing-your-own-github-app) and [permissions reference](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps).
+5. If the repository deploys through GitHub Actions, use an administrator account to set up `staging` and `production` under **Settings → Environments**. Allow deployments from the default branch and set the required production reviewers. You can run `./scripts/add-repo.sh OWNER/REPO --environments-only` with an administrator's GitHub CLI login to set up the environments and branch policies. For an organization repository, add the required reviewers in GitHub. The Factory attaches the repository and sets up its labels. Create an optional organization board in GitHub and configure it using `project`. In App mode, the Factory synchronizes cards belonging to the board's owner.
 
-#### Infisical-Projekt und Host-Zugang
+#### Set up Infisical and the host credential
 
-1. Lege ein Projekt `software-factory` in deiner Infisical-Organisation an. Lege im Environment `prod` die Ordner `/github/open-fitness-framework`, `/github/wetransform`, `/github/thorsten-reitz` und `/backup` an. Speichere jeden PEM-Schlüssel als vollständigen mehrzeiligen Secret-Wert unter `APP_PRIVATE_KEY` im Ordner seines Besitzers.
-2. Erstelle eine Universal-Auth-Maschinenidentität `factory-github`. Gib ihr ausschließlich Lesezugriff auf die Signing-Key-Ordner in `prod`. Richte für den Backup-Dienst eine zweite Identität `factory-backup` ein, die ausschließlich `/backup` lesen kann. Falls dein Tarif keine pfadgebundenen Rollen unterstützt, verwende getrennte Projekte und pflege die Backup-Konfiguration separat. Beide Identitäten brauchen weder Schreib- noch Verwaltungsrechte. Prüfe die jeweiligen Zugriffe mit beiden Identitäten. [Infisical Universal Auth](https://infisical.com/docs/documentation/platform/identities/universal-auth)
-3. Erstelle auf dem Host das Verzeichnis `/etc/software-factory/credentials` mit Modus `0700`, Eigentümer `root`. Lege dort `infisical-github.json` mit Modus `0600` und dem Inhalt `{"clientId":"…","clientSecret":"…"}` für die GitHub-Identität an. Halte den Secret-Wert aus Terminalbefehlen, Shell-Verlauf und Logs heraus. Optional kannst du dem Runner und dem Admin-Dienst diese Datei über jeweils ein systemd-Drop-in übergeben, zum Beispiel mit der folgenden Einstellung. Für CLI-Aufrufe und die Admin-Unit zum Anbinden bleibt die root-geschützte Quelldatei verfügbar.
+1. In Infisical, create a project such as `software-factory`. In the `prod` environment, create one folder per GitHub owner, such as `/github/example-org-a`, `/github/example-org-b`, and `/github/example-user`. Save each complete multiline PEM as `APP_PRIVATE_KEY` in its owner's folder. Use a separate `/backup` folder for backup credentials.
+2. Create a Universal Auth machine identity such as `factory-github`, with read access limited to the signing-key folders in `prod`. Use a separate identity such as `factory-backup` with read access limited to `/backup`. If your Infisical plan does not support folder-scoped roles, use a separate project and configuration for the backup identity. Verify that each identity can read only its intended secrets. See [Infisical Universal Auth](https://infisical.com/docs/documentation/platform/identities/universal-auth).
+3. Create `/etc/software-factory/credentials/`, owned by root, with mode `0700`. Create `infisical-github.json` there, owned by root, with mode `0600`. Use the JSON shape `{"clientId":"CLIENT_ID","clientSecret":"CLIENT_SECRET"}` and enter the values in a local editor. The runner and admin service can also load the file through systemd. Add a drop-in to each service if you use this option:
 
    ```ini
    [Service]
    LoadCredential=infisical-github.json:/etc/software-factory/credentials/infisical-github.json
    ```
 
-   Übergib dem separaten Backup-Dienst ausschließlich seine eigene Credential-Datei als `infisical-backup.json` und führe ihn als eigenen Betriebssystem-Benutzer aus. Der Resolver für diesen Dienst verwendet den Bereich `references.backup`. Die Einrichtung eines Backup-Jobs und die R2-Archivierung erfolgen separat. Zugangsdaten für die Deployments einzelner Projekte bleiben in deren eigener Konfiguration.
+   Keep the root-protected source file available for the host CLI and the transient admin unit used during repository attachment. When provisioning a separate backup service, give its OS user only its own systemd credential, `infisical-backup.json`. The backup resolver uses `references.backup`. Backup jobs and R2 archival are configured separately. Each target project keeps its own deployment credentials and configuration.
 
-In `/etc/software-factory/config.json` stehen ausschließlich IDs, Pfade und Namen. Füge folgende Felder zu deiner bestehenden Config hinzu und ersetze die Platzhalter. Der dritte Besitzer zeigt die Alternative mit einer expliziten Schlüsseldatei. Du kannst stattdessen auch für ihn eine `keyRef` mit zugehörigem GitHub-Eintrag einrichten. Die Datei muss unter `/etc/software-factory/` liegen und ausschließlich root gehören und zugänglich sein, beispielsweise mit `0600`. Pro App ist genau eine Schlüsselquelle zulässig.
+#### Configure owner mappings
+
+Merge the fields below into `/etc/software-factory/config.json`. Replace the owner names, slugs, numeric IDs and reference names with your own values. The two organization examples use Infisical. The personal account example uses a local PEM, which must be a root-owned file under `/etc/software-factory/` with mode `0600`. Configure exactly one of `keyRef` and `keyFile` for each owner.
 
 ```json
 {
   "githubApps": {
-    "open-fitness-framework": {
+    "example-org-a": {
       "appId": 101,
       "installationId": 201,
-      "slug": "factory-off-example",
-      "keyRef": "off-app",
-      "reviewFallback": "dein-github-name"
+      "slug": "factory-example-org-a",
+      "keyRef": "org-a-app",
+      "reviewFallback": "example-reviewer"
     },
-    "wetransform": {
+    "example-org-b": {
       "appId": 102,
       "installationId": 202,
-      "slug": "factory-wetransform-example",
-      "keyRef": "wetransform-app",
-      "reviewFallback": "dein-github-name"
+      "slug": "factory-example-org-b",
+      "keyRef": "org-b-app",
+      "reviewFallback": "example-reviewer"
     },
-    "thorsten-reitz": {
+    "example-user": {
       "appId": 103,
       "installationId": 203,
-      "slug": "factory-personal-example",
+      "slug": "factory-example-user",
       "keyFile": "/etc/software-factory/github-personal.pem"
     }
   },
   "infisical": {
-    "url": "https://eu.infisical.com",
-    "projectId": "DEINE-PROJEKT-ID",
+    "url": "https://infisical.example.com",
+    "projectId": "INFISICAL_PROJECT_ID",
     "environment": "prod",
     "references": {
       "github": {
-        "off-app": { "path": "/github/open-fitness-framework", "name": "APP_PRIVATE_KEY" },
-        "wetransform-app": { "path": "/github/wetransform", "name": "APP_PRIVATE_KEY" }
+        "org-a-app": { "path": "/github/example-org-a", "name": "APP_PRIVATE_KEY" },
+        "org-b-app": { "path": "/github/example-org-b", "name": "APP_PRIVATE_KEY" }
       },
       "backup": {
         "r2-access-key-id": { "path": "/backup", "name": "R2_ACCESS_KEY_ID" },
@@ -166,565 +116,356 @@ In `/etc/software-factory/config.json` stehen ausschließlich IDs, Pfade und Nam
       }
     }
   },
-  "allowedUsers": ["dein-github-name"]
+  "allowedUsers": ["example-operator"]
 }
 ```
 
-`url` muss der HTTPS-Origin deiner Infisical-Instanz sein. Nutze für Organisationen `reviewFallback` mit einem berechtigten menschlichen Prüfer. Beim Wechsel zu Review versucht der Runner zuerst, den Ersteller des Issues anzufragen. Bei persönlichen Repos ist der Repo-Besitzer die Standard-Ausweichperson.
+Use the HTTPS origin of your Infisical instance. Put everyone authorized to answer issues or request changes in `allowedUsers`. When a PR reaches Review, the runner first tries to request a review from the issue author. Set `reviewFallback` for each organization to a human with permission to review. For a personal repository, the default fallback is the owner.
 
-#### Einen Account nach dem anderen umstellen
+#### Migrate one owner at a time
 
-1. Rolle den Runner **und das passende Job-Image** aus. Benutze bei angepassten Images eine Version der Basis mit App-Unterstützung. Warte, bis für den umzuschaltenden Account keine Container mehr laufen, oder pausiere seine Repos und lass die laufenden Jobs zu Ende gehen.
-2. Notiere beim Umstieg den bisherigen Login (`gh api user --jq .login`) und die UTC-Zeit. Trage beim App-Eintrag dieses Besitzers `"legacyLogin": "bisheriger-login"` und `"legacyMarkersBefore": "2026-12-12T12:00:00Z"` mit deinem tatsächlichen Stichtag ein. Der alte Login wird beim Laden der Config zu den effektiven `allowedUsers` hinzugefügt. Marker aus der Zeit vor dem Stichtag bleiben gültig. Entferne die Migrationsfelder, sobald die betroffenen Issues abgeschlossen sind, und lass weiterhin berechtigte Menschen explizit in `allowedUsers`.
-3. Prüfe **jedes** überwachte Repo des Besitzers auf dem Host mit `bun run runner/github-cli.ts BESITZER/REPO`. Der Befehl zeigt den Repo-Namen, wenn App, Installation, Schlüssel und Repository-Zugriff zusammenpassen. Starte Runner und ggf. Admin-Dienst neu, setze pausierte Repos fort und beobachte einen Durchlauf. Prüfe bei einem Test-Issue die Kommentare, den Autor der Commits und des PRs, die Review-Anfrage und ein offenes Issue aus der Zeit vor dem Wechsel. Fehler bei einem konfigurierten Account gehen als `repo:error` ins Runner-Log. Der Status-Endpunkt der Admin-Seite zeigt die Referenznamen und den letzten Repo-Zustand.
-4. Wiederhole das für die anderen Besitzer. Belasse während der Migration den bisherigen `gh`-Login für Repos ohne App-Eintrag. Sind auch alle benötigten optionalen Funktionen umgestellt, entferne den persönlichen Serverzugang mit `gh auth logout -h github.com`, entferne etwaige `GH_TOKEN`-/`GITHUB_TOKEN`-Vorgaben und widerrufe alte Tokens, falls sie nur für die Factory galten. Wenn ein Repo wieder im Legacy-Modus laufen soll, entferne seinen Besitzer-Eintrag gezielt und stelle den vorgesehenen Host-Login wieder bereit. Bei einem reinen Schlüssel- oder Installationsfehler kannst du den App-Eintrag behalten und die fehlerhafte Einstellung korrigieren.
+1. Roll out the runner and its matching job image. For custom job images, rebuild against the app-capable base. Pause the owner's repositories if needed and let active jobs finish.
+2. Find the old host login with `gh api user --jq .login` and record the actual UTC cutover time. For that owner's app entry, set `legacyLogin` to the old login and `legacyMarkersBefore` to the timestamp in ISO 8601 format. The runner adds the old login to the effective `allowedUsers` list and recognizes its historical markers from before the cutoff. Once affected issues are complete, remove both migration fields and keep authorized humans explicitly in `allowedUsers`.
+3. From the Factory installation directory, run `bun run runner/github-cli.ts OWNER/REPO` for each attached repository under that owner. It prints the repository name after validating app access. Restart the runner and admin service if installed, resume paused repositories, and watch a cycle. Use a test issue to check the bot's comments, commit authorship, PR and review request. Check an issue from before the cutoff as well. The runner logs access problems as `repo:error`. The admin status endpoint shows reference names and the latest repository health.
+4. Repeat for the other owners. Keep the legacy login while any repository or enabled feature still depends on it. After migration, run `gh auth logout -h github.com`, remove legacy `GH_TOKEN` and `GITHUB_TOKEN` settings, and revoke any legacy tokens issued exclusively for the Factory. To return one owner to legacy mode, remove that owner's app entry, restore the intended host login, and restart the services. For an app key or installation error, correct that owner's configuration.
 
-#### Rotation und Wiederherstellung
+#### Rotate credentials and recover a host
 
-- **Signing-Key rotieren:** Erzeuge in der App einen zweiten Schlüssel und aktualisiere den Wert am bestehenden Infisical-Namen. Ersetze eine explizite PEM-Datei atomar unter demselben Pfad. Prüfe mit dem Host-Befehl, der in einem neuen Prozess ein frisches Token anfordert. Entferne anschließend den alten Schlüssel in GitHub. Der Runner erneuert gecachte Tokens spätestens fünf Minuten vor Ablauf und liest bei jeder Ausgabe die aktuelle Schlüsselversion. Ein gestarteter Job erhält ein frisches GitHub-Token mit ungefähr einer Stunde Laufzeit. Die Erneuerung laufender Jobs gehört zu #76.
-- **Universal-Auth-Zugang rotieren:** Lege einen weiteren Client Secret für die Identität an. Ersetze die root-geschützte JSON-Datei, starte Dienste mit `LoadCredential` neu, prüfe den Zugriff und widerrufe den alten Client Secret. Führe das für die Backup-Identität separat aus.
-- **Ersatzhost:** Stelle zuerst die Host-Config und die passenden Dienste wieder her. Provisioniere einen frischen Universal-Auth-Client-Secret oder einen neuen lokalen App-Key. Prüfe Besitzer für Besitzer mit dem Host-Befehl. Halte Bootstrap-Dateien, PEMs und API-Tokens außerhalb des Datenverzeichnisses und der Archive. Speichere in Betriebsprotokollen nur Datum, Besitzer, Referenzname und Ergebnis des Wechsels.
+- **App signing key.** Generate a second key and replace the value at the existing Infisical secret name, or replace the root-owned PEM atomically at the same path. Run the host CLI check to mint a fresh token, then delete the old key from the GitHub App. The host renews cached tokens within five minutes of expiration and reads the current key when it mints them. A new job receives a fresh token valid for about one hour. Renewal inside a running job is tracked in issue #76.
+- **Universal Auth client secret.** Create a new secret for the same identity. Replace its root-protected JSON file, restart services that use `LoadCredential`, verify access, and revoke the previous secret. Rotate the backup identity independently.
+- **Replacement host.** Restore the host configuration and services. Provision a new Universal Auth client secret or local app key, then verify repository access owner by owner. Keep bootstrap files, PEMs and API tokens outside the Factory data directory and backup archives. Audit the date, owner, reference name and outcome.
 
-## 6. Die Factory starten
+### Legacy GitHub CLI authentication
+
+For owners without an app mapping, run `gh auth login -s workflow` as root on the server. Choose GitHub.com, HTTPS and browser authentication. For an already authenticated login, use `gh auth refresh -h github.com -s workflow`. The workflow scope lets the Factory update files under `.github/workflows/`.
+
+GitHub Projects is optional in both modes. Issue status is available in labels and on the admin page. With legacy authentication, use `gh auth refresh -h github.com -s project` to grant board access. Set `project` to `{"owner":"OWNER","number":1}` for an existing board or create one when attaching a repository with `./scripts/add-repo.sh OWNER/REPO --new-board`. If the board is unreachable, the runner logs the problem and continues with issue labels.
+
+## 6. Start the Factory
 
 ```bash
 systemctl restart software-factory
 journalctl -u software-factory -f
 ```
 
-In den Logs solltest du `runner:started` sehen. Die Zeile nennt unter `version` den Commit der laufenden Factory und unter `image.created` das Alter des Job-Images. Läuft der Stand von `main` (`factory-rollout --main`) und liegt er hinter `origin/main`, meldet sie das beim Start und danach täglich als `runner:outdated` (dann `factory-rollout --main`). Läuft eine Veröffentlichung, kommt diese Meldung nicht; neuere Versionen zeigt die Admin-Seite (Abschnitt 11b). Mit `Strg+C` beendest du die Anzeige, die Factory läuft weiter. Nur die neuesten Einträge zeigt `journalctl -u software-factory -f --since "5 min ago"`.
+Look for `runner:started` and its `version` and `image.created` fields. A server running behind `origin/main` can log `runner:outdated`; use `factory-rollout --main` on a server that tracks `main`. The admin page shows newer tagged releases. Press Ctrl+C to leave the log view. Until you attach a repository in step 8, the example repository in the configuration can produce `repo:error`.
 
-Noch hat die Factory kein Projekt. Bis du in Schritt 8 eins anbindest, meldet sie jede Minute einen `repo:error` für das Platzhalter-Repo `DEIN-GITHUB-NAME/dein-repo`. Das ist normal.
+## 6b. Enable HTTPS previews
 
-## 6b. Vorschau mit HTTPS (empfohlen)
-
-Für jeden fertigen Pull Request startet die Factory eine Vorschau der App, mit Passwort geschützt. Damit das Passwort verschlüsselt übertragen wird und der Link auch auf dem Handy ohne Warnung aufgeht, braucht die Vorschau eine Domain. Eine Subdomain einer vorhandenen Domain reicht.
-
-1. Leg bei deinem Domain-Anbieter einen **A-Eintrag** an: z. B. `vorschau.deine-domain.de` → IP deines Servers.
-2. Trag die Subdomain auf dem Server ein und starte die Factory neu:
-
-   ```bash
-   jq '.preview.domain = "vorschau.deine-domain.de"' /etc/software-factory/config.json > /etc/software-factory/config.json.new && mv /etc/software-factory/config.json.new /etc/software-factory/config.json && chmod 600 /etc/software-factory/config.json
-   systemctl restart software-factory
-   ```
-
-3. Kurz testen (das kann beim ersten Mal eine Minute dauern, bis das Zertifikat da ist):
-
-   ```bash
-   curl -sI https://vorschau.deine-domain.de | head -1
-   ```
-
-Die Zertifikate holt sich der Webserver Caddy automatisch von Let's Encrypt. Dafür müssen die Ports 80 und 443 erreichbar sein (siehe Firewall in Schritt 13).
-
-Ohne Domain funktioniert die Vorschau auch, dann aber nur über einfaches HTTP mit der IP-Adresse.
-
-### Weitere Dienste auf demselben Server (optional)
-
-Caddy der Factory (`sf-caddy`) belegt die Ports 80 und 443. Die Datei `/etc/software-factory/Caddyfile` gehört allein der Factory: Sie schreibt sie bei jeder Vorschau-Änderung komplett neu. **Nicht von Hand ändern.** Soll ein anderer Dienst auf diesem Server (z. B. die Staging-Umgebung deiner App) über Caddy erreichbar sein, leg seine Site-Blöcke als eigene Datei ab:
-
-```
-/etc/software-factory/sites.d/<dienst>.caddy      # z. B. meine-app.caddy, Eigentümer root, 644
-```
-
-- Die Factory bindet alle `*.caddy`-Dateien dort per `import` ein und merkt Änderungen innerhalb einer Minute (`pollSeconds`). Änderungen an einer schon eingebundenen Datei sofort übernehmen: `docker exec sf-caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile` (eine ganz neue Datei bindet erst die Factory ein).
-- Vorher prüft sie die gesamte Konfiguration mit `caddy validate`. Ist sie mit den Site-Dateien ungültig, lässt sie sie weg, damit die Vorschauen weiterlaufen, und meldet `caddy:sites-invalid` im Log (`journalctl -u software-factory`).
-- Soll der Dienst **die Vorschau-Domain selbst** auf Port 443 bedienen (z. B. `vorschau.deine-domain.de` als Staging), schalte den Hinweis-Block der Factory ab, sonst wäre die Domain doppelt vergeben: `preview.domainBlock` auf `false` setzen und die Factory neu starten. Die Vorschauen auf den Ports 4001 ff. laufen unverändert weiter.
+Create a DNS A record such as `preview.example.com` pointing to the server. Set `preview.domain` in `/etc/software-factory/config.json` and restart the runner:
 
 ```bash
-jq '.preview.domainBlock = false' /etc/software-factory/config.json > /etc/software-factory/config.json.new && mv /etc/software-factory/config.json.new /etc/software-factory/config.json && chmod 600 /etc/software-factory/config.json
 systemctl restart software-factory
+curl -sI https://preview.example.com | head -1
 ```
 
-## 6c. Monitoring und Alarme (optional)
+Caddy obtains the certificate automatically. Open TCP ports 80 and 443 for certificate provisioning and HTTPS. The previews start at port 4001. A direct IP preview uses HTTP and sends its password without TLS.
 
-Für Projekte, die die Factory bis in staging und production bringt (Betriebskonventionen, `docs/proposals/betriebskonventionen.md`), gibt es drei Bausteine. Du kannst sie einzeln einschalten:
+### Serve other sites from the same host
 
-- **Observability-Stack:** Grafana, Loki und Prometheus auf diesem Server. Alle Hosts schicken ihre Logs und Metriken hierher, je Projekt gibt es ein fertiges Dashboard. Technische Details: [`ops/observability/README.md`](../ops/observability/README.md).
-- **Incident-Intake:** Der Runner fragt bei jedem Durchlauf healthchecks.io und Grafana nach aktiven Alarmen und öffnet je Alarm genau ein Issue mit Label `incident` im Repo des Projekts. Ist der Alarm vorbei, kommentiert und schließt er es.
-- **Heartbeat der Factory:** Der Runner meldet sich nach jedem Durchlauf bei healthchecks.io. Fällt der Server aus, schreibt dir healthchecks.io eine E-Mail. Ein Issue kann ein ausgefallener Server nicht mehr anlegen.
+Save each site block to `/etc/software-factory/sites.d/SERVICE.caddy`, owned by root with mode `0644`. The Factory imports these files when it regenerates its Caddy configuration and validates the result. If custom files fail validation, it logs `caddy:sites-invalid` and keeps preview service running. To reload changes in an already imported file immediately:
 
-> **Arbeitsspeicher:** Der Stack braucht bis zu 1,4 GB. Auf einem Server mit 8 GB reicht das neben zwei Agent-Läufen (je 3 GB) und einer Vorschau nicht. Setz dann `maxParallel` auf `1` oder nimm einen Server mit 16 GB.
+```bash
+docker exec sf-caddy caddy reload --config /etc/caddy/Caddyfile --adapter caddyfile
+```
 
-### Observability-Stack
+The Factory writes `/etc/software-factory/Caddyfile`. Use `sites.d` for edits. If your site serves the preview hostname itself on port 443, set `preview.domainBlock` to `false` and restart the runner. Preview ports still work.
 
-Voraussetzung ist die Vorschau mit HTTPS (Schritt 6b): Der Stack läuft hinter dem Caddy der Factory, und der holt Zertifikate nur, wenn `preview.domain` gesetzt ist.
+## 6c. Set up monitoring and alerts
 
-1. Leg einen weiteren **A-Eintrag** an, z. B. `grafana.deine-domain.de` → IP deines Servers.
-2. Domain eintragen und den Stack einrichten:
+You can enable observability, incident intake and the runner heartbeat independently. Budget about 1.5 GB of RAM for observability. On an 8 GB host, consider setting `maxParallel` to `1` when observability and previews share the host with agent jobs.
 
-   ```bash
-   jq '.observability.domain = "grafana.deine-domain.de"' /etc/software-factory/config.json > /etc/software-factory/config.json.new && mv /etc/software-factory/config.json.new /etc/software-factory/config.json && chmod 600 /etc/software-factory/config.json
-   cd /opt/software-factory && ./setup.sh
-   ```
+### Observability stack
 
-   `setup.sh` startet den Stack, sobald `observability.domain` gesetzt ist (sonst überspringt es ihn). Später genügt `factory-obs install`. Dabei entstehen das Admin-Passwort für Grafana und ein Lese-Token für den Runner, beide in `/etc/software-factory/secrets.env`.
-3. Nach etwa einer Minute ist Grafana unter `https://grafana.deine-domain.de` erreichbar. Login `admin`, das Passwort zeigt:
+With HTTPS previews configured, point a DNS record such as `grafana.example.com` at the server. Set `observability.domain` to that hostname and run `./setup.sh` from the installation directory. You can also run `factory-obs install` on an existing installation. The installer saves the Grafana admin password and runner read token in `/etc/software-factory/secrets.env`.
 
-   ```bash
-   grep ^GRAFANA_ADMIN_PASSWORD= /etc/software-factory/secrets.env | cut -d= -f2
-   ```
+Open Grafana and sign in as `admin` using `GRAFANA_ADMIN_PASSWORD` from that file. Create ingestion credentials per project and environment, for example:
 
-4. Für jeden Host, der Logs und Metriken schicken soll (je Projekt und Umgebung), einen Zugang anlegen:
+```bash
+factory-obs ingest-user example-app-staging
+```
 
-   ```bash
-   factory-obs ingest-user meine-app-staging
-   ```
+Save the four values it prints (`OBS_LOGS_URL`, `OBS_METRICS_URL`, `OBS_USER`, `OBS_PASSWORD`) in the target project's environment secrets. The password is shown once. The host uses Grafana Alloy to collect logs and metrics. Its template is `ops/observability/alloy/host.alloy`. Grafana has a project dashboard under **Dashboards → Factory**, with 30 days of retention. See the [observability guide](../ops/observability/README.md) for the stack and commands such as `factory-obs compose ps` and `factory-obs ingest-remove NAME`.
 
-   Die vier ausgegebenen Werte (`OBS_LOGS_URL`, `OBS_METRICS_URL`, `OBS_USER`, `OBS_PASSWORD`) trägst du als Secrets der Umgebung in Infisical ein. Das Passwort wird nur dieses eine Mal angezeigt. Auf dem Host sammelt Grafana Alloy die Daten, die Vorlage dafür ist `ops/observability/alloy/host.alloy`.
+### Turn alerts into issues
 
-Das Dashboard findest du in Grafana unter **Dashboards → Factory → Projekt**. Logs und Metriken bleiben 30 Tage. Weitere Befehle: `factory-obs compose ps`, `factory-obs compose logs loki`, `factory-obs ingest-remove NAME`.
+1. In healthchecks.io, name checks `PROJECT-ENVIRONMENT`, `PROJECT-ENVIRONMENT-backup` and `PROJECT-ENVIRONMENT-restore-test`, or tag them with the project name.
+2. Create a read-only API key under **Settings → API Access**. Store it as `HEALTHCHECKS_API_KEY` in the root-protected `/etc/software-factory/secrets.env`.
+3. Set `incidents.enabled` to `true` and map each project name from `.factory/delivery.json` to its repository under `incidents.projects`, for example `{"example-app":"example-org/example-app"}`. You can direct unmapped alerts to `incidents.fallbackRepo`. Restart the runner.
 
-### Alarme als Issues
+The runner opens one issue labeled `incident` per active alert. On recovery it comments and closes the issue if the source is reachable. If you close it while the alert is active, a new issue opens only after recovery and another alert. You can hand over an incident or a deployment failure by adding `factory` yourself. If an alert recovers during a Factory run, the runner comments and leaves the issue open while work continues.
 
-1. **healthchecks.io:** Leg ein Konto an (Free-Tarif „Hobbyist“: 20 Checks). Die Checks der Projekte heißen `<projekt>-<umgebung>` für den Heartbeat, `<projekt>-<umgebung>-backup` und `<projekt>-<umgebung>-restore-test`, alternativ trägt ein Check den Projektnamen als Tag. Daran erkennt der Runner das Projekt.
-2. Unter **Settings → API Access** einen **nur lesenden** API-Schlüssel erzeugen und auf dem Server speichern (der Schlüssel landet nicht im Verlauf):
+### Monitor the runner heartbeat
 
-   ```bash
-   stty -echo; printf "API-Schlüssel einfügen, dann Enter und Strg+D: "; K=$(cat | tr -d '[:space:]'); stty echo; echo; grep -v '^HEALTHCHECKS_API_KEY=' /etc/software-factory/secrets.env > /tmp/s; printf 'HEALTHCHECKS_API_KEY=%s\n' "$K" >> /tmp/s; install -m 600 /tmp/s /etc/software-factory/secrets.env; rm /tmp/s; unset K; echo gespeichert
-   ```
+Create a healthchecks.io check such as `factory-runner`. Match its period to `pollSeconds` (one minute by default), add a grace period such as ten minutes, and enable notifications. Set `heartbeatUrl` to the check's private ping URL in `config.json` and restart the runner. It pings after each cycle, including cycles in which an individual repository reports an error.
 
-3. Projekte den Repos zuordnen und den Intake einschalten. Der Projektname ist derselbe wie `project` in der `.factory/delivery.json` des Projekts:
+## 6d. Set up the admin page
 
-   ```bash
-   jq '.incidents.enabled = true | .incidents.projects = {"meine-app": "dein-name/meine-app"} | .incidents.fallbackRepo = "dein-name/software-factory"' /etc/software-factory/config.json > /etc/software-factory/config.json.new && mv /etc/software-factory/config.json.new /etc/software-factory/config.json && chmod 600 /etc/software-factory/config.json
-   systemctl restart software-factory
-   ```
+The admin page runs as a separate service. It shows runner health, version, active jobs, deployments, issues awaiting action, timelines, and logs. It also supports starting or stopping selected operations. It uses the Caddy installation from [HTTPS previews](#6b-enable-https-previews).
 
-   `fallbackRepo` (optional) bekommt Alarme, die keinem Projekt zugeordnet sind, z. B. die des Factory-Servers selbst (Projekt `factory`). Ohne `fallbackRepo` stehen sie nur im Log (`incident:unmapped`).
-
-Was der Runner tut:
-
-- Je Alarm genau ein offenes Issue mit Label `incident`. Hält der Alarm an, kommt kein zweites dazu. Ein Check zählt als Alarm, sobald healthchecks.io ihn auf **down** setzt (nach Ablauf der Karenzzeit).
-- Ist der Alarm vorbei, kommentiert er das Issue und schließt es. Ist healthchecks.io oder Grafana gerade nicht erreichbar, schließt er nichts.
-- Schließt du ein Issue, solange der Alarm noch läuft, öffnet er kein neues. Erst ein neuer Alarm nach der Erholung bekommt wieder ein Issue.
-- Issues mit `incident` oder `deploy-failed` (die öffnet die Pipeline bei einem fehlgeschlagenen Deploy) bekommen **nie automatisch** das Label `factory`. Ob die Factory sich darum kümmert, entscheidest du: Setz das Label `factory` von Hand, dann übernimmt sie das Issue wie jedes andere. Ist der Alarm vorbei, während sie daran arbeitet, kommentiert der Runner das nur und lässt das Issue offen; geschlossen wird es erst, wenn die Factory fertig ist (`factory:done`) oder du es schließt.
-
-### Heartbeat der Factory
-
-1. In healthchecks.io einen Check `factory-runner` anlegen: Zeitraum 1 Minute (wie `pollSeconds`), Karenzzeit 10 Minuten, Benachrichtigung per E-Mail.
-2. Seine Ping-URL eintragen:
-
-   ```bash
-   jq '.heartbeatUrl = "https://hc-ping.com/DEINE-UUID"' /etc/software-factory/config.json > /etc/software-factory/config.json.new && mv /etc/software-factory/config.json.new /etc/software-factory/config.json && chmod 600 /etc/software-factory/config.json
-   systemctl restart software-factory
-   ```
-
-Der Runner pingt nach jedem Durchlauf, auch wenn einzelne Repos Fehler melden. Bleibt der Ping aus, läuft der Runner nicht mehr oder Docker hängt.
-
-## 6d. Admin-Seite (optional)
-
-Eine Status-Seite im Browser (für den Desktop gebaut; auf schmalen Bildschirmen scrollt sie seitlich): Läuft der Runner, welche Version und Läufe, pro Repo der Deploy-Stand, alles, was auf dich wartet, eine Zeitleiste aller offenen Issues (siehe unten) und das Log live. Dazu die Knöpfe **Rollout** (neueste Veröffentlichung), **Zurück zu vX.Y.Z** (vorige Version, Abschnitt 11b), **Runner neu starten** (alle drei nur, solange kein Lauf aktiv ist, auch kein Triage-Lauf), **Verbesserungs-Lauf starten**, **einzelnen Lauf stoppen**, **Triage** für Abhängigkeits-Updates, **Aktionen auf dem Board** (antworten, Änderung wünschen, erneut versuchen, Incident oder Spec übergeben, Voraussetzung bestätigen; siehe unten) und **Repos** anbinden, reparieren, pausieren und abhängen, mit einer Checkliste der Einrichtung je Repo (siehe unten). Zugang nur mit deinem GitHub-Login. Die Seite läuft als eigener Dienst und funktioniert auch, wenn der Runner steht.
-
-Voraussetzung: Die Vorschau läuft mit HTTPS (Schritt 6b, `preview.domain`), denn deren Caddy liefert auch die Admin-Seite aus.
-
-1. **DNS-Eintrag** für die Subdomain der Seite, beim Anbieter deiner Domain:
-
-   | Typ | Name | Wert | TTL |
-   |---|---|---|---|
-   | `A` | `sf-admin` (ergibt `sf-admin.deine-domain.de`) | öffentliche IPv4-Adresse des Servers | 300 |
-   | `AAAA` (nur wenn der Server IPv6 hat) | `sf-admin` | öffentliche IPv6-Adresse | 300 |
-
-   Die Adresse ist dieselbe wie für `preview.domain` (`curl -4 ifconfig.me` auf dem Server). Bei Cloudflare den Eintrag auf **DNS only** (graue Wolke) stellen, sonst bekommt Caddy kein Zertifikat. Prüfen: `nslookup sf-admin.deine-domain.de` liefert die Server-Adresse.
-
-2. **GitHub OAuth App** anlegen: github.com → Settings → Developer settings → **OAuth Apps** → *New OAuth App*. Das ist etwas anderes als die GitHub-App auf dem Handy.
-   - Application name: `Software Factory Admin`
-   - Homepage URL: `https://sf-admin.deine-domain.de`
-   - **Redirect URI** (früher „Authorization callback URL“): `https://sf-admin.deine-domain.de/oauth2/callback`. Ohne diesen Eintrag lehnt GitHub den Login mit einem Fehler zur `redirect_uri` ab.
-   - *Allow wildcard matching* und *Enable Device Flow* aus lassen. *Expire user access tokens* darf an bleiben: oauth2-proxy braucht den GitHub-Token nur beim Login, danach gilt das eigene Cookie der Seite (12 Stunden).
-   - Nach *Register application*: **Client ID** notieren, **Generate a new client secret** und das Secret kopieren (es wird nur einmal angezeigt).
-
-3. **Eintragen und einrichten** auf dem Server:
+1. Add a DNS A record for a subdomain such as `sf-admin.example.com`. Add AAAA if you serve IPv6. If using Cloudflare DNS, keep the record DNS-only for this setup. Check that `nslookup sf-admin.example.com` returns the server's public address.
+2. In GitHub under **Settings → Developer settings → OAuth Apps**, create an OAuth App named **Software Factory Admin**. Set its homepage to `https://sf-admin.example.com` and its redirect or authorization callback URL to `https://sf-admin.example.com/oauth2/callback`. Leave wildcard matching and Device Flow off. Generate a client secret and record the client ID. OAuth2 Proxy uses the token at sign-in and maintains its own session cookie.
+3. On the server, run:
 
    ```bash
    sudo factory-admin configure
    ```
 
-   Der Befehl fragt nacheinander:
-   - **Domain** der Seite, z. B. `sf-admin.deine-domain.de`
-   - **GitHub-Logins** mit Zugang, durch Komma getrennt, z. B. `dein-github-name`. Nur sie dürfen auf die Seite, unabhängig von `allowedUsers`.
-   - **Client ID** der OAuth App
-   - **Client-Secret** der OAuth App: einfügen und Enter drücken. Es erscheint nicht auf dem Bildschirm und landet nicht im Verlauf.
+   Enter the hostname, a comma-separated list of GitHub logins, the OAuth client ID and the client secret. The permitted admin-page logins are stored in `admin.users`. A blank secret on a later run keeps the existing one. The command installs the admin service on loopback port 4190, OAuth2 Proxy on loopback port 4180 and the Caddy site.
 
-   Er prüft jede Eingabe, zeigt die Werte zur Bestätigung und speichert sie in `/etc/software-factory/config.json` bzw. `secrets.env`. Bei einem späteren Aufruf sind die gespeicherten Werte die Vorgabe (Enter übernimmt sie), das Secret bleibt mit Enter unverändert. Danach richtet er alles ein (wie `factory-admin install`).
+Open the configured URL and sign in. Use `factory-admin status` to check the services and `journalctl -u software-factory-admin` for `admin:action` and `admin:denied` events.
 
-   Das startet den Dienst `software-factory-admin` (nur lokal, Port 4190), den GitHub-Login (oauth2-proxy, nur lokal, Port 4180) und legt die Caddy-Site an. Nach spätestens einer Minute ist die Seite unter `https://sf-admin.deine-domain.de` erreichbar; beim ersten Aufruf holt Caddy das Zertifikat. `factory-admin status` zeigt den Zustand, `factory-rollout` hält die Seite danach mit aktuell.
+### Find issues and inspect their history
 
-Was die Seite tut, steht im Log der Seite: `journalctl -u software-factory-admin` (`admin:action` mit deinem Login bei jeder Aktion, `admin:denied` bei abgewiesenen Zugriffen).
+The status bar shows the runner state, agent slots, version and operator controls. Rollout, rollback and restart wait until jobs, including triage, are idle. The interface refreshes every five seconds and keeps your selection, focus, search and drafts. Theme and language preferences are stored in the browser.
 
-**Aufbau der Seite** (von oben nach unten, alle 5 Sekunden an Ort und Stelle aktualisiert; Auswahl, Fokus, Suche, Filter, Entwürfe und ein offenes Fenster bleiben):
+The **Waiting for you** cards show open questions, failed or paused work, PRs ready to review, deployment approvals, incidents, outstanding prerequisites, and planned specs ready to hand over. Use search to filter by repository, issue, spec ID, title, status or dependency. The timeline's Planned, Active and Closed filters control its rows. Choose a window from 6 to 144 hours.
 
-1. **Statusleiste:** Runner (Zustand; der letzte Durchlauf steht im Tooltip), belegte und freie Agent-Plätze (Läufe für Issues, Verbesserungs- und Triage-Läufe; Warten auf CI und Vorschauen nicht), die Zahl der Einträge, die auf dich warten, die Zahl der Issues, die auf Voraussetzungen warten, die installierte Version, die Knöpfe des Betreibers (Rollout, Zurück, Neustart, Verbesserungs-Lauf; warum ein Knopf gesperrt ist, steht im Tooltip), Hell/Navy, DE/EN und Abmelden. Was nicht erreichbar ist, steht als „unbekannt“, nie als 0. Theme und Sprache merkt sich der Browser; ohne Wahl folgt das Theme der Einstellung des Systems, die Sprache der Factory (`language`). Darunter stehen, wenn es sie gibt, ein Konfigurationsfehler des Runners und die laufende bzw. letzte Aktion mit ihrer Ausgabe.
-2. **Wartet auf dich:** eine Reihe Karten, älteste zuerst, fünf im Blick (der Rest seitlich). Jede Karte zeigt Art, Repo und Nummer, Titel, Grund, Wartezeit und eine Handlung. Ein Klick wählt das Issue und öffnet sein Detail. Nach dem Senden steht „angefragt …“; hat der Runner die Aktion ausgeführt, klappt die Karte zusammen und die nächste rückt nach. Die Zahl steht auch im Titel des Browser-Tabs, z. B. `(6) Software Factory – Admin`. Das **Suchfeld** (`/` springt hinein, Esc leert es) filtert bei jedem Tastendruck Karten und Zeitleiste nach Repo, Nummer bzw. Spec-ID, Titel, Status und Abhängigkeit (alle Wörter müssen passen), nicht die Statusleiste. Daneben filtern drei Kästchen die Zeilen der Zeitleiste nach Statusgruppe: **Geschlossen** (fertig), **Geplant** (nicht übergebene Specs und Issues mit `factory:new`) und **Aktiv** (alles dazwischen, auch was auf dich oder auf Abhängigkeiten wartet). Vorgabe: Geschlossen aus, die anderen an; der Browser merkt sich die Wahl. Für jede ausgeblendete Gruppe steht unter der Zeitleiste, wie viele Zeilen sie verbirgt (z. B. „86 geschlossene Issues nicht angezeigt“), mit einem Knopf zum Zeigen. Statusleiste und „Wartet auf dich“ filtern die Kästchen nicht; eine gewählte Zeile bleibt sichtbar.
-3. **Zeitleiste:** ein Zeitfenster von 6 (Vorgabe), 12, 24, 72 oder 144 Stunden mit einer Achse und einem „jetzt“ für alle Repos; die Zeitzone steht einmal am rechten Rand. Eine Gruppe je Repo, eine Zeile je Factory-Issue (wartet auf dich, in Arbeit, fertig in den letzten 7 Tagen) und je nicht übergebener Spec. Links Status-Icon (der Status steht im Tooltip), Nummer und Titel; rechts die Phasen als Balken (Klärung, Bau, Abnahme, Review, wartet auf dich, wartet automatisch, Fehlschlag) mit Marken für Start, Ende, bestandene und offene Gates und den Stand jetzt. Ein Dreieck (Farbe der Phase, Rand in der Farbe des Grunds) zeigt, wo ein Lauf nach einer Wartezeit beginnt; wo ein Dreieck steht, zeichnet die Seite keinen Kreis daneben. Die Zeiten kommen aus `events.jsonl` und `metrics.jsonl`; ist ein Issue älter als `events.jsonl`, zeigt die Zeile nur den aktuellen Status seit dem Label-Wechsel. Ohne Beleg bleibt eine Spanne leer oder gestrichelt (z. B. eine Spec, die noch nicht übergeben ist); die Seite erfindet keine Zeiten. Eine Wartezeit, die vor dem Fenster begann, nennt am linken Rand ihre ganze Länge (`‹ 20 h`).
-4. **Detail** der gewählten Zeile: Übergabe, Grund, wer als Nächstes dran ist, seit wann, nächster Schritt und die Aktionen (siehe „Handeln vom Board“); rechts der Stufen-Verlauf mit der Güte jeder Zeit (Quellzeit, beobachtet, ungefähr, unbekannt), seit #87 mit den Belegen aus git und GitHub: wann das Feature in die Roadmap kam und seine Spec vollständig war (erster Commit auf dem Standard-Branch), Reviews mit Freigabe, Änderungswunsch, zurückgenommener oder veralteter Freigabe, und der Merge getrennt davon („Freigabe nicht belegt“, wenn keine wirksame Freigabe eines vertrauenswürdigen Logins da ist). Ohne Beleg steht „Zeit unbekannt“, ohne Punkt; Lücken nennt ein Hinweis „Unvollständig“. Seit #88 geht eine Zeile über den Merge hinaus nur mit Release oder Deploy, die nachweislich aus dieser Änderung kommen (derselbe Merge-Commit oder ein ausdrücklicher Verweis auf PR oder Feature): Release mit Tag und Zeit, Deploy mit Umgebung, Beginn, belegtem Ergebnis und Zeit des Erfolgs; Fehlschläge und Rollbacks bleiben im Verlauf, eine wartende Deploy-Freigabe für den Merge-Commit steht mit ihrer Wartezeit dabei. Und **Ganzer Verlauf** (siehe unten). Nur für die gewählte Zeile fragt die Seite `/api/timeline` ab.
-5. **Drilldowns:** vier Knöpfe unten, jeder öffnet ein Fenster über der Seite (immer nur eines; oben wechselst du zwischen ihnen; Esc, **Schließen** oder ein Klick daneben schließt es, der Fokus kehrt zum Knopf zurück): **Statistik**, **System** (Runner, Server-Kapazität, Version mit Notizen und Weg zurück, laufende Läufe mit Stoppen, Zustand mit Nutzungslimit, Heartbeat, Incidents und Vorschauen, Checks ohne Repo), **Repos** (alle beobachteten Repos mit Zustand, Reparieren, Pausieren bzw. Fortsetzen, Abhängen und Checkliste; daneben ein neues Repo anbinden) und **Log des Runners**. Der Inhalt aktualisiert sich weiter, ohne die Rollposition, Entwürfe oder die Pause des Logs zu verlieren.
+Each timeline row shows phases and gates backed by `events.jsonl` and `metrics.jsonl`. A triangle marks a run that starts after a wait. Older records fall back to status changes recorded in GitHub. The selected issue's detail shows who acts next, the evidence for timestamps and applicable roadmap, spec, review, merge, release and deployment events. Release and deployment appear when a commit or explicit reference ties them to the change. **Full history** shows the jobs, their outcomes and the time spent waiting for a human, an agent slot, CI, dependencies or a usage-limit reset. It links to the issue, PR, CI and preview where available.
 
-- **Kopf jeder Repo-Gruppe: Deploy-Stand** je Umgebung (`staging`, `production`, `release`, soweit das Projekt sie hat): Version bzw. Commit des letzten Deploys, Ergebnis, Zeit und ein Link auf den Lauf. Wartet ein Lauf auf deine Freigabe, steht das dort mit der Wartezeit. Projekte ohne Umgebungen zeigen hier nichts. Im selben Kopf stehen Checks, die Pipelines-Version, die Abhängigkeits-Updates und der Stand der Einrichtung als Knopf, der das Fenster **Repos** öffnet.
-- **Was auf dich wartet** (die Karten unter der Statusleiste), jeweils mit Wartezeit, Art, Titel und Link auf die genaue Stelle bei GitHub:
+Use **Statistics**, **System**, **Repos** and **Runner log** for detail. Repository headers show deployment state, pending approvals, health checks, pipeline version and dependency updates where applicable. The statistics view and `factory-stats` share the same calculations for merge lead time, build steps and CI wait time. Compare 7, 14, 30 or 90 days, or equal periods on either side of a date. The server capacity view counts agent memory limits, observability, previews, current deployments, and system overhead. It warns when reserve memory falls below 1 GB or disk use exceeds 85%.
 
-  | Art | Was | Erledigt, wenn |
-  |---|---|---|
-  | Rückfrage, Abgelehnt, Fehlgeschlagen, Pausiert | Factory-Issues mit diesem Status; eine Rückfrage zeigt Frage und Optionen (mit Empfehlung) | das Issue einen anderen Status hat |
-  | Review | Factory-PR bereit zum Merge: Checks, mergebar ja/nein, Einschätzung. Aufklappbar zu einer Zusammenfassung (Einschätzung, Gebautes, Kriterien, Abnahme-Runde, Annahmen, Checks, Vorschau, Links auf Diff und PR) | der PR gemergt oder geschlossen ist |
-  | Freigabe | ein Lauf, der an `production` oder `release` auf deine Freigabe wartet | du freigegeben oder abgelehnt hast |
-  | Incident, Deploy kaputt | offene Issues mit Label `incident` bzw. `deploy-failed` | das Issue geschlossen ist |
-  | PR | andere offene PRs (der Bump-PR der Factory für `factory-pipelines` auf `factory/pipelines-…`, der Status-PR für `features/INDEX.md`, PRs von Menschen, Sicherheits-Updates der Bots) mit Check-Stand | der PR gemergt oder geschlossen ist |
-  | To-do | nicht abgehakte Punkte unter „Voraussetzungen (Mensch)“ in Plattform-Specs, die in `features/INDEX.md` nicht `Done` sind | der Punkt abgehakt oder die Spec `Done` ist |
-  | To-do | Secret-Namen, die ein gemergter Build gemeldet hat („Secret … setzen“), je Umgebung | die Umgebung nach dem Merge grün deployt hat |
-  | Spec | Features mit Status `Planned` in `features/INDEX.md` ohne Factory-Issue, dessen Titel mit ihrer ID beginnt | das Issue angelegt ist |
+### Act from the board
 
-- **Abhängigkeits-Updates (n):** PRs von Dependabot und Renovate stehen nicht unter den Einträgen, sondern eingeklappt im Kopf der Repo-Gruppe. Sie zählen nicht zu „Wartet auf dich“. Aufgeklappt ist jedes Update eine Zeile: was von welcher auf welche Version aktualisiert wird, die Stufe (Patch, Minor, Major; aus den Versionen im Titel, bei Renovates „to v5“ Major), Alter, Check-Stand und Link. Digests, Gruppen-Updates ohne Versionen und Titel, die die Seite nicht lesen kann, zeigen „unbekannt“ und den Titel, wie er ist. Ausnahmen, die normale PR-Einträge bleiben: Sicherheits-Updates (ein Label mit `security` oder `vulnerab` im Namen, oder `[SECURITY]` im Titel, wie Renovate es setzt), ein Renovate-PR für `factory-pipelines` (er bringt Upgrade-Schritte mit) und PRs auf Branches `factory/…` (darunter die Bump-PRs der Factory). Dependabot markiert Sicherheits-Updates von sich aus weder im Titel noch mit einem Label, und den Text des PRs liest die Seite nicht: Solche PRs landen in der Gruppe, solange kein Label sie markiert.
-- **Triage der Abhängigkeits-Updates:** Der Knopf **Triage** an einem Update und **Triage für alle** oben in der aufgeklappten Gruppe lassen einen Agent die Updates einschätzen. Die Seite legt nur eine Anfrage ab (`triage/requests/` im Datenordner); der Runner startet einen Triage-Lauf je Repo, wenn ein Platz frei ist, den in diesem Durchlauf kein Issue braucht. Ein Triage-Lauf schiebt also nie Arbeit an Specs nach hinten, belegt aber, solange er läuft, einen Platz von `maxParallel`. Ein Lauf deckt alle angefragten Updates eines Repos ab (höchstens 10, weitere folgen im nächsten Lauf).
-  - **Wer:** Die Knöpfe sieht nur, wem der Runner auch Antworten abnimmt: die Logins in `allowedUsers` und der Login der Factory selbst (`gh` auf dem Server, steht in `runner.json`). Wer nur in `admin.users` steht, sieht sie nicht; eine Anfrage von ihm weist die Seite ab, und der Runner prüft den Login noch einmal. Angefragt werden kann nur, was das Board gerade als Abhängigkeits-Update zeigt (Sicherheits-Updates und andere normale PR-Einträge nicht). Eine zweite Anfrage für ein Update, dessen Triage schon angefordert ist oder läuft, bewirkt nichts.
-  - **Was der Agent sieht:** Der Runner holt mit seinem eigenen `gh` den Diff, Titel, Text und Labels des PRs, die Checks seines Head-Commits (bei roten Checks das Ende des Logs) und in einem kurzen Klon-Container die Dateien des Repos auf dem Stand des PRs. Der Agent liest das nur lesend, dazu Release Notes und Changelog im Web. Er bekommt **keinen GitHub-Token** und kein anderes Geheimnis außer dem Claude-Zugang, läuft im Standard-Job-Image (nicht im Projekt-Image) und hat in Claude Code kein Bash: Er kann nichts installieren, bauen, testen oder ausführen und nichts nach GitHub schreiben. Was CI auf dem PR schon gelaufen ist, gilt als Beleg für „baut und Tests grün“.
-  - **Das Urteil:** je PR *Mergen* (warum unbedenklich), *Ablehnen* (Grund, und ob nur diese Version oder die ganze Hauptversion zu ignorieren ist) oder *Zurückstellen* (bis wann), jeweils mit Risiko (niedrig, mittel, hoch) und einer Liste, was geprüft wurde und was nicht. Der Runner prüft die feste Form und schreibt das Urteil als Kommentar in den PR, in der Projektsprache, mit dem Marker `<!-- software-factory:triage:<commit> -->`. Eine neue Triage desselben PRs schreibt einen neuen Kommentar. Am Update auf dem Board stehen Urteil, Risiko, Grund und der Link zum Kommentar.
-  - **Nur ein Rat:** Die Factory mergt, schließt und labelt Abhängigkeits-PRs nie und schreibt keine Befehle an Dependabot (`@dependabot …`). Mergen oder ignorieren machst du auf GitHub.
-  - **Veraltet:** Bekommt der PR einen neuen Commit (der Bot hat rebased oder auf eine neuere Version gewechselt), steht am Urteil „veraltet“; eine neue Triage schätzt den neuen Stand ein.
-  - **Fehlgeschlagen:** Ohne gültiges Urteil (keine Datei, falsche Form, Claude-Fehler, Zeitlimit `jobTimeoutMinutes`) schreibt der Runner keinen Kommentar; das Board zeigt „Triage fehlgeschlagen“ mit dem Grund. Ein Repo, das nicht in `repos` steht, wird abgewiesen.
-  - **Kosten:** Triage-Läufe stehen in `metrics.jsonl` mit `"kind":"triage"` und `"phase":"triage"`, gehören zu keinem Issue und zählen in `factory-stats` und der Statistik der Seite in einem eigenen Abschnitt, nicht in den Zahlen der Issues. Ein kleineres Modell dafür: `models.triage` (unten).
-- Die Repo-Gruppen sind nach ihrem am längsten wartenden Eintrag sortiert; Repos ohne offene Einträge zeigen nur ihren Kopf. Ist ein Repo nicht lesbar (Rechte, Tippfehler in `repos`), steht der Fehler im Kopf seiner Gruppe und die Zähler der Statusleiste sagen, dass sie unvollständig sind; die anderen Repos laden trotzdem.
-- **Nichts wird gespeichert:** Die Seite leitet jeden Eintrag bei jedem Laden aus GitHub und den Lauf-Zusammenfassungen unter `runs/` im Datenordner ab und hält das Ergebnis pro Repo etwa 60 Sekunden vor. Pro Repo sind das zwei Aufrufe (eine GraphQL-Abfrage, die wartenden Workflow-Läufe), dazu bei Bedarf einer für die Plattform-Specs und einer je wartendem Lauf. Die Seite liest nur; sie schreibt nichts nach GitHub.
-- Optionen einer Rückfrage, die Review-Zusammenfassung und die Secret-Namen kommen aus den strukturierten Feldern der Berichte (`factory-report`). Melden Läufe sie nicht, zeigt die Rückfrage nur ihren Titel, das Review bleibt eine Zeile, und Secret-To-dos entfallen.
-- **Handeln vom Board** (statt auf GitHub zu wechseln):
+| Item | Action | Effect |
+| --- | --- | --- |
+| Question | Answer with an option or free text | Posts an issue comment and resumes work |
+| Review | Request a change | Posts an issue comment and continues work on the same PR |
+| Failed issue | Retry, optionally with a note | Posts a comment and queues another attempt |
+| Incident or failed deployment | Hand over to the Factory | Adds the `factory` label |
+| Platform prerequisite | Confirm completion | Comments on the waiting issue |
+| Spec ready for handover | Hand over | Opens a labeled issue pointing to the spec |
 
-  | Eintrag | Aktion | Was auf GitHub passiert |
-  |---|---|---|
-  | Rückfrage | Option wählen, Notiz dazu (optional); oder ohne Auswahl eine eigene Antwort | Kommentar im Issue; die Factory macht weiter wie nach einer Antwort auf GitHub (ein gewählter Buchstabe kommt mit dem Text der Option beim nächsten Lauf an) |
-  | Review | **Änderung wünschen** mit Text | Kommentar im Issue; die Factory ändert denselben PR |
-  | Fehlgeschlagen | **Erneut versuchen**, Hinweis optional | Kommentar im Issue; neuer Versuch |
-  | Incident, Deploy kaputt | **An die Factory übergeben** | das Label `factory` wird gesetzt; die Factory prüft das Issue wie jedes andere |
-  | To-do (Voraussetzung einer Plattform-Spec) | **Bestätigen**, nur solange das Factory-Issue der Spec mit einer Rückfrage wartet | Kommentar „Voraussetzung erledigt: …“ in diesem Issue; die Factory prüft erneut |
-  | Spec (nicht übergeben) | **Übergeben** | neues Issue `<ID>: <Name>` mit der Zeile `Spec: …` und Label `factory`, wie `/to-factory` es anlegt |
+For App repositories, actions and triage require a login in `allowedUsers`. In legacy mode, the host's legacy login also counts. The admin service records the request, and the runner validates and performs it. Stale requests are rejected when the issue has moved on and repeat requests are deduplicated. Board handover skips the local `/to-factory` preflight and still goes through the Factory's normal spec check. Use the GitHub links to merge, grant deployment approvals, close issues or edit specs.
 
-  - **Nie vom Board:** Mergen, Deploys freigeben, Issues schließen, Specs ändern. Dafür bleiben die Links nach GitHub. Eine gestohlene Sitzung der Admin-Seite kann die Factory so höchstens in eine falsche Richtung schicken, was das Review auffängt, aber weder den Standard-Branch noch production ändern.
-  - **Wer:** dieselben Logins wie bei der Triage: `allowedUsers` und der Login der Factory selbst. Wer nur in `admin.users` steht, sieht das Board ohne Knöpfe; eine Anfrage von ihm weist die Seite ab, und der Runner prüft den Login noch einmal.
-  - **Wie:** Die Seite legt nur eine Anfrage ab (`actions/requests/<id>.json` im Datenordner, die id ist ein Hash über den Inhalt). Der Runner führt sie beim nächsten Durchlauf aus (spätestens nach `pollSeconds`) und schreibt mit seinem GitHub-Login. Jeder Kommentar beginnt mit dem unsichtbaren Marker `<!-- software-factory-board: <login> <id> -->` und endet mit der Zeile „Auf dem Board der Admin-Seite gesendet von `<login>`“. Der Runner zählt so einen Kommentar als Antwort des genannten Logins, wenn er ihm vertraut, und nur, wenn er selbst ihn geschrieben hat; derselbe Marker im Kommentar eines anderen Accounts zählt nicht. Text ist auf 2000 Zeichen begrenzt und geht als reiner Text über die Standardeingabe an `gh`, ohne HTML-Kommentare.
-  - **Veraltet:** Eine Anfrage nennt den Stand, den das Board zeigte (Status und den Kommentar der Factory, auf den sie antwortet). Ist das Issue inzwischen weiter (anderer Status, neue Meldung der Factory, geschlossen), tut der Runner nichts, und am Eintrag bzw. im Kopf der Repo-Gruppe steht, warum. Dieselbe Anfrage zweimal ergibt einen Kommentar.
-  - **Rückmeldung:** Bis der Runner gehandelt hat, steht an der Karte „angefragt …“ und im Detail „gesendet“; danach „Antwort … gesendet“ mit Link, bis das Issue weitergeht (z. B. sobald ein Platz frei ist), oder der Grund einer Abweisung bzw. ein Fehler. Ergebnisse zu Einträgen, die nicht mehr da sind (übergebene Spec, weitergegangenes Issue), stehen eine Viertelstunde im Kopf der Repo-Gruppe. Eine Karte, deren Aktion der Runner ausgeführt hat, verlässt die Reihe „Wartet auf dich“. Im Log steht je Aktion eine Zeile `admin:action` (Seite) und `board:action` (Runner) mit Login, Aktion, Ziel und Ergebnis, ohne den Text.
-  - **Übergeben ohne Vorprüfung:** Das Issue entsteht ohne die lokale Vorprüfung von `/to-factory`. Die Prüfung der Factory wendet dieselben Regeln an; eine schwache Spec kommt als Rückfrage oder Ablehnung zurück. Abhängigkeiten nennt das Issue nicht, die Prüfung findet sie in der Spec.
-- Alle Texte kommen als reiner Text auf die Seite: kein Markdown, keine Bilder von außen, Links nur mit `https`.
+### Triage dependency updates
 
-**Repos anbinden, einrichten, pausieren und abhängen (#49).** Ohne SSH, für jeden Login aus `admin.users`:
+Dependabot and Renovate updates appear in each repository's dependency group, with versions, update level (patch, minor or major), age and check status where available. Factory branches, marked security updates, and Renovate updates for Factory pipelines remain in the PR list.
 
-- **Anbinden:** Im Fenster **Repos** zeigt „Repos zum Anbinden zeigen“ die Repos, die noch nicht angebunden sind, die der GitHub-Login der Factory lesen kann und deren Besitzer bekannt ist: konfigurierte GitHub Apps, der Legacy-Login, die Besitzer schon angebundener Repos und die Einträge in `admin.repoOwners` (z. B. `"repoOwners": ["meine-firma"]`). Andere Repos bietet die Seite nicht an, und eine Anfrage für sie weist sie ab. **Anbinden** startet `scripts/add-repo.sh besitzer/repo` als eigene systemd-Unit, wie den Rollout: dieselben Schritte wie auf dem Server (Labels und Config-Eintrag, im Legacy-Modus auch die GitHub-Umgebungen sowie das optionale Board). Die Ausgabe steht unter der Statusleiste („Letzte Aktion“). Der Runner liest die Config bei jedem Durchlauf und übernimmt die Issues des Repos innerhalb einer Minute. Ein schon angebundenes Repo noch einmal anbinden ändert nichts und meldet Erfolg.
-- **Nicht auf der Seite:** neue Projekte anlegen (`new-project.sh`, die nächsten Schritte sind ohnehin lokal) und den Betrieb auf diesem Server einrichten (`enable-operations.sh`, gibt Werte für Infisical aus).
-- **Checkliste:** Im Fenster **Repos** steht unter jedem Repo „Einrichtung: vollständig“ oder, aufklappbar, was offen ist (derselbe Stand steht als Knopf im Kopf der Repo-Gruppe): Factory-Labels (alle aus `add-repo.sh`), GitHub-Umgebungen `staging` und `production` (nur Standard-Branch, production mit Pflicht-Prüfer), Board (entfällt ohne Board), `.factory/setup.json` (gültig, mindestens ein Check), `.factory/delivery.json`, ein Workflow, der factory-pipelines aufruft, `CODEOWNERS` für `.github/`, `.factory/delivery.json` und `deploy/`, die Variablen `INFISICAL_PROJECT_ID` und `INFISICAL_IDENTITY_ID` im Repo, die Zuordnung im Incident-Intake (wenn er an ist) und, wenn laut `docs/operations.md` eine Umgebung auf diesem Server läuft, der Betrieb hier mit dem Befehl `./scripts/enable-operations.sh --repo besitzer/repo`. Was für die Betriebsart nicht gilt (ausgeliefert, kein Dienst), steht als „entfällt“. **Reparieren** führt die Schritte des Anbindens noch einmal aus; was das nicht beheben kann, ist als „von Hand“ markiert. Die Checkliste liest nur und fragt GitHub höchstens alle 10 Minuten.
-- **Pausieren:** Das Repo bleibt angebunden und sichtbar. Laufende Arbeit endet normal; danach startet die Factory dort nichts Neues: keine Läufe, keine Folgen des CI-Gates, kein Rebase und keine Aktualisierung von PRs im Review, keine Triage, keine neue Vorschau. Gespeichert als `paused` in der Config (mit Login und Zeit), also auch nach einem Neustart. Die Karte zeigt „Pausiert von … seit …“. **Fortsetzen** entfernt den Eintrag; wartende Issues starten beim nächsten Durchlauf. Von Hand: `./scripts/repo-control.sh pause|resume besitzer/repo`.
-- **Abhängen:** abgewiesen, solange ein Lauf des Repos aktiv ist (am besten erst pausieren). Entfernt das Repo aus `repos`; seine Vorschauen beendet der Runner beim nächsten Durchlauf. Labels, Issues, Board-Einträge und GitHub-Umgebungen bleiben, erneutes Anbinden macht dort weiter. Ordnet `incidents.projects` noch ein Projekt dem Repo zu, sagt die Seite das. Von Hand: `./scripts/repo-control.sh detach besitzer/repo`.
-- **Sicherheit:** dieselben Prüfungen wie bei den anderen Aktionen (Login aus `admin.users`, POST nur von der eigenen Seite, CSRF-Token). Der Repo-Name muss dem festen Muster `besitzer/name` entsprechen und in der Liste stehen, die die Seite angeboten hat; er geht als eigenes Argument an das Skript, nie in einen Shell-Befehl. Die Config schreibt nur `scripts/lib/config.sh`: unter einer Sperre, alle unbekannten Schlüssel bleiben, die Datei wird auf einmal ersetzt. Eine Aktion zur Zeit; je Aktion eine Zeile `admin:action` mit Login, Aktion, Repo und Ergebnis.
+Select **Triage** or **Triage all** to queue an assessment of up to ten PRs per repository run using a free agent slot. The agent receives read-only repository material, PR metadata and CI evidence, plus Claude access. The runner validates the output and comments with a recommendation to merge, reject or defer, the risk, rationale and evidence. A new head commit makes the recommendation stale. Triage leaves merging and closing to you and is tracked separately in the statistics. Use `models.triage` to choose its model.
 
-**In Arbeit, fertig und der Verlauf eines Issues.** Issues in Arbeit (übergeben, Prüfung, freigegeben, Bau mit dem aktuellen Schritt und der Nummer des Laufs, Abnahme, wartet auf `#…`) und fertige der letzten 7 Tage sind Zeilen der Zeitleiste; sie zählen nicht zu „Wartet auf dich“. **Ganzer Verlauf** im Detail klappt den Verlauf des gewählten Issues auf:
+### Manage repositories
 
-- jeder Lauf mit Phase, Modus (neu, Antwort, Änderungswunsch, Nacharbeit, Update …), Ergebnis, Dauer und Schritten; ein fehlgeschlagener Lauf mit dem Grund aus der Lauf-Zusammenfassung (bereinigt), ein Lauf mit Rückfrage oder Zusammenfassung aufklappbar;
-- jede Lücke dazwischen benannt: **wartet auf dich** (Rückfrage, abgelehnt, fehlgeschlagen, Review), **Warteschlange** (kein freier Platz), **wartet auf CI** (Abnahme bzw. Update bestanden, der Runner wartet nur noch auf die Checks), **wartet auf Abhängigkeiten**, **pausiert** (Nutzungslimit);
-- eine Summenzeile (Agent, wartet auf dich, Warteschlange, wartet auf CI, anderes Warten), deren Teile genau die Gesamtzeit ergeben, und Links auf Issue, PR, CI und Vorschau.
+The **Repos** view lists readable repositories from configured apps, known owners and `admin.repoOwners`. The **Attach** and **Repair** actions run the same steps as `scripts/add-repo.sh`. The checklist tracks labels, deployment environments and reviewers, boards, Factory config and conventions, workflow files, CODEOWNERS, project Infisical variables, monitoring assignments and host deployment setup. Use a human administrator for environment setup in App mode.
 
-Grundlage ist `events.jsonl` im Datenordner: Der Runner schreibt dort jeden Statuswechsel eines Issues als eine Zeile, z. B. `{"t":"2026-12-10T09:07:20.512Z","repo":"acme/shop","issue":85,"from":"checking","to":"approved"}`, beim Status `waiting` mit `"needs":[91]`. Er erfasst Wechsel, die er selbst setzt, und solche, die der Agent oder ein Mensch gesetzt hat, beim nächsten Durchlauf (also bis zu `pollSeconds` später). Ändert sich nichts, entsteht keine Zeile, auch nicht nach einem Neustart. Kurze Lücken unter 2 Minuten direkt an einem Lauf zählen zum Lauf (Takt des Runners). Für Issues, die älter sind als die Datei, baut die Seite den Verlauf im Detail aus den Label-Wechseln und Kommentaren auf GitHub; Kommentare von Menschen stehen darin mit Login und Link, ohne Inhalt. Das kostet für das gewählte Issue eine lesende GraphQL-Abfrage (Titel, PR, Label-Wechsel), die etwa eine Minute vorgehalten wird; die Zeitleiste selbst fragt GitHub nicht je Issue.
+**Pause** lets current work finish and suppresses new jobs, triage, CI follow-ups, rebases and previews for the repository. **Resume** picks up waiting work. **Detach** requires the repository to have no active runs. It removes it from the Factory configuration and stops its previews on the next cycle. The repository's GitHub labels, issues, board entries and environments remain available. On the server, use `./scripts/repo-control.sh pause OWNER/REPO`, `resume` or `detach`. Create projects and configure project deployment infrastructure from the CLI.
 
-**Statistik.** Im Drilldown **Statistik** stehen die Zahlen von `factory-stats` für ein gewähltes Repo und die letzten 7, 14, 30 oder 90 Tage, jeweils neben derselben Zahl für die Tage davor, oder für dieselbe Anzahl Tage vor und ab einem gewählten Datum (z. B. einem Rollout). Die Seite und `factory-stats` rechnen mit demselben Code (`admin/stats.ts`); unter der Tabelle stehen die beiden Aufrufe von `factory-stats`, die dieselben Zahlen liefern. Neu sind die **Durchlaufzeit bis Merge** und ihre Teile **wartet auf dich**, **Warteschlange** und **wartet auf CI** (je Median über die im Zeitraum gemergten Issues), außerdem die **Zeit je Bau-Schritt** (Architektur, Umsetzung, Tests; Median über die Bau-Läufe, aus den Schritt-Meldungen des Agents) und die **Wartezeit auf CI je Commit** (vom Push bis zum Ergebnis des CI-Gates, mit der Zahl roter und ergebnisloser Gates). Sie kommen aus `events.jsonl` und erscheinen erst für Zeiträume, die nach deren erster Zeile beginnen; davor steht „–“.
+## 7. Prepare your workstation
 
-**Gesundheit je Repo und Kapazität des Servers.** Der Kopf jeder Repo-Gruppe zeigt neben dem Deploy-Stand, soweit die Quelle eingerichtet ist:
-
-- **Checks** von healthchecks.io (App-Bereitschaft, Backup, Restore-Test) mit Zustand (ok, ÜBERFÄLLIG, AUSGEFALLEN, pausiert, nie gepingt) und der Zeit des letzten Pings, also schon bevor der Incident-Intake ein Issue öffnet. Zugeordnet wird wie beim Intake (`incidents.projects`, Tag des Checks, Namensanfang `<projekt>-`). Checks ohne beobachtetes Repo stehen unter **System → Checks ohne Repo**. Die Seite hat keinen Schlüssel: Der Runner schreibt beim Intake den Zustand aller Checks (Name, Slug, Tags, Status, letzter Ping, keine Ping-URL) in `runner.json`, die Seite liest ihn dort. Ohne `HEALTHCHECKS_API_KEY` oder ohne `incidents.enabled` fehlt die Zeile; ist healthchecks.io nicht erreichbar, steht der letzte Stand mit einem Hinweis da.
-- **factory-pipelines:** die Version, die die Workflows auf dem Standard-Branch aufrufen (eine SHA mit Kommentar `# vX.Y.Z` zählt als diese Version), neben der neuesten Veröffentlichung (höchstens einmal pro Stunde von GitHub) und ein Link auf den offenen Bump-PR (den der Factory, sonst einen von Renovate). Repos ohne Aufruf zeigen nichts.
-- **Grafana ↗** auf das Dashboard „Projekt“ des Repos, wenn `observability.domain` gesetzt ist (Projektname aus `incidents.projects`, sonst der Name des Repos).
-
-Die Kachel **Server-Kapazität** (unter **System**) rechnet wie `conventions/README.md`: Arbeitsspeicher des Servers, davon `maxParallel` × `containerMemory` für Agent-Läufe, 1,5 GB Observability (nur mit `observability.domain`), 1 GB System, Runner und Proxy, 0,5 GB je offene Vorschau und die Speicherlimits der laufenden Container der Umgebungen auf diesem Server (Compose-Projekte `<projekt>-<umgebung>`); der Rest ist die Reserve. Dazu die Belegung der Platte, die Größe des Datenordners und von Docker. Sie warnt, wenn die Reserve unter 1 GB fällt (dann gehört die nächste Umgebung auf eine eigene VM) oder die Platte zu mehr als 85 % voll ist, und nennt Container ohne Speicherlimit. Mit Observability-Stack verlinkt sie auf das Dashboard in Grafana.
-
-## 7. Deinen Rechner vorbereiten
-
-Ab hier arbeitest du **auf deinem Rechner**. Die Specs schreibst du lokal mit Claude Code; die Factory bekommt nur das fertige Ergebnis.
-
-Klone das Factory-Repo auch lokal und installiere die lokalen Skills:
+Clone the Factory repository locally using its clone URL and install its Claude Code skills:
 
 ```bash
-git clone https://github.com/thorsten-reitz/software-factory.git
+git clone FACTORY_REPOSITORY_URL software-factory
 cd software-factory
 ./scripts/install-local-skills.sh
 ```
 
-Unter **Windows** führst du das Skript in Git Bash aus. Aus PowerShell heraus geht es so, denn `bash` allein kennt PowerShell meist nicht:
+On Windows, use Git Bash. From PowerShell:
 
 ```powershell
 & "C:\Program Files\Git\bin\bash.exe" ./scripts/install-local-skills.sh
 ```
 
-Das Skript legt unter Windows Verzeichnis-Junctions statt symbolischer Links an. Dafür brauchst du weder Admin-Rechte noch den Entwicklermodus. Vorhandene, nicht verknüpfte Skills sichert es nach `~/.claude/skills-backup`.
+The script uses directory junctions on Windows and backs up existing standalone skills to `~/.claude/skills-backup`. Restart open Claude Code sessions. In a project, use `/init` to configure it, `/write-spec` to draft a feature, `/to-factory` to hand it over, or `/document-architecture` to record and verify its architecture. The installed skills link to the clone. Pull updates in that directory or rerun the installer after moving it.
 
-Danach hast du in jedem Projekt diese Befehle in Claude Code (eine laufende Claude-Code-Sitzung vorher neu starten):
+## 8. Attach a project
 
-- `/init`: richtet ein Projekt ein (Produktbeschreibung, Stack, Design, Feature-Liste)
-- `/write-spec`: erarbeitet mit dir im Interview die Spezifikation für ein Feature
-- `/to-factory`: übergibt eine fertige Spec als GitHub Issue an die Factory
-- `/document-architecture`: hält im Projekt fest, wie es gebaut ist (`docs/architecture.md`), und prüft das Dokument später gegen den Code
+The Factory works on attached repositories. It creates its status labels and the `incident` and `deploy-failed` labels, then adds the repository to its configuration. In App mode, grant access to the repository in the owning account's installation before attachment. Configure deployment environments with a human administrator as described in [GitHub Apps and Infisical](#github-apps-and-infisical). Legacy attachment can also set up environments and an optional board.
 
-Die Skills sind Verknüpfungen auf diesen Ordner. Updates holst du dir mit `git pull` darin. **Verschieb oder lösch den Ordner danach nicht**, sonst findet Claude Code die Skills nicht mehr. Hast du ihn doch verschoben, führ `./scripts/install-local-skills.sh` am neuen Ort einfach noch einmal aus.
+### Create a new project
 
-## 8. Ein Projekt anbinden
-
-Die Factory arbeitet nur in Repos, die du ihr ausdrücklich gibst. Dabei legt sie die Status-Labels und die Labels `incident` und `deploy-failed` im Repo an, dazu die GitHub-Umgebungen `staging` und `production` für Deploys (nur Branch `main`, production zusätzlich mit deiner Freigabe), trägt es in ihre Konfiguration ein und verknüpft es mit dem GitHub-Board, wenn eins eingetragen ist (optional, Schritt 5; anlegen nur mit `--new-board`).
-
-### Neues Projekt (empfohlen)
-
-Der schnellste Weg ist die Projekt-Vorlage. Wechsle auf deinem Rechner in den Ordner, in dem das Projekt liegen soll (z. B. `~/Projects`), und sag dem Skript, wo dein Server ist. Einen Projektordner musst du nicht vorher anlegen, das Skript erstellt ihn selbst:
+From your local projects directory, run:
 
 ```bash
-export FACTORY_SERVER=root@DEINE-SERVER-IP
-~/software-factory/scripts/new-project.sh mein-projekt
+export FACTORY_SERVER=root@SERVER_IP
+~/software-factory/scripts/new-project.sh example-project
 ```
 
-(Den Pfad zum Skript passt du an den Ort an, an den du die Factory in Schritt 7 geklont hast.)
+Adjust the script path to match your local clone. It creates a private GitHub repository from the template by default (`--public` changes visibility), clones it into the current directory, and attempts attachment over SSH. If you're using selected-repository App access, grant access to the new repository on GitHub and run `add-repo.sh` after creation.
 
-Das Skript erledigt drei Dinge auf einmal:
+In the project directory, write `docs/briefing.md` describing what to build, for whom and what matters. Run `/init` in Claude Code to create the project description, stack and design guidance, feature index, and `.factory/setup.json` containing install, start and check commands. Review and push the result.
 
-1. Es legt auf GitHub ein privates Repo aus der Vorlage an. Mit `--public` am Ende wird es öffentlich.
-2. Es klont das Repo in den aktuellen Ordner.
-3. Es bindet das Repo per SSH an deine Factory an, inklusive Labels (und Board, falls eins eingetragen ist).
+### Attach an existing repository
 
-Dann im neuen Projektordner:
-
-1. Leg eine kurze Projektbeschreibung als `docs/briefing.md` ab: Was soll entstehen, für wen, was ist wichtig?
-2. Starte Claude Code und führe `/init` aus. Claude stellt dir Fragen und legt daraus Produktbeschreibung, Stack, Design-Vorgaben und die Feature-Liste an, inklusive `.factory/setup.json` mit den Befehlen für Installation, Start und Prüfungen.
-3. Prüf das Ergebnis und push es.
-
-### Bestehendes Repo
-
-Ein Repo, das es schon gibt, bindest du auf der Admin-Seite an (**System → Repos**, Schritt 6d), oder **auf dem Server**:
+Use the admin page's **Repos** view or run this on the server:
 
 ```bash
 cd /opt/software-factory
-./scripts/add-repo.sh dein-github-name/dein-repo
+./scripts/add-repo.sh OWNER/REPO
 ```
 
-Führ danach im Projekt auf deinem Rechner ebenfalls `/init` aus, damit die Factory Stack und Prüfbefehle kennt.
+Run `/init` in the project on your workstation so the Factory knows its stack and checks. The runner reads the updated repository list on its next cycle.
 
-Für jedes weitere Projekt wiederholst du einfach einen der beiden Wege; einen Neustart der Factory brauchst du nicht. Mit Board landen alle Repos auf demselben.
+### Deploy a project on the same host
 
-### Betrieb auf dem Factory-Server (staging bzw. production hier)
-
-Läuft eine Umgebung des Projekts auf dem Factory-Server (Stufe `compose` oder `kamal`), richtet ein Skript alles Nötige ein: Repo anbinden, Host-Skripte von [factory-pipelines](https://github.com/thorsten-reitz/factory-pipelines), Infisical-CLI, die Host-Identität für Infisical (verschlüsselt mit `systemd-creds`), Deploy-Schlüssel und die Zuordnung für den Incident-Intake:
+For a project environment using the `compose` or `kamal` deployment mode on this server, create a project-specific Infisical Universal Auth identity with read access to the environments hosted here. Run:
 
 ```bash
 cd /opt/software-factory
-./scripts/enable-operations.sh --repo dein-github-name/dein-repo
+./scripts/enable-operations.sh --repo OWNER/REPO
 ```
 
-Vorher legst du in Infisical die Maschinen-Identität des Servers an (Universal Auth, Lesezugriff auf die Umgebungen, die hier laufen); das Skript fragt Client-ID und -Secret ab. Am Ende gibt es `DEPLOY_HOST`, `DEPLOY_HOST_KEY` und beim ersten Mal den privaten `DEPLOY_SSH_KEY` aus: diese Werte trägst du in Infisical in beide Umgebungen ein. Für jedes weitere Projekt auf diesem Server reicht derselbe Aufruf mit dem anderen Repo; Schlüssel und Identität bleiben.
+The script attaches the repo, installs the project's deployment host scripts and Infisical CLI, provisions the host identity using `systemd-creds`, configures deployment keys and sets up incident mapping. It asks for the Universal Auth client ID and secret. Save its `DEPLOY_HOST`, `DEPLOY_HOST_KEY` and first-run `DEPLOY_SSH_KEY` outputs in the project environment secrets. See [project operations conventions](../conventions/README.md).
 
-## 9. Die erste Aufgabe übergeben
+## 9. Hand over the first task
 
-1. In Claude Code: `/write-spec`. Claude arbeitet die Spec im Interview mit dir aus und legt sie unter `features/PROJ-1-name/spec.md` ab.
-2. Lies die Spec durch. **Die Spec ist der Vertrag:** Die Factory entwickelt genau das, was drinsteht, und ändert sie nie.
-3. Commit und push.
-4. `/to-factory`. Prüft die Spec zuerst lokal mit denselben Regeln wie die Factory (Widersprüche, fehlende Verträge zu anderen Features, offene Voraussetzungen, nicht gemergte Abhängigkeiten), damit du Probleme in der Spec behebst, bevor sie zur Rückfrage im Issue werden. Danach legt es ein GitHub Issue mit dem Label `factory` an, das auf die Spec zeigt.
+1. Run `/write-spec` in Claude Code. It works through the requirements with you and saves the result under `features/PROJ-1-name/spec.md`.
+2. Review the spec, then commit and push it. The Factory builds from the spec and leaves edits to you.
+3. Run `/to-factory`. Its preflight checks for contradictions, missing contracts or prerequisites, and unmerged dependencies. It opens a GitHub issue with the `factory` label and a link to the spec.
 
-Innerhalb einer Minute übernimmt die Factory. Den Fortschritt siehst du am Label des Issues, auf der Admin-Seite und, falls eingerichtet, auf dem GitHub-Board:
+The runner usually picks it up on the next polling cycle. Follow the issue labels, the admin page or the optional GitHub board.
 
-| Status | Was passiert | Was du tust |
-|---|---|---|
-| **Neu** | Issue wurde angelegt | – |
-| **In Prüfung** | Ein Agent prüft, ob die Spec testbar und widerspruchsfrei ist, und schreibt Testszenarien | – |
-| **Rückfrage** | Etwas ist unklar | Im Issue antworten |
-| **Abgelehnt** | So nicht umsetzbar | Spec überarbeiten, pushen, im Issue kommentieren |
-| **Wartet** | Geprüft, braucht aber Features, die an die Factory übergeben und noch nicht gemergt sind. Sobald sie gemergt sind, gleicht ein kurzer Prüflauf die Spec mit dem neuen Stand ab, dann wird gebaut. Wird eine Abhängigkeit ohne Merge geschlossen, kommt eine Rückfrage | – (du kannst also mehrere aufeinander aufbauende Features auf einmal übergeben) |
-| **Freigegeben** | Wartet auf einen freien Platz | – |
-| **In Arbeit** | Ein zweiter Agent entwickelt: Architektur, Umsetzung, Tests | – |
-| **Abnahme** | Ein dritter, unabhängiger Agent testet die Szenarien im Browser. Der Entwickler-Agent hat sie nie gesehen. Findet er Fehler, geht es zurück in die Arbeit (höchstens zweimal). Ist es danach immer noch nicht bestanden, landet der PR mit dem deutlichen Hinweis „Abnahme nicht bestanden“ bei dir. Parallel dazu wartet der Runner auf die CI des PRs (Schritt „Wartet auf CI“): Review gibt es erst mit grünen Checks; rote Checks gehen mit ihrem Log zurück in die Arbeit (höchstens zweimal je Freigabe) | – |
-| **Review** | Pull Request mit Belegen (und Vorschau, wenn die App eine hat) ist fertig, der Branch auf dem aktuellen Stand, CI grün. Wird inzwischen etwas anderes gemergt und der PR veraltet (die Pflicht-Checks verlangen einen aktuellen Branch), lässt die Factory ihn von GitHub rebasen; der PR bleibt im Review (Schritt „Wartet auf CI“), ohne Kommentar, und nur rote Checks danach starten einen Agent-Lauf. Bei einem Konflikt (oder in Repos ohne Pflicht-Checks) rebased ein kurzer Agent-Lauf und meldet wieder Review, sobald CI grün ist; das Issue steht so lange auf **In Arbeit** | Prüfen und mergen. Den Branch nicht selbst aktualisieren und nicht den Standard-Branch hineinmergen. Hat das doch jemand getan, prüft die Factory die fremden Commits erneut, statt den Lauf scheitern zu lassen |
-| **Fertig** | Gemergt | – |
-| **Fehlgeschlagen** | Technisch hängen geblieben | Im Issue kommentieren, dann versucht die Factory es erneut |
-| **Pausiert** | Nutzungslimit von Claude Code erreicht. Bis zum Reset startet die Factory für kein Issue einen Lauf. Danach setzt sie den Lauf automatisch fort, mit derselben Session und demselben Arbeitsstand (höchstens fünfmal) | – |
+| Status | What happens | Your action |
+| --- | --- | --- |
+| New | The issue is queued for inspection | |
+| Checking | A check agent validates the spec and writes acceptance scenarios | |
+| Question | The Factory needs clarification | Reply in the issue |
+| Rejected | The spec needs revision | Revise and push the spec, then comment |
+| Waiting | A required feature has been handed over and is still unmerged | The runner rechecks after merge or asks what to do if the dependency closes without merging |
+| Approved | The task is waiting for a free slot | |
+| In progress | A build agent designs, implements and tests the change | |
+| Acceptance | An independent agent tests the scenarios. Failed acceptance or CI can send work back for up to two retries | Check any unresolved acceptance findings at review |
+| Review | The PR has evidence and CI results. The runner keeps its branch current with a rebase and checks any new head | Review and merge the PR |
+| Done | The PR has been merged | |
+| Failed | A technical failure stopped work | Fix the cause and comment to retry |
+| Paused | Claude usage limits interrupted the run. It resumes automatically with its working state after reset, up to five times | |
 
-Bei jeder Rückfrage, Ablehnung oder Fehlermeldung genügt ein Kommentar im Issue. Die Factory sieht ihn beim nächsten Durchlauf und macht weiter.
+For a bug, open an issue with the `factory` label and describe the actual and expected behavior. A feature spec is optional for a bug.
 
-**Bugs** brauchen keine Spec: Leg ein Issue mit dem Label `factory` an und beschreib, was falsch ist und was du stattdessen erwartest.
+## 10. Review and merge the result
 
-## 10. Ergebnis prüfen und mergen
+The PR summarizes the implementation, acceptance criteria, assumptions, checks, screenshots and independent acceptance report. Review any findings and comments before merging. If you want changes, comment on the issue or use the admin board to request a change. The Factory continues on the same PR. Leave branch updates to the runner. A human merges the PR.
 
-Im Pull Request findest du, was umgesetzt wurde, jedes Akzeptanzkriterium mit Ergebnis, die Annahmen der Factory, die Ergebnisse der Prüfungen, Screenshots und den Bericht der Abnahme. Ganz unten steht eine Einschätzung: „Sicher“ oder „Bitte genau prüfen“.
-
-**Vorschau:** Für jeden Pull Request startet die Factory die App auf deinem Server. Den Link postet sie als Kommentar, sobald die App auf HTTP antwortet, z. B. `https://vorschau.deine-domain.de:4001` (mit Domain, siehe Schritt 6b) oder `http://DEINE-SERVER-IP:4001` (ohne). Login: Nutzer `factory`, das Passwort steht auf dem Server:
+When the app responds over HTTP, the runner posts a preview link, such as `https://preview.example.com:4001`. Sign in as `factory`. Retrieve the password on the server:
 
 ```bash
 jq -r .preview.password /etc/software-factory/config.json
 ```
 
-Standardmäßig läuft eine Vorschau gleichzeitig (`preview.max`). Nach Merge oder Schließen des Pull Requests wird sie entfernt. Projekte ohne Web-Oberfläche (Bibliothek, CLI, Worker) setzen in `.factory/setup.json` `"preview": false`: Dann startet die Factory keine Vorschau und postet keinen Link. Stürzt eine Vorschau ab, gibt es ebenfalls keinen Link; die Factory versucht es pro Stand höchstens zweimal (`preview:crashed` im Log). Läuft sie, antwortet aber 10 Minuten lang nicht auf HTTP, beendet die Factory sie (`preview:no-http`). Die Vorschau bekommt keine Zugangsdaten: Der Code der App kann weder auf GitHub noch auf Claude zugreifen.
+The default limit is one simultaneous preview (`preview.max`). It is removed when the PR merges or closes. Set `"preview": false` in `.factory/setup.json` for a library, CLI or worker. The runner retries a crashing preview up to twice for the same revision. It stops a running preview after ten minutes without an HTTP response. The preview container receives no GitHub or Claude credentials. Use HTTPS and sample data for previews.
 
-> Ohne Domain läuft die Vorschau über einfaches HTTP. Das Passwort hält Zufallsbesucher fern, wird aber unverschlüsselt übertragen. Richte deshalb am besten HTTPS ein (Schritt 6b) und zeig über die Vorschau keine echten Kundendaten.
-
-Gefällt dir etwas nicht, schreib es ins Issue. Die Factory arbeitet dann am selben Pull Request weiter. Passt alles, mergst du. **Gemergt wird immer von dir, nie von der Factory.**
-
-## 11. Messen und verbessern
-
-Jeder Lauf wird mit Dauer, Schritten und Ergebnis gespeichert. Auswertung auf dem Server:
+## 11. Measure and improve
 
 ```bash
-factory-stats                          # alles
-factory-stats --tage 7                 # letzte Woche
-factory-stats --seit 2026-11-20        # ab einem Datum, z. B. seit einer Änderung
-factory-stats --modell build=sonnet    # nur Issues, deren Bau mit diesem Modell lief (siehe "Modell und Aufwand je Phase")
+factory-stats
+factory-stats --tage 7
+factory-stats --seit 2026-01-01
+factory-stats --modell build=sonnet
 ```
 
-Du siehst unter anderem die Laufzeit pro Aufgabe, wie oft die Prüfung zurückfragt, wie oft die Abnahme beim ersten Mal besteht, die Zeit je Bau-Schritt und wie lange auf CI gewartet wurde.
-
-**Verbesserungs-Lauf:** Die Factory kann ihre eigenen Läufe auswerten und konkrete Änderungen an Playbook und Skills vorschlagen:
+The CLI reports timings per task and build step, question frequency, first-pass acceptance, and CI waiting time. To request an improvement run:
 
 ```bash
 factory-improve
 ```
 
-Ein Agent schaut sich Metriken, Rückfragen, Abnahme-Befunde und deine Änderungswünsche an. Findet er ein Muster mit mindestens zwei Belegen, öffnet er einen Pull Request in **deiner Kopie** des Factory-Repos (`factoryRepo` in der Konfiguration). Sonst legt er ein Issue mit der Auswertung an. Sinnvoll wird das ab etwa 20 Läufen.
+An agent uses run metrics, questions, acceptance findings and change requests to identify recurring issues. When it finds a pattern with at least two examples, it opens a PR in the repository configured as `factoryRepo`; otherwise it records its findings in an issue. Around 20 runs gives it a useful sample. Set `factoryRepo` explicitly for App mode and include the destination in the appropriate installation.
 
-Hast du einen Verbesserungs-PR gemergt, veröffentlichst du eine neue Version und holst sie auf den Server (Abschnitt 11b):
+## 11b. Publish, deploy and roll back releases
 
-```bash
-factory-rollout
-```
+From the Factory repository on GitHub, choose **Actions → release → Run workflow** on `main`. Enter a higher version such as `v1.3.0`. The workflow runs the Node tests, builds and publishes the job image to `ghcr.io/OWNER/REPO/job:VERSION`, and tags the tested commit with generated release notes. The workflow can use the optional `JOB_IMAGE` and `IMAGE_PLATFORMS` repository variables. The default platform is `linux/amd64`; set `linux/amd64,linux/arm64` to build both architectures.
 
-> Wohin Verbesserungs-PRs gehen, steht in `factoryRepo` in `/etc/software-factory/config.json`. Gehört das geklonte Repo dem GitHub-Login des Servers (Hinweis in Schritt 3), trägt `add-repo.sh` es automatisch ein; sonst trägst du es dort selbst ein.
+Flag changes that an earlier release cannot read or undo under **Not reversible**. Use the `not-reversible` PR label or the release workflow's `not_reversible` field. The admin page shows this section before you confirm a rollback.
 
-## 11b. Veröffentlichungen, Rollout und Weg zurück
+A new registry package may start private. Change visibility under **Packages → Package settings** to publish it. The image contains the Factory tools and skills. For a private image, sign in to GHCR as root with a registry credential authorized for `read:packages`. Use `docker login ghcr.io --username GITHUB_LOGIN` and enter the credential when prompted.
 
-Die Factory hat Versionen: Tags `vX.Y.Z` mit Notizen auf GitHub und einem fertigen Job-Image in der Registry. Der Server holt eine Version, statt `main` zu nehmen und das Image selbst zu bauen. Zwei Server mit derselben Version haben dasselbe Image, und es gibt einen Weg zurück.
+| Command | Result |
+| --- | --- |
+| `factory-rollout` | Installs the newest release and restarts the runner and admin services |
+| `factory-rollout v1.2.0` | Installs a specific tag |
+| `factory-rollout --previous` | Restores the previous installation |
+| `factory-rollout --main` | Updates from `main` and builds locally |
+| `factory-rollout --status` | Shows installed, previous and latest versions and local images |
 
-**Eine Version veröffentlichen.** Auf GitHub im Factory-Repo: **Actions → release → Run workflow**, Branch `main`, Version z. B. `v1.3.0` (höher als die letzte). Der Workflow
+The admin page also offers **Rollout** and **Roll back** when jobs are idle. Custom project job images rebuild against the new base on the next run. The previous version's image stays on the server until the next rollout. The installed state is recorded in `/var/lib/software-factory/release.json`. Commit or remove local edits from the Factory checkout before rolling out.
 
-1. führt die Tests aus (`node --test runner/main.test.ts admin/main.test.ts scripts/pipelines-version.test.ts`),
-2. baut das Job-Image aus `image/Dockerfile` und veröffentlicht es als `ghcr.io/<besitzer>/<repo>/job:v1.3.0`,
-3. legt den Tag auf genau diesem Commit an und eine GitHub-Veröffentlichung mit erzeugten Notizen (die PRs seit der letzten Version).
+If the image pull fails, the rollout leaves the current version in place. If an error occurs later, check `factory-rollout --status`, then use `--previous` or target a specific version. Rollback restores code, service units and the job image. Any incompatible data formats remain as written by the newer release. If the admin page is unavailable, run the commands over SSH.
 
-Sind die Tests rot oder scheitert der Build, gibt es weder Tag noch Veröffentlichung; das Image-Tag entsteht erst nach grünen Tests. Der Workflow nutzt nur `github.repository` und optional die Repository-Variablen `JOB_IMAGE` (anderer Image-Name) und `IMAGE_PLATFORMS` (Standard `linux/amd64`, für ARM-Server `linux/amd64,linux/arm64`); in einem Fork funktioniert er ohne Änderung.
-
-**Nicht umkehrbare Änderungen** (z. B. ein neues Format einer Datei im Datenordner, die eine ältere Version nicht mehr lesen kann) stehen in den Notizen unter der festen Überschrift **Not reversible**. Zwei Wege dahin: den PR mit dem Label `not-reversible` versehen (einmal anlegen: `gh label create not-reversible -R <besitzer>/<repo>`; `.github/release.yml` sortiert solche PRs unter die Überschrift), oder beim Start des Workflows das Feld `not_reversible` ausfüllen. Die Notizen lassen sich auf GitHub auch nachträglich ergänzen; die Admin-Seite liest sie bei jedem Abruf neu (höchstens alle 10 Minuten).
-
-**Das Image ist öffentlich.** Es enthält Claude Code, Werkzeuge, Playbook und Skills, keine Secrets und keine Projektinhalte. Eine neue Paket-Seite auf GitHub ist zunächst privat: nach der **ersten** Veröffentlichung einmal auf GitHub unter deinem Profil → **Packages** → `<repo>/job` → **Package settings** → **Change visibility** → **Public**. Soll es privat bleiben, meldet sich der Server einmal an der Registry an, mit einem Personal Access Token (classic) nur mit dem Recht `read:packages`:
-
-```bash
-echo DEIN_TOKEN | sudo docker login ghcr.io -u DEIN-GITHUB-NAME --password-stdin
-```
-
-Docker speichert die Anmeldung unter `/root/.docker/config.json`; `factory-rollout` lädt das Image danach ohne weiteres Zutun.
-
-**Eine Version auf den Server holen.** Am einfachsten auf der Admin-Seite mit **Rollout auf vX.Y.Z** (nur, solange kein Lauf aktiv ist; die Seite zeigt vorher die Notizen aller Versionen zwischen der laufenden und der neuesten). Oder auf dem Server:
-
-| Befehl | Was er tut |
-|---|---|
-| `factory-rollout` | neueste Veröffentlichung: Image laden, Code auschecken, Units aktualisieren, Runner und Admin-Seite neu starten. Gibt es noch keine, wie `--main` |
-| `factory-rollout v1.2.0` | genau diese Version, auch eine ältere |
-| `factory-rollout --previous` | die Version, die vorher lief (der Knopf **Zurück zu …** auf der Admin-Seite) |
-| `factory-rollout --main` | wie früher: `main` holen und das Image auf dem Server bauen. Für die Entwicklung und für Server ohne Zugang zur Registry |
-| `factory-rollout --status` | installierte, vorige und neueste Version, die Images auf dem Server |
-
-Auf dem Server gebaut wird bei einer Version nichts. Ausnahme: Projekte mit eigenem `.factory/Dockerfile`; deren Images baut der Runner beim nächsten Lauf auf dem neuen Job-Image neu (ihr Tag enthält die ID des Job-Images). Das Image der vorigen Version bleibt bis zum nächsten Rollout auf dem Server, ältere löscht der Rollout. Was installiert ist, steht in `/var/lib/software-factory/release.json`. Der Code liegt auf dem Branch `factory-release` (Upstream ist der Tag); ein Rollout schlägt fehl, solange im Factory-Ordner lokale Änderungen liegen.
-
-**Der Weg zurück.** Macht eine Version Probleme: auf der Admin-Seite **Zurück zu vX.Y.Z** oder `sudo factory-rollout --previous`. Das stellt Code, Units und Job-Image der vorigen Version wieder her, mit denselben Schutzregeln wie der Rollout (kein Lauf aktiv, Haltesignal, `admin:action` im Log mit beiden Versionen). Ist eine der Versionen, die damit zurückgenommen werden, als **Not reversible** markiert, zeigt die Seite das, bevor sie nach der Bestätigung fragt; die Daten im Datenordner bleiben dann im neuen Format. Nach dem Weg zurück bietet die Seite wieder den Rollout auf die neueste Version an, nicht noch einen Schritt zurück.
-
-**Schlägt ein Rollout fehl,** steht die Ausgabe auf der Admin-Seite unter der Aktion (bzw. in der Konsole). Lässt sich das Image nicht laden, ist nichts geändert: Workflow noch nicht fertig, Image privat (siehe oben) oder Registry nicht erreichbar (`factory-rollout --main`). Bricht er später ab, zeigt `sudo factory-rollout --status` den Stand; `sudo factory-rollout --previous` oder `sudo factory-rollout <version>` führt zurück. Reagiert die Admin-Seite nicht mehr, geht das per SSH genauso.
-
-**Vom alten Rollout umsteigen** (Server, der noch mit `git pull` auf `main` arbeitet): einmal auf dem Server
+To move from an older installation that updates by pulling `main`, run once:
 
 ```bash
 cd /opt/software-factory && sudo git pull --ff-only && sudo ops/rollout.sh
 ```
 
-Das holt die neueste Veröffentlichung und ersetzt den Befehl `factory-rollout` durch die neue Fassung. Eine vorige Version gibt es danach noch nicht; die entsteht mit dem nächsten Rollout.
+The next successful rollout records a previous version for rollback.
 
-## 12. Einstellungen
+## 12. Configuration reference
 
-Die Konfiguration liegt in `/etc/software-factory/config.json`. Die wichtigsten Werte:
+Edit `/etc/software-factory/config.json` on the server. See the [example configuration](../factory.config.example.json).
 
-| Feld | Standard | Bedeutung |
-|---|---|---|
-| `maxParallel` | `2` | Wie viele Agent-Läufe gleichzeitig laufen (Prüfung, Entwicklung, Abnahme, Verbesserung, Triage), über alle Repos zusammen |
-| `model` | `opus` | Modell für alle Agents, soweit `models` für eine Phase nichts anderes sagt |
-| `models` | leer | Modell und Aufwand je Phase, siehe unten. Ohne Einträge ändert sich nichts |
-| `language` | `de` | Factory-Sprache: Admin-Seite, Spalten des GitHub-Boards (falls eingerichtet) und Hinweise auf dem Server (`de` oder `en`). Die Sprache der Ausgaben in einem Projekt (Issues, PRs, Dokumente) steht in dessen `.factory/setup.json` → `language`, siehe README |
-| `jobTimeoutMinutes` | `90` | Danach wird ein Lauf abgebrochen |
-| `ciWaitMinutes` | `60` | So lange wartet der Runner nach einem Push auf ein Ergebnis der CI-Checks des PRs; danach ist das Issue fehlgeschlagen (ein Kommentar startet einen neuen Versuch) |
-| `containerMemory` | `3g` | Arbeitsspeicher pro Agent-Container |
-| `preview.max` | `1` | Gleichzeitige Vorschauen |
-| `preview.domain` | leer | Subdomain für HTTPS-Vorschauen (Schritt 6b) |
-| `preview.domainBlock` | `true` | `false`: Die Factory bedient die Vorschau-Domain auf Port 443 nicht selbst, weil ein anderer Dienst sie über `sites.d` bedient (Schritt 6b) |
-| `admin.repoOwners` | `[]` | Weitere GitHub-Accounts oder Organisationen, deren Repos die Admin-Seite zum Anbinden anbietet (zusätzlich zum Login der Factory und den Besitzern angebundener Repos, Schritt 6d) |
-| `paused` | leer | Pausierte Repos mit Login und Zeit, z. B. `{"dein-name/dein-repo": {"by": "dein-name", "at": "…"}}`. Schreibt die Admin-Seite bzw. `scripts/repo-control.sh`; die Factory startet dort nichts Neues (Schritt 6d) |
-| `project` | leer (aus) | GitHub-Projects-Board, z. B. `{"owner": "dein-name", "number": 1}`. Optional: Ohne steht der Status in den Labels und auf der Admin-Seite; nicht erreichbar wird einmal gemeldet, die Factory arbeitet weiter (Schritt 5) |
-| `allowedUsers` | `[]` | Weitere GitHub-Nutzer, deren Antworten und Änderungswünsche die Factory annimmt. Dein eigener Login zählt immer |
-| `pipelinesRepo` | `thorsten-reitz/factory-pipelines` | Repo der CI/CD-Workflows. Für jede neue Veröffentlichung öffnet die Factory in jedem Repo, das eine ältere Version aufruft, einen Bump-PR auf `factory/pipelines-<version>` (im Factory-Repo die Zeile `conventions/pipelines-version`); merge ihn selbst. Leer (`""`): aus |
-| `improve.everyDays` | `0` (aus) | Automatischer Verbesserungs-Lauf alle X Tage. Sonst nur mit `factory-improve` |
-| `heartbeatUrl` | leer (aus) | Ping-URL eines healthchecks.io-Checks, der Runner meldet sich nach jedem Durchlauf (Schritt 6c) |
-| `observability.domain` | leer (aus) | Domain für Grafana und den Log- und Metrik-Empfang; gesetzt richtet `setup.sh` den Observability-Stack ein (Schritt 6c) |
-| `incidents.enabled` | `false` | Alarme von healthchecks.io und Grafana als Issues mit Label `incident` (Schritt 6c) |
-| `incidents.projects` | – | Projektname → Repo, z. B. `{"meine-app": "dein-name/meine-app"}` |
-| `incidents.fallbackRepo` | leer | Repo für Alarme ohne zugeordnetes Projekt |
+| Setting | Default | Purpose |
+| --- | --- | --- |
+| `githubApps` | Empty | App mapping by GitHub repository owner |
+| `infisical` | Unset | Host credential project, environment and service-specific references |
+| `allowedUsers` | `[]` | GitHub logins authorized to answer and request changes. The host login also counts in legacy mode |
+| `project` | Unset | Optional GitHub Projects board with an owner and project number |
+| `admin.repoOwners` | `[]` | Additional owners whose readable repositories are candidates for attachment |
+| `paused` | Empty | Repositories paused through the admin page or `scripts/repo-control.sh` |
+| `maxParallel` | `2` | Concurrent check, build, acceptance, improvement and triage jobs across repos |
+| `containerMemory` | `3g` | Memory limit per agent container |
+| `jobTimeoutMinutes` | `90` | Maximum agent runtime |
+| `ciWaitMinutes` | `60` | Maximum wait for CI results after a push |
+| `model` | `opus` | Default Claude model |
+| `models` | Empty | Per-phase model and effort overrides |
+| `language` | `de` | Language for the admin page, board and host messages. Project output language comes from `.factory/setup.json` |
+| `preview.max` | `1` | Concurrent previews |
+| `preview.domain` | Unset | HTTPS preview hostname |
+| `preview.domainBlock` | `true` | Set to `false` when a custom Caddy site serves the preview hostname on port 443 |
+| `pipelinesRepo` | Built-in Factory pipelines repository | Source for automated pipeline-version PRs. Set to `""` to disable |
+| `improve.everyDays` | `0` (off) | Interval for scheduled improvement runs |
+| `heartbeatUrl` | Unset | Runner heartbeat URL |
+| `observability.domain` | Unset | Hostname for Grafana and ingestion endpoints |
+| `incidents.enabled` | `false` | Opens issues for healthchecks.io and Grafana alerts |
+| `incidents.projects` | Empty | Map from project names to repositories |
+| `incidents.fallbackRepo` | Unset | Destination for unmapped alerts |
+| `releaseImage` | Derived from the clone's origin | Registry image name without a tag. Set it explicitly if the release workflow overrides `JOB_IMAGE` |
 
-**Modell und Aufwand je Phase (`models`).** Für jede Phase lassen sich das Modell (`model`, ein Alias wie `opus`, `sonnet`, `haiku` oder ein voller Modellname) und der Aufwand (`effort`, das Reasoning-Budget von Claude Code: `low`, `medium`, `high`, `xhigh`, `max`) festlegen:
+The runner reloads its configuration each polling cycle. Restart it after editing service environment credentials and for changes that require services to be reloaded.
+
+To set the Claude model and reasoning effort per phase, merge these fields into the configuration:
 
 ```json
-"model": "opus",
-"models": {
-  "check":  { "model": "opus", "effort": "high" },
-  "build":  { "effort": "high" },
-  "accept": { "model": "opus" },
-  "update": { "model": "sonnet" },
-  "triage": { "model": "sonnet", "effort": "medium" }
+{
+  "model": "opus",
+  "models": {
+    "check": { "model": "opus", "effort": "high" },
+    "build": { "effort": "high" },
+    "accept": { "model": "opus" },
+    "update": { "model": "sonnet" },
+    "triage": { "model": "sonnet", "effort": "medium" }
+  }
 }
 ```
 
-- Phasen: `check` (Prüfung), `build` (Bau, auch Nacharbeit, Änderungswunsch, CI rot), `accept` (Abnahme), `update` (die kurzen Läufe, die nur den Branch aktualisieren oder einen Konflikt lösen: Modus `update` und `reverify`) und `triage` (Einschätzung von Abhängigkeits-Updates auf der Admin-Seite, Abschnitt 6d).
-- Jeder Eintrag und jedes Feld ist optional. Was fehlt, kommt aus `model` bzw. dem Standard-Aufwand von Claude Code (dann wird kein `--effort` übergeben). `update` und `triage` ohne Eintrag nehmen `model`, nicht den Eintrag einer anderen Phase.
-- Eine unbekannte Phase, ein unbekanntes Feld oder ein Aufwand, den Claude Code im Job-Image nicht annimmt (der Runner fragt `claude --help` im Image), ist ein Konfigurationsfehler: Der Runner startet nicht (Exit-Code 78), die Admin-Seite zeigt den Fehler. Ändert sich die Konfiguration im Betrieb auf einen ungültigen Wert, arbeitet der Runner mit der letzten gültigen weiter (`config:warning` im Log). Ein Aufwand, den ein Modell nicht kennt, senkt Claude Code selbst auf die nächste kleinere Stufe.
-- Jeder Lauf hält Modell und Aufwand fest, mit denen er tatsächlich lief: in `metrics.jsonl` (`model`, `effort`, `null` = Standard), in der Lauf-Zusammenfassung unter `runs/` und im Log (`job:started`, `job:finished`). Eine Fortsetzung nach dem Nutzungslimit läuft mit Modell und Aufwand des unterbrochenen Laufs, auch wenn sich die Konfiguration inzwischen geändert hat.
-- **Vergleichen:** Ändere das Modell einer Phase an einem bestimmten Tag und vergleiche dann den Zeitraum davor mit dem danach, z. B. `factory-stats --seit 2026-12-01 --bis 2026-12-15 --modell build=opus` gegen `factory-stats --seit 2026-12-15 --modell build=sonnet` (`--aufwand build=high` entsprechend; `default` steht für „ohne Angabe“). Gezählt werden alle Läufe der Issues, deren Läufe dieser Phase mit diesem Modell liefen, damit auch die Folgen in späteren Phasen sichtbar werden (z. B. mehr Rückgaben aus der Abnahme). Unter „Modelle je Phase“ zeigt `factory-stats`, welche Modelle im Zeitraum liefen. Die Factory empfiehlt kein anderes Modell; die Prüfung schreibt die Testszenarien, auf denen die Abnahme aufbaut, und ist die Phase, bei der ein kleineres Modell am vorsichtigsten zu erproben ist.
-| `releaseImage` | leer | Job-Image der Veröffentlichungen ohne Tag. Leer: `ghcr.io/<besitzer>/<repo>/job` aus dem Repo, aus dem der Server holt (`origin`). Nur nötig, wenn im Workflow `JOB_IMAGE` gesetzt ist (Abschnitt 11b) |
+`build` covers implementation and fixes from review, failed CI or acceptance. `update` covers branch-update and re-verification runs. `triage` assesses dependency updates. Omitted model settings inherit `model`; omitted effort settings use Claude Code's default. The runner validates effort against the installed job image. Invalid startup config reports exit code 78; invalid live changes produce `config:warning` and the previous valid configuration remains active. Resumed runs retain their original model and effort.
 
-Nach Änderungen: `systemctl restart software-factory`.
+Use `factory-stats --seit DATE --bis DATE --modell build=opus` or `--aufwand build=high` to compare phases across periods. Use `default` to filter runs without an explicit effort. Model and effort are recorded in `metrics.jsonl`, run summaries and job logs.
 
-Der Standard `maxParallel: 2` passt zu einem Server mit 8 GB: zwei Läufe mit je bis zu 3 GB plus eine Vorschau. Mehr Parallelität braucht mehr Arbeitsspeicher und verbraucht vor allem schneller deine Claude-Limits. Mit einem Pro-Abo ist `1` die sicherere Wahl.
+## 13. Secure the host
 
-## 13. Absichern
+- Allow SSH and only the preview or HTTPS ports you use. For example, use `ufw allow OpenSSH`, `ufw allow 80,443/tcp` and `ufw allow 4001:4003/tcp` when exposing three preview slots. Verify SSH access before enabling the firewall.
+- Configure SSH keys and verify key-based access before disabling password authentication. Keep credential files root-readable only. Give each deployment host its own observability ingestion credentials.
+- Set `allowedUsers` to the humans who may answer and request changes. Repository users who can apply the `factory` label can hand over work.
+- For production approvals, configure a human reviewer and leave the Factory app out of ruleset bypass lists. If your plan does not support required reviewers on private repositories, use a manually started production deployment until you can enforce the approval policy.
+- See the [architecture trust boundaries](architecture.md#security-and-trust-boundaries) for container credentials, storage and the admin page.
 
-- **Firewall:** Erlaube nur SSH und die Vorschau-Ports:
+## 14. Troubleshoot
 
-  ```bash
-  ufw allow OpenSSH
-  ufw allow 80,443/tcp      # nur nötig mit HTTPS-Vorschau (Zertifikat)
-  ufw allow 4001:4003/tcp
-  ufw enable
-  ```
+| Problem | What to check |
+| --- | --- |
+| Nothing happens after `/to-factory` | Confirm the repository is attached and the issue has the `factory` label. Run `journalctl -u software-factory -f` |
+| Claude credential is missing | Set one of the values in step 4 and restart the runner |
+| App reports `repo:error` | Run `bun run runner/github-cli.ts OWNER/REPO` from the installation directory. Check the owner mapping, installation access and signing-key source |
+| Admin page is unreachable | Check DNS and `factory-admin status`. For `redirect_uri`, check the OAuth callback. For a 403 after sign-in, check `admin.users` |
+| Runner cannot find its job image | Run `factory-rollout` or `factory-rollout --main`. Check scheduled Docker cleanup and exclude images with `--filter "label!=software-factory.keep"` |
+| GitHub Projects reports `unreachable` | Check the app's Projects access or the legacy login's `project` scope. The runner continues using labels |
+| Issue is marked Failed | Read the issue comment, fix the cause and reply there |
+| Preview link is missing | It appears after a successful HTTP probe. Check `preview.max`, the preview command in `.factory/setup.json`, DNS, ports and logs for `preview:crashed` |
+| Claude usage limit was reached | The Factory resumes after the reset. If it happens repeatedly, lower `maxParallel` or use an API key |
+| New image is unavailable or rollout fails | Confirm the release workflow finished. Check registry access. Use `factory-rollout --status` to see the installed version |
+| Admin page cannot fetch release notes | Check the configured authentication for the Factory release repository. Rollout and rollback are available over SSH |
+| Grafana is unreachable | Check DNS, `preview.domain`, `factory-obs compose ps` and Caddy validation. Use `factory-obs site` to regenerate the Caddy site |
+| No issue appeared for an alert | Check `incident:unmapped` or `incident:source-error` in the logs. Verify the project mapping and source access. Restart after changing `secrets.env` |
+| A closed incident did not reopen | The runner opens another issue when the alert recovers and fires again |
 
-  Alternativ geht das auch über eine Firewall deines Hosters, falls er eine anbietet.
-- **SSH-Key statt Passwort:** Hinterlege deinen SSH-Key (`ssh-copy-id root@DEINE-SERVER-IP` oder in der Oberfläche deines Hosters) und schalte danach die Passwort-Anmeldung ab.
-- **Zugangsdaten:** Token und Vorschau-Passwort liegen nur in `/etc/software-factory/` (nur für root lesbar). Teil diese Dateien nie und häng sie nie an ein Issue.
-- **Wer darf mitreden:** Die Factory nimmt Antworten und Änderungswünsche nur von dir an (und von Personen unter `allowedUsers`). Kommentare anderer ignoriert sie und zeigt sie dem Agent nicht. Aufgaben einstellen kann jeder, der im Repo Labels setzen darf. Bind trotzdem zuerst private Repos an.
-- **Freigabe für production:** Im App-Modus richtet ein menschlicher Repo-Administrator die Umgebungen und Freigaben ein. Im Legacy-Modus trägt `add-repo.sh` den Besitzer des Repos als Pflicht-Prüfer der Umgebung `production` ein. Läuft die Factory auf dem Server unter deinem eigenen GitHub-Login, könnte ein Agent mit diesem Token Deploys theoretisch selbst freigeben. Sicherer ist ein eigener GitHub-Account für die Factory (dann `allowedUsers` mit deinem Login). In privaten Repos ohne GitHub Pro/Team legt `add-repo.sh` production ohne Pflicht-Freigabe an und sagt das; starte production-Deploys dann nur von Hand.
-- **Observability:** Grafana hat einen eigenen Login, Logs und Metriken nimmt der Server nur mit dem Zugang je Host an (`factory-obs ingest-user`). Die Zugänge liegen wie alles andere unter `/etc/software-factory/`.
-
-## 14. Wenn etwas hakt
-
-| Problem | Lösung |
-|---|---|
-| Nichts passiert nach `/to-factory` | `journalctl -u software-factory -f` ansehen. Hat das Issue das Label `factory`? Ist das Repo mit `add-repo.sh` angebunden? |
-| `config:error … Weder CLAUDE_CODE_OAUTH_TOKEN noch ANTHROPIC_API_KEY` | Schritt 4 wiederholen, dann `systemctl restart software-factory` |
-| Admin-Seite nicht erreichbar | DNS-Eintrag prüfen (Schritt 6d), `factory-admin status`. Zeigt GitHub einen Fehler zur `redirect_uri`, stimmt die Callback-URL der OAuth App nicht. „403 Forbidden“ nach dem Login: Dein Login fehlt in `admin.users`: `sudo factory-admin configure` |
-| `config:error … Job-Image … fehlt`, Runner steht | Das Job-Image wurde gelöscht, meist durch `docker image prune -a` oder `docker system prune -a` (es wird nur während der Läufe benutzt). Neu holen: `factory-rollout` (bzw. `factory-rollout --main` auf einem Server, der `main` nutzt) oder auf der Admin-Seite **Rollout** (der Knopf **Runner neu starten** allein reicht nicht). Kommt es wieder, löscht ein Aufräum-Job es regelmäßig: `grep -rn prune /etc/cron* /var/spool/cron` zeigt ihn, z. B. `/etc/cron.d/docker-image-prune`. In dessen Zeile nach `prune` den Filter `--filter "label!=software-factory.keep"` ergänzen (mit `nano`, gerade Anführungszeichen); das Job-Image und die Projekt-Images tragen dieses Label. `setup.sh` warnt bei solchen Jobs ohne den Filter |
-| Beim Token-Einfügen landet ein Teil als Befehl in der Shell | Der Token wurde umgebrochen. `history -c` ausführen (löscht den Rest aus dem Verlauf), dann Schritt 4 mit Strg+D wiederholen |
-| `board:error` mit `unreachable` in den Logs, Hinweis auf der Admin-Seite | Die Factory arbeitet ohne Board weiter. Board gewünscht: `gh auth refresh -s project`, dann `systemctl restart software-factory`; sonst `project` aus der Config entfernen |
-| Status **Fehlgeschlagen** | Der Fehler steht als Kommentar im Issue. Ursache beheben, dann im Issue kommentieren |
-| Vorschau lädt nicht bzw. kein Link im PR | Der Link kommt erst, wenn die App antwortet; nach jedem neuen Stand dauert das 1–2 Minuten. `preview:crashed` im Log (`journalctl -u software-factory`): Der `preview`-Befehl in `.factory/setup.json` passt nicht. Ist schon eine Vorschau aktiv (`preview.max`), bekommt der PR keine weitere. Mit Domain: Zeigt die Subdomain auf den Server und sind Port 80 und 443 offen? |
-| Claude-Limit erreicht | Das Issue steht auf **Pausiert**, die Factory macht nach dem Reset von selbst weiter. Früher fortsetzen: `/var/lib/software-factory/limit.json` löschen und im Issue kommentieren. Passiert es oft: `maxParallel` senken oder auf API-Key umsteigen |
-| Neue Version der Factory holen | Workflow **release** starten, dann `factory-rollout` oder **Rollout** auf der Admin-Seite (Abschnitt 11b) |
-| `factory-rollout`: Job-Image nicht ladbar | Nichts wurde geändert. Workflow **release** noch nicht fertig? Image privat: `docker login ghcr.io` (Abschnitt 11b). Keine Registry erreichbar: `factory-rollout --main` |
-| Nach einem Rollout läuft etwas nicht mehr | Admin-Seite **Zurück zu …** oder `sudo factory-rollout --previous` (Abschnitt 11b). Stand: `sudo factory-rollout --status` |
-| Admin-Seite: „Veröffentlichungen nicht abrufbar“ | Die Seite liest die Notizen mit dem `gh`-Login der Factory: `gh auth status`. Rollout und Weg zurück funktionieren trotzdem |
-| Grafana nicht erreichbar | Zeigt die Domain auf den Server, ist `preview.domain` gesetzt (Schritt 6b)? `factory-obs compose ps` zeigt, ob der Stack läuft. `caddy:sites-invalid` im Log: `factory-obs site` schreibt die Caddy-Site neu |
-| Kein Issue bei einem Alarm | `journalctl -u software-factory | grep incident`: `incident:unmapped` = Projekt fehlt in `incidents.projects`, `incident:source-error` = Schlüssel falsch oder Dienst nicht erreichbar. Nach Änderungen an `secrets.env` den Runner neu starten |
-| Incident-Issue wurde nicht neu geöffnet | Absicht: Hast du es geschlossen, solange der Alarm lief, öffnet erst der nächste Alarm wieder eins |
-
-## Was die Factory nie tut
-
-- Sie ändert nie deine Spec.
-- Sie mergt nie selbst.
-- Sie rät nicht bei Unklarheiten, sondern fragt im Issue nach.
-- Sie meldet nie „bestanden“, wenn die Checks nicht grün sind oder ein Testszenario durchfällt.
-- Sie arbeitet nur in Repos, die du mit `add-repo.sh` angebunden hast.
+The Factory keeps specs as written, asks for clarification when requirements are unclear, and leaves merging to a human.
