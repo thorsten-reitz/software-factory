@@ -84,6 +84,19 @@ export async function comment(repo: string, n: number, stage: string, text: stri
 }
 
 export const loginOf = (c: Comment) => c.author?.login ?? "";
+/**
+ * Ist `actual` der Login `expected`? Ein Bot heißt je nach Quelle verschieden: REST "slug[bot]", GraphQL und
+ * `gh issue list/view` "slug", `gh pr view` "app/slug". Für den Bot einer App (`expected` endet auf [bot]) zählen alle
+ * drei Formen. Annahme: Kein anderes Konto trägt den Namen der App (GitHub lehnt einen App-Namen ab, den schon ein Konto
+ * trägt). Menschliche Logins: genau, ohne Groß/klein.
+ */
+export function sameLogin(actual: string | undefined | null, expected: string | undefined | null): boolean {
+  if (!actual || !expected) return false;
+  const a = actual.toLowerCase(), e = expected.toLowerCase();
+  if (!e.endsWith("[bot]")) return a === e;
+  const bot = (l: string) => l.replace(/^app\//, "").replace(/\[bot\]$/, "");
+  return bot(a) === bot(e);
+}
 /** A migrated repository trusts its bot and pre-cutover status comments from its previous login. */
 export function factoryLoginFor(cfg: Config | undefined, repo: string | undefined) {
   const app = cfg && repo ? appFor(cfg, repo) : undefined;
@@ -92,7 +105,7 @@ export function factoryLoginFor(cfg: Config | undefined, repo: string | undefine
 export function isFactoryComment(c: Comment, cfg?: Config, repo?: string) {
   if (!c.body.includes(MARK)) return false;
   const login = factoryLoginFor(cfg, repo);
-  if (login && loginOf(c).toLowerCase() === login.toLowerCase()) return true;
+  if (sameLogin(loginOf(c), login)) return true;
   return isLegacyFactoryComment(c, cfg, repo);
 }
 
@@ -123,7 +136,7 @@ const BOARD_MARKER_RE = /^<!-- software-factory-board: ([A-Za-z0-9][A-Za-z0-9-]{
 /** Login und Anfrage eines Board-Kommentars, nur wenn der Runner ihn geschrieben hat (Login der Factory, Marker vorn) */
 export function boardComment(c: Comment, cfg?: Config, repo?: string): { login: string; id: string } | null {
   const login = factoryLoginFor(cfg, repo);
-  const current = !!login && loginOf(c).toLowerCase() === login.toLowerCase();
+  const current = sameLogin(loginOf(c), login);
   if (!current && !isLegacyFactoryComment(c, cfg, repo)) return null;
   const m = c.body.match(BOARD_MARKER_RE);
   return m ? { login: m[1], id: m[2] } : null;
