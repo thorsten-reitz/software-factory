@@ -101,16 +101,84 @@ See GitHub's [registration form guide](https://docs.github.com/en/apps/creating-
 
 #### Set up Infisical and the host credential
 
-1. In Infisical, create a project such as `software-factory`. In the `prod` environment, create one folder per GitHub owner, such as `/github/example-org-a`, `/github/example-org-b`, and `/github/example-user`. Save each complete multiline PEM as `APP_PRIVATE_KEY` in its owner's folder. Use a separate `/backup` folder for backup credentials.
-2. Create a Universal Auth machine identity such as `factory-github`, with read access limited to the signing-key folders in `prod`. Use a separate identity such as `factory-backup` with read access limited to `/backup`. If your Infisical plan does not support folder-scoped roles, use a separate project and configuration for the backup identity. Verify that each identity can read only its intended secrets. See [Infisical Universal Auth](https://infisical.com/docs/documentation/platform/identities/universal-auth).
-3. Create `/etc/software-factory/credentials/`, owned by root, with mode `0700`. Create `infisical-github.json` there, owned by root, with mode `0600`. Use the JSON shape `{"clientId":"CLIENT_ID","clientSecret":"CLIENT_SECRET"}` and enter the values in a local editor. The runner and admin service can also load the file through systemd. Add a drop-in to each service if you use this option:
+##### 1. Store the GitHub App keys in Infisical
 
-   ```ini
-   [Service]
-   LoadCredential=infisical-github.json:/etc/software-factory/credentials/infisical-github.json
-   ```
+Create or open a **Secrets Management** project called `software-factory` dedicated to the controller's signing keys. In the project's **Settings**, copy the **Project ID** for `infisical.projectId`. Open **Secrets** and select **Production** (environment slug `prod`). This is where the controller reads its keys. It does not require a GitHub deployment environment.
 
-   Keep the root-protected source file available for the host CLI and the transient admin unit used during repository attachment. When provisioning a separate backup service, give its OS user only its own systemd credential, `infisical-backup.json`. The backup resolver uses `references.backup`. Backup jobs and R2 archival are configured separately. Each target project keeps its own deployment credentials and configuration.
+At the root of that environment, create one folder per GitHub owner. Enter a single name without slashes. The leading slash belongs only in the path in `config.json`.
+
+| GitHub owner | Folder name in Infisical | Path in the Factory configuration |
+| --- | --- | --- |
+| `example-org-a` | `github_example-org-a` | `/github_example-org-a` |
+| `example-org-b` | `github_example-org-b` | `/github_example-org-b` |
+
+Open each folder, add a secret named `APP_PRIVATE_KEY` and paste the corresponding PEM as a multiline value, including the BEGIN and END lines. Save it in `prod`. For a personal account, follow the same steps with `github_example-user` if you use Infisical. The example below uses a local file for that account.
+
+##### 2. Give the controller read access
+
+Create one machine identity for the controller. The first three actions take place in the Infisical **organization**. The last two take place in the **project**.
+
+1. From the organization dashboard, open **Access Control → Machine Identities → Create**. Enter `factory-github`, select **No Access** for the organization role and create the identity. You grant project access separately.
+2. On the identity page, find **Authentication → Universal Auth**. If prompted, confirm the Universal Auth configuration. Copy the **Client ID** from this method. This is the Infisical ID, distinct from the GitHub App client ID.
+3. Select **Add Client Secret**. Give it a description such as `Factory controller host` and create it. The runner logs in repeatedly, so avoid a single-use limit. If you set an expiry, schedule rotation before that date. Copy the displayed **Client Secret** immediately and keep it secure for step 3.
+4. Open **software-factory** and choose the project role based on what the project contains.
+
+   - **Only controller signing keys** — use **Viewer**. It can read every environment and folder in the project.
+   - **Shared project** — go to **Access Control → Roles → Create Custom Project Role**. Create `factory-key-reader` with secret read access, including values, limited to `prod` and the exact folder paths above. Add one rule per path. If custom roles are unavailable, use the dedicated project option.
+
+5. In the project, open **Access Control → Machine Identities → Add Machine Identity to Project → Assign Existing**. Select `factory-github`, assign only the role chosen above and save. Check the identity's roles in the project list. Adding **Viewer** alongside a restricted role would grant project-wide access.
+
+See [Universal Auth](https://infisical.com/docs/documentation/platform/identities/universal-auth) and [Infisical roles](https://infisical.com/docs/documentation/platform/access-controls/role-based-access-controls).
+
+##### 3. Save the Infisical credentials on the server
+
+Run these commands in an interactive root Bash shell on the Factory server after `setup.sh` has installed Bun. Create the private directory first.
+
+```bash
+install -d -o root -g root -m 0700 /etc/software-factory/credentials
+cd /etc/software-factory/credentials
+```
+
+Paste the entire block below, then enter the two **Infisical** values when prompted. The secret stays hidden. The command writes `infisical-github.json` with the fields `clientId` and `clientSecret` and refuses to overwrite an existing file.
+
+```bash
+(
+  set -e
+  umask 077
+  cd /etc/software-factory/credentials
+  read -r -p 'Infisical Client ID: ' client_id </dev/tty
+  read -r -s -p 'Infisical Client Secret: ' client_secret </dev/tty
+  printf '\n'
+  printf '%s\n' "$client_id" "$client_secret" | /root/.bun/bin/bun -e '
+    const [clientId, clientSecret] = require("node:fs").readFileSync(0, "utf8").split("\n")
+    if (!clientId || !clientSecret) throw new Error("Both values are required")
+    require("node:fs").writeFileSync("infisical-github.json",
+      JSON.stringify({clientId, clientSecret}), {flag: "wx", mode: 0o600})
+  '
+)
+```
+
+Check ownership, permissions and JSON contents without printing either value. Expect `root:root 700` for the directory, `root:root 600` for the file and `true` for the JSON check.
+
+```bash
+stat -c '%U:%G %a %n' /etc/software-factory/credentials{,/infisical-github.json}
+jq -e '[.clientId, .clientSecret] | all(type == "string" and length > 0)' \
+  /etc/software-factory/credentials/infisical-github.json
+cd /opt/software-factory
+```
+
+The default services and host CLI can now read this file. After configuring the [owner mappings](#configure-owner-mappings), run `bun run runner/github-cli.ts OWNER/REPO` from the Factory directory with an installed repository. Success prints its full name.
+
+**Optional systemd configuration.** To have systemd supply a copy at startup, run `systemctl edit software-factory.service` and add the following lines above the editor's discard marker. Repeat for `software-factory-admin.service` if installed. Restart active services after saving.
+
+```ini
+[Service]
+LoadCredential=infisical-github.json:/etc/software-factory/credentials/infisical-github.json
+```
+
+Keep the source file for the host CLI and temporary admin unit used during repository attachment.
+
+**Optional backups.** Omit `references.backup` below unless you also configure backups. Give a separate `factory-backup` identity read access only to `/backup` (folder name `backup`) and supply only `infisical-backup.json` to the backup service. With project-wide roles, use a separate backup project and configuration. Target projects keep their own deployment credentials.
 
 #### Configure owner mappings
 
@@ -146,8 +214,8 @@ Merge the fields below into `/etc/software-factory/config.json`. Replace the own
     "environment": "prod",
     "references": {
       "github": {
-        "org-a-app": { "path": "/github/example-org-a", "name": "APP_PRIVATE_KEY" },
-        "org-b-app": { "path": "/github/example-org-b", "name": "APP_PRIVATE_KEY" }
+        "org-a-app": { "path": "/github_example-org-a", "name": "APP_PRIVATE_KEY" },
+        "org-b-app": { "path": "/github_example-org-b", "name": "APP_PRIVATE_KEY" }
       },
       "backup": {
         "r2-access-key-id": { "path": "/backup", "name": "R2_ACCESS_KEY_ID" },
@@ -159,7 +227,7 @@ Merge the fields below into `/etc/software-factory/config.json`. Replace the own
 }
 ```
 
-Use the HTTPS origin of your Infisical instance. Put everyone authorized to answer issues or request changes in `allowedUsers`. When a PR reaches Review, the runner first tries to request a review from the issue author. Set `reviewFallback` for each organization to a human with permission to review. For a personal repository, the default fallback is the owner.
+Set `url` to `https://app.infisical.com` (US), `https://eu.infisical.com` (EU) or the HTTPS origin of your self-hosted instance. Put everyone authorized to answer issues or request changes in `allowedUsers`. When a PR reaches Review, the runner first tries to request a review from the issue author. Set `reviewFallback` for each organization to a human with permission to review. For a personal repository, the default fallback is the owner.
 
 #### Migrate one owner at a time
 
