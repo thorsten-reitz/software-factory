@@ -44,21 +44,60 @@ Use a private GitHub App per repository owner. You can migrate one owner at a ti
 
 ### GitHub Apps and Infisical
 
-A repository owner can be an organization or a personal account. Register each app under the account that owns the repositories it will serve. An organization owner can approve the installation and later permission changes.
+#### Set up a GitHub App for the Factory controller
 
-1. In the account's **Settings → Developer settings → GitHub Apps**, create an app with a unique name and a homepage URL. Under installation availability, select **Only on this account** and turn off webhooks. The runner polls GitHub. The admin page uses a separate OAuth App.
-2. Set the app permissions below. Leave **Administration** at **No access** and leave the app out of branch-ruleset bypass lists.
+Register one private app under each account that owns repositories the Factory will manage.
 
-   | Scope | Permissions |
+1. Open the registration form. For an organization, use your profile menu → **Your organizations** → **Settings** next to the organization → **Developer settings** → **Registered GitHub Apps** → **New GitHub App**. (Personal account: profile menu → **Settings** → **Developer settings** → **GitHub Apps** → **New GitHub App**.) You can also open `https://github.com/organizations/OWNER/settings/apps/new` (personal account: `https://github.com/settings/apps/new`).
+2. Fill out the form from top to bottom.
+
+   | Form field or section | What to enter |
    | --- | --- |
-   | Repository, read and write | Contents, Pull requests, Issues, Workflows |
-   | Repository, read only | Actions, Checks, Commit statuses, Deployments, Environments, Variables |
-   | Repository, automatic read only | Metadata |
-   | Organization, read and write | Projects, if you use an organization board |
+   | GitHub App name | Use `factory-controller` if available, or give each owner a distinct name such as `factory-controller-example-org`. GitHub app names are globally unique. |
+   | Description | Optional. For example, “Runs Software Factory jobs in selected repositories.” |
+   | Homepage URL | Enter the full HTTPS URL of your Factory repository or the GitHub profile of the account that will own the app. |
+   | Identifying and authorizing users | Leave **Callback URL** blank. Keep **Expire user authorization tokens** at its default if shown. Leave **Request user authorization (OAuth) during installation** and **Enable Device Flow** off. The admin page has its own OAuth App. |
+   | Post installation | Leave **Setup URL** blank and **Redirect on update** off. |
+   | Webhook | Clear **Active** and leave the webhook URL and secret blank. The Factory polls GitHub, so it needs no webhook event subscriptions. |
+   | Permissions | Set the permissions listed below. |
+   | Subscribe to events | Leave all events unselected if the section is visible. |
+   | Where can this GitHub App be installed? | Select **Only on this account**. |
 
-3. Choose **Install App → Only select repositories**. Include the repositories the Factory watches. Also include the improvement PR repository and any release or pipelines repository under that owner if the Factory should use the same app to access them. Set `"pipelinesRepo": ""` to disable automatic pipeline-version PRs.
-4. Record the **App ID**, **slug** (from `github.com/apps/APP_SLUG`) and **installation ID** (from the installed app's settings URL). Generate a private key for each app. See GitHub's [installation guide](https://docs.github.com/en/apps/using-github-apps/installing-your-own-github-app) and [permissions reference](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps).
-5. If the repository deploys through GitHub Actions, use an administrator account to set up `staging` and `production` under **Settings → Environments**. Allow deployments from the default branch and set the required production reviewers. You can run `./scripts/add-repo.sh OWNER/REPO --environments-only` with an administrator's GitHub CLI login to set up the environments and branch policies. For an organization repository, add the required reviewers in GitHub. The Factory attaches the repository and sets up its labels. Create an optional organization board in GitHub and configure it using `project`. In App mode, the Factory synchronizes cards belonging to the board's owner.
+   Under **Repository permissions**, set these values. Leave **Administration** and other unused permissions at **No access**.
+
+   | Permission | Access |
+   | --- | --- |
+   | Actions | Read-only |
+   | Checks | Read-only |
+   | Commit statuses | Read-only |
+   | Contents | Read & write |
+   | Deployments | Read-only |
+   | Environments | Read-only |
+   | Issues | Read & write |
+   | Metadata | Read-only (automatic) |
+   | Pull requests | Read & write |
+   | Variables | Read-only |
+   | Workflows | Read & write |
+
+   Under **Organization permissions**, set **Projects** to **Read & write** only if the Factory will manage an organization board. (Personal account: skip Projects for personal repositories.) Leave **Account permissions** at **No access**.
+
+3. Click **Create GitHub App**. On the app's **General** page, record the numeric **App ID** for `appId`. The alphanumeric **Client ID** shown in the registration settings is a separate identifier.
+4. With the app settings page open, look in the browser address bar. The last segment of `https://github.com/organizations/OWNER/settings/apps/factory-controller-example-org` is the app slug (personal account: `https://github.com/settings/apps/factory-controller-example-user`). Use your actual last segment as `slug`. There is no form field called `APP_SLUG`. If the address has an extra section such as `/permissions`, take the segment immediately after `/settings/apps/`.
+5. In the app sidebar, open **Credentials → Key pairs → New key**. If the settings page displays **Private keys** under **General**, use **Generate a private key** there. GitHub downloads the signing key as a PEM file. Keep it for the [Infisical or local-key configuration](#set-up-infisical-and-the-host-credential).
+6. In the app sidebar, open **Install App** and click **Install** next to the owning organization (personal account: next to your username). Select **Only select repositories**, choose the repositories, and click **Install** again to confirm. Include the improvement PR repository and any release or pipelines repository under that owner if the Factory should use this app to access them. Set `"pipelinesRepo": ""` to disable automatic pipeline-version PRs.
+7. Find the **installation ID** on the installed app's **Configure** page. In organization settings, go to **Third-party Access → GitHub Apps → Configure** next to the app. (Personal account: **Settings → Applications → Installed GitHub Apps → Configure**.) Copy the number from the browser address bar after `/settings/installations/`. For example, use `201` from `https://github.com/organizations/OWNER/settings/installations/201` (personal account: `https://github.com/settings/installations/201`). This number goes in `installationId` and appears once the app is installed.
+
+If you have the **Client ID** and PEM but cannot locate the numeric IDs or slug, use GitHub's [JWT instructions](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/generating-a-json-web-token-jwt-for-a-github-app) to authenticate as the app. Call [`GET /repos/OWNER/REPO/installation`](https://docs.github.com/en/rest/apps/apps#get-a-repository-installation-for-the-authenticated-app) for one of the selected repositories. Its response contains all three values:
+
+| Response field | Factory setting |
+| --- | --- |
+| `app_id` | `appId` |
+| `app_slug` | `slug` |
+| `id` | `installationId` |
+
+For an optional organization board, create it in GitHub and configure it using `project`. The Factory synchronizes cards belonging to the board's owner in App mode. Leave the controller app out of branch-ruleset bypass lists.
+
+See GitHub's [registration form guide](https://docs.github.com/en/apps/creating-github-apps/registering-a-github-app/registering-a-github-app), [key management guide](https://docs.github.com/en/apps/creating-github-apps/authenticating-with-a-github-app/managing-private-keys-for-github-apps), [installation guide](https://docs.github.com/en/apps/using-github-apps/installing-your-own-github-app), [installed app settings](https://docs.github.com/en/apps/using-github-apps/reviewing-and-modifying-installed-github-apps) and [permissions reference](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps).
 
 #### Set up Infisical and the host credential
 
@@ -83,21 +122,21 @@ Merge the fields below into `/etc/software-factory/config.json`. Replace the own
     "example-org-a": {
       "appId": 101,
       "installationId": 201,
-      "slug": "factory-example-org-a",
+      "slug": "factory-controller-example-org-a",
       "keyRef": "org-a-app",
       "reviewFallback": "example-reviewer"
     },
     "example-org-b": {
       "appId": 102,
       "installationId": 202,
-      "slug": "factory-example-org-b",
+      "slug": "factory-controller-example-org-b",
       "keyRef": "org-b-app",
       "reviewFallback": "example-reviewer"
     },
     "example-user": {
       "appId": 103,
       "installationId": 203,
-      "slug": "factory-example-user",
+      "slug": "factory-controller-example-user",
       "keyFile": "/etc/software-factory/github-personal.pem"
     }
   },
@@ -270,7 +309,7 @@ The script uses directory junctions on Windows and backs up existing standalone 
 
 ## 8. Attach a project
 
-The Factory works on attached repositories. It creates its status labels and the `incident` and `deploy-failed` labels, then adds the repository to its configuration. In App mode, grant access to the repository in the owning account's installation before attachment. Configure deployment environments with a human administrator as described in [GitHub Apps and Infisical](#github-apps-and-infisical). Legacy attachment can also set up environments and an optional board.
+The Factory works on attached repositories. It creates its status labels and the `incident` and `deploy-failed` labels, then adds the repository to its configuration. In App mode, grant access to the repository in the owning account's installation before attachment. For repositories that deploy through GitHub Actions, see [project deployment environments](#configure-deployment-environments-for-a-project). Legacy attachment can also set up environments and an optional board.
 
 ### Create a new project
 
@@ -295,6 +334,16 @@ cd /opt/software-factory
 ```
 
 Run `/init` in the project on your workstation so the Factory knows its stack and checks. The runner reads the updated repository list on its next cycle.
+
+### Configure deployment environments for a project
+
+Create `staging` or `production` only in a target repository whose GitHub Actions workflows deploy to those environments. The Factory controller and this repository's standard release workflow require neither environment. The controller's read-only **Environments** permission lets it inspect setup in the repositories it manages.
+
+1. Open the target repository's **Settings → Environments → New environment** as a repository administrator (personal account: as the repository owner).
+2. Use the name referenced by the workflow, such as `staging` or `production`, then click **Configure environment**.
+3. Add the protection rules the project needs. For production, set human **Required reviewers** where your plan supports them. Under **Deployment branches and tags**, use **Selected branches and tags** and add a rule for the default branch if that is the only branch that should deploy. Save the protection rules. Open GitHub's [environment setup guide](https://docs.github.com/en/actions/how-tos/deploy/configure-and-manage-deployments/manage-environments) for plan availability and branch rule details.
+
+You can also run `./scripts/add-repo.sh OWNER/REPO --environments-only` with a human administrator's GitHub CLI login to create `staging` and `production` with default-branch policies. Verify the resulting production approvals in GitHub (organization repository: add the human reviewers there).
 
 ### Deploy a project on the same host
 
