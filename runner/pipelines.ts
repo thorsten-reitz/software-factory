@@ -11,7 +11,7 @@
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Config, isPaused } from "./config.ts";
-import { gh, log } from "./shell.ts";
+import { appGitIdentity, gh, log } from "./shell.ts";
 import { redact } from "./jobfiles.ts";
 import { texts, projectLanguage } from "./language.ts";
 import type { BumpInfo } from "./strings.ts";
@@ -268,8 +268,9 @@ export const ghHub: Hub = {
     const tree = (await gh(["api", "-X", "POST", `repos/${repo}/git/trees`, "--jq", ".sha", "--input", "-"], JSON.stringify({
       base_tree: snap.tree, tree: files.map((f) => ({ path: f.path, mode: f.mode ?? "100644", type: "blob", content: f.text })),
     }))).trim();
+    const identity = await appGitIdentity(repo);
     return (await gh(["api", "-X", "POST", `repos/${repo}/git/commits`, "--jq", ".sha", "--input", "-"],
-      JSON.stringify({ message, tree, parents: [snap.oid] }))).trim();
+      JSON.stringify({ message, tree, parents: [snap.oid], ...identity }))).trim();
   },
   async setBranch(repo, branch, sha) {
     let exists = true;

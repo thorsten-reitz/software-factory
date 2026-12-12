@@ -4,7 +4,7 @@ import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync, chownSync 
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import type { Config, Comment, Issue } from "./config.ts";
-import { log, gh, docker } from "./shell.ts";
+import { jobGitHub, log, gh, docker } from "./shell.ts";
 import { CONTAINER_UID, redact } from "./jobfiles.ts";
 import { boardText, texts, projectLanguage } from "./language.ts";
 import { MARK, stageOf, isFactoryComment } from "./issues.ts";
@@ -206,10 +206,10 @@ export async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
     rmSync(src, { recursive: true, force: true });
     mkdirSync(src, { recursive: true });
     chownSync(src, CONTAINER_UID, CONTAINER_UID);
-    const ghToken = (await gh(["auth", "token"])).trim();
+    const ghToken = (await jobGitHub(cfg, repo)).token;
     await docker(["run", "--rm", "-e", `REPO=${repo}`, "-e", `BRANCH=factory/${issueNr}`, "-e", "GH_TOKEN",
       "-v", `${src}:/src`, "--entrypoint", "bash", image, "-c",
-      `gh auth setup-git >/dev/null && gh repo clone "$REPO" /src/app -- --quiet --depth 1 --branch "$BRANCH"`], { GH_TOKEN: ghToken });
+      `gh auth setup-git --hostname github.com --force >/dev/null && gh repo clone "$REPO" /src/app -- --quiet --depth 1 --branch "$BRANCH"`], { GH_TOKEN: ghToken });
 
     // Ohne Web-Oberfläche (`"preview": false`) keine Vorschau und kein Kommentar
     let setup: string | null = null;
@@ -260,7 +260,7 @@ export async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
     const link = previewLink(cfg, p.slot);
     log("preview:published", { repo, issue: p.issue, pr: w.number, url: link });
     const comments = JSON.parse(await gh(["pr", "view", String(w.number), "-R", repo, "--json", "comments"])).comments as Comment[];
-    if (!comments.some((c) => isFactoryComment(c) && c.body.includes(`${MARK}preview -->`))) {
+    if (!comments.some((c) => isFactoryComment(c, cfg, repo) && c.body.includes(`${MARK}preview -->`))) {
       await gh(["pr", "comment", String(w.number), "-R", repo, "--body-file", "-"],
         `${MARK}preview -->\n${texts(await projectLanguage(repo)).preview(link)}`);
     }

@@ -23,7 +23,7 @@
 import { appendFileSync, chownSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Config, REPO_NAME, isPaused, modelOf } from "./config.ts";
-import { log, gh, docker } from "./shell.ts";
+import { jobGitHub, log, gh, docker } from "./shell.ts";
 import { CONTAINER_UID, readJobFile, redact, writeJobFile } from "./jobfiles.ts";
 import { MARK, isTrusted } from "./issues.ts";
 import { texts, projectLanguage } from "./language.ts";
@@ -268,7 +268,7 @@ export async function syncTriage(cfg: Config): Promise<{ running: number; repos:
  * schon einer läuft. Aufrufen nur mit Plätzen, die kein Issue braucht (tick). Anfragen für nicht beobachtete Repos werden
  * abgewiesen, auch ohne freien Platz.
  */
-export async function maybeTriage(cfg: Config, slots: { free: number }, running: Set<string>) {
+export async function maybeTriage(cfg: Config, slots: { free: number }, running: Set<string>, available?: Set<string>) {
   const byRepo = new Map<string, TriageRequest[]>();
   for (const r of readTriageRequests(cfg)) byRepo.set(r.repo, [...(byRepo.get(r.repo) ?? []), r]);
   for (const [repo, reqs] of byRepo) {
@@ -278,6 +278,7 @@ export async function maybeTriage(cfg: Config, slots: { free: number }, running:
   }
   for (const [repo, reqs] of byRepo) {
     if (slots.free <= 0) break;
+    if (available && !available.has(repo)) continue;
     if (running.has(repo)) continue;                                   // wartet auf das Ende des laufenden
     if (isPaused(cfg, repo)) continue;                                 // pausiertes Repo (#49): wartet bis zur Fortsetzung
     try {
@@ -345,7 +346,7 @@ export function triagePrompt(repo: string, inputs: { pr: number; title: string; 
 
 /** Klont den Stand jedes PRs in einem kurzen Container mit GitHub-Zugang (fester Befehl, Werte über die Umgebung). */
 export const CLONE_SCRIPT =
-  `set -eu\ngh auth setup-git >/dev/null\nfor item in $PRS; do\n  n="\${item%%:*}"; sha="\${item#*:}"\n` +
+  `set -eu\ngh auth setup-git --hostname github.com --force >/dev/null\nfor item in $PRS; do\n  n="\${item%%:*}"; sha="\${item#*:}"\n` +
   `  mkdir -p "/input/prs/$n/repo" && cd "/input/prs/$n/repo"\n  git init -q && git remote add origin "https://github.com/$REPO.git"\n` +
   `  git fetch -q --depth 1 --no-tags origin "$sha" && git -c advice.detachedHead=false checkout -q FETCH_HEAD\n  rm -rf .git\ndone\n`;
 
@@ -353,7 +354,7 @@ export const CLONE_SCRIPT =
 export async function startTriage(cfg: Config, repo: string, reqs: TriageRequest[]): Promise<boolean> {
   const inputs: PrInput[] = [];
   for (const r of reqs) {
-    if (!isTrusted(cfg, r.login)) { refuse(cfg, r, { code: "untrusted", detail: r.login || "?" }); continue; }
+    if (!isTrusted(cfg, r.login, repo)) { refuse(cfg, r, { code: "untrusted", detail: r.login || "?" }); continue; }
     let got: PrInput | TriageReason;
     try { got = await prInput(repo, r); } catch (e) { got = { code: "inputs", detail: redact(String(e)).slice(0, 300) }; }
     if ("code" in got) refuse(cfg, r, got);
@@ -386,7 +387,7 @@ export async function startTriage(cfg: Config, repo: string, reqs: TriageRequest
   writeJobFile(join(input, "prompt.md"),
     triagePrompt(repo, inputs.map((i) => ({ pr: i.req.pr, title: i.title, sha: i.sha, checks: "failing-checks.log" in i.files })), language));
   try {
-    const ghToken = (await gh(["auth", "token"])).trim();
+    const ghToken = (await jobGitHub(cfg, repo)).token;
     await docker(["run", "--rm", "--label", "sf.triage-clone=1", "-e", `REPO=${repo}`, "-e", `PRS=${inputs.map((i) => `${i.req.pr}:${i.sha}`).join(" ")}`,
       "-e", "GH_TOKEN", "-v", `${input}:/input`, "--entrypoint", "bash", cfg.image, "-c", CLONE_SCRIPT], { GH_TOKEN: ghToken }, 15 * 60_000);
   } catch (e) { return fail(String(e), "inputs"); }

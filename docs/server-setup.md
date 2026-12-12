@@ -82,6 +82,8 @@ Mehr dazu: [Authentication](https://code.claude.com/docs/en/authentication) und 
 
 ## 5. GitHub anmelden
 
+Für eine neue Einrichtung und für die Umstellung bestehender Server verwende [GitHub Apps und Infisical](#github-apps-und-infisical). Die folgenden Befehle gelten für Besitzer im Legacy-Modus.
+
 ```bash
 gh auth login -s workflow
 ```
@@ -91,6 +93,97 @@ Wähle **GitHub.com**, **HTTPS** und die Anmeldung über den Browser. Du bekomms
 `workflow` braucht die Factory, um Pipeline-Dateien (`.github/workflows/`) zu pushen, etwa für die Plattform-Specs und für die Bump-PRs neuer Versionen von factory-pipelines (der Runner schreibt sie über die API). Ein bestehender Login bekommt es nachträglich mit `gh auth refresh -h github.com -s workflow`.
 
 **GitHub-Board (optional).** Ein Kanban-Board in GitHub Projects braucht die Factory nicht: Der Status jedes Issues steht im Label `factory:<status>`, und die Admin-Seite (Schritt 6d) zeigt pro Repo, was auf dich wartet, den Deploy-Stand, die Zeitleiste und die Gesundheit. Willst du zusätzlich ein Board, gib dem Login den Scope `project` (`gh auth refresh -h github.com -s project`) und lege es beim Anbinden mit `./scripts/add-repo.sh dein-name/dein-repo --new-board` an, oder trag ein vorhandenes als `"project": {"owner": "…", "number": 1}` in die Config ein. Ist das eingetragene Board mit dem Login der Factory nicht erreichbar, meldet der Runner das einmal im Log (`board:error` mit `unreachable`) und auf der Admin-Seite und arbeitet ohne Board weiter.
+
+### GitHub Apps und Infisical
+
+Richte für jeden GitHub-Besitzer eine eigene private App ein. Für diese Factory sind das `open-fitness-framework`, `wetransform` und der persönliche Account `thorsten-reitz`. Auf Organisationsebene richtet ein Owner die App ein oder genehmigt ihre Installation und spätere Berechtigungsänderungen. Eine persönliche App legst du in den Developer settings deines Kontos an.
+
+1. Erstelle die App unter **Settings → Developer settings → GitHub Apps** mit eigenem Namen, Homepage-URL und der Installationsoption **Only on this account**. Schalte Webhooks aus. Die Factory fragt GitHub regelmäßig ab. Die Anmeldung der Admin-Seite bleibt bei ihrer separaten OAuth-App.
+2. Vergib die folgenden App-Rechte. Lass **Administration** auf **No access**. Unter **Rulesets** bekommt die App keinen Bypass.
+
+   | Bereich | Rechte |
+   | --- | --- |
+   | Repository | Contents, Pull requests, Issues und Workflows jeweils Read and write |
+   | Repository | Actions, Checks, Commit statuses, Deployments, Environments und Variables jeweils Read-only |
+   | Repository | Metadata, automatisch Read-only |
+   | Organisation | Projects Read and write, falls du ein Organisationsboard in der Factory konfigurierst |
+
+3. Installiere jede App über **Install App → Only select repositories**. Wähle die überwachten Repos und bei Bedarf das Repo für Verbesserungs-PRs sowie `factory-pipelines` oder das Factory-Repo, falls dieselbe App diese Zusatzfunktionen bedient. Wenn du keine automatischen Pipeline-Bump-PRs willst, setze `"pipelinesRepo": ""`. Die Installation gilt für den jeweiligen Besitzer und kann in dessen Einstellungen geändert werden.
+4. Notiere **App ID**, **Slug** und **Installation ID**. Der Slug steht in der App-URL `github.com/apps/<slug>`. Die Installations-ID steht am Ende der URL für die installierte App. Erzeuge pro App einen privaten Schlüssel. Die [GitHub-Dokumentation zur Installation](https://docs.github.com/en/apps/using-github-apps/installing-your-own-github-app) und [Berechtigungsreferenz](https://docs.github.com/en/rest/authentication/permissions-required-for-github-apps) beschreiben die Einstellungen.
+5. Richte für Deployments auf deinem Rechner mit einem Repo-Administrator die Umgebungen `staging` und `production` unter **Settings → Environments** ein. Erlaube dort den Standard-Branch und setze unter `production` die gewünschten Pflichtprüfer. Alternativ legt `./scripts/add-repo.sh BESITZER/REPO --environments-only` die Branch-Regeln an. Bei Organisationen ergänzst du die Pflichtprüfer in GitHub. Sobald die App konfiguriert ist, legt das Anbinden durch die Factory die Labels und den Host-Config-Eintrag an. Ein Organisations-Board legst du in GitHub an und trägst es als `project` ein. Im App-Modus synchronisiert die Factory nur Karten des Board-Besitzers.
+
+#### Infisical-Projekt und Host-Zugang
+
+1. Lege ein Projekt `software-factory` in deiner Infisical-Organisation an. Lege im Environment `prod` die Ordner `/github/open-fitness-framework`, `/github/wetransform`, `/github/thorsten-reitz` und `/backup` an. Speichere jeden PEM-Schlüssel als vollständigen mehrzeiligen Secret-Wert unter `APP_PRIVATE_KEY` im Ordner seines Besitzers.
+2. Erstelle eine Universal-Auth-Maschinenidentität `factory-github`. Gib ihr ausschließlich Lesezugriff auf die Signing-Key-Ordner in `prod`. Richte für den Backup-Dienst eine zweite Identität `factory-backup` ein, die ausschließlich `/backup` lesen kann. Falls dein Tarif keine pfadgebundenen Rollen unterstützt, verwende getrennte Projekte und pflege die Backup-Konfiguration separat. Beide Identitäten brauchen weder Schreib- noch Verwaltungsrechte. Prüfe die jeweiligen Zugriffe mit beiden Identitäten. [Infisical Universal Auth](https://infisical.com/docs/documentation/platform/identities/universal-auth)
+3. Erstelle auf dem Host das Verzeichnis `/etc/software-factory/credentials` mit Modus `0700`, Eigentümer `root`. Lege dort `infisical-github.json` mit Modus `0600` und dem Inhalt `{"clientId":"…","clientSecret":"…"}` für die GitHub-Identität an. Halte den Secret-Wert aus Terminalbefehlen, Shell-Verlauf und Logs heraus. Optional kannst du dem Runner und dem Admin-Dienst diese Datei über jeweils ein systemd-Drop-in übergeben, zum Beispiel mit der folgenden Einstellung. Für CLI-Aufrufe und die Admin-Unit zum Anbinden bleibt die root-geschützte Quelldatei verfügbar.
+
+   ```ini
+   [Service]
+   LoadCredential=infisical-github.json:/etc/software-factory/credentials/infisical-github.json
+   ```
+
+   Übergib dem separaten Backup-Dienst ausschließlich seine eigene Credential-Datei als `infisical-backup.json` und führe ihn als eigenen Betriebssystem-Benutzer aus. Der Resolver für diesen Dienst verwendet den Bereich `references.backup`. Die Einrichtung eines Backup-Jobs und die R2-Archivierung erfolgen separat. Zugangsdaten für die Deployments einzelner Projekte bleiben in deren eigener Konfiguration.
+
+In `/etc/software-factory/config.json` stehen ausschließlich IDs, Pfade und Namen. Füge folgende Felder zu deiner bestehenden Config hinzu und ersetze die Platzhalter. Der dritte Besitzer zeigt die Alternative mit einer expliziten Schlüsseldatei. Du kannst stattdessen auch für ihn eine `keyRef` mit zugehörigem GitHub-Eintrag einrichten. Die Datei muss unter `/etc/software-factory/` liegen und ausschließlich root gehören und zugänglich sein, beispielsweise mit `0600`. Pro App ist genau eine Schlüsselquelle zulässig.
+
+```json
+{
+  "githubApps": {
+    "open-fitness-framework": {
+      "appId": 101,
+      "installationId": 201,
+      "slug": "factory-off-example",
+      "keyRef": "off-app",
+      "reviewFallback": "dein-github-name"
+    },
+    "wetransform": {
+      "appId": 102,
+      "installationId": 202,
+      "slug": "factory-wetransform-example",
+      "keyRef": "wetransform-app",
+      "reviewFallback": "dein-github-name"
+    },
+    "thorsten-reitz": {
+      "appId": 103,
+      "installationId": 203,
+      "slug": "factory-personal-example",
+      "keyFile": "/etc/software-factory/github-personal.pem"
+    }
+  },
+  "infisical": {
+    "url": "https://eu.infisical.com",
+    "projectId": "DEINE-PROJEKT-ID",
+    "environment": "prod",
+    "references": {
+      "github": {
+        "off-app": { "path": "/github/open-fitness-framework", "name": "APP_PRIVATE_KEY" },
+        "wetransform-app": { "path": "/github/wetransform", "name": "APP_PRIVATE_KEY" }
+      },
+      "backup": {
+        "r2-access-key-id": { "path": "/backup", "name": "R2_ACCESS_KEY_ID" },
+        "r2-secret-access-key": { "path": "/backup", "name": "R2_SECRET_ACCESS_KEY" }
+      }
+    }
+  },
+  "allowedUsers": ["dein-github-name"]
+}
+```
+
+`url` muss der HTTPS-Origin deiner Infisical-Instanz sein. Nutze für Organisationen `reviewFallback` mit einem berechtigten menschlichen Prüfer. Beim Wechsel zu Review versucht der Runner zuerst, den Ersteller des Issues anzufragen. Bei persönlichen Repos ist der Repo-Besitzer die Standard-Ausweichperson.
+
+#### Einen Account nach dem anderen umstellen
+
+1. Rolle den Runner **und das passende Job-Image** aus. Benutze bei angepassten Images eine Version der Basis mit App-Unterstützung. Warte, bis für den umzuschaltenden Account keine Container mehr laufen, oder pausiere seine Repos und lass die laufenden Jobs zu Ende gehen.
+2. Notiere beim Umstieg den bisherigen Login (`gh api user --jq .login`) und die UTC-Zeit. Trage beim App-Eintrag dieses Besitzers `"legacyLogin": "bisheriger-login"` und `"legacyMarkersBefore": "2026-12-12T12:00:00Z"` mit deinem tatsächlichen Stichtag ein. Der alte Login wird beim Laden der Config zu den effektiven `allowedUsers` hinzugefügt. Marker aus der Zeit vor dem Stichtag bleiben gültig. Entferne die Migrationsfelder, sobald die betroffenen Issues abgeschlossen sind, und lass weiterhin berechtigte Menschen explizit in `allowedUsers`.
+3. Prüfe **jedes** überwachte Repo des Besitzers auf dem Host mit `bun run runner/github-cli.ts BESITZER/REPO`. Der Befehl zeigt den Repo-Namen, wenn App, Installation, Schlüssel und Repository-Zugriff zusammenpassen. Starte Runner und ggf. Admin-Dienst neu, setze pausierte Repos fort und beobachte einen Durchlauf. Prüfe bei einem Test-Issue die Kommentare, den Autor der Commits und des PRs, die Review-Anfrage und ein offenes Issue aus der Zeit vor dem Wechsel. Fehler bei einem konfigurierten Account gehen als `repo:error` ins Runner-Log. Der Status-Endpunkt der Admin-Seite zeigt die Referenznamen und den letzten Repo-Zustand.
+4. Wiederhole das für die anderen Besitzer. Belasse während der Migration den bisherigen `gh`-Login für Repos ohne App-Eintrag. Sind auch alle benötigten optionalen Funktionen umgestellt, entferne den persönlichen Serverzugang mit `gh auth logout -h github.com`, entferne etwaige `GH_TOKEN`-/`GITHUB_TOKEN`-Vorgaben und widerrufe alte Tokens, falls sie nur für die Factory galten. Wenn ein Repo wieder im Legacy-Modus laufen soll, entferne seinen Besitzer-Eintrag gezielt und stelle den vorgesehenen Host-Login wieder bereit. Bei einem reinen Schlüssel- oder Installationsfehler kannst du den App-Eintrag behalten und die fehlerhafte Einstellung korrigieren.
+
+#### Rotation und Wiederherstellung
+
+- **Signing-Key rotieren:** Erzeuge in der App einen zweiten Schlüssel und aktualisiere den Wert am bestehenden Infisical-Namen. Ersetze eine explizite PEM-Datei atomar unter demselben Pfad. Prüfe mit dem Host-Befehl, der in einem neuen Prozess ein frisches Token anfordert. Entferne anschließend den alten Schlüssel in GitHub. Der Runner erneuert gecachte Tokens spätestens fünf Minuten vor Ablauf und liest bei jeder Ausgabe die aktuelle Schlüsselversion. Ein gestarteter Job erhält ein frisches GitHub-Token mit ungefähr einer Stunde Laufzeit. Die Erneuerung laufender Jobs gehört zu #76.
+- **Universal-Auth-Zugang rotieren:** Lege einen weiteren Client Secret für die Identität an. Ersetze die root-geschützte JSON-Datei, starte Dienste mit `LoadCredential` neu, prüfe den Zugriff und widerrufe den alten Client Secret. Führe das für die Backup-Identität separat aus.
+- **Ersatzhost:** Stelle zuerst die Host-Config und die passenden Dienste wieder her. Provisioniere einen frischen Universal-Auth-Client-Secret oder einen neuen lokalen App-Key. Prüfe Besitzer für Besitzer mit dem Host-Befehl. Halte Bootstrap-Dateien, PEMs und API-Tokens außerhalb des Datenverzeichnisses und der Archive. Speichere in Betriebsprotokollen nur Datum, Besitzer, Referenzname und Ergebnis des Wechsels.
 
 ## 6. Die Factory starten
 
@@ -313,7 +406,7 @@ Was die Seite tut, steht im Log der Seite: `journalctl -u software-factory-admin
 
 **Repos anbinden, einrichten, pausieren und abhängen (#49).** Ohne SSH, für jeden Login aus `admin.users`:
 
-- **Anbinden:** Im Fenster **Repos** zeigt „Repos zum Anbinden zeigen“ die Repos, die noch nicht angebunden sind, die der GitHub-Login der Factory lesen kann und deren Besitzer bekannt ist: der Login der Factory selbst, die Besitzer schon angebundener Repos und die Einträge in `admin.repoOwners` (z. B. `"repoOwners": ["meine-firma"]`). Andere Repos bietet die Seite nicht an, und eine Anfrage für sie weist sie ab. **Anbinden** startet `scripts/add-repo.sh besitzer/repo` als eigene systemd-Unit, wie den Rollout: dieselben Schritte wie auf dem Server (Labels, GitHub-Umgebungen, Eintrag in der Config, Board falls eingetragen). Die Ausgabe steht unter der Statusleiste („Letzte Aktion“). Der Runner liest die Config bei jedem Durchlauf und übernimmt die Issues des Repos innerhalb einer Minute. Ein schon angebundenes Repo noch einmal anbinden ändert nichts und meldet Erfolg.
+- **Anbinden:** Im Fenster **Repos** zeigt „Repos zum Anbinden zeigen“ die Repos, die noch nicht angebunden sind, die der GitHub-Login der Factory lesen kann und deren Besitzer bekannt ist: konfigurierte GitHub Apps, der Legacy-Login, die Besitzer schon angebundener Repos und die Einträge in `admin.repoOwners` (z. B. `"repoOwners": ["meine-firma"]`). Andere Repos bietet die Seite nicht an, und eine Anfrage für sie weist sie ab. **Anbinden** startet `scripts/add-repo.sh besitzer/repo` als eigene systemd-Unit, wie den Rollout: dieselben Schritte wie auf dem Server (Labels und Config-Eintrag, im Legacy-Modus auch die GitHub-Umgebungen sowie das optionale Board). Die Ausgabe steht unter der Statusleiste („Letzte Aktion“). Der Runner liest die Config bei jedem Durchlauf und übernimmt die Issues des Repos innerhalb einer Minute. Ein schon angebundenes Repo noch einmal anbinden ändert nichts und meldet Erfolg.
 - **Nicht auf der Seite:** neue Projekte anlegen (`new-project.sh`, die nächsten Schritte sind ohnehin lokal) und den Betrieb auf diesem Server einrichten (`enable-operations.sh`, gibt Werte für Infisical aus).
 - **Checkliste:** Im Fenster **Repos** steht unter jedem Repo „Einrichtung: vollständig“ oder, aufklappbar, was offen ist (derselbe Stand steht als Knopf im Kopf der Repo-Gruppe): Factory-Labels (alle aus `add-repo.sh`), GitHub-Umgebungen `staging` und `production` (nur Standard-Branch, production mit Pflicht-Prüfer), Board (entfällt ohne Board), `.factory/setup.json` (gültig, mindestens ein Check), `.factory/delivery.json`, ein Workflow, der factory-pipelines aufruft, `CODEOWNERS` für `.github/`, `.factory/delivery.json` und `deploy/`, die Variablen `INFISICAL_PROJECT_ID` und `INFISICAL_IDENTITY_ID` im Repo, die Zuordnung im Incident-Intake (wenn er an ist) und, wenn laut `docs/operations.md` eine Umgebung auf diesem Server läuft, der Betrieb hier mit dem Befehl `./scripts/enable-operations.sh --repo besitzer/repo`. Was für die Betriebsart nicht gilt (ausgeliefert, kein Dienst), steht als „entfällt“. **Reparieren** führt die Schritte des Anbindens noch einmal aus; was das nicht beheben kann, ist als „von Hand“ markiert. Die Checkliste liest nur und fragt GitHub höchstens alle 10 Minuten.
 - **Pausieren:** Das Repo bleibt angebunden und sichtbar. Laufende Arbeit endet normal; danach startet die Factory dort nichts Neues: keine Läufe, keine Folgen des CI-Gates, kein Rebase und keine Aktualisierung von PRs im Review, keine Triage, keine neue Vorschau. Gespeichert als `paused` in der Config (mit Login und Zeit), also auch nach einem Neustart. Die Karte zeigt „Pausiert von … seit …“. **Fortsetzen** entfernt den Eintrag; wartende Issues starten beim nächsten Durchlauf. Von Hand: `./scripts/repo-control.sh pause|resume besitzer/repo`.
@@ -604,7 +697,7 @@ Der Standard `maxParallel: 2` passt zu einem Server mit 8 GB: zwei Läufe mit je
 - **SSH-Key statt Passwort:** Hinterlege deinen SSH-Key (`ssh-copy-id root@DEINE-SERVER-IP` oder in der Oberfläche deines Hosters) und schalte danach die Passwort-Anmeldung ab.
 - **Zugangsdaten:** Token und Vorschau-Passwort liegen nur in `/etc/software-factory/` (nur für root lesbar). Teil diese Dateien nie und häng sie nie an ein Issue.
 - **Wer darf mitreden:** Die Factory nimmt Antworten und Änderungswünsche nur von dir an (und von Personen unter `allowedUsers`). Kommentare anderer ignoriert sie und zeigt sie dem Agent nicht. Aufgaben einstellen kann jeder, der im Repo Labels setzen darf. Bind trotzdem zuerst private Repos an.
-- **Freigabe für production:** `add-repo.sh` trägt den Besitzer des Repos als Pflicht-Prüfer der Umgebung `production` ein. Läuft die Factory auf dem Server unter deinem eigenen GitHub-Login, könnte ein Agent mit diesem Token Deploys theoretisch selbst freigeben. Sicherer ist ein eigener GitHub-Account für die Factory (dann `allowedUsers` mit deinem Login). In privaten Repos ohne GitHub Pro/Team legt `add-repo.sh` production ohne Pflicht-Freigabe an und sagt das; starte production-Deploys dann nur von Hand.
+- **Freigabe für production:** Im App-Modus richtet ein menschlicher Repo-Administrator die Umgebungen und Freigaben ein. Im Legacy-Modus trägt `add-repo.sh` den Besitzer des Repos als Pflicht-Prüfer der Umgebung `production` ein. Läuft die Factory auf dem Server unter deinem eigenen GitHub-Login, könnte ein Agent mit diesem Token Deploys theoretisch selbst freigeben. Sicherer ist ein eigener GitHub-Account für die Factory (dann `allowedUsers` mit deinem Login). In privaten Repos ohne GitHub Pro/Team legt `add-repo.sh` production ohne Pflicht-Freigabe an und sagt das; starte production-Deploys dann nur von Hand.
 - **Observability:** Grafana hat einen eigenen Login, Logs und Metriken nimmt der Server nur mit dem Zugang je Host an (`factory-obs ingest-user`). Die Zugänge liegen wie alles andere unter `/etc/software-factory/`.
 
 ## 14. Wenn etwas hakt

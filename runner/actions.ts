@@ -202,7 +202,7 @@ export async function boardActions(cfg: Config) {
 
 async function execute(cfg: Config, r: ActionRequest): Promise<Outcome> {
   if (!cfg.repos.includes(r.repo)) return refuse("not-watched");
-  if (!GITHUB_LOGIN.test(r.login) || !isTrusted(cfg, r.login)) return refuse("untrusted", r.login || "?");
+  if (!GITHUB_LOGIN.test(r.login) || !isTrusted(cfg, r.login, r.repo)) return refuse("untrusted", r.login || "?");
   const language = await projectLanguage(r.repo);
   if (r.action === "handover") return handover(cfg, r, language);
   if (r.action === "incident") return handToFactory(cfg, r);
@@ -215,12 +215,12 @@ async function commentAction(cfg: Config, r: ActionRequest, language: string): P
   const issue = await viewIssue(r.repo, r.issue!);
   if (issue.state !== "OPEN") return refuse("closed");
   // Dieselbe Anfrage schon ausgeführt (der Kommentar trägt ihre Kennung): nur ein Kommentar
-  const sent = issue.comments.find((c) => boardComment(c)?.id === r.id);
+  const sent = issue.comments.find((c) => boardComment(c, cfg, r.repo)?.id === r.id);
   if (sent) return done(sent.url);
   const status = stageOf(issue) ?? "";
   const expected = ACTION_STATUS[r.action as keyof typeof ACTION_STATUS];
   if (!issue.labels.some((l) => l.name === cfg.label) || status !== expected || status !== r.status) return refuse("stale", status || "-");
-  if (lastFactoryComment(issue)?.url !== r.comment) return refuse("stale", status);
+  if (lastFactoryComment(issue, cfg, r.repo)?.url !== r.comment) return refuse("stale", status);
   if (r.action === "confirm" && !titleHasId(issue.title, r.spec!)) return refuse("stale", r.spec);
   if (r.action === "change" && !(await findPr(r.repo, issue.number, "open"))) return refuse("no-pr");
   const text = cleanText(r.text ?? "");

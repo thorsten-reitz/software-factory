@@ -1890,7 +1890,17 @@ test("Board: Kommentar der Factory je Eintrag (Zustand für Aktionen); To-do ein
   g.factory.nodes[0].comments.nodes.push({ url: "https://github.com/a/b/issues/85#issuecomment-3", createdAt: "2026-12-10T08:20:05Z", viewerDidAuthor: true });
   const again = deriveRepo("a/b", { graph: g, specs: recordedSpecs(), waiting: [], summaries: recordedRuns() }).items;
   assert.equal(again.find((i) => i.number === 85)!.comment, "https://github.com/a/b/issues/85#issuecomment-3");
-  assert.match(BOARD_QUERY, /comments\(last: 20\) \{ nodes \{ url createdAt viewerDidAuthor \} \}/);
+  assert.match(BOARD_QUERY, /comments\(last: 20\) \{ nodes \{ url body createdAt updatedAt viewerDidAuthor author \{ login \} \} \}/);
+  const config = { ...actCfg(), githubApps: { a: {
+    appId: 1, installationId: 2, slug: "a-factory", keyRef: "a-app",
+    legacyLogin: "factory-bot", legacyMarkersBefore: "2026-12-11T00:00:00Z",
+  } } };
+  const current = actGraph();
+  const q = current.factory.nodes[0].comments.nodes;
+  Object.assign(q[1], { body: "<!-- software-factory:question:check -->", author: { login: "factory-bot" }, viewerDidAuthor: false });
+  q.push({ ...q[1], url: "https://github.com/a/b/issues/85#issuecomment-88", author: { login: "another-app[bot]" }, viewerDidAuthor: true });
+  const migrated = deriveRepo("a/b", { graph: current, specs: recordedSpecs(), waiting: [], summaries: recordedRuns(), config });
+  assert.equal(migrated.items.find((i) => i.number === 85)!.comment, Q85);
 });
 
 test("Aktionen: nur Logins, denen der Runner vertraut; andere sehen keine Steuerelemente, ihre Anfrage wird abgewiesen", async () => {

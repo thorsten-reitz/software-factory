@@ -205,7 +205,7 @@ Einmal pro Projekt bzw. Server, nichts davon per SSH:
 - S3-Bucket und Zugangsschlüssel anlegen, Offline-Kopie des Backup-Schlüssels ablegen.
 - Server per cloud-init (`factory-pipelines/templates/cloud-init/`) anlegen bzw. den Factory-Server mit `host/install.sh` vorbereiten, DNS-Einträge setzen.
 - healthchecks.io-Konto und Checks anlegen.
-- GitHub-Umgebungen `staging` und `production` (macht `scripts/add-repo.sh`), production freigeben, PRs mergen.
+- GitHub-Umgebungen `staging` und `production` im App-Modus mit einem administrativen Login einrichten, production freigeben und PRs mergen. Ein Branch-Ruleset kann eine menschliche Freigabe vor dem Merge verlangen. Die Factory-App erhält keinen Bypass.
 
 Jede Plattform-Spec führt ihren Teil davon als Checkliste unter „Voraussetzungen (Mensch)“.
 

@@ -1,3 +1,5 @@
+import { appFor } from "./github-app.ts";
+import { requestHandoverReview } from "./review.ts";
 // Software Factory – Runner: CI-Gate (#59). Nicht der Agent wartet auf die Checks eines Pull Requests, sondern der Runner:
 // Er liest bei jedem Durchlauf die Checks des Head-Commits, und Review gibt es erst, wenn die Abnahme bestanden hat und
 // das Gate grün ist. Rot: zurück in die Entwicklung mit dem Log, höchstens MAX_CI_RETURNS-mal je Freigabe.
@@ -12,7 +14,7 @@
 import { appendFileSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
 import type { Config, Issue } from "./config.ts";
-import { log, gh } from "./shell.ts";
+import { repositoryFromUrl, log, gh } from "./shell.ts";
 import { redact } from "./jobfiles.ts";
 import { MARK, getState, setState, setStage, comment, isFactoryComment, isTrusted, speakerOf, type CiState } from "./issues.ts";
 import { syncBoard } from "./board.ts";
@@ -135,9 +137,9 @@ export async function failingLog(repo: string, failing: CiCheck[], maxLines = 15
 // ---------- Zustand je Issue und Messung ----------
 
 /** Rückgaben wegen roter CI seit der letzten Freigabe (Marker cifailed der Factory nach dem letzten approved) */
-export function ciReturnsSinceApproval(issue: Issue): number {
+export function ciReturnsSinceApproval(issue: Issue, cfg?: Config, repo?: string): number {
   let n = 0;
-  for (const c of issue.comments.filter(isFactoryComment)) {
+  for (const c of issue.comments.filter((c) => isFactoryComment(c, cfg, repo))) {
     if (c.body.includes(`${MARK}approved:`)) n = 0;
     else if (c.body.includes(`${MARK}cifailed:`)) n++;
   }
@@ -171,10 +173,10 @@ export function startGate(cfg: Config, repo: string, issue: number, sha: string,
  * sein, wenn GitHub den Rebase später ausführt). Konflikt oder fehlende Rechte: Fehler.
  */
 export const REBASE_MUTATION = "mutation($id: ID!, $head: GitObjectID!) { updatePullRequestBranch(input: {pullRequestId: $id, expectedHeadOid: $head, updateMethod: REBASE}) { pullRequest { headRefOid } } }";
-export async function requestRebase(pr: { id: string; headRefOid: string }): Promise<string> {
+export async function requestRebase(pr: { id: string; headRefOid: string }, repo?: string): Promise<string> {
   if (!/updateMethod: REBASE\b/.test(REBASE_MUTATION) || /MERGE/.test(REBASE_MUTATION)) throw new Error("rebase mutation must use REBASE");
   return (await gh(["api", "graphql", "-f", `query=${REBASE_MUTATION}`, "-f", `id=${pr.id}`, "-f", `head=${pr.headRefOid}`,
-    "--jq", ".data.updatePullRequestBranch.pullRequest.headRefOid"])).trim();
+    "--jq", ".data.updatePullRequestBranch.pullRequest.headRefOid"], undefined, repo)).trim();
 }
 
 /** So lange wartet der Runner, bis GitHub den erbetenen Rebase ausgeführt hat; danach übernimmt ein Update-Lauf */
@@ -216,11 +218,11 @@ export async function ciGate(cfg: Config, repo: string, issue: number, pr: { hea
 export const PLATFORM_TYPE = /^\*\*(Typ|Type):\*\*\s*(Plattform|Platform)\b/im;
 
 /** Pfad der Spec aus dem Issue oder aus Kommentaren der Factory und berechtigter Personen (letzte Angabe zählt) */
-export function specPath(cfg: Config, issue: Issue): string | null {
+export function specPath(cfg: Config, issue: Issue, repo = repositoryFromUrl(issue.url)): string | null {
   const re = /^\s*Spec:\s*`?(features\/[^\s`]+\/spec\.md)`?/m;
   let path = issue.body?.match(re)?.[1] ?? null;
   for (const c of issue.comments) {
-    if (!isFactoryComment(c) && !isTrusted(cfg, speakerOf(c))) continue;
+    if (!isFactoryComment(c, cfg, repo) && !isTrusted(cfg, speakerOf(c, cfg, repo), repo)) continue;
     const m = c.body.match(re);
     if (m) path = m[1];
   }
@@ -234,7 +236,7 @@ export function specPath(cfg: Config, issue: Issue): string | null {
 export async function isPlatformSpec(cfg: Config, repo: string, issue: Issue): Promise<boolean> {
   const s = getState(cfg, repo, issue.number);
   if (typeof s.platform === "boolean") return s.platform;
-  const path = specPath(cfg, issue);
+  const path = specPath(cfg, issue, repo);
   if (!path) { setState(cfg, repo, issue.number, { ...s, platform: false }); return false; }
   try {
     const text = await gh(["api", "-H", "Accept: application/vnd.github.raw", `repos/${repo}/contents/${path}`]);
@@ -253,6 +255,11 @@ const checkList = (ci: CiState) => (ci.failing ?? []).map((c) => (c.url && /^htt
 
 /** Gate grün (oder keine Checks) nach bestandener Abnahme bzw. fertigem Update: Review. Marker review:<phase> setzt die Runden zurück. */
 export async function gateToReview(cfg: Config, repo: string, issue: Issue, prUrl: string, phase: "accept" | "build", ci: CiState) {
+  const app = appFor(cfg, repo);
+  if (app) {
+    await requestHandoverReview(repo, issue.number, prUrl, app.reviewFallback).catch(() =>
+      log("review:request-error", { repo, issue: issue.number }));
+  }
   await setStage(cfg, repo, issue, "review");
   await syncBoard(cfg, issue.url, "review");
   await comment(repo, issue.number, `review:${phase}`, texts(await projectLanguage(repo)).ciGreen(prUrl, ci.result === "none"));
@@ -262,7 +269,7 @@ export async function gateToReview(cfg: Config, repo: string, issue: Issue, prUr
 /** Gate rot: zurück in die Entwicklung (Marker cifailed, Bau im Modus ci-failed), nach MAX_CI_RETURNS Rückgaben an den Menschen */
 export async function gateRed(cfg: Config, repo: string, issue: Issue, ci: CiState) {
   const t = texts(await projectLanguage(repo));
-  const n = ciReturnsSinceApproval(issue);
+  const n = ciReturnsSinceApproval(issue, cfg, repo);
   if (n >= MAX_CI_RETURNS) {
     await setStage(cfg, repo, issue, "failed");
     await syncBoard(cfg, issue.url, "failed");

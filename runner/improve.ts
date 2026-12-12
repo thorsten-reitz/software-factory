@@ -3,7 +3,7 @@
 import { existsSync, mkdirSync, rmSync, statSync, writeFileSync, chownSync } from "node:fs";
 import { join } from "node:path";
 import type { Config } from "./config.ts";
-import { log, gh, docker } from "./shell.ts";
+import { jobGitHub, jobGitIdentity, log, gh, docker } from "./shell.ts";
 import { CONTAINER_UID, redact } from "./jobfiles.ts";
 import { agentLimits } from "./jobs.ts";
 
@@ -48,13 +48,13 @@ export async function maybeImprove(cfg: Config, freeSlots: number): Promise<bool
   mkdirSync(work, { recursive: true }); mkdirSync(runs, { recursive: true });
   if (!existsSync(metrics)) writeFileSync(metrics, "");
   chownSync(work, CONTAINER_UID, CONTAINER_UID);
-  const ghToken = (await gh(["auth", "token"])).trim();
+  const github = await jobGitHub(cfg, cfg.factoryRepo);
   const authVar = process.env.CLAUDE_CODE_OAUTH_TOKEN ? "CLAUDE_CODE_OAUTH_TOKEN" : "ANTHROPIC_API_KEY";
   await docker(["run", "-d", "--name", "sf-improve", "--label", "sf.improve=1",
     ...agentLimits(cfg),
-    "-e", `REPO=${cfg.factoryRepo}`, "-e", `MODEL=${cfg.model}`, "-e", "GH_TOKEN", "-e", authVar,
+    "-e", `REPO=${cfg.factoryRepo}`, "-e", `MODEL=${cfg.model}`, ...jobGitIdentity(github), "-e", "GH_TOKEN", "-e", authVar,
     "-v", `${work}:/work`, "-v", `${runs}:/data/runs:ro`, "-v", `${metrics}:/data/metrics.jsonl:ro`,
-    "--entrypoint", "/factory/improve.sh", cfg.image], { GH_TOKEN: ghToken });
+    "--entrypoint", "/factory/improve.sh", cfg.image], { GH_TOKEN: github.token });
   log("improve:started", { repo: cfg.factoryRepo });
   return true;
 }

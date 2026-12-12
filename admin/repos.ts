@@ -1,3 +1,4 @@
+import { appFor } from "../runner/github-app.ts";
 // Admin-Seite: Repos anbinden, pausieren, abhängen und die Checkliste der Einrichtung je Repo (#49).
 //
 // Die Seite ändert die Config nie selbst. Anbinden und Reparieren starten scripts/add-repo.sh, Pausieren, Fortsetzen
@@ -54,6 +55,7 @@ export function knownOwners(cfg: Config, factoryLogin: string | undefined | null
   const owners = new Set<string>();
   const add = (o: unknown) => { if (typeof o === "string" && LOGIN_NAME.test(o)) owners.add(o.toLowerCase()); };
   add(factoryLogin);
+  for (const owner of Object.keys(cfg.githubApps ?? {})) add(owner);
   for (const r of cfg.repos) add(r.split("/")[0]);
   for (const o of cfg.admin?.repoOwners ?? []) add(o);
   return [...owners].sort();
@@ -81,13 +83,20 @@ let attachCache: (AttachList & { key: string }) | null = null;
 /** Repos, die die Seite zum Anbinden anbietet. Lesbar heißt: der gh-Login des Servers (= der Factory) sieht sie. */
 export async function attachableRepos(cfg: Config, factoryLogin: string | undefined | null, now = Date.now()): Promise<AttachList> {
   const owners = knownOwners(cfg, factoryLogin);
-  const key = owners.join(",") + "|" + cfg.repos.join(",");
+  const key = JSON.stringify([owners, cfg.repos, cfg.githubApps]);
   if (attachCache && attachCache.key === key && now - attachCache.at < ATTACH_TTL_MS) return attachCache;
   const listed: any[] = [];
   const errors: { owner: string; error: string }[] = [];
   await Promise.all(owners.map(async (owner) => {
     try {
-      listed.push(...JSON.parse(await gh(["repo", "list", owner, "--no-archived", "--limit", "200", "--json", "nameWithOwner,isArchived,visibility,description"])));
+      if (appFor(cfg, owner)) {
+        const pages = JSON.parse(await gh(["api", "--paginate", "--slurp", "installation/repositories?per_page=100"], undefined, owner));
+        listed.push(...pages.flatMap((page: any) => page.repositories.map((repo: any) => ({
+          nameWithOwner: repo.full_name, isArchived: repo.archived, isPrivate: repo.private, description: repo.description,
+        }))));
+      } else {
+        listed.push(...JSON.parse(await gh(["repo", "list", owner, "--no-archived", "--limit", "200", "--json", "nameWithOwner,isArchived,visibility,description"])));
+      }
     } catch (e) { errors.push({ owner, error: redact(String(e)).slice(0, 300) }); }
   }));
   attachCache = { key, owners, repos: attachableFrom(cfg, owners, listed), errors, at: now };
@@ -116,7 +125,7 @@ export function addRepoLabels(text?: string): string[] {
   if (text === undefined && scriptLabels) return scriptLabels;
   let src = text;
   if (src === undefined) { try { src = readFileSync(ADD_REPO_SCRIPT, "utf8"); } catch { src = ""; } }
-  const labels = [...src.matchAll(/^label "([^"]+)"/gm)].map((m) => m[1]);
+  const labels = [...src.matchAll(/^[ \t]*label "([^"]+)"/gm)].map((m) => m[1]);
   if (text === undefined) scriptLabels = labels;
   return labels;
 }
@@ -229,7 +238,7 @@ export function setupCheck(cfg: Config, repo: string, graph: any, extras: SetupE
       }
       if (env === "production" && !(e.protection_rules ?? []).some((r) => r.type === "required_reviewers")) problems.push("production: no required reviewer");
     }
-    items.push(problems.length ? { key: "environments", state: "open", detail: problems.join("; "), fix: repairable ? "repair" : "human" } : { key: "environments", state: "ok" });
+    items.push(problems.length ? { key: "environments", state: "open", detail: problems.join("; "), fix: repairable && !appFor(cfg, repo) ? "repair" : "human" } : { key: "environments", state: "ok" });
   }
 
   // Board (#77: optional)

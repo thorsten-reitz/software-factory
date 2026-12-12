@@ -1,7 +1,7 @@
 // Software Factory – Runner: Feature-Status in features/INDEX.md nach dem Merge
 
 import type { Config } from "./config.ts";
-import { log, gh } from "./shell.ts";
+import { appGitIdentity, log, gh } from "./shell.ts";
 import { texts, projectLanguage } from "./language.ts";
 
 // ---------- Feature-Status in features/INDEX.md, nach dem Merge ----------
@@ -162,8 +162,9 @@ async function indexPullRequest(repo: string, base: string, text: string, messag
     const baseTree = (await gh(["api", `repos/${repo}/git/commits/${baseSha}`, "--jq", ".tree.sha"])).trim();
     const tree = (await gh(["api", "-X", "POST", `repos/${repo}/git/trees`, "--jq", ".sha", "--input", "-"],
       JSON.stringify({ base_tree: baseTree, tree: [{ path: INDEX_PATH, mode: "100644", type: "blob", content: text }] }))).trim();
+    const identity = await appGitIdentity(repo);
     const commit = (await gh(["api", "-X", "POST", `repos/${repo}/git/commits`, "--jq", ".sha", "--input", "-"],
-      JSON.stringify({ message, tree, parents: [baseSha] }))).trim();
+      JSON.stringify({ message, tree, parents: [baseSha], ...identity }))).trim();
     if (exists) await gh(["api", "-X", "PATCH", `repos/${repo}/git/refs/heads/${INDEX_BRANCH}`, "--input", "-"], JSON.stringify({ sha: commit, force: true }));
     else await gh(["api", "-X", "POST", `repos/${repo}/git/refs`, "--input", "-"], JSON.stringify({ ref: `refs/heads/${INDEX_BRANCH}`, sha: commit }));
   }
@@ -195,8 +196,9 @@ export async function syncIndex(cfg: Config, repo: string, merged: { number: num
   const t = texts(await projectLanguage(repo));
   if (state.direct) {
     try {
+      const identity = await appGitIdentity(repo);
       await gh(["api", "-X", "PUT", `repos/${repo}/contents/${INDEX_PATH}`, "--input", "-"],
-        JSON.stringify({ message: skipCi(t.indexCommit(features)), content: Buffer.from(text, "utf8").toString("base64"), sha: file.sha, branch: base }));
+        JSON.stringify({ message: skipCi(t.indexCommit(features)), content: Buffer.from(text, "utf8").toString("base64"), sha: file.sha, branch: base, ...identity }));
       log("index:updated", { repo, features: changed, via: "commit" });
       return;
     } catch (e) {

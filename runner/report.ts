@@ -120,7 +120,7 @@ export type ChosenOption = { letter: string; text: string; recommended: boolean 
 export function chosenOption(cfg: Config, repo: string, issue: Issue): ChosenOption | null {
   const q = questionOptions(cfg, repo, issue.number);
   if (!q) return null;
-  for (const c of humanCommentsSinceFactory(cfg, issue).reverse()) {
+  for (const c of humanCommentsSinceFactory(cfg, issue, repo).reverse()) {
     const i = chosenLetter(c.body, q.options.length);
     if (i !== null) return { letter: OPTION_LETTERS[i], text: q.options[i], recommended: q.recommend === i + 1 };
   }

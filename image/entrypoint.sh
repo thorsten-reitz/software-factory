@@ -40,11 +40,16 @@ mkdir -p /work/claude-sessions
 rm -rf "$HOME/.claude/projects"
 ln -s /work/claude-sessions "$HOME/.claude/projects"
 
-gh auth setup-git >/dev/null
-GH_LOGIN=$(gh api user --jq .login)
-GH_ID=$(gh api user --jq .id)
-git config --global user.name "$GH_LOGIN (Software Factory)"
-git config --global user.email "${GH_ID}+${GH_LOGIN}@users.noreply.github.com"
+gh auth setup-git --hostname github.com --force >/dev/null
+if [ -n "${FACTORY_GIT_NAME:-}" ] && [ -n "${FACTORY_GIT_EMAIL:-}" ]; then
+  git config --global user.name "$FACTORY_GIT_NAME"
+  git config --global user.email "$FACTORY_GIT_EMAIL"
+else
+  GH_LOGIN=$(gh api user --jq .login)
+  GH_ID=$(gh api user --jq .id)
+  git config --global user.name "$GH_LOGIN (Software Factory)"
+  git config --global user.email "${GH_ID}+${GH_LOGIN}@users.noreply.github.com"
+fi
 git config --global init.defaultBranch main
 
 cd /work
@@ -53,6 +58,11 @@ if [ ! -d repo/.git ]; then
   gh repo clone "$REPO" repo -- --quiet
 fi
 cd repo
+if [ -n "${FACTORY_GIT_NAME:-}" ]; then
+  git remote set-url origin "https://github.com/$REPO.git"
+  git config --local user.name "$FACTORY_GIT_NAME"
+  git config --local user.email "$FACTORY_GIT_EMAIL"
+fi
 git fetch --quiet origin
 DEFAULT_BRANCH=$(gh repo view "$REPO" --json defaultBranchRef --jq .defaultBranchRef.name)
 if [ "$RESUME" = "1" ] && [ "$(git rev-parse --abbrev-ref HEAD 2>/dev/null)" = "$BRANCH" ]; then

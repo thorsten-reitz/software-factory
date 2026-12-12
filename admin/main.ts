@@ -1,3 +1,4 @@
+import { appFor } from "../runner/github-app.ts";
 // Software Factory – Admin-Seite
 // Eigener Dienst (software-factory-admin), unabhängig vom Runner: Die Seite funktioniert auch, wenn der Runner steht.
 // Lauscht nur auf 127.0.0.1. Davor stehen oauth2-proxy (GitHub-Login, nur admin.users) und Caddy (HTTPS),
@@ -16,7 +17,7 @@ import { listContainers } from "../runner/jobs.ts";
 import { listPreviews, previewLink } from "../runner/previews.ts";
 import { REPO_NAME, isPaused, loadConfig, type Config } from "../runner/config.ts";
 import { redact } from "../runner/jobfiles.ts";
-import { run } from "../runner/shell.ts";
+import { configureGitHub, run } from "../runner/shell.ts";
 import { textLang } from "../runner/strings.ts";
 import { ADMIN_TEXT } from "./strings.ts";
 import { PAGE_CSS, PAGE_JS, pageHtml } from "./page.ts";
@@ -405,10 +406,11 @@ export async function requestStop(cfg: Config, login: string, name: unknown, hea
  * Darf dieser Login eine Triage anfordern? Nur wem der Runner Antworten anvertraut: `allowedUsers` und sein eigener
  * Login (aus runner.json). Andere sehen keinen Knopf, und ihre Anfrage wird abgewiesen; der Runner prüft noch einmal.
  */
-export function triageAllowed(cfg: Config, login: string): boolean {
+export function triageAllowed(cfg: Config, login: string, repo?: string): boolean {
   const l = login.toLowerCase();
   const factory = readRunnerState(cfg).login;
-  return (cfg.allowedUsers ?? []).some((u) => u.toLowerCase() === l) || (!!factory && factory.toLowerCase() === l);
+  const legacy = repo ? !appFor(cfg, repo) : !Object.keys(cfg.githubApps ?? {}).length || cfg.repos.some((target) => !appFor(cfg, target));
+  return (cfg.allowedUsers ?? []).some((u) => u.toLowerCase() === l) || (legacy && !!factory && factory.toLowerCase() === l);
 }
 
 /**
@@ -417,7 +419,7 @@ export function triageAllowed(cfg: Config, login: string): boolean {
  * mit {repo, pr, login, at}; liegt schon eine oder läuft die Triage des PRs, bewirkt die Anfrage für ihn nichts.
  */
 export async function requestTriage(cfg: Config, login: string, body: any): Promise<Outcome> {
-  if (!triageAllowed(cfg, login)) {
+  if (!triageAllowed(cfg, login, typeof body?.repo === "string" ? body.repo : undefined)) {
     log("admin:action", { login, action: "triage", result: "refused", reason: "not-trusted" });
     return { status: 403, body: { error: "not-trusted" } };
   }
@@ -482,7 +484,7 @@ export async function requestBoardAction(cfg: Config, login: string, body: any):
       target, result: "refused", reason: error });
     return { status, body: { error } };
   };
-  if (!actionsAllowed(cfg, login)) return refused(403, "not-trusted");
+  if (!actionsAllowed(cfg, login, typeof repo === "string" ? repo : undefined)) return refused(403, "not-trusted");
   if (!BOARD_ACTIONS.includes(action)) return refused(400, "bad-action");
   if (typeof repo !== "string" || !cfg.repos.includes(repo)) return refused(400, "bad-repo");
   if (body.text !== undefined && typeof body.text !== "string") return refused(400, "bad-text");
@@ -675,6 +677,11 @@ export async function status(cfg: Config, login: string) {
     runs: active.runs.map((r) => ({ ...r, stopping: stopping.has(r.name) })), improve: active.improve, triage: active.triage,
     board: { total: cards.total, repos: cards.repos.map((c) => withLanes(withRepoState(cfg, withHealth(withActions(cfg, withTriage(cfg, withProgress(cfg, withPreviews(cfg, c, previews), active.runs, progressData))))))) },
     health: {
+      githubApps: Object.entries(cfg.githubApps ?? {}).map(([owner, app]) => ({
+        owner, keyReference: app?.keyRef ?? null,
+        repositories: cfg.repos.filter((repo) => repo.split("/")[0].toLowerCase() === owner.toLowerCase())
+          .map((repo) => ({ repo, status: state.githubHealth?.[repo] ?? "unknown" })),
+      })),
       checks: checks ? { at: checks.at, error: checks.error, errorAt: checks.errorAt, unassigned: checks.unassigned } : null,
       capacity, grafana: grafana?.host ?? null,
     },
@@ -766,6 +773,7 @@ const text = (status: number, body: string, type = "text/plain") =>
 export function createHandler(getConfig: () => Config) {
   return async (req: Request): Promise<Response> => {
     const cfg = getConfig();
+    configureGitHub(cfg);
     const login = loginOf(cfg, req);
     if (!login) {
       log("admin:denied", { user: (req.headers.get("x-forwarded-user") ?? "").slice(0, 60), path: new URL(req.url).pathname });

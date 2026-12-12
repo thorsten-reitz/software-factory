@@ -13,6 +13,8 @@
 import { readdirSync, readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { gh } from "../runner/shell.ts";
+import { appFor } from "../runner/github-app.ts";
+import { isFactoryComment, isIntakeComment } from "../runner/issues.ts";
 import { redact } from "../runner/jobfiles.ts";
 import { type Config } from "../runner/config.ts";
 import { isDepBot, type TriageView } from "../runner/triage.ts";
@@ -237,7 +239,7 @@ export const BOARD_QUERY = `query($owner: String!, $name: String!, $label: Strin
         number title url createdAt updatedAt
         labels(first: 20) { nodes { name } }
         timelineItems(itemTypes: [LABELED_EVENT], last: 10) { nodes { ... on LabeledEvent { createdAt label { name } } } }
-        comments(last: 20) { nodes { url createdAt viewerDidAuthor } }
+        comments(last: 20) { nodes { url body createdAt updatedAt viewerDidAuthor author { login } } }
       }
     }
     closedFactory: issues(states: CLOSED, labels: [$label], first: 100, orderBy: {field: UPDATED_AT, direction: DESC}) {
@@ -281,7 +283,7 @@ export function specQuery(paths: { path: string; text: boolean }[]): { query: st
 
 export type SpecFiles = Record<string, { text: string | null; changedAt: string | null }>;
 export type WaitingRun = { run: any; environments: string[] };
-export type RepoInput = { graph: any; specs: SpecFiles; waiting: WaitingRun[]; summaries: Map<number, RunSummary[]> };
+export type RepoInput = { graph: any; specs: SpecFiles; waiting: WaitingRun[]; summaries: Map<number, RunSummary[]>; config?: Config };
 
 /** Welche Specs für Board-Einträge gelesen werden müssen (zweite Abfrage) */
 export function specsToRead(graph: any): { path: string; text: boolean }[] {
@@ -522,11 +524,12 @@ const statusOf = (i: any) => labelNames(i).find((n) => n.startsWith("factory:"))
  * Labels. Gemeint ist der erste Kommentar des Logins der Seite (derselbe gh-Login wie der Runner) ab dem Wechsel; Kommentare
  * danach (auch die vom Board) ändern ihn nicht. Er ist der Zustand, auf den eine Aktion vom Board antwortet (#48).
  */
-function statusComment(i: any, status: string): { labelled: string | null; comment: any } {
+function statusComment(i: any, status: string, repo: string, cfg?: Config): { labelled: string | null; comment: any } {
   const labelled = nodes(i.timelineItems).filter((e) => e.label?.name === `factory:${status}`).pop()?.createdAt ?? null;
-  const comment = labelled
-    ? nodes(i.comments).find((c) => c.viewerDidAuthor !== false && Date.parse(c.createdAt) >= Date.parse(labelled) - 5_000) ?? null
-    : null;
+  const comments = labelled ? nodes(i.comments).filter((c) => Date.parse(c.createdAt) >= Date.parse(labelled) - 5_000) : [];
+  const comment = cfg && appFor(cfg, repo)
+    ? comments.findLast((c) => typeof c.body === "string" && isFactoryComment(c, cfg, repo) && !isIntakeComment(c))
+    : comments.find((c) => c.viewerDidAuthor !== false);
   return { labelled, comment };
 }
 const before = (a: string | null, b: string | null) => (a ?? "") < (b ?? "");
@@ -572,7 +575,7 @@ export function deriveRepo(repo: string, input: RepoInput, now = Date.now()): { 
   for (const i of openFactory) {
     const status = statusOf(i);
     if (!status || !ATTENTION.includes(status)) continue;
-    const { labelled, comment: cmt } = statusComment(i, status);
+    const { labelled, comment: cmt } = statusComment(i, status, repo, input.config);
     const since = labelled ?? i.updatedAt ?? i.createdAt ?? null;
     // Der Kommentar der Factory folgt gleich auf den Wechsel des Labels: dorthin verlinken
     const item: BoardItem = { kind: status as Kind, since, title: short(i.title, 200), url: httpsUrl(cmt?.url) ?? i.url, number: i.number };
@@ -633,7 +636,7 @@ export function deriveRepo(repo: string, input: RepoInput, now = Date.now()): { 
     const f = specs[r.folder];
     if (!f?.text) continue;
     const waitingIssue = openFactory.find((i) => statusOf(i) === "question" && titleHasId(String(i.title ?? ""), r.id) && httpsUrl(i.url));
-    const wc = waitingIssue ? statusComment(waitingIssue, "question").comment : null;
+    const wc = waitingIssue ? statusComment(waitingIssue, "question", repo, input.config).comment : null;
     const issue = waitingIssue && httpsUrl(wc?.url) ? { number: waitingIssue.number, url: waitingIssue.url, comment: wc.url } : undefined;
     for (const p of openPrerequisites(f.text)) items.push({ kind: "todo", since: f.changedAt, title: p, url: blob(r.folder), spec: r.id, ...(issue ? { issue } : {}) });
   }
@@ -768,7 +771,7 @@ export async function repoCard(cfg: Config, repo: string, now = Date.now()): Pro
   const wantRuns = new Set<number>();
   for (const i of nodes(graph?.factory)) if (["question", "review"].includes(statusOf(i) ?? "")) wantRuns.add(i.number);
   for (const p of nodes(graph?.merged)) { const m = String(p.headRefName ?? "").match(FACTORY_BRANCH); if (m) wantRuns.add(Number(m[1])); }
-  const { deploys, items, deps, progress, done } = deriveRepo(repo, { graph, specs, waiting, summaries: runSummaries(cfg, repo, wantRuns) });
+  const { deploys, items, deps, progress, done } = deriveRepo(repo, { graph, specs, waiting, summaries: runSummaries(cfg, repo, wantRuns), config: cfg });
   // factory-pipelines: Aufrufe aus den Workflows (in derselben Abfrage), neueste Version höchstens stündlich
   const calls = pipelineCalls(graph?.workflows);
   const pipelines = calls.length ? pipelinesView(calls, await latestRelease(calls[0].repo, now), nodes(graph?.prs)) : null;
