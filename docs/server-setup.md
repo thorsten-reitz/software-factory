@@ -116,17 +116,26 @@ Open each folder, add a secret named `APP_PRIVATE_KEY` and paste the correspondi
 
 ##### 2. Give the controller read access
 
-Create one machine identity for the controller. The first three actions take place in the Infisical **organization**. The last two take place in the **project**.
+Create one machine identity for the controller. Create its credentials in the Infisical **organization**, then assign it to the **project**.
 
 1. From the organization dashboard, open **Access Control → Machine Identities → Create**. Enter `factory-github`, select **No Access** for the organization role and create the identity. You grant project access separately.
 2. On the identity page, find **Authentication → Universal Auth**. If prompted, confirm the Universal Auth configuration. Copy the **Client ID** from this method. This is the Infisical ID, distinct from the GitHub App client ID.
 3. Select **Add Client Secret**. Give it a description such as `Factory controller host` and create it. The runner logs in repeatedly, so avoid a single-use limit. If you set an expiry, schedule rotation before that date. Copy the displayed **Client Secret** immediately and keep it secure for step 3.
-4. Open **software-factory** and choose the project role based on what the project contains.
+4. **Assign one project role.** For the dedicated project created above, keep the organization role at **No Access** and give `factory-github` the built-in **Viewer** role for `software-factory`. One assignment covers all GitHub owners whose keys this controller needs. You do not need to create any roles.
 
-   - **Only controller signing keys** — use **Viewer**. It can read every environment and folder in the project.
-   - **Shared project** — go to **Access Control → Roles → Create Custom Project Role**. Create `factory-key-reader` with secret read access, including values, limited to `prod` and the exact folder paths above. Add one rule per path. If custom roles are unavailable, use the dedicated project option.
+   - On the identity page, check **Project Roles** below **Authentication**. If `software-factory` already shows **Viewer** as its only role, continue to [Save the Infisical credentials on the server](#3-save-the-infisical-credentials-on-the-server).
+   - If the project is missing, open the `software-factory` project and go to **Access Control → Machine Identities → Add Machine Identity to Project → Assign Existing**. Choose `factory-github`, select **Viewer** and save. If the identity is already a project member, edit its existing assignment instead.
 
-5. In the project, open **Access Control → Machine Identities → Add Machine Identity to Project → Assign Existing**. Select `factory-github`, assign only the role chosen above and save. Check the identity's roles in the project list. Adding **Viewer** alongside a restricted role would grant project-wide access.
+**When should you use a different role?** Use **Viewer** only if the controller may read every secret in this Infisical project, including secrets added later in other folders or environments. Two GitHub App keys for two different owners are fine if this controller needs both. Backup credentials, deployment tokens or keys for a different controller belong in a separate project unless you restrict access as described below.
+
+**Alternative for a shared project with [folder-level access controls](https://infisical.com/docs/documentation/platform/access-controls/folder-rbac)** (paid feature)
+
+1. Follow the same project assignment path, selecting **No Access** as the only project role. Keep the organization role at **No Access** too.
+2. Open **Secrets → Production** and enter the first signing-key folder, for example `github_example-org-a`. Select **Manage Access** at the right of the folder path.
+3. In **Manage Permissions**, search for `factory-github` or expand **No Access**. Select **Grant Access → Read**. Changes save automatically. **List** alone hides the key value. Leave subfolders out when the key is directly in this folder.
+4. Repeat for each signing-key folder the controller needs. Leave other folders unassigned. A folder grant overrides the project role inside that folder only. Giving the identity **Viewer** at project level would still allow it to read other folders by default.
+
+If folder controls are unavailable, use the dedicated project described above.
 
 See [Universal Auth](https://infisical.com/docs/documentation/platform/identities/universal-auth) and [Infisical roles](https://infisical.com/docs/documentation/platform/access-controls/role-based-access-controls).
 
