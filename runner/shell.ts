@@ -1,5 +1,5 @@
 import type { Config } from "./config.ts";
-import { appFor, appTokenIssuer, type GitHubAuth } from "./github-app.ts";
+import { appFor, appTokenIssuer, type GitHubAuth, type TokenPermissions } from "./github-app.ts";
 import { redact } from "./jobfiles.ts";
 
 // Software Factory – Runner: Log-Zeilen und externe Befehle (gh, docker, git)
@@ -76,10 +76,12 @@ export async function gh(args: string[], input?: string, target = githubTarget(a
   }
 }
 
-export async function jobGitHub(cfg: Config, repo: string): Promise<GitHubAuth> {
-  const auth = await issueAppToken(cfg, repo, true);
-  return auth ?? { token: (await gh(["auth", "token"])).trim(), expires: 0, login: "" };
-}
+/** A new token for one run, limited to `repo` and `permissions` (#76). Without an app for the owner: undefined. */
+export const mintRunToken = (cfg: Pick<Config, "githubApps" | "infisical">, repo: string, permissions: TokenPermissions) =>
+  issueAppToken(cfg, repo, true, permissions);
+
+/** Token of the legacy login for a run (login mode, unchanged by #76) */
+export const legacyToken = async () => (await gh(["auth", "token"])).trim();
 
 export function jobGitIdentity(auth: GitHubAuth) {
   return auth.email

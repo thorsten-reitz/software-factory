@@ -30,6 +30,7 @@ import {
 import type { RebaseState } from "./issues.ts";
 import { previewLink, pruneDetachedPreviews, syncPreviews } from "./previews.ts";
 import { improveRunning, maybeImprove } from "./improve.ts";
+import { maintainRunTokens } from "./run-tokens.ts";
 import { maybeTriage, syncTriage } from "./triage.ts";
 import { answerLine, chosenOption } from "./report.ts";
 import { boardActions } from "./actions.ts";
@@ -373,6 +374,8 @@ async function tick(cfg: Config) {
   for (const name of stops.keys()) rmSync(join(stopDir(cfg), `${name}.json`), { force: true });
   containers = (await listContainers()).filter((c) => c.running);
   const improving = await improveRunning(cfg);
+  // Tokens der Läufe (#76): laufende vor dem Ablauf erneuern, die beendeter Container widerrufen
+  await maintainRunTokens(cfg).catch((e) => log("github:token-error", { error: String(e).slice(0, 500) }));
   // Triage-Läufe (#79): beendete auswerten; laufende belegen Plätze wie jeder andere Lauf
   const triage = await syncTriage(cfg).catch((e) => { log("triage:error", { error: String(e).slice(0, 500) }); return null; });
   // Nutzungslimit oder Haltesignal der Admin-Seite: keine neuen Läufe und keine Fortsetzungen.

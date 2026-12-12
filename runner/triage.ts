@@ -23,7 +23,8 @@
 import { appendFileSync, chownSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Config, REPO_NAME, isPaused, modelOf } from "./config.ts";
-import { jobGitHub, log, gh, docker } from "./shell.ts";
+import { log, gh, docker } from "./shell.ts";
+import { endRunToken, runGitHub } from "./run-tokens.ts";
 import { CONTAINER_UID, readJobFile, redact, writeJobFile } from "./jobfiles.ts";
 import { MARK, isTrusted } from "./issues.ts";
 import { texts, projectLanguage } from "./language.ts";
@@ -346,7 +347,7 @@ export function triagePrompt(repo: string, inputs: { pr: number; title: string; 
 
 /** Klont den Stand jedes PRs in einem kurzen Container mit GitHub-Zugang (fester Befehl, Werte über die Umgebung). */
 export const CLONE_SCRIPT =
-  `set -eu\ngh auth setup-git --hostname github.com --force >/dev/null\nfor item in $PRS; do\n  n="\${item%%:*}"; sha="\${item#*:}"\n` +
+  `set -eu\nfactory-git-auth\nfor item in $PRS; do\n  n="\${item%%:*}"; sha="\${item#*:}"\n` +
   `  mkdir -p "/input/prs/$n/repo" && cd "/input/prs/$n/repo"\n  git init -q && git remote add origin "https://github.com/$REPO.git"\n` +
   `  git fetch -q --depth 1 --no-tags origin "$sha" && git -c advice.detachedHead=false checkout -q FETCH_HEAD\n  rm -rf .git\ndone\n`;
 
@@ -387,9 +388,13 @@ export async function startTriage(cfg: Config, repo: string, reqs: TriageRequest
   writeJobFile(join(input, "prompt.md"),
     triagePrompt(repo, inputs.map((i) => ({ pr: i.req.pr, title: i.title, sha: i.sha, checks: "failing-checks.log" in i.files })), language));
   try {
-    const ghToken = (await jobGitHub(cfg, repo)).token;
-    await docker(["run", "--rm", "--label", "sf.triage-clone=1", "-e", `REPO=${repo}`, "-e", `PRS=${inputs.map((i) => `${i.req.pr}:${i.sha}`).join(" ")}`,
-      "-e", "GH_TOKEN", "-v", `${input}:/input`, "--entrypoint", "bash", cfg.image, "-c", CLONE_SCRIPT], { GH_TOKEN: ghToken }, 15 * 60_000);
+    // Token nur zum Lesen dieses Repos, nach dem Klonen widerrufen (#76)
+    const cloneName = `sf-triage-clone-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}`;
+    const github = await runGitHub(cfg, cloneName, repo, { kind: "clone" });
+    try {
+      await docker(["run", "--rm", "--name", cloneName, "--label", "sf.triage-clone=1", "-e", `REPO=${repo}`, "-e", `PRS=${inputs.map((i) => `${i.req.pr}:${i.sha}`).join(" ")}`,
+        ...github.args, "-v", `${input}:/input`, "--entrypoint", "bash", cfg.image, "-c", CLONE_SCRIPT], github.env, 15 * 60_000);
+    } finally { await endRunToken(cfg, cloneName); }
   } catch (e) { return fail(String(e), "inputs"); }
 
   // Zustand vor dem Start: Eine zweite Anfrage für einen dieser PRs bewirkt ab jetzt nichts

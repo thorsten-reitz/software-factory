@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# gh im Job-Image. App-Modus (#76): GH_TOKEN bei jedem Aufruf aus der Token-Datei des Laufs (FACTORY_GITHUB_TOKEN_FILE),
+# die der Runner vor dem Ablauf ersetzt. Lehnt GitHub einen Aufruf mangels Rechten ab, hält factory-refused ihn fest.
+# Login-Modus (keine Datei): unverändert das gh des Systems mit GH_TOKEN aus der Umgebung.
+REAL=/usr/bin/gh
+[ -n "${FACTORY_GITHUB_TOKEN_FILE:-}" ] || exec "$REAL" "$@"
+GH_TOKEN=$(cat "$FACTORY_GITHUB_TOKEN_FILE" 2>/dev/null) && [ -n "$GH_TOKEN" ] \
+  || { echo "gh: the GitHub token of this run is not available" >&2; exit 1; }
+export GH_TOKEN GH_HOST=github.com
+unset GITHUB_TOKEN GH_ENTERPRISE_TOKEN GITHUB_ENTERPRISE_TOKEN
+ERR=$(mktemp 2>/dev/null) || exec "$REAL" "$@"
+"$REAL" "$@" 2> >(tee "$ERR" >&2)
+CODE=$?
+wait "$!" 2>/dev/null
+REFUSED='Resource not accessible by integration|HTTP 403|does not have (the )?(correct )?permission|must have (admin|push|write)'
+if [ "$CODE" -ne 0 ] && grep -qiE "$REFUSED" "$ERR"; then
+  # Nur der Befehl, für api der Pfad ohne Abfrage: keine Werte aus -f/-F oder dem Body
+  CALL="gh ${1:-} ${2:-}"
+  if [ "${1:-}" = api ]; then
+    for a in "${@:2}"; do
+      if [[ "$a" =~ ^/?[a-z][a-z0-9_./{}-]*(\?.*)?$ ]]; then CALL="gh api ${a%%\?*}"; break; fi
+    done
+  fi
+  factory-refused "$CALL" "$(grep -m1 -iE "$REFUSED" "$ERR")"
+fi
+rm -f "$ERR"
+exit "$CODE"

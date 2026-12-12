@@ -1,0 +1,25 @@
+#!/usr/bin/env bash
+# git im Job-Image. App-Modus (#76): Ein Push, den GitHub mangels Rechten ablehnt (z. B. eine Workflow-Datei ohne das
+# Recht workflows), hält factory-refused fest. Alle anderen Befehle und der Login-Modus: unverändert das git des Systems.
+REAL=/usr/bin/git
+[ -n "${FACTORY_GITHUB_TOKEN_FILE:-}" ] || exec "$REAL" "$@"
+SUB=""; SKIP=0
+for a in "$@"; do
+  if [ "$SKIP" = 1 ]; then SKIP=0; continue; fi
+  case "$a" in
+    -C|-c|--git-dir|--work-tree|--namespace|--exec-path|--config-env) SKIP=1 ;;
+    -*) ;;
+    *) SUB=$a; break ;;
+  esac
+done
+[ "$SUB" = push ] || exec "$REAL" "$@"
+ERR=$(mktemp 2>/dev/null) || exec "$REAL" "$@"
+"$REAL" "$@" 2> >(tee "$ERR" >&2)
+CODE=$?
+wait "$!" 2>/dev/null
+REFUSED='refusing to allow a GitHub App|Permission to .* denied|returned error: 403|Write access to repository not granted'
+if [ "$CODE" -ne 0 ] && grep -qiE "$REFUSED" "$ERR"; then
+  factory-refused "git push" "$(grep -m1 -iE "$REFUSED" "$ERR")"
+fi
+rm -f "$ERR"
+exit "$CODE"

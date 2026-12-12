@@ -31,12 +31,20 @@ const { chromium } = require("playwright");
 
 # Hochladen auf den Branch "factory-assets" (wird bei Bedarf angelegt)
 ASSET_BRANCH="factory-assets"
+STAMP=$(date +%s)
+REMOTE_PATH="screenshots/issue-$ISSUE/$STAMP-$SLUG.png"
+# Lauf ohne Schreibrecht auf den Inhalt (Abnahme, #76): ablegen, der Runner lädt nach dem Lauf an genau diese Stelle hoch
+if [ "${FACTORY_SCREENSHOT_UPLOAD:-}" = "runner" ]; then
+  mkdir -p /work/screenshots/upload
+  cp "$FILE" "/work/screenshots/upload/$STAMP-$SLUG.png"
+  echo "![${CAPTION}](https://github.com/$REPO/blob/$ASSET_BRANCH/$REMOTE_PATH?raw=true)"
+  exit 0
+fi
 if ! gh api "repos/$REPO/branches/$ASSET_BRANCH" >/dev/null 2>&1; then
   DEFAULT=$(gh repo view "$REPO" --json defaultBranchRef --jq .defaultBranchRef.name)
   BASE_SHA=$(gh api "repos/$REPO/git/ref/heads/$DEFAULT" --jq .object.sha)
   gh api "repos/$REPO/git/refs" -f ref="refs/heads/$ASSET_BRANCH" -f sha="$BASE_SHA" >/dev/null
 fi
-REMOTE_PATH="screenshots/issue-$ISSUE/$(date +%s)-$SLUG.png"
 base64 -w0 "$FILE" > /tmp/shot.b64
 case "$(printf '%s' "${FACTORY_LANGUAGE:-de}" | cut -d- -f1 | tr '[:upper:]' '[:lower:]')" in
   de) MSG="Screenshot für #$ISSUE: $CAPTION" ;;

@@ -67,7 +67,7 @@ Register one private app under each account that owns repositories the Factory w
 
    | Permission | Access |
    | --- | --- |
-   | Actions | Read-only |
+   | Actions | Read & write |
    | Checks | Read-only |
    | Commit statuses | Read-only |
    | Contents | Read & write |
@@ -78,6 +78,8 @@ Register one private app under each account that owns repositories the Factory w
    | Pull requests | Read & write |
    | Variables | Read-only |
    | Workflows | Read & write |
+
+   These are the most any run may need. Each run gets a token limited to its own repository and to the rights its phase needs (see [Tokens per run](#tokens-per-run)). **Actions: Read & write** only lets a build re-run failed CI jobs. If the app has Actions read-only, those runs start with read access and report the refused re-run as a question.
 
    Under **Organization permissions**, set **Projects** to **Read & write** only if the Factory will manage an organization board. (Personal account: skip Projects for personal repositories.) Leave **Account permissions** at **No access**.
 
@@ -248,9 +250,28 @@ Set `url` to `https://app.infisical.com` (US), `https://eu.infisical.com` (EU) o
 
 #### Rotate credentials and recover a host
 
-- **App signing key.** Generate a second key and replace the value at the existing Infisical secret name, or replace the root-owned PEM atomically at the same path. Run the host CLI check to mint a fresh token, then delete the old key from the GitHub App. The host renews cached tokens within five minutes of expiration and reads the current key when it mints them. A new job receives a fresh token valid for about one hour. Renewal inside a running job is tracked in issue #76.
+- **App signing key.** Generate a second key and replace the value at the existing Infisical secret name, or replace the root-owned PEM atomically at the same path. Run the host CLI check to mint a fresh token, then delete the old key from the GitHub App. The host renews cached tokens within five minutes of expiration and reads the current key when it mints them. Running jobs keep working: the runner renews their tokens before they expire (see below).
 - **Universal Auth client secret.** Create a new secret for the same identity. Replace its root-protected JSON file, restart services that use `LoadCredential`, verify access, and revoke the previous secret. Rotate the backup identity independently.
 - **Replacement host.** Restore the host configuration and services. Provision a new Universal Auth client secret or local app key, then verify repository access owner by owner. Keep bootstrap files, PEMs and API tokens outside the Factory data directory and backup archives. Audit the date, owner, reference name and outcome.
+
+#### Tokens per run
+
+In App mode, every container that touches GitHub gets its own installation token, limited to its repository and to what its run needs:
+
+| Run | Contents | Pull requests | Issues | Workflows | Actions | Checks, commit statuses |
+| --- | --- | --- | --- | --- | --- | --- |
+| Check | read | – | write | – | read | read |
+| Build, rework, change request, update | write | write | write | – | read (write in modes *CI failed* and *new attempt*, to re-run failed jobs) | read |
+| Build of a platform spec | write | write | write | write | as above | read |
+| Acceptance | read | read | write | – | read | read |
+| Improvement run (Factory repository only) | write | write | write | – | – | – |
+| Clone for a preview or triage | read | – | – | – | – | – |
+
+The runner decides whether a spec is a platform spec from the spec on the default branch, not from what the agent says. Acceptance runs cannot push, so the runner uploads their screenshots to the `factory-assets` branch after the run.
+
+The token is not in the container's environment. It is a file the runner mounts read-only at `/run/factory/github/token` and replaces before the token expires (GitHub tokens last one hour, runs up to `jobTimeoutMinutes`). The image's `gh` and git credential helper read it on every call. When a run ends, the runner revokes every token it gave that run. The host keeps the token files under `<dataDir>/run-tokens/` while a run is active.
+
+When GitHub refuses a call for lack of rights, the agent asks a question naming the call, and the runner logs it once per run as `github:refused`, for example `journalctl -u software-factory | grep github:refused`. Use the runner and job image from the same release: the token file needs the image's `gh` and `git` wrappers. Repositories without an app entry (login mode) keep using `GH_TOKEN` from `gh auth token` as before.
 
 ### Legacy GitHub CLI authentication
 

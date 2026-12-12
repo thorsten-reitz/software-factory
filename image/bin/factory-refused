@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Hält einen von GitHub abgelehnten Aufruf fest (#76), aufgerufen von den Wrappern gh und git:
+#   factory-refused <Aufruf> <Grund>
+# Eine JSON-Zeile in /work/github-refused.jsonl; der Runner meldet die Aufrufe nach dem Lauf einmal in seinem Log.
+# Schlägt das Schreiben fehl (z. B. kein /work beim Klonen), passiert nichts: Der Aufruf selbst ist schon gescheitert.
+LOG="${FACTORY_REFUSED_LOG:-/work/github-refused.jsonl}"
+jq -nc --arg call "${1:-}" --arg reason "${2:-}" --arg phase "${PHASE:-}" --arg at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
+  '{at: $at, phase: $phase, call: ($call | .[0:160]), reason: ($reason | gsub("gh[pousr]_[A-Za-z0-9_]+"; "[removed]") | .[0:240])}' \
+  >> "$LOG" 2>/dev/null || true

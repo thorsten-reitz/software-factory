@@ -40,7 +40,7 @@ mkdir -p /work/claude-sessions
 rm -rf "$HOME/.claude/projects"
 ln -s /work/claude-sessions "$HOME/.claude/projects"
 
-gh auth setup-git --hostname github.com --force >/dev/null
+factory-git-auth
 if [ -n "${FACTORY_GIT_NAME:-}" ] && [ -n "${FACTORY_GIT_EMAIL:-}" ]; then
   git config --global user.name "$FACTORY_GIT_NAME"
   git config --global user.email "$FACTORY_GIT_EMAIL"

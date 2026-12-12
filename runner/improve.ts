@@ -3,7 +3,8 @@
 import { existsSync, mkdirSync, rmSync, statSync, writeFileSync, chownSync } from "node:fs";
 import { join } from "node:path";
 import type { Config } from "./config.ts";
-import { jobGitHub, jobGitIdentity, log, gh, docker } from "./shell.ts";
+import { log, gh, docker } from "./shell.ts";
+import { endRunToken, logRefusals, runGitHub } from "./run-tokens.ts";
 import { CONTAINER_UID, redact } from "./jobfiles.ts";
 import { agentLimits } from "./jobs.ts";
 
@@ -26,6 +27,9 @@ export async function improveRunning(cfg: Config): Promise<boolean> {
     const out = await docker(["logs", "--tail", "5", name]).catch(() => "");
     log("improve:finished", { container: name, tail: redact(out.trim().slice(-600)) });
     await docker(["rm", "-f", name]).catch(() => {});
+    // Tokens des Laufs widerrufen und abgelehnte Aufrufe einmal melden (#76)
+    await endRunToken(cfg, name).catch((e) => log("github:revoke-error", { container: name, error: String(e).slice(0, 200) }));
+    logRefusals(join(cfg.dataDir, "improve-work"), { repo: cfg.factoryRepo, phase: "improve" });
   }
   return running;
 }
@@ -48,13 +52,14 @@ export async function maybeImprove(cfg: Config, freeSlots: number): Promise<bool
   mkdirSync(work, { recursive: true }); mkdirSync(runs, { recursive: true });
   if (!existsSync(metrics)) writeFileSync(metrics, "");
   chownSync(work, CONTAINER_UID, CONTAINER_UID);
-  const github = await jobGitHub(cfg, cfg.factoryRepo);
+  // Token nur für das Factory-Repo: Branch, Commits und PR (#76)
+  const github = await runGitHub(cfg, "sf-improve", cfg.factoryRepo, { kind: "improve" });
   const authVar = process.env.CLAUDE_CODE_OAUTH_TOKEN ? "CLAUDE_CODE_OAUTH_TOKEN" : "ANTHROPIC_API_KEY";
   await docker(["run", "-d", "--name", "sf-improve", "--label", "sf.improve=1",
     ...agentLimits(cfg),
-    "-e", `REPO=${cfg.factoryRepo}`, "-e", `MODEL=${cfg.model}`, ...jobGitIdentity(github), "-e", "GH_TOKEN", "-e", authVar,
+    "-e", `REPO=${cfg.factoryRepo}`, "-e", `MODEL=${cfg.model}`, ...github.args, "-e", authVar,
     "-v", `${work}:/work`, "-v", `${runs}:/data/runs:ro`, "-v", `${metrics}:/data/metrics.jsonl:ro`,
-    "--entrypoint", "/factory/improve.sh", cfg.image], { GH_TOKEN: github.token });
+    "--entrypoint", "/factory/improve.sh", cfg.image], github.env).catch(async (e) => { await endRunToken(cfg, "sf-improve"); throw e; });
   log("improve:started", { repo: cfg.factoryRepo });
   return true;
 }
