@@ -116,21 +116,22 @@ Open each folder, add a secret named `APP_PRIVATE_KEY` and paste the correspondi
 
 ##### 2. Give the controller read access
 
-Create one machine identity for the controller. Create its credentials in the Infisical **organization**, then assign it to the **project**.
+Use one [project machine identity](https://infisical.com/docs/documentation/platform/identities/machine-identities) for all the GitHub owners served by this controller. A project identity can access only its own Infisical project. You can complete this setup entirely within the project.
 
-1. From the organization dashboard, open **Access Control → Machine Identities → Create**. Enter `factory-github`, select **No Access** for the organization role and create the identity. You grant project access separately.
-2. On the identity page, find **Authentication → Universal Auth**. If prompted, confirm the Universal Auth configuration. Copy the **Client ID** from this method. This is the Infisical ID, distinct from the GitHub App client ID.
-3. Select **Add Client Secret**. Give it a description such as `Factory controller host` and create it. The runner logs in repeatedly, so avoid a single-use limit. If you set an expiry, schedule rotation before that date. Copy the displayed **Client Secret** immediately and keep it secure for step 3.
-4. **Assign one project role.** For the dedicated project created above, keep the organization role at **No Access** and give `factory-github` the built-in **Viewer** role for `software-factory`. One assignment covers all GitHub owners whose keys this controller needs. You do not need to create any roles.
+**Before granting access**, check that the controller may read every secret in this project, including anything added later in other folders or environments. If the project also holds unrelated credentials, use a dedicated project for the signing keys or follow the shared-project instructions below.
 
-   - On the identity page, check **Project Roles** below **Authentication**. If `software-factory` already shows **Viewer** as its only role, continue to [Save the Infisical credentials on the server](#3-save-the-infisical-credentials-on-the-server).
-   - If the project is missing, open the `software-factory` project and go to **Access Control → Machine Identities → Add Machine Identity to Project → Assign Existing**. Choose `factory-github`, select **Viewer** and save. If the identity is already a project member, edit its existing assignment instead.
+1. In `software-factory`, open **Access Control → Machine Identities**. In **Project Machine Identities**, open `factory-github` if it already exists. Otherwise, select **Add Machine Identity to Project**, choose to create a new project identity, enter `factory-github` and select **Viewer** as the project role.
+2. Open `factory-github` and check **Details → Managed by**. For a project identity this says **Project**. There is no organization role to configure. Under **Project Roles**, expect a single **Viewer** row with **Permanent** duration for ongoing access. Use **Edit Roles** if needed. Leave **Folder Access** empty. If the card says folder access controls are unavailable on your plan, you can continue without upgrading.
+3. Under **Authentication**, open **Universal Auth**. If it is missing, select **Add Auth Method → Universal Auth** and complete the setup. Copy the **Client ID** from Universal Auth. The **ID** in the Details card identifies the machine identity. The server needs the Universal Auth client ID.
+4. If you already saved the matching **Client Secret**, continue to [save the credentials on the server](#3-save-the-infisical-credentials-on-the-server). Otherwise, select **Add Client Secret**, enter a description such as `Factory controller host` and create it. Copy the secret immediately. The runner logs in repeatedly, so avoid a single-use limit. If you set an expiry, schedule rotation before that date.
 
-**When should you use a different role?** Use **Viewer** only if the controller may read every secret in this Infisical project, including secrets added later in other folders or environments. Two GitHub App keys for two different owners are fine if this controller needs both. Backup credentials, deployment tokens or keys for a different controller belong in a separate project unless you restrict access as described below.
+**Check the result.** The project list should show `factory-github` with **Project Role** set to **Viewer** and **Managed by** set to **Project**. **Last Logged In** can be blank until the first successful login. After saving the credentials and configuring the owner mappings, run the repository check in step 3 to verify access.
+
+**Already using an organization identity?** You can keep it. If it is missing from the project, use **Add Machine Identity to Project → Assign Existing** and select the existing identity. For a dedicated signing-key project, use **Viewer** in the project and **No Access** at organization level. Use the credentials from that same identity.
 
 **Alternative for a shared project with [folder-level access controls](https://infisical.com/docs/documentation/platform/access-controls/folder-rbac)** (paid feature)
 
-1. Follow the same project assignment path, selecting **No Access** as the only project role. Keep the organization role at **No Access** too.
+1. Create or open the project identity as above. Choose **No Access** as the only project role instead of **Viewer**. Configure Universal Auth as above.
 2. Open **Secrets → Production** and enter the first signing-key folder, for example `github_example-org-a`. Select **Manage Access** at the right of the folder path.
 3. In **Manage Permissions**, search for `factory-github` or expand **No Access**. Select **Grant Access → Read**. Changes save automatically. **List** alone hides the key value. Leave subfolders out when the key is directly in this folder.
 4. Repeat for each signing-key folder the controller needs. Leave other folders unassigned. A folder grant overrides the project role inside that folder only. Giving the identity **Viewer** at project level would still allow it to read other folders by default.
