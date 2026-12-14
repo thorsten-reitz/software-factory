@@ -130,6 +130,12 @@ export async function backupPass(cfg: Config, opts: WorkerOptions) {
   // A superseded, uncaptured request cannot be reconstructed. Never discard
   // a sealed interruption just because the session has since resumed.
   state.tasks = state.tasks.filter(t => {
+    // A factory capture sealed under another repository set (for example before attach-repo) may hold records of a
+    // repository that is now opted out, and the current scope supersedes it. Never upload it; drop the local file.
+    if (t.kind === "factory" && t.scope !== scope && !verified(t, state)) {
+      if (t.file && existsSync(join(root, t.file))) unlinkSync(join(root, t.file));
+      return false;
+    }
     if (t.file || t.receipt) return true;
     if (t.kind === "factory") return t.revision === configHash;
     const s = byId.get(t.source);

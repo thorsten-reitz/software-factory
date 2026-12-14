@@ -113,7 +113,9 @@ journalctl -u software-factory-backup.service -n 30
   keys and receipts. No secrets are needed to inspect status. Keep it with
   the local sealed files. An endpoint or bucket change requires a planned
   migration. The worker refuses to reuse receipts at another destination.
-  Drain pending work before disabling or narrowing policies. A blocked
+  Drain pending work before disabling or narrowing policies. A factory
+  capture sealed but not yet uploaded when the repository list changes is
+  dropped with its local file; the next capture covers the new list. A blocked
   upload can leave cleanup pending. Investigate before releasing any guard.
 - Repositories in repos default to history. Use off to omit session and
   activity records (the factory configuration still lists repo names),

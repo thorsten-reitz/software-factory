@@ -162,3 +162,24 @@ test("opt-out and metadata-only policy", async t => {
     }
   }
 });
+
+test("a factory capture sealed before a repository change is dropped instead of blocking the queue", async t => {
+  const { cfg, connect, store, id } = fixture(t);
+  store.update(id, { status: "completed" });
+  let down = true;
+  const pass = (elapsed: number) => backupPass(cfg, { now: Date.now() + elapsed, keys: writeKeys, release: "v1", freeMiB: 4096,
+    connect: async () => { if (down) throw new Error("unreachable"); return connect(); } });
+  await pass(0);
+  const archives = join(cfg.dataDir, "archives");
+  const sealed = JSON.parse(readFileSync(join(archives, "worker.json"), "utf8")).tasks.find((x: any) => x.kind === "factory").file;
+  assert.ok(sealed && existsSync(join(archives, sealed)));
+  cfg.repos = [...cfg.repos, "two/other"];
+  down = false;
+  for (const minutes of [2, 4]) await pass(minutes * minute);
+  const result = await pass(6 * minute);
+  assert.deepEqual(result.alerts, []);
+  const factory = JSON.parse(readFileSync(join(archives, "worker.json"), "utf8")).tasks.filter((x: any) => x.kind === "factory");
+  assert.equal(factory.length, 1);
+  assert.ok(factory[0].receipt && factory[0].file !== sealed);
+  assert.ok(!existsSync(join(archives, sealed)));
+});
