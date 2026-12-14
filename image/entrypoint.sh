@@ -91,7 +91,8 @@ if [ "$PHASE" = accept ] && [ -n "${ACCEPT_HEAD:-}" ]; then
 fi
 
 # Abhängigkeiten installieren (zum Entwickeln und für die Abnahme nötig)
-if [ "$PHASE" != "check" ] && [ -f .factory/setup.json ]; then
+# Re-running repository setup could overwrite the verified interrupted work.
+if [ "$RESUME" != "1" ] && [ "$PHASE" != "check" ] && [ -f .factory/setup.json ]; then
   INSTALL=$(jq -r '.install // empty' .factory/setup.json)
   if [ -n "$INSTALL" ]; then
     log "Setup: $INSTALL"

@@ -336,7 +336,11 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     if (phase === "accept") {
       if (mode === "resume" || mode === "retry") {
         gatePr = await openPr(repo, issue.number);
-        if (!gatePr) { log("session:recovery", { repo, issue: issue.number, action: "blocked", code: "missing_pr" }); continue; }
+        if (!gatePr?.headRefOid) {
+          log("session:recovery", { repo, issue: issue.number, action: "blocked", code: "missing_pr",
+            reason: "Acceptance needs an open pull request with a known head." });
+          continue;
+        }
         prUrl = gatePr.url;
       }
       if (!prUrl) prUrl = (await findPr(repo, issue.number, "open"))?.url;

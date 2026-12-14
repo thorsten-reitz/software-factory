@@ -3719,3 +3719,21 @@ test("#101 a repeated interruption retains the original task and settings", asyn
     assert.equal(attempts[2].continues, attempts[1].attempt);
   }
 });
+
+test("#101 only a trusted retry command can replace a blocked paused session", async () => {
+  const config = cfg({ allowedUsers: ["maintainer"], model: "sonnet" });
+  const { store, sessionId, root } = await pausedSession(config);
+  writeFileSync(join(root, "native/.factory-current"), "wrong");
+  const run = (login: string) => tickGate({ dataDir: config.dataDir, labels: ["factory:paused"], body: "B",
+    comments: [c("alex", "<!-- software-factory:paused:build -->"), c(login, "/factory retry")],
+    extra: { allowedUsers: config.allowedUsers, model: config.model } });
+  const blocked = await run("stranger");
+  assert.ok(!blocked.run);
+  assert.ok(blocked.logged.some(e => e.event === "session:recovery" && e.code === "native_missing"));
+  assert.equal(blocked.state.resume.sessionId, sessionId);
+  const fresh = await run("maintainer");
+  assert.ok(fresh.run && !fresh.run.cmd.includes("RESUME=1"));
+  assert.equal(labelOf(fresh.run.cmd, "sf.mode"), "retry");
+  assert.equal(store.load(fresh.state.active.sessionId).parentSessionId, sessionId);
+  assert.equal(store.load(sessionId).status, "paused");
+});

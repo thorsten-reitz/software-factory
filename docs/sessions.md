@@ -183,6 +183,7 @@ pauses without this binding or a final observation require a fresh retry.
 The job container verifies the exact CLI version and compares the final Git
 observation before starting the agent. The observation includes HEAD, the
 index, tracked changes and non-ignored untracked content (128 MiB budget).
+Resume skips repository installation scripts to protect in-progress files.
 Missing or inconsistent evidence stops startup. A stale Markdown handover
 alone neither authorises nor prevents recovery. This path covers ordinary
 usage-limit pauses. Crash reconciliation and restored-session activation
