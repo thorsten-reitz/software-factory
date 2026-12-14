@@ -94,10 +94,15 @@ originals intact and migrate copies when a compatible reader is available.
 Creation publishes a staged directory by rename. Metadata replacements use
 flushed temporary files and same-directory rename. This gives atomic visibility
 per file. A session and its attempt files are not a single transaction.
-After a host crash, stop writers, check live containers and compare the manifest
-with any orphan attempts or finalised attempt facts before clearing a stale
-`.writing` directory. Do not delete unreferenced work or infer permission to
-resume from a Markdown checkpoint. Hidden staging folders are excluded from list.
+Every writer lock records its process, process start time and host in
+`.writing/owner.json`. After a crash or an out-of-memory kill, compare the
+manifest with any orphan attempts or finalised attempt facts, then run
+`factory-sessions unlock "$id"`. It refuses while the recorded process still
+runs on this host. A lock without owner record or from another host needs
+`--force` after you have made sure nothing writes the session. Do not delete
+unreferenced work or infer permission to resume from a Markdown checkpoint.
+Hidden staging folders are excluded from list. `list` and `show` print a final
+`quarantined` column (see [local archives](local-archives.md)).
 
 ## Runtime and migration
 

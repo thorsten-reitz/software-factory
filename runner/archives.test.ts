@@ -6,7 +6,7 @@ import { execFileSync } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { tmpdir } from "node:os";
+import { hostname, tmpdir } from "node:os";
 import { SessionStore } from "./sessions.ts";
 import type { Config } from "./config.ts";
 import { archiveFactory, archiveRoot, archiveSession } from "./archive-capture.ts";
@@ -115,12 +115,17 @@ test("factory archive selects durable state and credential references only", t =
   // An opted-out repository whose name extends an allowed one stays out
   put("state/one__example__x__7.json", { lastSession: "OPTED_OUT" });
   put("runs/run.json", { repo, attempt: "a", result: "PRIVATE", acceptance: { decision: "passed" } });
-  put("events.jsonl", { repo, issue: 7, from: "new", to: "checking" });
-  writeFileSync(join(cfg.dataDir, "metrics.jsonl"), JSON.stringify({ repo, seconds: 15 }) + "\n" + '{"repo":"one/exa');
+  const now = Date.parse("2026-12-14T12:00:00Z"), day = 86400000, at = (d: number) => new Date(now - d * day).toISOString();
+  put("events.jsonl", { t: at(1), repo, issue: 7, from: "new", to: "checking" });
+  // Last 30 days only, one file per UTC day; a torn last line is skipped
+  writeFileSync(join(cfg.dataDir, "metrics.jsonl"), [{ t: at(31), repo, seconds: "PRIVATE_OLD" }, { t: at(2), repo, seconds: 15 },
+    { t: at(0), repo, seconds: 16 }].map(v => JSON.stringify(v)).join("\n") + "\n" + '{"repo":"one/exa');
   put("actions/stop.json", { command: "PRIVATE" });
   put("secrets.env", { gh: "PRIVATE" });
-  const file = archiveFactory(cfg, "v1", writeKeys);
+  const file = archiveFactory(cfg, "v1", writeKeys, now);
   const { snapshot } = verifyArchive(file, readKeys);
+  assert.deepEqual(snapshot.entries.map(e => e.path).filter(p => /jsonl$/.test(p)),
+    ["factory/metrics/2026-12-12.jsonl", "factory/metrics/2026-12-14.jsonl", "factory/events/2026-12-13.jsonl"]);
   const text = snapshot.entries.map(e => Buffer.from(e.data, "base64").toString()).join("");
   for (const word of ["owner-ref", "lastSession", "passed", "checking", "seconds", "sessionSchema"]) assert.ok(text.includes(word));
   assert.ok(!text.includes("PRIVATE") && !text.includes("OPTED_OUT"));
@@ -130,23 +135,38 @@ test("recover staged and unstaged edits, untracked work and local commits after 
   skip: process.platform === "win32",
 }, t => {
   const { cfg, dir, sessionId, stage, expected, root } = fixture(t);
+  const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.org",
+    "-c", "init.defaultBranch=main", ...args], { cwd, encoding: "utf8" }).trim();
+  // GitHub stand-in: pushed history, including an old test password that must not block capture
+  const origin = join(root, "origin.git");
+  git(root, "init", "-q", "--bare", origin);
   const workspace = join(dir, "workspace");
-  mkdirSync(workspace);
-  const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=test@example.org", ...args],
-    { cwd, encoding: "utf8" }).trim();
-  git(workspace, "init", "-q", "-b", "factory/7");
-  const put = (path: string, text: string) => writeFileSync(join(workspace, path), text);
+  git(root, "clone", "-q", origin, workspace);
+  git(workspace, "checkout", "-q", "-b", "factory/7");
+  const put = (path: string, text: string) => {
+    mkdirSync(join(workspace, path, ".."), { recursive: true });
+    writeFileSync(join(workspace, path), text);
+  };
   put("parser", "original");
+  put("gone", "tracked, deleted in the working tree");
   put(".gitignore", "*.cache\n");
+  put(".env.example", "PORT=3000\n");
+  put(".claude/settings.json", "{}\n");
+  put("test/login.test.ts", 'const password = "correcthorse";\n');
   git(workspace, "add", ".");
-  git(workspace, "commit", "-qm", "local only");
+  git(workspace, "commit", "-qm", "pushed");
+  git(workspace, "push", "-q", "origin", "factory/7");
+  put("parser", "committed locally");
+  git(workspace, "commit", "-qam", "local only");
   git(workspace, "gc", "--quiet");
   const head = git(workspace, "rev-parse", "HEAD");
   put("parser", "staged");
   git(workspace, "add", "parser");
   put("parser", "unstaged");
+  put(".env.example", "PORT=4000\n");
+  rmSync(join(workspace, "gone"));
   put("new.txt", "new");
-  put("temp.cache", "excluded");
+  put("temp.cache", "ignored");
   put(".env", "excluded");
   put(".git/hooks/post-checkout", "excluded");
   mkdirSync(join(dir, "native"));
@@ -167,28 +187,84 @@ test("recover staged and unstaged edits, untracked work and local commits after 
     ...process.env, FACTORY_CONFIG: config, FACTORY_ARCHIVE_RECIPIENT: join(root, "recipient"),
     FACTORY_ARCHIVE_SIGNING_KEY: join(root, "signing"),
   } }).trim();
-  verifyArchive(file, readKeys, expected);
+  assert.ok(!existsSync(join(dir, "quarantined")));
+  // Only unpushed work travels: the pushed file content is not in the archive
+  const { snapshot } = verifyArchive(file, readKeys, expected);
+  const paths = snapshot.entries.map(e => e.path);
+  assert.ok(!paths.includes("workspace/test/login.test.ts") && !paths.includes("workspace/.claude/settings.json"));
+  assert.ok(paths.includes("workspace/.env.example") && paths.includes("recovery/workspace.bundle"));
   const offline = join(root, "copy.sfa");
   writeFileSync(offline, readFileSync(file));
   rmSync(cfg.dataDir, { recursive: true });
   const command = (...args: string[]) => execFileSync(runtime, [cli, ...args], { env, encoding: "utf8" });
   assert.match(command("inspect-archive", offline), /## Objective/);
+  assert.match(command("verify", offline), /"git": "base-not-checked"/);
   const options = ["restore", offline, "--repo", repo, "--session", sessionId];
   assert.match(command(...options, "--dry-run"), /verified/);
+  assert.throws(() => command(...options, "--staging", stage), /base-repo/);
   assert.ok(!existsSync(stage));
-  assert.match(command(...options, "--staging", stage), /"activated":false/);
-  assert.throws(() => restoreSession(offline, readKeys, expected, cfg.dataDir, { staging: stage }));
+  // Recovery host: a fresh clone of GitHub supplies the pushed history
+  const base = join(root, "base");
+  git(root, "clone", "-q", "--mirror", origin, base);
+  assert.match(command("verify", offline, "--base-repo", base), /"git": "verified"/);
+  assert.match(command(...options, "--staging", stage, "--base-repo", base), /"activated":false/);
+  assert.throws(() => restoreSession(offline, readKeys, expected, cfg.dataDir, { staging: stage, baseRepo: base }));
   const restored = join(stage, "workspace");
   assert.equal(git(restored, "rev-parse", "HEAD"), head);
+  assert.equal(git(restored, "symbolic-ref", "HEAD"), "refs/heads/factory/7");
   assert.equal(git(restored, "show", ":parser"), "staged");
   assert.equal(readFileSync(join(restored, "parser"), "utf8"), "unstaged");
+  assert.equal(readFileSync(join(restored, ".env.example"), "utf8"), "PORT=4000\n");
+  assert.equal(readFileSync(join(restored, ".claude/settings.json"), "utf8"), "{}\n");
   assert.equal(readFileSync(join(restored, "new.txt"), "utf8"), "new");
-  for (const name of [".git/config", ".git/hooks/post-checkout", ".env", "temp.cache"]) assert.ok(!existsSync(join(restored, name)));
+  assert.ok(!existsSync(join(restored, "gone")));
+  assert.match(git(restored, "status", "--porcelain"), /^ D gone$/m);
+  for (const name of [".git/hooks/post-checkout", ".env", "temp.cache"]) assert.ok(!existsSync(join(restored, name)), name);
+  // A new repository: its config is Git's default, without the job's remotes, hooks or credential helpers
+  assert.doesNotMatch(readFileSync(join(restored, ".git/config"), "utf8"), /remote|url|helper|hooksPath/);
+  assert.equal(git(restored, "for-each-ref", "--format=%(refname)"), "refs/heads/factory/7");
   assert.equal(readFileSync(join(stage, "native/session.jsonl"), "utf8"), "private history");
   assert.ok(!existsSync(join(stage, "restricted")));
   const s = JSON.parse(readFileSync(join(stage, "session.json"), "utf8"));
   assert.deepEqual([s.sessionId, s.role, s.originalMode, s.attempts], [sessionId, "builder", "update", ["one", "two"]]);
   assert.ok(!existsSync(cfg.dataDir));
+});
+
+test("an unpushed credential quarantines; the operator lists and releases it; a stale lock is cleared only when its holder is gone", {
+  skip: process.platform === "win32",
+}, t => {
+  const { cfg, dir, sessionId, store, root } = fixture(t);
+  const workspace = join(dir, "workspace");
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@e", ...args], { cwd: workspace, encoding: "utf8" });
+  mkdirSync(workspace);
+  git("init", "-q");
+  writeFileSync(join(workspace, "config.ts"), 'export const token = "ghp_' + "x".repeat(36) + '";\n');
+  git("add", ".");
+  git("commit", "-qm", "unpushed secret");
+  assert.throws(() => archiveSession(cfg, sessionId, writeKeys, "recoverable"), /credential/);
+  const cli = join(import.meta.dirname, "../scripts/factory-sessions.ts");
+  const config = join(root, "config.json");
+  writeFileSync(config, JSON.stringify(cfg));
+  const command = (...args: string[]) => execFileSync(process.env.SF_ARCHIVE_TEST_RUNTIME || process.execPath, [cli, ...args],
+    { encoding: "utf8", env: { ...process.env, FACTORY_CONFIG: config } });
+  assert.match(command("quarantined"), new RegExp(sessionId + ".*Possible credential"));
+  assert.doesNotMatch(command("quarantined"), /ghp_/);
+  assert.match(command("list"), /\tquarantined/);
+  assert.match(command("release-quarantine", sessionId), /released/);
+  assert.equal(command("quarantined"), "");
+  // A lock whose holder is gone; one held by a live process is kept
+  const lock = join(dir, ".writing");
+  mkdirSync(lock);
+  writeFileSync(join(lock, "owner.json"), JSON.stringify({ pid: 2 ** 22 + 7, started: "1", host: hostname(), at: "x" }));
+  assert.match(command("unlock", sessionId), /Released lock/);
+  assert.ok(!existsSync(lock));
+  store.withSnapshot(sessionId, () => {
+    assert.throws(() => command("unlock", sessionId), /still running/);
+    assert.ok(existsSync(lock));
+  });
+  mkdirSync(lock);
+  assert.throws(() => command("unlock", sessionId), /no owner record/);
+  assert.match(command("unlock", sessionId, "--force"), /without owner/);
 });
 
 test("failed publication removes the partial ciphertext and leaves the session usable", t => {

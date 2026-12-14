@@ -1,10 +1,11 @@
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, realpathSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, realpathSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from "node:path";
 import { validateAttempt, validateSession, type Session } from "./sessions.ts";
 import { attemptFiles, type Snapshot } from "./archive-capture.ts";
 import { Files, materialise, regular, safe, type Entry } from "./archive-files.ts";
-import { gitFile, verifyGit } from "./archive-git.ts";
+import { BUNDLE, GIT_INFO, readGitInfo, rebuildGit, restoreWorkingTree } from "./archive-git.ts";
 import { maxArchive, openEnvelope, requireValid, type OpenKeys } from "./archive-envelope.ts";
 
 type Expected = { repo: string; sessionId: string };
@@ -16,10 +17,8 @@ function historyPath(path: string, s: Session, metadata: boolean) {
   return !metadata && ["SESSION.md", "task.md", "decisions.md", "evidence/verify.json", "evidence/verify.md"].includes(path);
 }
 function recoveryPath(path: string, s: Session, native: boolean) {
-  if (path.startsWith("workspace/")) {
-    const p = path.slice(10);
-    return p.startsWith(".git/") ? gitFile.test(p.slice(5)) : !p.toLowerCase().split("/").includes(".git");
-  }
+  if (path.startsWith("workspace/")) return !path.slice(10).toLowerCase().split("/").includes(".git");
+  if (path === GIT_INFO || path === BUNDLE) return true;
   if (path.startsWith("native/")) return native && (path.endsWith(".jsonl") || path === "native/.factory-current");
   if (path === "recovery/resume.json") return true;
   return s.phase === "check" && (path === "restricted/binding.json" || path.startsWith("restricted/scenarios/"));
@@ -30,12 +29,17 @@ function content(files: Map<string, Entry>, name: string) {
   return Buffer.from(file.data, "base64");
 }
 
-export function verifyArchive(path: string, keys: OpenKeys, expected?: Expected, historyOnly = false) {
+/** git: "verified" (complete), "base-not-checked" (pushed history not available here) or undefined (no Git data checked) */
+export function verifyArchive(path: string, keys: OpenKeys, expected?: Expected, historyOnly = false, baseRepo?: string) {
   const snapshot = openEnvelope(regular(path, maxArchive).data, keys) as Snapshot;
   requireValid(snapshot?.version === 1 && ["factory", "metadata", "history", "recoverable"].includes(snapshot.kind) &&
     typeof snapshot.createdAt === "string" && Number.isFinite(Date.parse(snapshot.createdAt)) &&
     Array.isArray(snapshot.entries), "Unsupported archive schema");
   const checked = new Files();
+  // Changed tracked files may match the exclusion list; the signed Git manifest names them
+  const info = snapshot.kind === "recoverable" ? snapshot.entries.find(e => e?.path === GIT_INFO) : undefined;
+  const git = info && typeof info.data === "string" ? readGitInfo(Buffer.from(info.data, "base64")) : undefined;
+  for (const p of git?.tracked ?? []) checked.tracked.add("workspace/" + p);
   for (const entry of snapshot.entries) {
     safe(entry && Object.keys(entry).sort().join(",") === "data,executable,path" &&
       typeof entry.executable === "boolean" && typeof entry.data === "string");
@@ -52,7 +56,7 @@ export function verifyArchive(path: string, keys: OpenKeys, expected?: Expected,
   if (snapshot.kind === "factory") {
     requireValid(!expected && json("factory/version.json").sessionSchema === 1 && Array.isArray(json("factory/config.json").repos),
       "Expected a session or incompatible factory archive");
-    for (const path of files.keys()) safe(/^factory\/(?:(?:config|version)\.json|(?:runs|state)\/[^/]+\.json|(?:events|metrics)\.jsonl)$/.test(path));
+    for (const path of files.keys()) safe(/^factory\/(?:(?:config|version)\.json|(?:runs|state)\/[^/]+\.json|(?:events|metrics)\/\d{4}-\d{2}-\d{2}\.jsonl)$/.test(path));
     return { snapshot };
   }
   const s = validateSession(json("session.json"), snapshot.sessionId!);
@@ -79,15 +83,22 @@ export function verifyArchive(path: string, keys: OpenKeys, expected?: Expected,
     for (const name of ["restricted/binding.json", "recovery/resume.json"]) {
       if (files.has(name)) requireValid(json(name).sessionId === s.sessionId, "Mismatched recovery binding");
     }
-    verifyGit(checked.entries);
+    requireValid(git, "Missing required file: " + GIT_INFO);
+    const scratch = mkdtempSync(join(tmpdir(), "sf-verify-"));
+    try {
+      const complete = rebuildGit(join(scratch, "workspace"), git, content(files, BUNDLE), baseRepo);
+      return { snapshot, session: s, git: complete ? "verified" as const : "base-not-checked" as const };
+    } finally { rmSync(scratch, { recursive: true, force: true }); }
   }
-  return { snapshot, session: s };
+  return { snapshot, session: s, git: undefined };
 }
 
 export function restoreSession(path: string, keys: OpenKeys, expected: Expected, dataDir: string,
-  options: { dryRun: true; historyOnly?: boolean } | { staging: string; historyOnly?: boolean }) {
-  const { snapshot, session } = verifyArchive(path, keys, expected, options.historyOnly);
+  options: ({ dryRun: true } | { staging: string }) & { historyOnly?: boolean; baseRepo?: string }) {
+  const { snapshot, session, git } = verifyArchive(path, keys, expected, options.historyOnly, options.baseRepo);
   requireValid(session && (options.historyOnly || snapshot.kind === "recoverable"), "History cannot restore a workspace");
+  requireValid(options.historyOnly || "dryRun" in options || git === "verified",
+    "Pushed history is needed: pass --base-repo with a clone of " + session.repo + " that contains the factory branch");
   const entries = snapshot.entries.filter(e => !options.historyOnly || historyPath(e.path, session, snapshot.kind === "metadata"));
   if ("staging" in options) {
     const target = resolve(options.staging);
@@ -99,12 +110,16 @@ export function restoreSession(path: string, keys: OpenKeys, expected: Expected,
       "Choose a new staging path outside the live factory");
     mkdirSync(dest, { mode: 0o700 });
     try {
-      materialise(dest, entries);
+      materialise(dest, entries.filter(e => !e.path.startsWith("workspace/") && e.path !== BUNDLE));
       if (!options.historyOnly) {
-        for (const p of ["workspace/.git/refs", "evidence", "attempts"]) mkdirSync(join(dest, p), { recursive: true, mode: 0o700 });
+        const info = readGitInfo(content(new Map(entries.map(e => [e.path, e])), GIT_INFO));
+        const workspace = join(dest, "workspace");
+        rebuildGit(workspace, info, content(new Map(entries.map(e => [e.path, e])), BUNDLE), options.baseRepo,
+          restoreWorkingTree(workspace, info, entries));
+        for (const p of ["evidence", "attempts"]) mkdirSync(join(dest, p), { recursive: true, mode: 0o700 });
       }
     } catch (e) { rmSync(dest, { recursive: true, force: true }); throw e; }
   }
   return { sessionId: session.sessionId, repo: session.repo, kind: snapshot.kind, files: entries.length,
-    action: "dryRun" in options ? "verified" : "staged", activated: false };
+    action: "dryRun" in options ? "verified" : "staged", git: options.historyOnly ? undefined : git, activated: false };
 }

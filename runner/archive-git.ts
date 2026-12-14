@@ -1,75 +1,252 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { checkPath, directory, excludedPath, Files, materialise, safe, scan, walk, type Entry } from "./archive-files.ts";
+import { blobOf, blobOfFile, checkPath, copyRegular, directory, excludedPath, Files, regular, removeBelow, safe, scan,
+  writeBelow, type Entry } from "./archive-files.ts";
 import { requireValid } from "./archive-envelope.ts";
 
-// Never run Git against a job-controlled directory. Reconstruct a private object
-// database without remotes, config, hooks, alternates, logs or credential helpers.
-export const gitFile = /^(?:HEAD|index|packed-refs|refs\/(?:heads|tags|remotes)\/.+|objects\/(?:[0-9a-f]{2}\/[0-9a-f]{38}|pack\/pack-[0-9a-f]{40}\.(?:pack|idx)))$/;
+// Recoverable Git state is only what GitHub does not already hold (#102): commits not reachable from a
+// remote-tracking ref, the index (as a commit on top of HEAD) and changed or untracked working files.
+// Pushed history comes back from a clone when restoring. Git never runs against a job-controlled
+// directory, only against a private copy without remotes, config, hooks, alternates or credential helpers.
 
-function withGit<T>(entries: Entry[], inspect: (run: (args: string[], input?: string) => Buffer) => T) {
-  const root = mkdtempSync(join(tmpdir(), "sf-archive-"));
-  try {
-    materialise(root, entries.filter(e => e.path.startsWith("workspace/.git/") || e.path.endsWith("/.gitignore")));
-    const cwd = join(root, "workspace");
-    mkdirSync(join(cwd, ".git", "refs"), { recursive: true, mode: 0o700 });
-    const run = (args: string[], input?: string) => {
-      try {
-        return execFileSync("git", ["--no-optional-locks", "--no-replace-objects", "--git-dir=.git", "--work-tree=.", ...args], {
-          cwd, env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: root,
-            GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: join(root, "empty"), GIT_TERMINAL_PROMPT: "0" },
-          stdio: ["pipe", "pipe", "pipe"], timeout: 60000, maxBuffer: 192 * 1024 * 1024, input,
-        });
-      } catch (e) {
-        if (args[0] === "check-ignore" && (e as { status?: number }).status === 1) return Buffer.alloc(0);
-        throw new Error("Invalid, incomplete or oversized Git snapshot");
-      }
-    };
-    requireValid(entries.some(e => e.path === "workspace/.git/index"), "Missing Git index");
-    run(["rev-parse", "--verify", "HEAD^{commit}"]);
-    run(["fsck", "--full", "--no-reflogs", "--no-progress", "--no-dangling"]);
-    // Include staged-only and unreachable objects as well as commits in packs.
-    scan(run(["cat-file", "--batch-all-objects", "--batch"]));
-    return inspect(run);
-  } finally { rmSync(root, { recursive: true, force: true }); }
+export const BUNDLE = "recovery/workspace.bundle", GIT_INFO = "recovery/git.json";
+export type GitInfo = {
+  version: 1; branch: string | null; head: string; index: string; prerequisites: string[];
+  objects: string; tracked: string[]; deleted: string[];
+};
+const sha = /^[0-9a-f]{40}$/;
+const controlFile = /^(?:HEAD|index|packed-refs|refs\/(?:heads|tags|remotes)\/.+|objects\/(?:[0-9a-f]{2}\/[0-9a-f]{38}|pack\/pack-[0-9a-f]{40}\.(?:pack|idx)))$/;
+/** Disk budget for the private copy of the object database (not part of the archive) */
+const maxGitCopy = 8 * 1024 * 1024 * 1024;
+/** Largest single working file that is hashed to find out whether it changed */
+const maxWorkingFile = 1024 * 1024 * 1024;
+// Fixed identity and time: the index commit gets the same ID in both reads of a capture
+const fixed = { GIT_AUTHOR_NAME: "factory", GIT_AUTHOR_EMAIL: "factory@localhost", GIT_COMMITTER_NAME: "factory",
+  GIT_COMMITTER_EMAIL: "factory@localhost", GIT_AUTHOR_DATE: "1970-01-01T00:00:00Z", GIT_COMMITTER_DATE: "1970-01-01T00:00:00Z" };
+
+type Run = (args: string[], input?: string, ok?: number[]) => Buffer;
+function git(cwd: string, home: string): Run {
+  return (args, input, ok = []) => {
+    try {
+      return execFileSync("git", ["--no-optional-locks", "--no-replace-objects", ...args], {
+        cwd, env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: home, GIT_CONFIG_NOSYSTEM: "1",
+          GIT_CONFIG_GLOBAL: join(home, "empty"), GIT_TERMINAL_PROMPT: "0", ...fixed },
+        stdio: ["pipe", "pipe", "pipe"], timeout: 300000, maxBuffer: 192 * 1024 * 1024, input,
+      });
+    } catch (e) {
+      const status = (e as { status?: number }).status;
+      if (status !== undefined && status !== null && ok.includes(status)) return Buffer.alloc(0);
+      throw new Error("Invalid, incomplete or oversized Git snapshot (git " + args.find(a => !a.startsWith("-") && !a.includes("=")) + ")");
+    }
+  };
+}
+function privateDir(prefix: string) {
+  const root = mkdtempSync(join(tmpdir(), prefix));
+  writeFileSync(join(root, "empty"), "");
+  return root;
+}
+const lines = (b: Buffer) => b.toString("utf8").split("\n").filter(Boolean);
+
+/** Bundle header: prerequisite commits and refs, readable without a repository */
+export function bundleHeader(data: Buffer) {
+  const end = data.indexOf("\n\n");
+  requireValid(end > 0 && end < 1024 * 1024, "Invalid Git bundle");
+  const [first, ...rest] = data.subarray(0, end).toString("utf8").split("\n");
+  requireValid(first === "# v2 git bundle" || first === "# v3 git bundle", "Unsupported Git bundle");
+  const prerequisites: string[] = [], refs: Record<string, string> = {};
+  for (const line of rest) {
+    if (line.startsWith("@")) { requireValid(line === "@object-format=sha1", "Unsupported Git bundle"); continue; }
+    const m = line.match(/^(-?)([0-9a-f]{40})(?: (.*))?$/);
+    requireValid(m, "Invalid Git bundle");
+    if (m[1]) prerequisites.push(m[2]); else refs[m[3] ?? ""] = m[2];
+  }
+  return { prerequisites: [...new Set(prerequisites)].sort(), refs };
 }
 
-export function verifyGit(entries: Entry[]) {
-  withGit(entries, run => run(["ls-files", "--stage"]));
+// Only objects GitHub does not hold are scanned for credentials; the digest pins them in the manifest
+function scanObjects(run: Run, tip: string, bases: string[]) {
+  const ids = lines(run(["rev-list", "--objects", tip, ...(bases.length ? ["--not", ...bases] : [])]))
+    .map(l => l.split(" ")[0]).sort();
+  if (ids.length) scan(run(["cat-file", "--batch"], ids.join("\n") + "\n"));
+  return createHash("sha256").update(ids.join("\n")).digest("hex");
+}
+
+type IndexEntry = { mode: string; id: string };
+function readIndex(run: Run) {
+  const index = new Map<string, IndexEntry>();
+  for (const item of run(["ls-files", "--stage", "-z"]).toString("utf8").split("\0").filter(Boolean)) {
+    const m = item.match(/^(\d{6}) ([0-9a-f]{40}) (\d)\t([\s\S]+)$/);
+    requireValid(m && m[3] === "0", "Capture deferred: unmerged index");
+    index.set(m[4], { mode: m[1], id: m[2] });
+  }
+  return index;
 }
 
 export function captureGit(session: string, files: Files) {
   const root = directory(join(session, "workspace"));
-  const git = directory(join(root, ".git"));
-  for (const name of ["index.lock", "MERGE_HEAD", "CHERRY_PICK_HEAD", "rebase-apply", "rebase-merge", "shallow", "commondir"])
-    requireValid(!existsSync(join(git, name)), "Capture deferred: unsupported or changing Git state");
-  walk(git, (path, dir) => dir ? /^(?:refs|objects)(?:\/|$)/.test(path) : gitFile.test(path),
-    file => files.copy(git, file, "workspace/.git/" + file));
+  const control = directory(join(root, ".git"));
+  for (const name of ["index.lock", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "rebase-apply", "rebase-merge",
+    "shallow", "commondir", "sharedindex", "objects/info/alternates"])
+    requireValid(!existsSync(join(control, name)), "Capture deferred: unsupported or changing Git state");
+  const home = privateDir("sf-archive-");
+  try {
+    const work = join(home, "work"), copy = join(work, ".git");
+    mkdirSync(join(copy, "refs"), { recursive: true, mode: 0o700 });
+    let budget = maxGitCopy;
+    const copyTree = (prefix: string) => {
+      for (const name of readdirSync(directory(join(control, prefix))).sort()) {
+        const path = prefix + name, st = lstatSync(join(control, path));
+        if (st.isDirectory()) {
+          if (!/^(?:refs|objects)(?:\/|$)/.test(path)) continue;
+          mkdirSync(join(copy, path), { recursive: true, mode: 0o700 });
+          copyTree(path + "/");
+        } else if (controlFile.test(path)) {
+          budget -= copyRegular(join(control, path), join(copy, path), budget);
+        }
+      }
+    };
+    copyTree("");
+    const run = git(work, home);
+    const head = run(["rev-parse", "--verify", "HEAD^{commit}"]).toString().trim();
+    const branch = run(["symbolic-ref", "-q", "HEAD"], undefined, [1]).toString().trim() || null;
+    run(["fsck", "--connectivity-only", "--no-dangling", "--no-progress"]);
+    const index = readIndex(run);
 
-  const paths: string[] = [];
-  walk(root, path => !path.split("/").includes(".git"), path => {
-    if (path.split("/").at(-1) === ".gitignore") files.copy(root, path, "workspace/" + path);
-    else paths.push(path);
-  });
-  withGit(files.entries, run => {
-    const tracked = new Set(run(["ls-files", "-z"]).toString().split("\0").filter(Boolean));
-    for (const file of tracked) {
-      checkPath(file);
-      safe(!excludedPath(file), "Tracked file excluded by archive policy");
+    // Working tree: changed tracked files, deletions, and untracked files that are neither ignored nor excluded.
+    // The exclusion list applies to untracked files only: tracked content is already on GitHub.
+    const dirs = new Set<string>();
+    for (const path of index.keys()) {
+      const parts = path.split("/");
+      for (let i = 1; i < parts.length; i++) dirs.add(parts.slice(0, i).join("/"));
     }
-    // Query ignore rules from the isolated copy. ls-files --cached preserves
-    // the raw index, including local staged changes and staged deletions.
-    const candidates = paths.filter(p => !tracked.has(p));
+    const seen = new Set<string>(), changed: string[] = [], candidates: string[] = [];
+    const ignores: [string, Buffer][] = [];
+    const visit = (prefix: string) => {
+      for (const name of readdirSync(directory(join(root, prefix))).sort()) {
+        const path = prefix + name;
+        if (path === ".git") continue;
+        const st = lstatSync(join(root, path)), entry = index.get(path);
+        if (st.isDirectory()) {
+          if (entry?.mode === "160000" || existsSync(join(root, path, ".git"))) continue; // submodule or nested repository
+          if (excludedPath(path) && !dirs.has(path)) continue;
+          visit(path + "/");
+          continue;
+        }
+        if (!entry && excludedPath(path)) continue;
+        seen.add(path);
+        if (st.isSymbolicLink()) {
+          requireValid(entry?.mode === "120000" && blobOf(readlinkSync(join(root, path), { encoding: "buffer" })) === entry.id,
+            "Recovery capture unsupported: new or changed symbolic link " + path);
+          continue;
+        }
+        safe(st.isFile(), "Unsafe snapshot input");
+        if (name === ".gitignore") ignores.push([path, regular(join(root, path), 1024 * 1024).data]);
+        if (!entry) { candidates.push(path); continue; }
+        const now = blobOfFile(join(root, path), maxWorkingFile);
+        const modeChanged = process.platform !== "win32" && now.executable !== (entry.mode === "100755");
+        if (now.id !== entry.id || modeChanged || entry.mode === "120000") changed.push(path);
+      }
+    };
+    visit("");
+    const deleted = [...index].filter(([p, e]) => e.mode !== "160000" && !seen.has(p)).map(([p]) => p).sort();
+
+    for (const [path, data] of ignores) writeBelow(work, path, data, false);
     const ignored = new Set<string>();
     if (candidates.length) {
-      const output = run(["check-ignore", "--stdin", "-z", "--verbose", "--non-matching"], candidates.join("\0") + "\0")
+      const out = run(["check-ignore", "--stdin", "-z", "--verbose", "--non-matching"], candidates.join("\0") + "\0", [1])
         .toString().split("\0");
-      for (let i = 0; i + 3 < output.length; i += 4) {
-        if (output[i + 2] && !output[i + 2].startsWith("!")) ignored.add(output[i + 3]);
+      for (let i = 0; i + 3 < out.length; i += 4) if (out[i + 2] && !out[i + 2].startsWith("!")) ignored.add(out[i + 3]);
+    }
+    for (const path of changed.sort()) {
+      files.tracked.add("workspace/" + path);
+      files.copy(root, path, "workspace/" + path);
+    }
+    for (const path of candidates) if (!ignored.has(path)) files.copy(root, path, "workspace/" + path);
+
+    // Unpushed commits and the staged state in one bundle against the remote-tracking refs
+    const tree = run(["write-tree"]).toString().trim();
+    const indexCommit = run(["commit-tree", tree, "-p", head, "-m", "factory: staged state"]).toString().trim();
+    run(["update-ref", "refs/factory/index", indexCommit]);
+    const bases = [...new Set(lines(run(["for-each-ref", "--format=%(objectname)", "refs/remotes"])))]
+      .filter(id => run(["cat-file", "-t", id]).toString().trim() === "commit").sort();
+    const objects = scanObjects(run, "refs/factory/index", bases);
+    const bundle = join(home, "workspace.bundle");
+    run(["bundle", "create", "-q", bundle, "refs/factory/index", ...(bases.length ? ["--not", ...bases] : [])]);
+    const data = regular(bundle, files.remaining).data;
+    const header = bundleHeader(data);
+    requireValid(header.refs["refs/factory/index"] === indexCommit, "Invalid Git bundle");
+    const info: GitInfo = { version: 1, branch, head, index: indexCommit, prerequisites: header.prerequisites,
+      objects, tracked: changed, deleted };
+    files.add(BUNDLE, data);
+    files.json(GIT_INFO, info);
+  } finally { rmSync(home, { recursive: true, force: true }); }
+}
+
+export function readGitInfo(data: Buffer): GitInfo {
+  const v = JSON.parse(data.toString("utf8"));
+  requireValid(v && v.version === 1 && Object.keys(v).sort().join(",") === "branch,deleted,head,index,objects,prerequisites,tracked,version" &&
+    (v.branch === null || (typeof v.branch === "string" && /^refs\/heads\/[\w./-]{1,240}$/.test(v.branch) && !v.branch.includes(".."))) &&
+    sha.test(v.head) && sha.test(v.index) && /^[0-9a-f]{64}$/.test(v.objects) &&
+    [v.prerequisites, v.tracked, v.deleted].every(Array.isArray) && v.prerequisites.every((p: unknown) => typeof p === "string" && sha.test(p)),
+    "Invalid recovery Git manifest");
+  for (const p of [...v.tracked, ...v.deleted]) { requireValid(typeof p === "string", "Invalid recovery Git manifest"); checkPath(p); }
+  return v;
+}
+
+/**
+ * Rebuild the repository in `dir`: pushed history from `baseRepo`, the rest from the bundle. Without prerequisites no
+ * base is needed. Returns false when a base is needed but none was given: then only the bundle header was checked.
+ */
+export function rebuildGit(dir: string, info: GitInfo, bundle: Buffer, baseRepo?: string, checkout?: (run: Run) => void) {
+  const header = bundleHeader(bundle);
+  requireValid(header.refs["refs/factory/index"] === info.index && header.prerequisites.join() === info.prerequisites.join(),
+    "Recovery Git manifest does not match the bundle");
+  if (info.prerequisites.length && !baseRepo) return false;
+  const home = privateDir("sf-restore-");
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const run = git(dir, home);
+    run(["init", "-q"]);
+    const file = join(home, "workspace.bundle");
+    writeFileSync(file, bundle, { mode: 0o600 });
+    if (info.prerequisites.length) {
+      run(["-c", "safe.directory=*", "fetch", "-q", "--no-tags", directory(baseRepo!), "+refs/*:refs/factory-base/*"]);
+      for (const id of info.prerequisites) {
+        requireValid(run(["cat-file", "-t", id], undefined, [1, 128]).toString().trim() === "commit",
+          "The base repository lacks commit " + id + ". Fetch the factory branch and the default branch into it first.");
       }
     }
-    for (const path of paths) if (!ignored.has(path)) files.copy(root, path, "workspace/" + path);
-  });
+    run(["fetch", "-q", "--no-tags", file, "+refs/factory/index:refs/factory/index"]);
+    requireValid(run(["rev-parse", "refs/factory/index"]).toString().trim() === info.index &&
+      run(["rev-parse", "refs/factory/index^"]).toString().trim() === info.head, "Recovery Git manifest does not match the bundle");
+    run(["fsck", "--connectivity-only", "--no-dangling", "--no-progress"]);
+    requireValid(scanObjects(run, "refs/factory/index", info.prerequisites) === info.objects,
+      "Recovery Git objects do not match the manifest");
+    if (info.branch) {
+      run(["update-ref", info.branch, info.head]);
+      run(["symbolic-ref", "HEAD", info.branch]);
+    } else run(["update-ref", "--no-deref", "HEAD", info.head]);
+    run(["read-tree", "refs/factory/index^{tree}"]);
+    checkout?.(run);
+    run(["update-ref", "-d", "refs/factory/index"]);
+    for (const ref of lines(run(["for-each-ref", "--format=%(refname)", "refs/factory-base"]))) run(["update-ref", "-d", ref]);
+    return true;
+  } finally { rmSync(home, { recursive: true, force: true }); }
+}
+
+/** Write the archived working tree over the restored index: staged files, then deletions, changed and untracked files */
+export function restoreWorkingTree(dir: string, info: GitInfo, entries: Entry[]) {
+  return (run: Run) => {
+    run(["checkout-index", "-a", "-f", "-u"]);
+    for (const path of info.deleted) removeBelow(dir, path);
+    const tracked = new Set(info.tracked);
+    for (const e of entries) {
+      if (!e.path.startsWith("workspace/")) continue;
+      const path = e.path.slice("workspace/".length);
+      writeBelow(dir, path, Buffer.from(e.data, "base64"), e.executable, tracked.has(path));
+    }
+  };
 }

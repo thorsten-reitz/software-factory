@@ -3,8 +3,8 @@ import { existsSync, lstatSync, mkdirSync, readdirSync, renameSync, rmSync, writ
 import { join } from "node:path";
 import { REPO_NAME, type Config } from "./config.ts";
 import { SessionStore, type Session } from "./sessions.ts";
-import { directory, Files, regular, safe, UnsafeSnapshot, walk, type Entry } from "./archive-files.ts";
-import { captureGit } from "./archive-git.ts";
+import { directory, eachLine, Files, regular, safe, UnsafeSnapshot, walk, type Entry } from "./archive-files.ts";
+import { BUNDLE, captureGit } from "./archive-git.ts";
 import { requireValid, seal, type SealKeys } from "./archive-envelope.ts";
 
 type Policy = NonNullable<Config["archives"]>[string];
@@ -39,7 +39,9 @@ function mapValues<T>(source: Record<string, T> = {}, fn: (v: T) => unknown) {
 }
 const issueFields = "active lastSession scenarios verification lostRetries resume updatedFor ci platform rebased noRebaseFor ready";
 const runFields = "repo issue phase mode model effort exitCode status attempt sessionId origin originMode continues startedAt endedAt reportedAt answerAt readyAt slotWait stepLog buildCheck acceptance pr turns costUsd";
-function factoryFiles(cfg: Config, release: string) {
+/** Metrics and timeline events in a factory archive: the last 30 days, one file per UTC day */
+export const FACTORY_HISTORY_DAYS = 30;
+function factoryFiles(cfg: Config, release: string, now: number) {
   const f = new Files();
   const refs = cfg.infisical?.references;
   const config = {
@@ -72,15 +74,22 @@ function factoryFiles(cfg: Config, release: string) {
       });
     }
   }
-  for (const name of ["metrics.jsonl", "events.jsonl"]) {
-    const path = join(cfg.dataDir, name);
+  // The whole files only grow. Keep the recent window, split by day, so no single read or entry grows without bound.
+  const cutoff = now - FACTORY_HISTORY_DAYS * 86400000;
+  for (const name of ["metrics", "events"]) {
+    const path = join(cfg.dataDir, name + ".jsonl");
     if (!existsSync(path)) continue;
-    // A line torn by a crash during append is not a record; skip it instead of blocking every factory archive
-    const parse = (line: string) => { try { return JSON.parse(line); } catch { return null; } };
-    const lines = regular(path, f.remaining).data.toString().split("\n").filter(Boolean).map(parse)
-      .filter(v => v && typeof v === "object" && include(v))
-      .map(v => JSON.stringify(pick(v, runFields + " t at kind from to needs sha head result seconds steps checks")));
-    f.add("factory/" + name, Buffer.from(lines.join("\n") + "\n"));
+    const days = new Map<string, string[]>();
+    eachLine(path, 16 * 1024 * 1024 * 1024, line => {
+      let v: any = null;
+      try { v = JSON.parse(line); } catch { return; } // a line torn by a crash during append is not a record
+      const at = Date.parse(v?.t ?? v?.at);
+      if (!v || typeof v !== "object" || !include(v) || !Number.isFinite(at) || at < cutoff || at > now + 86400000) return;
+      const day = new Date(at).toISOString().slice(0, 10);
+      if (!days.has(day)) days.set(day, []);
+      days.get(day)!.push(JSON.stringify(pick(v, runFields + " t at kind from to needs sha head result seconds steps checks")));
+    });
+    for (const day of [...days.keys()].sort()) f.add(`factory/${name}/${day}.jsonl`, Buffer.from(days.get(day)!.join("\n") + "\n"));
   }
   return f.entries;
 }
@@ -129,9 +138,10 @@ export function archiveRoot(cfg: Config) {
   return directory(root);
 }
 
+// Two reads must agree. The bundle bytes are not deterministic; the Git manifest pins its commits and objects instead.
 function stable(collect: () => Entry[]) {
   const entries = collect();
-  const digest = (files: Entry[]) => createHash("sha256").update(JSON.stringify(files)).digest("hex");
+  const digest = (files: Entry[]) => createHash("sha256").update(JSON.stringify(files.filter(e => e.path !== BUNDLE))).digest("hex");
   requireValid(digest(entries) === digest(collect()), "Capture deferred: source changed");
   return entries;
 }
@@ -153,7 +163,7 @@ function guarded(cfg: Config, keys: SealKeys, id: string | undefined, collect: (
   try { return publish(root, collect(), keys); }
   catch (e) {
     if (e instanceof UnsafeSnapshot) {
-      if (id) writeFileSync(join(new SessionStore(cfg.dataDir).path(id), "quarantined"), "Review required\n", { mode: 0o600 });
+      if (id) new SessionStore(cfg.dataDir).markQuarantined(id, e.message);
       const q = join(root, "quarantine");
       if (!existsSync(q)) mkdirSync(q, { mode: 0o700 });
       writeFileSync(join(directory(q), randomUUID() + ".json"), JSON.stringify({
@@ -181,9 +191,9 @@ export function archiveSession(cfg: Config, id: string, keys: SealKeys, requeste
   });
 }
 
-export function archiveFactory(cfg: Config, release: string, keys: SealKeys) {
+export function archiveFactory(cfg: Config, release: string, keys: SealKeys, now = Date.now()) {
   return guarded(cfg, keys, undefined, () => ({
-    version: 1, createdAt: new Date().toISOString(), kind: "factory",
-    entries: stable(() => factoryFiles(cfg, release)),
+    version: 1, createdAt: new Date(now).toISOString(), kind: "factory",
+    entries: stable(() => factoryFiles(cfg, release, now)),
   }));
 }

@@ -1,5 +1,6 @@
 import { closeSync, constants, fstatSync, lstatSync, mkdirSync, openSync, readFileSync,
-  readdirSync, writeFileSync } from "node:fs";
+  readSync, readdirSync, unlinkSync, writeFileSync, writeSync } from "node:fs";
+import { createHash } from "node:crypto";
 import { dirname, join } from "node:path";
 import { requireValid } from "./archive-envelope.ts";
 
@@ -42,6 +43,91 @@ export function regular(path: string, max: number, privateKey = false) {
   } finally { closeSync(fd); }
 }
 
+// Read a regular file in blocks without following links. Bytes appended after the first stat are ignored.
+function blocks(path: string, max: number, each: (chunk: Buffer) => void) {
+  const before = lstatSync(path);
+  safe(before.isFile() && before.nlink === 1, "Expected an unlinked regular file");
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
+  try {
+    const st = fstatSync(fd);
+    safe(st.isFile() && st.nlink === 1 && st.ino === before.ino && st.dev === before.dev);
+    requireValid(st.size <= max, "Snapshot exceeds size limit");
+    const buf = Buffer.alloc(1024 * 1024);
+    let done = 0;
+    while (done < st.size) {
+      const n = readSync(fd, buf, 0, Math.min(buf.length, st.size - done), done);
+      requireValid(n > 0, "Capture deferred: file changed");
+      each(buf.subarray(0, n));
+      done += n;
+    }
+    return st;
+  } finally { closeSync(fd); }
+}
+
+/** Copy into a private location the caller created. Never follows links. */
+export function copyRegular(from: string, to: string, max: number) {
+  const out = openSync(to, "wx", 0o600);
+  try { return blocks(from, max, chunk => { writeSync(out, chunk); }).size; }
+  finally { closeSync(out); }
+}
+
+/** Git blob ID (SHA-1) of a file, streamed, and its executable bit */
+export function blobOfFile(path: string, max: number) {
+  const size = lstatSync(path).size;
+  const hash = createHash("sha1").update(`blob ${size}\0`);
+  const st = blocks(path, max, chunk => { hash.update(chunk); });
+  requireValid(st.size === size, "Capture deferred: file changed");
+  return { id: hash.digest("hex"), executable: !!(st.mode & 0o111) };
+}
+export const blobOf = (data: Buffer) => createHash("sha1").update(`blob ${data.length}\0`).update(data).digest("hex");
+
+/** Each line of an append-only file, read in blocks up to its size at the start */
+export function eachLine(path: string, max: number, visit: (line: string) => void) {
+  let rest = Buffer.alloc(0);
+  blocks(path, max, chunk => {
+    let data = Buffer.concat([rest, chunk]), at: number;
+    while ((at = data.indexOf(10)) >= 0) {
+      if (at > 0) visit(data.subarray(0, at).toString("utf8"));
+      data = data.subarray(at + 1);
+    }
+    rest = Buffer.from(data);
+  });
+  if (rest.length) visit(rest.toString("utf8"));
+}
+
+/**
+ * Write below `root` without passing through a link, even one a checkout created. Parents are created as private
+ * directories. `replace` removes an existing file or link at the target first.
+ */
+export function writeBelow(root: string, path: string, data: Buffer, executable: boolean, replace = false) {
+  checkPath(path);
+  let dir = root;
+  for (const part of path.split("/").slice(0, -1)) {
+    dir = join(dir, part);
+    const st = lstatSync(dir, { throwIfNoEntry: false });
+    if (!st) mkdirSync(dir, { mode: 0o700 });
+    else safe(st.isDirectory(), "Unsafe directory or symlink");
+  }
+  const target = join(root, path), st = lstatSync(target, { throwIfNoEntry: false });
+  if (st) {
+    safe(replace && !st.isDirectory(), "Unexpected existing file");
+    unlinkSync(target);
+  }
+  writeFileSync(target, data, { flag: "wx", mode: executable ? 0o700 : 0o600 });
+}
+export function removeBelow(root: string, path: string) {
+  checkPath(path);
+  let dir = root;
+  for (const part of path.split("/").slice(0, -1)) {
+    dir = join(dir, part);
+    const st = lstatSync(dir, { throwIfNoEntry: false });
+    if (!st) return;
+    safe(st.isDirectory(), "Unsafe directory or symlink");
+  }
+  const st = lstatSync(join(root, path), { throwIfNoEntry: false });
+  if (st && !st.isDirectory()) unlinkSync(join(root, path));
+}
+
 export function directory(path: string) {
   safe(lstatSync(path).isDirectory(), "Unsafe directory or symlink");
   return path;
@@ -65,14 +151,17 @@ export class Files {
   entries: Entry[] = [];
   remaining = 80 * 1024 * 1024;
   names = new Set<string>();
+  /** Tracked workspace files: their content is already on GitHub, so the exclusion list does not apply */
+  tracked = new Set<string>();
 
   add(path: string, data: Buffer, executable = false) {
     checkPath(path);
-    safe(!this.names.has(path) && !excludedPath(path), "Duplicate or excluded file");
+    safe(!this.names.has(path) && (this.tracked.has(path) || !excludedPath(path)), "Duplicate or excluded file");
     requireValid(data.length <= this.remaining && this.entries.length < 50000, "Snapshot exceeds size limit");
     this.remaining -= data.length;
     this.names.add(path);
-    if (!path.startsWith("workspace/.git/objects/")) scan(data);
+    // The bundle is compressed; its decoded objects are scanned by archive-git
+    if (path !== "recovery/workspace.bundle") scan(data);
     scan(Buffer.from(path));
     this.entries.push({ path, data: data.toString("base64"), executable });
   }
