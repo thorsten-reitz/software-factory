@@ -3737,3 +3737,27 @@ test("#101 only a trusted retry command can replace a blocked paused session", a
   assert.equal(store.load(fresh.state.active.sessionId).parentSessionId, sessionId);
   assert.equal(store.load(sessionId).status, "paused");
 });
+
+test("#101 a /factory retry on a paused issue without resume state starts fresh instead of failing it", async () => {
+  // Resume state is gone, e.g. after a retry whose launch was rolled back, or a pause from before sessions
+  const config = cfg({ allowedUsers: ["maintainer"] });
+  const { sessionId } = await pausedSession(config);
+  setState(config, "a/b", 7, { lastSession: sessionId });
+  const r = await tickGate({ dataDir: config.dataDir, labels: ["factory:paused"], body: "B",
+    comments: [c("alex", "<!-- software-factory:paused:build -->"), c("maintainer", "/factory retry")],
+    extra: { allowedUsers: config.allowedUsers } });
+  assert.ok(!r.labels.some(l => l.includes("factory:failed")), r.labels.join("\n"));
+  assert.ok(r.run && labelOf(r.run.cmd, "sf.mode") === "retry");
+  assert.equal(new SessionStore(config.dataDir).load(r.state.active.sessionId).parentSessionId, sessionId);
+});
+
+test("#101 a retry whose previous session is gone or unreadable starts fresh without a link", async () => {
+  const config = cfg();
+  const { store, sessionId, revision } = await pausedSession(config);
+  const request = { action: "retry", repo: "a/b", issue: 7, phase: "build", imageDigest: "sha256:" + "a".repeat(64), revision } as const;
+  writeFileSync(join(store.path(sessionId), "session.json"), "{");
+  const decision = recoveryDecision(store, { lastSession: sessionId }, request);
+  assert.deepEqual([decision.action, (decision as any).parentSessionId], ["retry", undefined]);
+  const missing = recoveryDecision(store, { lastSession: "00000000-0000-4000-8000-000000000000" }, request);
+  assert.deepEqual([missing.action, (missing as any).parentSessionId], ["retry", undefined]);
+});

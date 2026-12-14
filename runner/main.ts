@@ -285,7 +285,8 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       const retry = retryRequested(answers.at(-1)?.body);
       if (r && !retry && Date.now() < Date.parse(r.at)) continue;
       phase = r?.phase ?? (marker?.phase as Phase) ?? "build";
-      if (!r?.sessionId) {
+      // An explicit retry needs no resume state: it starts fresh (e.g. after a rolled-back retry or a pre-session pause)
+      if (!retry && !r?.sessionId) {
         quarantine(cfg, repo, issue.number);
         await setStage(cfg, repo, issue, "failed");
         await syncBoard(cfg, issue.url, "failed");

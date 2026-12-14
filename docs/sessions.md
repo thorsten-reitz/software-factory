@@ -166,8 +166,10 @@ the entire latest trusted comment on a paused issue. Global holds, repository
 pauses and usage limits still apply. The new session records `parentSessionId`,
 uses the current phase settings and clones committed state. The old checkout,
 native conversation, private handovers and conclusions remain separate. Use
-this path to switch models. The existing failed-issue reply path also creates
-a fresh session.
+this path to switch models. It also works when the paused session can no
+longer be resumed or read; a previous session that is gone or unreadable is
+simply not linked. The existing failed-issue reply path also creates a fresh
+session.
 
 Check the runner log for `session:recovery` with action, stable code and reason.
 A blocked continuation leaves the session paused for inspection or explicit

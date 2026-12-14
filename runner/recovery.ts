@@ -68,12 +68,14 @@ export function recoveryDecision(store: SessionStore, state: IssueState, req: Re
   if (state.active) return blocked("reserved", "Another attempt already owns the issue.");
   try {
     if (req.action === "retry") {
-      const parentSessionId = r?.sessionId ?? state.lastSession;
-      if (parentSessionId) {
-        const parent = store.load(parentSessionId);
-        if (parent.repo !== req.repo || parent.issue !== req.issue || parent.status === "active")
-          return blocked("invalid_parent", "The previous session is unrelated or still running.");
-      }
+      // A fresh retry uses nothing of the previous session; the link is provenance only. A session that is gone
+      // (retention) or unreadable must not block it.
+      let parentSessionId = r?.sessionId ?? state.lastSession;
+      let parent: Session | undefined;
+      try { parent = parentSessionId ? store.load(parentSessionId) : undefined; } catch { parent = undefined; }
+      if (!parent) parentSessionId = undefined;
+      else if (parent.repo !== req.repo || parent.issue !== req.issue || parent.status === "active")
+        return blocked("invalid_parent", "The previous session is unrelated or still running.");
       return { action: "retry", code: "fresh", reason: "Start a clean checkout with current settings.", parentSessionId };
     }
     if (!r?.sessionId || !r.revision || r.revision !== req.revision)
