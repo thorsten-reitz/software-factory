@@ -100,6 +100,8 @@ done
 say "Befehl factory-stats einrichten"
 printf '#!/bin/sh\nexec /root/.bun/bin/bun %s/scripts/factory-stats.ts "$@"\n' "$FACTORY_DIR" > /usr/local/bin/factory-stats
 chmod +x /usr/local/bin/factory-stats
+printf '#!/bin/sh\nexec /root/.bun/bin/bun %s/scripts/factory-sessions.ts "$@"\n' "$FACTORY_DIR" > /usr/local/bin/factory-sessions
+chmod 700 /usr/local/bin/factory-sessions
 cat > /usr/local/bin/factory-improve <<'EOT'
 #!/bin/sh
 # Verbesserungs-Lauf anstoßen: Der Runner startet ihn beim nächsten Durchlauf (innerhalb einer Minute).

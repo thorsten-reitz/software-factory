@@ -1,0 +1,225 @@
+// Host-only session history. No Docker, scheduler or provider dependencies.
+import { createHash, randomUUID } from "node:crypto";
+import { lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+import type { Mode, Phase } from "./config.ts";
+import { redact } from "./jobfiles.ts";
+
+type Identity = {
+  repo: string; issue: number; phase: Phase; role: string; originalMode: Exclude<Mode, "resume">;
+  driver: string; model: string; effort: string; parentSessionId?: string;
+};
+export type Session = Readonly<Identity & {
+  schemaVersion: 1; sessionId: string; taskDigest: string; createdAt: string; updatedAt: string;
+  status: "active" | "paused" | "completed" | "failed" | "stopped";
+  branch?: string; baseSha?: string; headSha?: string; attempts: readonly string[];
+  localDays: number | null; preserve: boolean; pendingBackup: boolean;
+}>;
+export type Attempt = {
+  schemaVersion: 1; sessionId: string; attempt: string; continues?: string;
+  cliVersion: string; imageDigest: string; nativeId?: string;
+  startedAt: string; endedAt?: string; outcome: "running" | "interrupted" | "completed" | "failed" | "stopped";
+};
+type Update = Partial<Pick<Session, "status" | "branch" | "baseSha" | "headSha" | "preserve" | "pendingBackup">>;
+type Artifact = "task" | "summary" | "decisions" | "verification" | "scenarios" | "native" | "handover" | "prompt" | "log";
+type Audience = Phase | "export";
+
+// Inputs include all sources of derived text. A grant only makes content eligible
+// for subsequent revision checks / sanitisation, never for direct publication.
+const grants: Partial<Record<Artifact, readonly Audience[]>> = {
+  task: ["check", "build", "accept", "export"], summary: ["export"], decisions: ["export"],
+  verification: ["accept", "export"], scenarios: ["accept"],
+};
+export function eligibleFor(target: Audience, artifact: Artifact, sources: readonly Artifact[] = []) {
+  return [artifact, ...sources].every(kind => Object.hasOwn(grants, kind) && grants[kind]?.includes(target));
+}
+
+const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+const token = /^[a-zA-Z0-9_][a-zA-Z0-9_.-]{0,199}$/;
+const digest = (s: string) => "sha256:" + createHash("sha256").update(s).digest("hex");
+function check(ok: unknown, reason = "Invalid session data"): asserts ok {
+  if (!ok) throw new Error(reason);
+}
+function matches(x: unknown, re: RegExp) {
+  return typeof x === "string" && re.test(x);
+}
+function timestamp(s: string) {
+  return typeof s === "string" && Number.isFinite(Date.parse(s)) && new Date(s).toISOString() === s;
+}
+function fields(value: object, allowed: string) {
+  check(value && typeof value === "object" && !Array.isArray(value));
+  check(Object.keys(value).every(k => allowed.split(" ").includes(k)), "Unexpected field");
+  const raw = JSON.stringify(value);
+  check(redact(raw) === raw, "Credential in metadata");
+}
+const mutable = "status branch baseSha headSha preserve pendingBackup";
+function validate(s: Session, id: string) {
+  check(s?.schemaVersion === 1, "Unsupported session schema");
+  fields(s, mutable + " schemaVersion sessionId repo issue phase role originalMode driver model effort parentSessionId taskDigest createdAt updatedAt attempts localDays");
+  check(matches(id, uuid) && s.sessionId === id && (s.parentSessionId === undefined ||
+    (matches(s.parentSessionId, uuid) && s.parentSessionId !== id)));
+  check(matches(s.repo, /^[\w-]+\/[\w.-]+$/) && !/\/\.{1,2}$/.test(s.repo) && Number.isSafeInteger(s.issue) && s.issue > 0);
+  check(["check", "build", "accept"].includes(s.phase) && [s.role, s.driver, s.effort].every(v => matches(v, token)));
+  check(matches(s.model, /^[\w][\w.:/+@-]{0,199}$/));
+  check(["new", "answer", "change-request", "retry", "rework", "dependencies-merged", "update", "reverify", "ci-failed"].includes(s.originalMode));
+  check(["active", "paused", "completed", "failed", "stopped"].includes(s.status));
+  check(timestamp(s.createdAt) && timestamp(s.updatedAt) && s.updatedAt >= s.createdAt);
+  check(matches(s.taskDigest, /^sha256:[a-f0-9]{64}$/));
+  check(s.branch === undefined || matches(s.branch, /^[\w./-]{1,255}$/));
+  for (const sha of [s.baseSha, s.headSha]) check(sha === undefined || matches(sha, /^(?:[\da-f]{40}|[\da-f]{64})$/));
+  check(typeof s.preserve === "boolean" && typeof s.pendingBackup === "boolean");
+  check(s.localDays === null || (Number.isSafeInteger(s.localDays) && s.localDays >= 0));
+  check(Array.isArray(s.attempts) && s.attempts.every(a => matches(a, token)) && new Set(s.attempts).size === s.attempts.length);
+  return s;
+}
+
+function validateAttempt(a: Attempt, sessionId: string, attempt: string, previous?: string) {
+  check(a?.schemaVersion === 1, "Unsupported attempt schema");
+  fields(a, "schemaVersion sessionId attempt continues cliVersion imageDigest nativeId startedAt endedAt outcome");
+  check(a.sessionId === sessionId && matches(attempt, token) && a.attempt === attempt && a.continues === previous);
+  check(matches(a.cliVersion, token) && matches(a.imageDigest, /^sha256:[\da-f]{64}$/));
+  check(a.nativeId === undefined || matches(a.nativeId, token));
+  check(["running", "interrupted", "completed", "failed", "stopped"].includes(a.outcome));
+  check(timestamp(a.startedAt) && (a.outcome === "running" ? a.endedAt === undefined :
+    a.endedAt !== undefined && timestamp(a.endedAt) && a.endedAt >= a.startedAt));
+  return a;
+}
+
+export function canExpire(s: Session, now = Date.now()) {
+  return !s.preserve && !s.pendingBackup && s.localDays !== null &&
+    ["completed", "failed", "stopped"].includes(s.status) && now >= Date.parse(s.updatedAt) + s.localDays * 86400000;
+}
+
+// The configured dataDir is trusted. Only the host can write the store and
+// its metadata ancestors. Never traverse container-owned native/ or workspace/.
+function directory(path: string, create = false) {
+  if (create && !lstatSync(path, { throwIfNoEntry: false })) {
+    try { mkdirSync(path, { mode: 0o700 }); }
+    catch (e) { if ((e as NodeJS.ErrnoException).code !== "EEXIST") throw e; }
+  }
+  check(lstatSync(path).isDirectory(), "Unsafe session directory");
+  return path;
+}
+function read(path: string) {
+  const st = lstatSync(path);
+  check(st.isFile() && st.nlink === 1, "Unsafe session file");
+  return readFileSync(path, "utf8");
+}
+function atomic(path: string, data: string) {
+  const tmp = path + "." + randomUUID() + ".tmp";
+  try {
+    writeFileSync(tmp, data, { flag: "wx", mode: 0o600, flush: true });
+    renameSync(tmp, path);
+  } finally {
+    if (lstatSync(tmp, { throwIfNoEntry: false })) unlinkSync(tmp);
+  }
+}
+const json = (value: object) => JSON.stringify(value, null, 2) + "\n";
+
+// Copy only the named text inputs, never a provider directory or environment.
+function safeText(text: string) {
+  check(typeof text === "string" && !/-----BEGIN [^\n]*PRIVATE KEY-----/.test(text), "Unsafe text");
+  return redact(text);
+}
+export class SessionStore {
+  readonly root: string;
+  readonly retention: Readonly<Record<string, number>>;
+  constructor(dataDir: string, retention: Readonly<Record<string, number>> = {}) {
+    this.root = directory(join(directory(dataDir), "sessions"), true);
+    this.retention = retention;
+  }
+
+  private path(id: string) {
+    check(matches(id, uuid), "Invalid session ID");
+    return directory(join(this.root, id));
+  }
+
+  create(identity: Identity, task: string): Session {
+    fields(identity, "repo issue phase role originalMode driver model effort parentSessionId");
+    const id = randomUUID(), now = new Date().toISOString(), snapshot = safeText(task);
+    const s = validate({
+      ...identity, sessionId: id, schemaVersion: 1, status: "active", attempts: [],
+      createdAt: now, updatedAt: now, taskDigest: digest(snapshot),
+      localDays: this.retention[identity.repo] ?? null, preserve: false, pendingBackup: false,
+    }, id);
+    if (s.parentSessionId) {
+      const parent = this.load(s.parentSessionId);
+      check(parent.repo === s.repo && parent.issue === s.issue, "Unrelated parent");
+    }
+    const staging = join(this.root, "." + id);
+    mkdirSync(staging, { mode: 0o700 });
+    for (const name of ["attempts", "evidence"]) directory(join(staging, name), true);
+    atomic(join(staging, "task.md"), snapshot);
+    atomic(join(staging, "decisions.md"), "# Decisions\n");
+    atomic(join(staging, "SESSION.md"), [
+      "# Session " + id, "## Objective", `[Task](task.md) · [${s.repo}#${s.issue}](https://github.com/${s.repo}/issues/${s.issue})`,
+      "## Execution", `${s.phase} / ${s.role} / ${s.originalMode} · ${s.driver} / ${s.model} / ${s.effort}`,
+      "## Outcome", "[Current state](session.json)", "## Progress", "## Decisions", "[Decision record](decisions.md)",
+      "## Outstanding work", "## Limitations", "## Verification", "## Commits and PRs", "## Attempts", "",
+    ].join("\n\n"));
+    atomic(join(staging, "session.json"), json(s));
+    renameSync(staging, join(this.root, id));
+    return s;
+  }
+
+  load(id: string): Session {
+    const dir = this.path(id);
+    const s = validate(JSON.parse(read(join(dir, "session.json"))), id);
+    check(digest(read(join(dir, "task.md"))) === s.taskDigest, "Task digest mismatch");
+    return s;
+  }
+
+  list() {
+    return readdirSync(this.root).filter(name => uuid.test(name)).map(id => this.load(id));
+  }
+
+  attempts(s: Session) {
+    const root = directory(join(this.path(s.sessionId), "attempts"));
+    return s.attempts.map((id, i) => {
+      check(matches(id, token));
+      const file = join(directory(join(root, id)), "attempt.json");
+      return validateAttempt(JSON.parse(read(file)), s.sessionId, id, s.attempts[i - 1]);
+    });
+  }
+
+  // Serialise admin and runner updates. A stale lock fails closed after a crash.
+  private change(id: string, apply: (s: Session, dir: string) => Session) {
+    const dir = this.path(id), lock = join(dir, ".writing");
+    mkdirSync(lock, { mode: 0o700 });
+    try {
+      const current = this.load(id);
+      const next = validate({ ...apply(current, dir), updatedAt: new Date().toISOString() }, id);
+      atomic(join(dir, "session.json"), json(next));
+      return next;
+    } finally { rmdirSync(lock); }
+  }
+
+  update(id: string, patch: Update) {
+    fields(patch, mutable);
+    return this.change(id, s => ({ ...s, ...patch }));
+  }
+
+  recordAttempt(id: string, attempt: Attempt, prompt: string) {
+    return this.change(id, (s, dir) => {
+      const previous = this.attempts(s).at(-1);
+      validateAttempt(attempt, id, attempt.attempt, previous?.attempt);
+      check(s.status === "active" && (!previous || previous.outcome === "interrupted"));
+      const path = join(dir, "attempts", attempt.attempt);
+      const instructions = safeText(prompt);
+      mkdirSync(path, { mode: 0o700 });
+      atomic(join(path, "prompt.md"), instructions);
+      atomic(join(path, "attempt.json"), json(attempt));
+      return { ...s, attempts: [...s.attempts, attempt.attempt] };
+    });
+  }
+
+  finishAttempt(id: string, attempt: string, outcome: Exclude<Attempt["outcome"], "running">, endedAt: string) {
+    return this.change(id, (s, dir) => {
+      const last = this.attempts(s).at(-1);
+      check(last && last.attempt === attempt && last.outcome === "running");
+      const done = validateAttempt({ ...last, outcome, endedAt }, id, attempt, last.continues);
+      atomic(join(dir, "attempts", attempt, "attempt.json"), json(done));
+      return s;
+    });
+  }
+}

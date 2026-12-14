@@ -1,0 +1,30 @@
+// Host only. Deliberately never read native history, logs or prompts.
+import { loadConfig } from "../runner/config.ts";
+import { SessionStore, type Session } from "../runner/sessions.ts";
+
+function summary(s: Session) {
+  return [s.sessionId, s.repo + "#" + s.issue, s.phase, s.driver, s.model, s.status,
+    s.attempts.length, s.updatedAt, s.preserve ? "preserved" : "-"].join("\t");
+}
+
+function main([command, id, ...extra]: string[]) {
+  if (extra.length || !(command === "list" ? id === undefined :
+    ["show", "inspect", "preserve"].includes(command) && id)) {
+    throw new Error("Usage: factory-sessions list | (show|inspect|preserve) <session-id>");
+  }
+  const store = new SessionStore(loadConfig().dataDir);
+  if (command === "list") {
+    for (const s of store.list()) console.log(summary(s));
+    return;
+  }
+  const s = command === "preserve" ? store.update(id, { preserve: true }) : store.load(id);
+  if (command === "inspect") {
+    console.log(JSON.stringify({ session: s, attempts: store.attempts(s) }, null, 2));
+  } else console.log(summary(s));
+}
+
+try { main(process.argv.slice(2)); }
+catch (e) {
+  console.error(e instanceof SyntaxError ? "Invalid JSON" : e instanceof Error ? e.message : "Session command failed");
+  process.exitCode = 1;
+}
