@@ -1,8 +1,8 @@
 # Local factory archives
 
 Use `factory-sessions` on the host. This is manual capture and offline staging.
-Local files alone do not protect against host loss. Scheduling, R2 receipts and
-expiry of remote objects are tracked in #113. Activation depends on #101 and
+Local files alone do not protect against host loss. See [remote backups](remote-backups.md)
+for scheduling, R2 receipts and expiry. Activation depends on #101 and
 the remainder of #103. Full factory import is #114. No command here starts a
 job, contacts GitHub, requests provider credentials or changes a live session
 into a runnable job.

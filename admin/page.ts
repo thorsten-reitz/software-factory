@@ -1071,6 +1071,16 @@ function projectBoardNode(b) {
   return el("div", { class: "banner warn" }, el("div", {}, fmt("projectBoardUnreachable", { project: b.project, time: time(b.at) })),
     b.error ? el("div", { class: "muted" }, b.error) : null);
 }
+/** Backups (#113): last verified copy, open work, alerts; a running build that waits is not an alert */
+function backupNode(b) {
+  if (!b || !b.enabled) return el("div", { class: "muted" }, T.backupOff);
+  if (b.unreadable) return el("div", { class: "bad" }, T.backupUnreadable);
+  return el("div", { class: b.alerts.length ? "bad" : "" },
+    el("div", {}, b.latestVerified ? fmt("backupVerified", { time: time(b.latestVerified), n: b.pending }) : fmt("backupNone", { n: b.pending })),
+    b.alerts.length ? el("ul", {}, b.alerts.map((a) => el("li", {}, a))) : null,
+    b.deferred ? el("div", { class: "muted" }, fmt("backupDeferred", { n: b.deferred })) : null,
+    b.heartbeat ? null : el("div", { class: "muted" }, T.backupNoHeartbeat));
+}
 function renderState(s) {
   const hb = s.heartbeat;
   fill("state",
@@ -1078,6 +1088,7 @@ function renderState(s) {
     s.holdUntil ? el("div", { class: "warn" }, fmt("held", { time: time(s.holdUntil) })) : null,
     el("div", { class: !hb.configured ? "muted" : hb.ok === false ? "bad" : "" },
       !hb.configured ? T.heartbeatOff : !hb.at ? T.heartbeatNone : fmt(hb.ok ? "heartbeatOk" : "heartbeatFailed", { time: time(hb.at) })),
+    backupNode(s.backup),
     el("div", { class: "muted" }, s.incidents ? T.incidentsOn : T.incidentsOff),
     projectBoardNode(s.projectBoard),
     el("h3", {}, T.previews),

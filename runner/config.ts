@@ -37,6 +37,13 @@ export type Config = {
   jobTimeoutMinutes: number;
   image: string;
   dataDir: string;
+  backup?: {
+    enabled: boolean; endpoint: string; bucket: string; region?: string;
+    intervalMinutes?: number; staleMinutes?: number; minFreeMiB?: number;
+    factoryLocalDays?: number; factoryRemoteDays?: number;
+    /** Private healthchecks.io ping URL: pinged after a pass without alerts, URL/fail after alerts or an error */
+    heartbeatUrl?: string;
+  };
   sessionLocalDays?: Record<string, number>;
   archives?: Record<string, {
     mode: "off" | "metadata" | "history" | "recoverable";

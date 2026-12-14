@@ -15,7 +15,7 @@ export type Snapshot = {
   policy?: Policy; preserve?: boolean;
 };
 
-function policy(cfg: Config, repo: string): Policy {
+export function policy(cfg: Config, repo: string): Policy {
   const p = cfg.archives?.[repo] ?? { mode: "history" };
   requireValid(["off", "metadata", "history", "recoverable"].includes(p.mode), "Invalid archive mode");
   const result: Policy = { mode: p.mode, native: p.native === true };
@@ -46,6 +46,7 @@ function factoryFiles(cfg: Config, release: string, now: number) {
   const refs = cfg.infisical?.references;
   const config = {
     ...pick(cfg, "repos label language maxParallel model workflow pollSeconds jobTimeoutMinutes image containerMemory maxReworks ciWaitMinutes allowedUsers factoryRepo pipelinesRepo releaseImage sessionLocalDays"),
+    backup: cfg.backup && pick(cfg.backup, "enabled endpoint bucket region intervalMinutes staleMinutes minFreeMiB factoryLocalDays factoryRemoteDays"),
     models: mapValues(cfg.models, m => pick(m, "model effort")),
     project: cfg.project && pick(cfg.project, "owner number"),
     paused: mapValues(cfg.paused, p => pick(p, "by at")),

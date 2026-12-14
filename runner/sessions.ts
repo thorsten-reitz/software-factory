@@ -148,7 +148,9 @@ function acquire(dir: string) {
 export class SessionStore {
   readonly root: string;
   readonly retention: Readonly<Record<string, number>>;
-  constructor(dataDir: string, retention: Readonly<Record<string, number>> = {}) {
+  readonly backedUp: (repo: string) => boolean;
+  constructor(dataDir: string, retention: Readonly<Record<string, number>> = {}, backedUp = (_repo: string) => false) {
+    this.backedUp = backedUp;
     check(statSync(dataDir).isDirectory(), "Data directory missing");
     this.root = directory(join(dataDir, "sessions"), true);
     this.retention = retention;
@@ -284,8 +286,12 @@ export class SessionStore {
     for (const s of this.list().sessions) {
       if (s.repo !== repo || s.issue !== issue) continue;
       try {
+        // A pending capture may own the lock. Leave an intent for the worker
+        // even in that case. Other sessions keep the original locking order.
+        const mark = () => atomic(join(this.path(s.sessionId), "merged"), "merged\n");
+        if (s.pendingBackup) mark();
         this.pruneRecoverable(s.sessionId);
-        if (s.localDays !== null && !this.expire(s.sessionId)) atomic(join(this.path(s.sessionId), "merged"), "merged\n");
+        if (s.localDays !== null && !this.expire(s.sessionId) && !s.pendingBackup) mark();
       } catch (e) { failed.push({ sessionId: s.sessionId, error: String(e) }); }
     }
     return failed;
@@ -298,8 +304,10 @@ export class SessionStore {
     for (const id of readdirSync(this.root).filter(name => uuid.test(name))) {
       try {
         if (lstatSync(join(this.root, id)).isDirectory() &&
-            lstatSync(join(this.root, id, "merged"), { throwIfNoEntry: false })?.isFile())
+            lstatSync(join(this.root, id, "merged"), { throwIfNoEntry: false })?.isFile()) {
+          if (this.backedUp(this.load(id).repo)) this.pruneRecoverable(id);
           this.expire(id, now);
+        }
       } catch (e) { failed.push({ sessionId: id, error: String(e) }); }
     }
     return failed;
@@ -314,6 +322,7 @@ export class SessionStore {
       if (lstatSync(join(dir, "quarantined"), { throwIfNoEntry: false }) || s.preserve || s.pendingBackup || !["completed", "failed", "stopped"].includes(s.status)) return false;
       for (const name of ["workspace", "native"]) rmSync(join(dir, name), { recursive: true, force: true });
       for (const a of s.attempts) rmSync(join(dir, "attempts", a, "work"), { recursive: true, force: true });
+      if (s.localDays === null && lstatSync(join(dir, "merged"), { throwIfNoEntry: false })) unlinkSync(join(dir, "merged"));
       return true;
     } finally { release(); }
   }
@@ -333,7 +342,23 @@ export class SessionStore {
 
   update(id: string, patch: Update) {
     fields(patch, mutable);
-    return this.change(id, s => ({ ...s, ...patch }));
+    // The merge guard is part of the terminal write. Never wait for the
+    // independent timer to discover the session before protecting its files.
+    return this.change(id, s => ({ ...s, ...patch,
+      ...(patch.status && patch.status !== "active" && this.backedUp(s.repo) ? { pendingBackup: true } : {}),
+    }));
+  }
+
+  acknowledgeBackup(snapshot: Session) {
+    const id = snapshot.sessionId;
+    return this.withSnapshot(id, (current, dir) => {
+      if (current.status === "active" || !current.pendingBackup ||
+          current.updatedAt !== snapshot.updatedAt || current.status !== snapshot.status ||
+          current.attempts.at(-1) !== snapshot.attempts.at(-1) || current.preserve !== snapshot.preserve) return false;
+      // A receipt does not create a new revision or reset the retention clock.
+      atomic(join(dir, "session.json"), json({ ...current, pendingBackup: false }));
+      return true;
+    });
   }
 
   recordAttempt(id: string, attempt: Attempt, prompt: string) {

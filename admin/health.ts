@@ -11,6 +11,7 @@ import { redact } from "../runner/jobfiles.ts";
 import { type Config } from "../runner/config.ts";
 import { compareVersions, isBumpBranch, type PipelineCall } from "../runner/pipelines.ts";
 import { type HealthcheckState, type RunnerState } from "../runner/control.ts";
+import { backupStatus } from "../runner/backup-worker.ts";
 
 const short = (s: unknown, max = 200) => redact(String(s ?? "")).replace(/\s+/g, " ").trim().slice(0, max);
 const GB = 1024 ** 3;
@@ -235,4 +236,19 @@ export function grafanaLinks(cfg: Config): { project: (repo: string) => string; 
   if (!domain || !/^[A-Za-z0-9.-]+$/.test(domain)) return null;
   const base = `https://${domain}/d/factory-projekt/projekt`;
   return { project: (repo) => `${base}?var-projekt=${encodeURIComponent(projectOf(cfg, repo))}`, host: base };
+}
+
+// ---------- Backups (#113) ----------
+
+/** State of the backup worker from its queue file; no credentials or remote calls */
+export function backupView(cfg: Config, now = Date.now()) {
+  if (cfg.backup?.enabled !== true) return { enabled: false as const };
+  try {
+    const s = backupStatus(cfg, now);
+    const iso = (ms: number) => (ms > 0 ? new Date(ms).toISOString() : null);
+    return { enabled: true as const, checked: iso(s.checked), latestVerified: iso(s.latestVerified), pending: s.pending,
+      deferred: s.deferred.length, alerts: s.alerts.map((a) => short(a, 200)), heartbeat: !!cfg.backup.heartbeatUrl };
+  } catch {
+    return { enabled: true as const, unreadable: true };
+  }
 }

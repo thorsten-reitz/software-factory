@@ -53,6 +53,11 @@ warn_not_reversible() { # VON NACH
 restart_all() {
   say "Units aktualisieren, Runner und Admin-Seite neu starten"
   sed "s#/opt/software-factory#$FACTORY_DIR#g" "$FACTORY_DIR/deploy/software-factory.service" > /etc/systemd/system/software-factory.service
+  if [ -f "$FACTORY_DIR/ops/install-backup.sh" ]; then
+    bash "$FACTORY_DIR/ops/install-backup.sh" || echo "Check backup installation" >&2
+  else
+    systemctl disable --now software-factory-backup.timer 2>/dev/null || true
+  fi
   systemctl daemon-reload
   systemctl restart software-factory
   # Admin-Seite (nur wenn eingerichtet): Dienst, oauth2-proxy und Caddy-Site aktualisieren

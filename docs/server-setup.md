@@ -190,7 +190,7 @@ LoadCredential=infisical-github.json:/etc/software-factory/credentials/infisical
 
 Keep the source file for the host CLI and temporary admin unit used during repository attachment.
 
-**Optional backups.** Omit `references.backup` below unless you also configure backups. Give a separate `factory-backup` identity read access only to `/backup` (folder name `backup`) and supply only `infisical-backup.json` to the backup service. With project-wide roles, use a separate backup project and configuration. Target projects keep their own deployment credentials.
+**[Optional encrypted R2 backups](remote-backups.md).** Omit `references.backup` below unless you also configure backups. Give a separate `factory-backup` identity read access only to `/backup` (folder name `backup`) and supply only `infisical-backup.json` to the backup service. With project-wide roles, use a separate backup project and configuration. Target projects keep their own deployment credentials.
 
 #### Configure owner mappings
 
