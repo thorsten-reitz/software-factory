@@ -37,6 +37,11 @@ export type Config = {
   jobTimeoutMinutes: number;
   image: string;
   dataDir: string;
+  backup?: {
+    enabled: boolean; endpoint: string; bucket: string; region?: string;
+    intervalMinutes?: number; staleMinutes?: number; minFreeMiB?: number;
+    factoryLocalDays?: number; factoryRemoteDays?: number;
+  };
   sessionLocalDays?: Record<string, number>;
   archives?: Record<string, {
     mode: "off" | "metadata" | "history" | "recoverable";

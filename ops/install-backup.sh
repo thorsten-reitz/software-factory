@@ -1,0 +1,24 @@
+#!/bin/bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+root=$(pwd)
+cat > /usr/local/bin/factory-backup <<EOF
+#!/bin/sh
+umask 077
+export FACTORY_ARCHIVE_RECIPIENT=/etc/software-factory/credentials/recipient.pem
+export FACTORY_ARCHIVE_SIGNING_KEY=/etc/software-factory/credentials/signing.pem
+if [ "\$1" = run ]; then
+  exec flock -n /run/software-factory-backup.lock /root/.bun/bin/bun "$root/scripts/factory-backup.ts" "\$@"
+fi
+exec /root/.bun/bin/bun "$root/scripts/factory-backup.ts" "\$@"
+EOF
+chmod 700 /usr/local/bin/factory-backup
+for ext in service timer; do
+  sed "s#/opt/software-factory#$root#g" "deploy/software-factory-backup.$ext" > "/etc/systemd/system/software-factory-backup.$ext"
+done
+systemctl daemon-reload
+if jq -e '.backup.enabled == true' /etc/software-factory/config.json >/dev/null; then
+  systemctl enable --now software-factory-backup.timer
+else
+  systemctl disable --now software-factory-backup.timer
+fi

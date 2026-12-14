@@ -133,6 +133,7 @@ fi
 
 say "Runner als Dienst einrichten"
 sed "s#/opt/software-factory#$FACTORY_DIR#g" deploy/software-factory.service > /etc/systemd/system/software-factory.service
+bash "$FACTORY_DIR/ops/install-backup.sh" || echo "Check backup installation" >&2
 systemctl daemon-reload
 systemctl enable software-factory >/dev/null 2>&1
 

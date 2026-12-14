@@ -10,7 +10,8 @@ import { CONTAINER_UID, readJobFile } from "./jobfiles.ts";
 import { eligibleFor, SessionStore, type Session } from "./sessions.ts";
 import { getState } from "./issues.ts";
 
-export const sessions = (cfg: Config) => new SessionStore(cfg.dataDir, cfg.sessionLocalDays);
+export const sessions = (cfg: Config) => new SessionStore(cfg.dataDir, cfg.sessionLocalDays, repo =>
+  cfg.backup?.enabled === true && cfg.repos.includes(repo) && cfg.archives?.[repo]?.mode !== "off");
 export const legacyDir = (cfg: Config, repo: string, n: number, kind = "jobs") =>
   join(cfg.dataDir, kind, repo.replace("/", "__") + "__" + n);
 

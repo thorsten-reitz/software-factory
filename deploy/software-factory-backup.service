@@ -1,0 +1,14 @@
+[Unit]
+Description=Software Factory encrypted backup pass
+After=network-online.target
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/software-factory
+LoadCredential=infisical-backup.json:/etc/software-factory/credentials/infisical-backup.json
+ExecStart=/usr/local/bin/factory-backup run
+UMask=0077
+PrivateTmp=yes
+NoNewPrivileges=yes
+Nice=10
+TimeoutStartSec=1h

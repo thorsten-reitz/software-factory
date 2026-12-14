@@ -10,7 +10,7 @@ function key(name: string, secret = false) {
   if (!path) throw new Error("Set FACTORY_ARCHIVE_" + name + " to a PEM file path");
   return regular(path, 16384, secret).data;
 }
-function writeKeys() {
+export function writeKeys() {
   return { signing: key("SIGNING_KEY", true), recipient: key("RECIPIENT") };
 }
 function readKeys() {
