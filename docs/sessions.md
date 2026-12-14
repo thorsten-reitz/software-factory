@@ -1,5 +1,7 @@
 # Factory session files (v1)
 
+For encrypted capture, inspection and isolated recovery, see [Local factory archives](local-archives.md).
+
 A session records one phase of an issue using one role and execution configuration.
 Each container execution is an attempt. The host can read the history without a
 model, CLI, database or checkout. The host reserves a session and attempt before starting Docker. The container's

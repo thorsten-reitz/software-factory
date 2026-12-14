@@ -1,4 +1,5 @@
-// Host only. Deliberately never read native history, logs or prompts.
+// Host only. Inspection never prints transcripts or raw logs.
+import { archiveCommand } from "../runner/archive-cli.ts";
 import { loadConfig } from "../runner/config.ts";
 import { SessionStore, type Session } from "../runner/sessions.ts";
 
@@ -8,6 +9,8 @@ function summary(s: Session) {
 }
 
 function main([command, id, ...extra]: string[]) {
+  if (["archive", "archives", "archive-factory", "verify", "inspect-archive", "restore", "extract-history"].includes(command))
+    return archiveCommand(process.argv.slice(2));
   if (extra.length || !(command === "list" ? id === undefined :
     ["show", "inspect", "preserve"].includes(command) && id)) {
     throw new Error("Usage: factory-sessions list | (show|inspect|preserve) <session-id>");

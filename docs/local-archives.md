@@ -1,0 +1,152 @@
+# Local factory archives
+
+Use `factory-sessions` on the host. This is manual capture and offline staging.
+Local files alone do not protect against host loss. Scheduling, R2 receipts and
+expiry of remote objects are tracked in #113. Activation depends on #101 and
+the remainder of #103. Full factory import is #114. No command here starts a
+job, contacts GitHub, requests provider credentials or changes a live session
+into a runnable job.
+
+## Keys
+
+Use two independent key pairs. Generate the RSA recovery key on an offline
+machine. Keep its private half separately from the factory and archives.
+Copy only the public half to the host.
+
+```sh
+umask 077
+openssl genpkey -algorithm RSA -pkeyopt rsa_keygen_bits:3072 -out recovery.pem
+openssl pkey -in recovery.pem -pubout -out recipient.pem
+```
+
+Generate the signing key on the trusted host, outside the data directory.
+Keep a trusted copy of the verification key off-host alongside the recovery
+material. Do not trust a verifier supplied by an archive. Restrict private
+files to their owner. Never put keys in repository config or job mounts.
+
+```sh
+umask 077
+openssl genpkey -algorithm ED25519 -out signing.pem
+openssl pkey -in signing.pem -pubout -out verifier.pem
+export FACTORY_ARCHIVE_RECIPIENT="$PWD/recipient.pem"
+export FACTORY_ARCHIVE_SIGNING_KEY="$PWD/signing.pem"
+```
+
+These variables name files. They do not contain the keys. Rotate either pair by
+installing new files for future captures and retaining the old trusted verification
+keys and recovery identities as long as any corresponding archives exist.
+
+## Capture
+
+The optional config.json entry below sets the most detailed permitted capture
+and the default for that repository. Omitted repositories default to history
+with no native state. Preservation is independent of mode.
+
+```json
+{
+  "archives": {
+    "one/example": {
+      "mode": "recoverable",
+      "native": true,
+      "localRecoveryDays": 14,
+      "localHistoryDays": 730,
+      "remoteRecoveryDays": 90,
+      "remoteHistoryDays": 730
+    },
+    "one/audit": { "mode": "metadata" },
+    "one/private": { "mode": "off" }
+  }
+}
+```
+
+| Mode | Contents |
+|---|---|
+| off | No session archive or corresponding run, issue, event or metric payload. Factory repository configuration still records the mapping. |
+| metadata | Session manifest and attempt facts only |
+| history | Metadata plus task, instructions, decisions, summaries, handovers and evidence |
+| recoverable | History plus local Git data, eligible working files, matching pause information, private check scenarios and optionally native Claude JSONL and the continuation pointer |
+
+```sh
+factory-sessions list
+factory-sessions archive "$id" history
+factory-sessions archive "$id" recoverable
+factory-sessions archive-factory
+factory-sessions archives
+```
+
+Create separate history and recoverable files when their retention differs.
+The four lifetime fields travel with the encrypted policy for the future worker.
+No automatic deletion of local archive files is enabled here. Existing session
+retention still applies. Preserve an important session before merge if it has
+not yet been captured. A local archive never clears pendingBackup. GitHub
+exports neither create nor satisfy backup receipts.
+
+Capture holds the session writer lock. Active or running work defers.
+A recovery snapshot also defers on an active issue reservation. The host checks
+two complete reads for equality before encryption. Use a trusted, quiescent
+data directory with one runner. No live filesystem snapshot is claimed.
+For a factory-wide recovery point, stop writes and capture the factory and
+individual required sessions together. Local history can be captured after
+the runner has removed the checkout. Recovery then requires a previous archive.
+
+The factory payload selects non-secret config and owner mappings, credential
+references, release and schema versions, durable issue records, run decisions,
+publication identifiers, metrics and timeline events. An unavailable runner
+version is recorded as unknown. Job logs, action queues, auth stores, locks,
+host bootstrap, token directories and production data are outside this format.
+Reinstall the host runtime and images, provision secrets separately, rebuild
+GitHub state and review all permissions before any future activation.
+
+## Inspect and stage on an isolated host
+
+Install the CLI and Git. Verification and inspection need no running factory
+or AI CLI. Select the trusted key pair and keep this shell away from jobs.
+
+```sh
+export FACTORY_ARCHIVE_IDENTITY="$PWD/recovery.pem"
+export FACTORY_ARCHIVE_VERIFY_KEY="$PWD/verifier.pem"
+factory-sessions verify "$file"
+factory-sessions inspect-archive "$file"
+factory-sessions extract-history "$file" --repo one/example --session "$id" --staging "$PWD/history"
+factory-sessions restore "$file" --repo one/example --session "$id" --dry-run
+factory-sessions restore "$file" --repo one/example --session "$id" --staging "$PWD/recovered"
+```
+
+Use a new directory under an existing trusted parent outside live data.
+Verify checks the complete archive, including Git for recovery snapshots.
+Inspect and history extraction authenticate the archive without reconstructing
+a checkout. Dry-run may build a temporary, isolated Git database for validation.
+The staged files retain the original session identity and role, with private
+host permissions. They grant no runtime credentials. Only check archives may
+hold `restricted/scenarios/`. Never mount that folder in a builder. The
+revision binding is kept separately when present. Never reuse unbound scenarios.
+
+## Format and limits
+
+Version 1 uses a flat, bounded collection of regular files. The gzip-compressed
+JSON payload includes the manifest, UTF-8 relative paths, executable bits and
+base64 file contents. AES-256-GCM authenticates it with a random per-file key
+wrapped using RSA-OAEP/SHA-256. The header contains SFARCH01, SHA-256 fingerprints
+of the recipient and signing public keys (DER SPKI), wrapped key and nonce.
+Ed25519 signs the complete header, ciphertext and tag. A new random name under
+`<dataDir>/archives/` becomes visible as a .sfa file only by atomic rename.
+Unknown envelope, session or attempt versions fail closed. Keep originals intact.
+This is the first version. Future migrations must operate on copies.
+
+Capture supports normal complete SHA-1 checkouts with a clean Git control
+structure, including a dirty index and worktree. It excludes hooks, remotes,
+Git config, alternate stores, ignored untracked files, caches and dependencies.
+Git runs only against a private copy. The host checks the index, object graph
+and decoded objects, including staged blobs. Unsupported layouts, links,
+in-progress operations, missing objects and excluded tracked files can prevent
+recovery capture. Limits are 50,000 files, 80 MiB of input, 128 MiB of encoded
+payload and 192 MiB of decoded Git command output. Budget additional RAM and
+private temporary disk space for copying, scanning and compression.
+
+Secret detection is heuristic. Keep native capture disabled unless permitted.
+Rejected unsafe input stays local. The host records a receipt under
+`archives/quarantine/` without the rejected bytes. A session's `quarantined`
+marker blocks pruning and expiry. Inspect privately and correct the source
+before clearing that marker manually while writers are stopped. After a crash
+review stale .writing locks as described in [sessions.md](sessions.md) and
+ignore incomplete .partial files.

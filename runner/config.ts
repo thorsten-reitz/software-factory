@@ -38,6 +38,12 @@ export type Config = {
   image: string;
   dataDir: string;
   sessionLocalDays?: Record<string, number>;
+  archives?: Record<string, {
+    mode: "off" | "metadata" | "history" | "recoverable";
+    native?: boolean;
+    localHistoryDays?: number; localRecoveryDays?: number;
+    remoteHistoryDays?: number; remoteRecoveryDays?: number;
+  }>;
   containerMemory: string;
   /** Wie oft die Abnahme zurück in die Entwicklung geben darf. Danach entscheidet der Mensch. */
   maxReworks: number;

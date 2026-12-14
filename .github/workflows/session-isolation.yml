@@ -3,6 +3,7 @@ on:
   pull_request:
     paths:
       - 'runner/**'
+      - 'scripts/factory-sessions.ts'
       - 'image/**'
       - '.github/workflows/session-isolation.yml'
 permissions:
@@ -25,3 +26,8 @@ jobs:
           bash -n image/bin/factory-report
           bash -n image/entrypoint.sh
           node --test runner/*.test.ts admin/main.test.ts scripts/pipelines-version.test.ts
+      - uses: oven-sh/setup-bun@v2
+      - name: Exercise the host CLI under Bun
+        env:
+          SF_ARCHIVE_TEST_RUNTIME: bun
+        run: node --test runner/archives.test.ts

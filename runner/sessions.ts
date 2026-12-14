@@ -53,7 +53,7 @@ function fields(value: object, allowed: string) {
   check(redact(raw) === raw, "Credential in metadata");
 }
 const mutable = "status branch baseSha headSha preserve pendingBackup";
-function validate(s: Session, id: string) {
+export function validateSession(s: Session, id: string) {
   check(s?.schemaVersion === 1, "Unsupported session schema");
   fields(s, mutable + " schemaVersion sessionId repo issue phase role originalMode driver model effort parentSessionId taskDigest createdAt updatedAt attempts localDays");
   check(matches(id, uuid) && s.sessionId === id && (s.parentSessionId === undefined ||
@@ -73,7 +73,7 @@ function validate(s: Session, id: string) {
   return s;
 }
 
-function validateAttempt(a: Attempt, sessionId: string, attempt: string, previous?: string) {
+export function validateAttempt(a: Attempt, sessionId: string, attempt: string, previous?: string) {
   check(a?.schemaVersion === 1, "Unsupported attempt schema");
   fields(a, "schemaVersion sessionId attempt continues cliVersion imageDigest nativeId startedAt endedAt outcome");
   check(a.sessionId === sessionId && matches(attempt, token) && a.attempt === attempt && a.continues === previous);
@@ -140,7 +140,7 @@ export class SessionStore {
   create(identity: Identity, task: string): Session {
     fields(identity, "repo issue phase role originalMode driver model effort parentSessionId");
     const id = randomUUID(), now = new Date().toISOString(), snapshot = safeText(task);
-    const s = validate({
+    const s = validateSession({
       ...identity, sessionId: id, schemaVersion: 1, status: "active", attempts: [],
       createdAt: now, updatedAt: now, taskDigest: digest(snapshot),
       localDays: this.retention[identity.repo] ?? null, preserve: false, pendingBackup: false,
@@ -167,7 +167,7 @@ export class SessionStore {
 
   load(id: string): Session {
     const dir = this.path(id);
-    const s = validate(JSON.parse(read(join(dir, "session.json"))), id);
+    const s = validateSession(JSON.parse(read(join(dir, "session.json"))), id);
     check(digest(read(join(dir, "task.md"))) === s.taskDigest, "Task digest mismatch");
     return s;
   }
@@ -194,12 +194,20 @@ export class SessionStore {
   }
 
   // Serialise admin and runner updates. A stale lock fails closed after a crash.
+  // Local snapshot readers use the same exclusion as resume, preserve and pruning.
+  withSnapshot<T>(id: string, readSnapshot: (session: Session, dir: string) => T): T {
+    const dir = this.path(id), lock = join(dir, ".writing");
+    mkdirSync(lock, { mode: 0o700 });
+    try { return readSnapshot(this.load(id), dir); }
+    finally { rmdirSync(lock); }
+  }
+
   private change(id: string, apply: (s: Session, dir: string) => Session) {
     const dir = this.path(id), lock = join(dir, ".writing");
     mkdirSync(lock, { mode: 0o700 });
     try {
       const current = this.load(id);
-      const next = validate({ ...apply(current, dir), updatedAt: new Date().toISOString() }, id);
+      const next = validateSession({ ...apply(current, dir), updatedAt: new Date().toISOString() }, id);
       atomic(join(dir, "session.json"), json(next));
       return next;
     } finally { rmdirSync(lock); }
@@ -241,7 +249,7 @@ export class SessionStore {
     mkdirSync(lock, { mode: 0o700 });
     try {
       const s = this.load(id);
-      if (s.preserve || s.pendingBackup || !["completed", "failed", "stopped"].includes(s.status)) return false;
+      if (lstatSync(join(dir, "quarantined"), { throwIfNoEntry: false }) || s.preserve || s.pendingBackup || !["completed", "failed", "stopped"].includes(s.status)) return false;
       for (const name of ["workspace", "native"]) rmSync(join(dir, name), { recursive: true, force: true });
       for (const a of s.attempts) rmSync(join(dir, "attempts", a, "work"), { recursive: true, force: true });
       return true;
@@ -255,7 +263,7 @@ export class SessionStore {
     mkdirSync(lock, { mode: 0o700 });
     const trash = join(this.root, ".expired-" + id);
     try {
-      if (!canExpire(this.load(id), now)) { rmdirSync(lock); return false; }
+      if (lstatSync(join(dir, "quarantined"), { throwIfNoEntry: false }) || !canExpire(this.load(id), now)) { rmdirSync(lock); return false; }
       renameSync(dir, trash);
     } catch (e) { rmdirSync(lock); throw e; }
     rmSync(trash, { recursive: true });
