@@ -24,6 +24,8 @@ last update and preservation status as tab-separated fields. Inspect returns
 validated session and attempt metadata as JSON. None prints task text, logs,
 prompts or transcripts. Preserve protects the record from normal expiry.
 A missing ID, unexpected schema or invalid record returns a nonzero exit code.
+List still prints every valid session and reports each invalid one on stderr
+as tab-separated ID, `invalid` and reason, so one damaged record never hides the others.
 
 ## Read the folder
 
@@ -56,7 +58,8 @@ complete two-attempt folder including a provider interruption.
 
 `new SessionStore(dataDir, { "owner/repo": 14 })` snapshots a per-repository
 local lifetime in days on creation. Omission means no expiry. The data directory
-must already exist and be trusted. Only the host may write the store, manifest,
+must already exist and be trusted. It may be a symlink, for example to a data
+disk; links below it are refused. Only the host may write the store, manifest,
 attempt directories and their ancestors. Do not mount these into jobs. Pass
 only approved text to the API. The runner's credential redactor is a fallback,
 not a general secret scanner. Never pass authentication stores, environment
@@ -65,7 +68,8 @@ dumps, signing keys or provider folders as inputs.
 - Create binds repo, issue, phase, role, originalMode, driver, model and effort.
   Use `default` for unspecified effort. A changed model requires a new session.
   A retry can reference the old session via parentSessionId without copying history.
-- Record the existing timeline attempt key with recordAttempt. A continuation
+- Record the existing timeline attempt key with recordAttempt. A new attempt
+  must have outcome `running` and no end time. A continuation
   points to the immediately preceding interrupted attempt via continues. Use
   finishAttempt to finalise a running attempt. The host updates status separately
   after reconciling the result. Only lifecycle, Git refs, preserve and pendingBackup

@@ -1,6 +1,6 @@
 // Host-only session history. No Docker, scheduler or provider dependencies.
 import { createHash, randomUUID } from "node:crypto";
-import { lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Mode, Phase } from "./config.ts";
 import { redact } from "./jobfiles.ts";
@@ -90,8 +90,9 @@ export function canExpire(s: Session, now = Date.now()) {
     ["completed", "failed", "stopped"].includes(s.status) && now >= Date.parse(s.updatedAt) + s.localDays * 86400000;
 }
 
-// The configured dataDir is trusted. Only the host can write the store and
-// its metadata ancestors. Never traverse container-owned native/ or workspace/.
+// The configured dataDir is trusted and may be a symlink, e.g. to a data disk.
+// Below it, only the host can write the store and its metadata ancestors, and
+// links are refused. Never traverse container-owned native/ or workspace/.
 function directory(path: string, create = false) {
   if (create && !lstatSync(path, { throwIfNoEntry: false })) {
     try { mkdirSync(path, { mode: 0o700 }); }
@@ -125,7 +126,8 @@ export class SessionStore {
   readonly root: string;
   readonly retention: Readonly<Record<string, number>>;
   constructor(dataDir: string, retention: Readonly<Record<string, number>> = {}) {
-    this.root = directory(join(directory(dataDir), "sessions"), true);
+    check(statSync(dataDir).isDirectory(), "Data directory missing");
+    this.root = directory(join(dataDir, "sessions"), true);
     this.retention = retention;
   }
 
@@ -169,8 +171,16 @@ export class SessionStore {
     return s;
   }
 
+  // One damaged record must not hide the others. Invalid ones are reported, not repaired.
   list() {
-    return readdirSync(this.root).filter(name => uuid.test(name)).map(id => this.load(id));
+    const sessions: Session[] = [], invalid: { sessionId: string; reason: string }[] = [];
+    for (const id of readdirSync(this.root).filter(name => uuid.test(name)).sort()) {
+      try { sessions.push(this.load(id)); }
+      catch (e) {
+        invalid.push({ sessionId: id, reason: e instanceof SyntaxError ? "Invalid JSON" : e instanceof Error ? e.message : "Unreadable" });
+      }
+    }
+    return { sessions, invalid };
   }
 
   attempts(s: Session) {
@@ -203,6 +213,7 @@ export class SessionStore {
     return this.change(id, (s, dir) => {
       const previous = this.attempts(s).at(-1);
       validateAttempt(attempt, id, attempt.attempt, previous?.attempt);
+      check(attempt.outcome === "running", "A new attempt must be running");
       check(s.status === "active" && (!previous || previous.outcome === "interrupted"));
       const path = join(dir, "attempts", attempt.attempt);
       const instructions = safeText(prompt);

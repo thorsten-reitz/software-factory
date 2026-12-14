@@ -2,7 +2,7 @@ import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -35,6 +35,8 @@ test("multi-attempt history and host CLI survive removal of provider files and c
   store.update(id, { status: "paused" });
   store.update(id, { status: "active" });
   assert.throws(() => store.recordAttempt(id, attempt(id, second), "no link"));
+  assert.throws(() => store.recordAttempt(id, { ...attempt(id, second, first), outcome: "completed", endedAt: time }, "done"),
+    /must be running/);
   store.recordAttempt(id, attempt(id, second, first), "Continue the update");
   store.finishAttempt(id, second, "completed", time);
   store.update(id, { status: "completed", headSha: "a".repeat(40), branch: "factory/23" });
@@ -80,7 +82,7 @@ test("identity and provider independence, expiry and retry lineage", t => {
   assert.throws(() => store.create({ ...job, parentSessionId: other.sessionId }, "bad"));
   const retry = store.create({ ...job, parentSessionId: id, driver: "fake", model: "mock" }, "retry");
   assert.deepEqual(store.load(retry.sessionId).attempts, []);
-  assert.equal(store.list().length, 3);
+  assert.equal(store.list().sessions.length, 3);
   assert.throws(() => store.update(id, JSON.parse('{"model":"mock"}')));
   assert.equal(store.load(id).model, job.model);
   const later = Date.parse(s.updatedAt) + 3 * 86400000;
@@ -143,4 +145,25 @@ test("an interrupted manifest replacement leaves the previous record intact", t 
   }
   assert.deepEqual(store.load(id), s);
   assert.equal(store.update(id, { preserve: true }).preserve, true);
+});
+
+test("a symlinked data directory works, one damaged record does not hide the others", t => {
+  const base = mkdtempSync(join(tmpdir(), "sf-session-"));
+  t.after(() => rmSync(base, { recursive: true, force: true }));
+  mkdirSync(join(base, "disk"));
+  symlinkSync(join(base, "disk"), join(base, "data"), "junction");
+  const store = new SessionStore(join(base, "data"));
+  const good = store.create(job, "good"), bad = store.create(job, "bad");
+  writeFileSync(join(store.root, bad.sessionId, "session.json"), "{");
+  const { sessions, invalid } = store.list();
+  assert.deepEqual(sessions.map(s => s.sessionId), [good.sessionId]);
+  assert.deepEqual(invalid, [{ sessionId: bad.sessionId, reason: "Invalid JSON" }]);
+  const config = join(base, "config.json");
+  writeFileSync(config, JSON.stringify({ dataDir: join(base, "data") }));
+  const run = spawnSync(process.execPath, [fileURLToPath(new URL("../scripts/factory-sessions.ts", import.meta.url)), "list"],
+    { encoding: "utf8", env: { ...process.env, FACTORY_CONFIG: config } });
+  assert.equal(run.status, 1);
+  assert.match(run.stdout, new RegExp(good.sessionId));
+  assert.match(run.stderr, new RegExp(bad.sessionId + "\tinvalid\tInvalid JSON"));
+  assert.throws(() => new SessionStore(join(base, "missing")));
 });

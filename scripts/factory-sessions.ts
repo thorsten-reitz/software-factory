@@ -14,7 +14,10 @@ function main([command, id, ...extra]: string[]) {
   }
   const store = new SessionStore(loadConfig().dataDir);
   if (command === "list") {
-    for (const s of store.list()) console.log(summary(s));
+    const { sessions, invalid } = store.list();
+    for (const s of sessions) console.log(summary(s));
+    for (const bad of invalid) console.error(bad.sessionId + "\tinvalid\t" + bad.reason);
+    if (invalid.length) process.exitCode = 1;
     return;
   }
   const s = command === "preserve" ? store.update(id, { preserve: true }) : store.load(id);
