@@ -2,9 +2,9 @@
 
 A session records one phase of an issue using one role and execution configuration.
 Each container execution is an attempt. The host can read the history without a
-model, CLI, database or checkout. This release adds the store and inspection
-commands only. The scheduler will start creating sessions in #108 and agents
-will supply checkpoints in #109. Existing jobs and timelines are unchanged.
+model, CLI, database or checkout. The host reserves a session and attempt before starting Docker. The container's
+`sf.session` and `sf.attempt` labels map back to the active issue state.
+Existing timeline and metrics identifiers remain valid.
 
 ## Inspect a session on the host
 
@@ -34,7 +34,7 @@ globally. Repository names, issue numbers and native IDs never select a path.
 The stable level-two headings are **Objective**, **Execution**, **Outcome**,
 **Progress**, **Decisions**, **Outstanding work**, **Limitations**,
 **Verification**, **Commits and PRs** and **Attempts**. Use relative links
-to evidence and handovers. The store seeds this outline. #109 fills it in,
+to evidence and handovers. The store seeds this outline. The runner fills it in,
 including interruptions and any stale or missing evidence.
 
 | Relative path | Contents and ownership |
@@ -76,7 +76,7 @@ dumps, signing keys or provider folders as inputs.
   can change through update. Timestamps use UTC ISO strings with milliseconds.
 - canExpire is a policy check only. It protects active, paused, preserved and
   pending-backup records. The retention clock starts at the last host update.
-  Cleanup and scheduling are separate responsibilities.
+  Merge marks eligible sessions for expiry. The runner checks again hourly.
 - eligibleFor checks an artifact and every contributing source. Pass the full
   provenance of derived text. Unknown or private inputs remain private. Scenario
   access is limited to matching acceptance after check. Verification also needs
@@ -96,3 +96,87 @@ After a host crash, stop writers, check live containers and compare the manifest
 with any orphan attempts or finalised attempt facts before clearing a stale
 `.writing` directory. Do not delete unreferenced work or infer permission to
 resume from a Markdown checkpoint. Hidden staging folders are excluded from list.
+
+## Runtime and migration
+
+Roll out the job image, playbook and runner together. Pause scheduling and
+drain old work where possible. Keep the existing data directory and back it up
+before upgrading. The host needs permission to create private directories and
+assign the image UID to individual mount sources. Use one runner per data
+directory. Never mount the entire session into a container.
+
+- Each attempt gets a new `/work`. Only native Claude state and the checkout at
+  `/work/repo` survive a same-session continuation. A fresh retry clones again.
+  The runner reuses successful build evidence only for the tested PR head.
+- The checker writes private scenarios. The host associates its ID with a
+  digest of the specification: the referenced spec path and contents, or the
+  issue body when there is no spec file. Title edits and comments do not count.
+  Acceptance receives that directory read-only. If the specification changed
+  since check, acceptance gets no scenarios and derives them from the current
+  spec, as it does without a check. The runner logs `scenarios:stale`.
+  Build never receives scenarios, raw handovers or old work trees.
+- A known live container keeps its existing mounts until it finishes. Checks
+  that can fail without side effects (inputs, scenario folder, GitHub token) run
+  before the reservation. An error after the reservation but before `docker run`
+  rolls the start back: a fresh session is closed as failed with the reason, a
+  continuation returns to paused and stays resumable. The issue then continues
+  as before (next tick, or one automatic restart of a lost run). A failed
+  `docker run` is ambiguous: the reservation stays until the next successful
+  Docker inventory shows no container, then the start is rolled back the same
+  way. A reserved container that disappears after starting is recorded as
+  failed with a comment; inspect the session and request an explicit retry.
+  Never manually start a second writer. A reservation that does not match its
+  session or container blocks only its own issue (`session:reconcile-error`).
+- Legacy jobs without session labels finish through the old reader. Before
+  fresh work or merge cleanup, old jobs and scenarios move under
+  `<dataDir>/quarantine/`. An unbound legacy pause becomes failed and requires
+  a fresh retry. Inspect quarantined data privately, retain it until reviewed
+  and never import it as a shared checkout.
+- At merge the runner removes the recoverable working data of every finished
+  session of the issue: `workspace/`, `native/` and each attempt's `work/`
+  (raw container output and transcripts). The history stays: `SESSION.md`,
+  manifests, task, decisions, prompts, handovers, reports, steps and evidence.
+  Active, paused, preserved and pending-backup sessions keep everything.
+- Configure `"sessionLocalDays": { "owner/repo": 14 }` in config.json to also
+  delete the history that many days after the last update, once merged. Zero
+  allows immediate expiry at merge. Omission keeps history indefinitely.
+  Preserve and pending backup flags override expiry. A locked or damaged session
+  is skipped and logged as `retention:error`; the others continue.
+  Sessions of issues that are never merged and quarantine have no automatic
+  expiry. Monitor disk usage.
+
+## Report progress privately
+
+Write a complete snapshot outside Git. For example, from the job container:
+
+```sh
+cd /work
+cat > handover.md <<'EOF'
+## Completed
+Added parser tests.
+## Decisions
+Kept the public signature for existing callers. A new API would require migration.
+## Outstanding work
+Handle missing input.
+## Limitations
+Integration tests still pending.
+## Next steps
+Run factory-verify after the fix.
+EOF
+factory-report checkpoint --file handover.md
+```
+
+This local command requires a regular UTF-8 Markdown file in the current
+directory, at most 64 KiB. Checkpoint after planning, major changes, before
+long verification or clarification and before the final report. Each valid
+update replaces the previous snapshot atomically. No GitHub writes or status
+changes occur. The runner imports the latest valid note on polling and at exit.
+
+The job helper records HEAD, dirty state and a fingerprint of tracked changes
+and status paths separately from the agent text. It does not hash untracked
+file contents. Missing exit observations after a crash imply uncertain
+freshness. The host never invokes Git inside an agent-controlled checkout.
+Treat these snapshots and Markdown as private, untrusted information. Only
+the host's build check can record a verified pass. Nothing here authorises a
+resume or export. Run the Docker boundary test on Linux with
+`FACTORY_DOCKER_TEST=1 node --test runner/session-work.test.ts`.

@@ -35,7 +35,11 @@ mkdir -p "$HOME/.claude/skills"
 if [ -d "/factory/workflows/$WORKFLOW/skills" ]; then
   cp -r "/factory/workflows/$WORKFLOW/skills/." "$HOME/.claude/skills/"
 fi
-# Claude-Sessions im Job-Ordner ablegen: Sie überleben den Container, damit ein Lauf nach dem Limit fortgesetzt werden kann
+# The host mounts only this session's native history and checkout.
+if [ -n "${FACTORY_SESSION:-}" ]; then
+  claude --version | awk 'NR==1 { print $1 }' > /work/cli-version
+  trap 'node /usr/local/bin/factory-checkpoint.mjs --observe || true' EXIT
+fi
 mkdir -p /work/claude-sessions
 rm -rf "$HOME/.claude/projects"
 ln -s /work/claude-sessions "$HOME/.claude/projects"
@@ -54,6 +58,7 @@ git config --global init.defaultBranch main
 
 cd /work
 if [ ! -d repo/.git ]; then
+  [ "$RESUME" != 1 ] || { log "Missing checkout for resume"; exit 1; }
   log "Klone $REPO"
   gh repo clone "$REPO" repo -- --quiet
 fi
@@ -65,17 +70,10 @@ if [ -n "${FACTORY_GIT_NAME:-}" ]; then
 fi
 git fetch --quiet origin
 DEFAULT_BRANCH=$(gh repo view "$REPO" --json defaultBranchRef --jq .defaultBranchRef.name)
-if [ "$RESUME" = "1" ] && [ "$(git rev-parse --abbrev-ref HEAD 2>/dev/null)" = "$BRANCH" ]; then
-  # Fortsetzung nach dem Nutzungslimit: lokaler Stand bleibt, auch nicht gepushte Commits und uncommittete Änderungen
+if [ "$RESUME" = "1" ]; then
+  [ "$(git rev-parse --abbrev-ref HEAD)" = "$BRANCH" ] || { log "Wrong resume branch"; exit 1; }
   log "Fortsetzung auf dem lokalen Stand von $BRANCH"
 else
-  # Ein abgebrochener Lauf (Zeitlimit, Server-Neustart …) kann unfertige Änderungen hinterlassen.
-  # Sie würden den Checkout blockieren; deshalb kommen sie in den Stash und bleiben dort wiederherstellbar.
-  if [ -n "$(git status --porcelain)" ]; then
-    log "Unfertige Änderungen eines früheren Laufs gefunden, lege sie im Stash ab"
-    git stash push --quiet --include-untracked -m "factory: Reste vor Lauf $(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-      || { log "Stash nicht möglich, verwerfe die Reste"; git reset --quiet --hard; git clean -ffdq; }
-  fi
   if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
     git checkout --quiet -B "$BRANCH" "origin/$BRANCH"
     # Die Abnahme startet immer mit genau dem gepushten Stand, ohne Reste früherer Läufe
@@ -96,21 +94,17 @@ fi
 
 export FACTORY_DEFAULT_BRANCH="$DEFAULT_BRANCH"
 
-# Fortsetzung: Session des vorigen Laufs dieser Phase, falls sie noch vorhanden ist. Sonst normaler Lauf mit prompt.md.
-SESSION_FILE=/work/claude-session
+SESSION_FILE=/work/claude-sessions/.factory-current
 RESUME_ARGS=()
 PROMPT="$(cat /work/prompt.md)"
-if [ "$RESUME" = "1" ] && [ -s "$SESSION_FILE" ]; then
-  SID=$(head -c 100 "$SESSION_FILE" | tr -cd 'a-zA-Z0-9-')
-  if [ -n "$SID" ] && compgen -G "/work/claude-sessions/*/$SID.jsonl" >/dev/null; then
-    RESUME_ARGS=(--resume "$SID")
-    PROMPT="The run was interrupted by the Claude Code usage limit and is now being resumed. Continue exactly where you stopped (same phase, same rules, same output language: ${FACTORY_LANGUAGE:-de}). First check with git status and git log what is already done."
-    log "Setze Claude-Session $SID fort"
-  else
-    log "Keine Session zum Fortsetzen gefunden, starte neu mit dem Arbeitsstand"
+if [ "$RESUME" = "1" ]; then
+  SID=$(head -c 100 "$SESSION_FILE")
+  if [[ ! "$SID" =~ ^[a-zA-Z0-9-]+$ ]] || ! compgen -G "/work/claude-sessions/*/$SID.jsonl" >/dev/null; then
+    log "Missing native session. Explicit retry required."
+    exit 1
   fi
+  RESUME_ARGS=(--resume "$SID")
 fi
-[ "$RESUME" = "1" ] || rm -f "$SESSION_FILE"   # neue Phase oder neuer Versuch: alte Session gilt nicht mehr
 
 # Git-Hooks der Factory für alle Git-Aufrufe des Agents (Leitplanken beim Commit und Push, /factory/hooks/factory-hook).
 # Über die Umgebung statt mit git config: Das gilt vor der Konfiguration des Repos, die z. B. husky bei jedem npm install
@@ -131,7 +125,7 @@ CODE=$?
 set -e
 # Session-ID für eine mögliche Fortsetzung merken
 SID=$(jq -Rr 'fromjson? | select(.type == "system" and .subtype == "init") | .session_id // empty' /work/claude.jsonl 2>/dev/null | head -n 1)
-[ -n "$SID" ] && echo "$SID" > "$SESSION_FILE"
+if [ -n "$SID" ]; then echo "$SID" > "$SESSION_FILE"; echo "$SID" > /work/native-id; fi
 log "Claude Code beendet mit Exit-Code $CODE"
 tail -n 1 /work/claude.jsonl | jq -r '"Ergebnis: " + ((.result // "-") | tostring | .[0:500])' 2>/dev/null || true
 exit $CODE

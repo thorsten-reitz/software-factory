@@ -23,7 +23,9 @@ import { waitingFor, type DependencyState, dependencyStates } from "./dependenci
 import { syncIndex } from "./feature-index.ts";
 import { pipelinesPass } from "./pipelines.ts";
 import { branchRules, isOwnRebase, reviewUpdateReason } from "./build-check.ts";
-import { jobDir, scenarioDir, listContainers, launch, finish, reusableVerify, markReady } from "./jobs.ts";
+import { capture } from "./session-history.ts";
+import { containerWork, quarantine, sessions } from "./session-work.ts";
+import { reconcile, listContainers, launch, finish, reusableVerify, markReady } from "./jobs.ts";
 import {
   type CiCheck, REBASE_WAIT_MS, ciGate, failingLog, gateRed, gateTimeout, gateToReview, isPlatformSpec, requestRebase, requiredChecks, startGate,
 } from "./ci.ts";
@@ -115,7 +117,7 @@ async function followRebase(cfg: Config, repo: string, issue: Issue, pr: OpenPr,
 /** Bricht einen überholten Lauf ab (z. B. Abnahme bei rotem CI-Gate) und hält ihn als "stopped" fest, ohne Fehlschlag */
 async function stopRun(cfg: Config, c: Container, why: string) {
   log("job:stopped", { repo: c.repo, issue: c.issue, reason: why });
-  await docker(["kill", c.name]).catch(() => {});
+  await docker(["kill", c.name]);
   await finish(cfg, { ...c, running: false, exitCode: 137, finishedAt: new Date().toISOString() }, why, { stopped: true });
 }
 
@@ -130,8 +132,9 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
   // Label entfernt oder Issue geschlossen → laufenden Job stoppen und als beendet erfassen
   for (const c of containers.filter((c) => c.repo === repo && !openNumbers.has(c.issue))) {
     log("job:stopped", { repo, issue: c.issue, reason: "Label entfernt oder Issue geschlossen" });
-    await docker(["kill", c.name]).catch(() => {});
-    await docker(["rm", "-f", c.name]).catch(() => {});
+    if (c.running) await docker(["kill", c.name]);
+    if (c.sessionId) await finish(cfg, { ...c, running: false, finishedAt: new Date().toISOString(), exitCode: 137 }, "Issue closed or detached", { stopped: true });
+    else await docker(["rm", c.name]);
     slots.free++;
   }
 
@@ -147,11 +150,12 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
   const merged: Issue[] = [];
   for (const issue of [...closed, ...issues.filter((i) => stageOf(i) === "review")]) {
     if (await findPr(repo, issue.number, "merged")) {
+      if (containers.some(c => c.repo === repo && c.issue === issue.number && c.running && openNumbers.has(c.issue))) continue;
       merged.push(issue);
       await setStage(cfg, repo, issue, "done");
       await syncBoard(cfg, issue.url, "done");
-      rmSync(jobDir(cfg, repo, issue.number), { recursive: true, force: true });
-      rmSync(scenarioDir(cfg, repo, issue.number), { recursive: true, force: true });
+      quarantine(cfg, repo, issue.number);
+      for (const f of sessions(cfg).markMerged(repo, issue.number)) log("retention:error", { repo, issue: issue.number, ...f });
       rmSync(stateFile(cfg, repo, issue.number), { force: true });
       log("job:done", { repo, issue: issue.number });
     }
@@ -160,6 +164,10 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
   try { await syncIndex(cfg, repo, merged); } catch (e) { log("index:error", { repo, error: String(e).slice(0, 500) }); }
 
   for (const issue of issues) {
+    if (merged.includes(issue)) continue;
+    // A reservation that does not match its session or container concerns only this issue, not the whole repo
+    try { if (await reconcile(cfg, repo, issue, containers)) continue; }
+    catch (e) { log("session:reconcile-error", { repo, issue: issue.number, error: String(e).slice(0, 300) }); continue; }
     const status = stageOf(issue);
     const running = containers.find((c) => c.repo === repo && c.issue === issue.number && openNumbers.has(c.issue));
     // Wechsel durch andere (factory-report im Lauf, ein Mensch) seit dem letzten Durchlauf; im Lauf mit dessen Versuch (#86)
@@ -167,7 +175,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       ...(status === "waiting" ? { needs: waitingFor(issue, cfg, repo) } : {}), ...(running?.attempt ? { attempt: running.attempt } : {}) });
     if (running) {
       // Genauen Schritt aus dem laufenden Job aufs Board bringen
-      const step = readJobJson(join(jobDir(cfg, repo, issue.number), "status.json"), 10_000)?.step || undefined;
+      const step = readJobJson(join(containerWork(cfg, running), "status.json"), 10_000)?.step || undefined;
       if (status) await syncBoard(cfg, issue.url, status, step);
       // CI rot während der Abnahme: Ihr Commit wird sich ändern, also anhalten und zurück in die Entwicklung (#59)
       if (running.phase === "accept" && status === "accepting") {
@@ -262,6 +270,13 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       const r = getState(cfg, repo, issue.number).resume;
       if (r && !answered && Date.now() < Date.parse(r.at)) continue;                           // Limit noch nicht zurückgesetzt
       phase = r?.phase ?? (marker?.phase as Phase) ?? "build";
+      if (!r?.sessionId) {
+        quarantine(cfg, repo, issue.number);
+        await setStage(cfg, repo, issue, "failed");
+        await syncBoard(cfg, issue.url, "failed");
+        await comment(repo, issue.number, `failed:${phase}`, texts(await projectLanguage(repo)).legacyPaused);
+        continue;
+      }
       mode = "resume";
       if (phase !== "check") prUrl = (await findPr(repo, issue.number, "open"))?.url;
     }
@@ -340,21 +355,36 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
   await syncPreviews(cfg, repo, issues).catch((e) => log("preview:error", { repo, error: String(e) }));
 }
 
+const ticking = new Set<string>();
 async function tick(cfg: Config) {
+  if (ticking.has(cfg.dataDir)) return;
+  ticking.add(cfg.dataDir);
+  try { await runTick(cfg); } finally { ticking.delete(cfg.dataDir); }
+}
+
+async function runTick(cfg: Config) {
   configureGitHub(cfg, true);
   // Board (#77): nur neu einrichten, wenn sich project in der Config geändert hat; ohne Board nichts
   await ensureBoard(cfg).catch((e) => log("board:error", { error: String(e).slice(0, 500) }));
   let containers = await listContainers();
+  try { for (const f of sessions(cfg).sweepMerged()) log("retention:error", f); } catch (e) { log("retention:error", { error: String(e) }); }
   const stops = stopRequests(cfg);
 
   // 1. Beendete Container auswerten, auf der Admin-Seite gestoppte und zu lange laufende beenden und als Fehlschlag erfassen
   for (const c of containers) {
     try {
       if (!c.running) { await finish(cfg, c); continue; }
+      if (c.sessionId) {
+        try {
+          containerWork(cfg, c);
+          const store = sessions(cfg);
+          capture(store, store.load(c.sessionId));
+        } catch (e) { log("checkpoint:error", { container: c.name, error: String(e) }); }
+      }
       const stop = stops.get(c.name);
       if (stop) {
         log("job:stopped", { repo: c.repo, issue: c.issue, reason: "Admin-Seite", login: stop.login });
-        await docker(["kill", c.name]).catch(() => {});
+        await docker(["kill", c.name]);
         await finish(cfg, { ...c, running: false, exitCode: 137, finishedAt: new Date().toISOString() },
           texts(await projectLanguage(c.repo)).stoppedBy(stop.login || "?"));
         continue;
@@ -362,7 +392,7 @@ async function tick(cfg: Config) {
       const minutes = (Date.now() - Date.parse(c.startedAt)) / 60000;
       if (minutes > cfg.jobTimeoutMinutes) {
         log("job:timeout", { repo: c.repo, issue: c.issue, minutes: Math.round(minutes) });
-        await docker(["kill", c.name]).catch(() => {});
+        await docker(["kill", c.name]);
         await finish(cfg, { ...c, running: false, exitCode: 137, finishedAt: new Date().toISOString() },
           texts(await projectLanguage(c.repo)).timeout(cfg.jobTimeoutMinutes));
       }
@@ -372,7 +402,7 @@ async function tick(cfg: Config) {
   }
   // Erledigte und veraltete Stopp-Anfragen entfernen (der Lauf ist beendet oder existiert nicht mehr)
   for (const name of stops.keys()) rmSync(join(stopDir(cfg), `${name}.json`), { force: true });
-  containers = (await listContainers()).filter((c) => c.running);
+  containers = await listContainers();
   const improving = await improveRunning(cfg);
   // Tokens der Läufe (#76): laufende vor dem Ablauf erneuern, die beendeter Container widerrufen
   await maintainRunTokens(cfg).catch((e) => log("github:token-error", { error: String(e).slice(0, 500) }));

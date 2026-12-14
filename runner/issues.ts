@@ -1,7 +1,8 @@
 import { appFor } from "./github-app.ts";
 // Software Factory – Runner: Issues auf GitHub (Status-Labels, Kommentare, Marker, Zustand pro Issue)
 
-import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { atomic } from "./sessions.ts";
+import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Config, Comment, Issue, Phase } from "./config.ts";
 import { repositoryFromUrl, log, gh } from "./shell.ts";
@@ -45,23 +46,32 @@ export type CiState = {
 export type RebaseState = { from: string; base: string; at: string; sha?: string; verified?: boolean };
 /** resume.attempt, resume.mode: Versuch und Modus des unterbrochenen Laufs (#86, die Fortsetzung nennt ihn als `continues`) */
 /** ready: seit wann der nächste Lauf (Phase, Modus) starten könnte und nur auf einen freien Platz wartet (#86); gelöscht beim Start */
+/** launchFailed: docker run returned an error. Whether a container exists is unknown until the next inventory (#108). */
+export type Reservation = { sessionId: string; attempt: string; revision: string; launchFailed?: boolean };
 export type IssueState = {
-  lostRetries?: number; resume?: { at: string; phase: Phase; count: number; model?: string; effort?: string; attempt?: string; mode?: string };
+  active?: Reservation;
+  lastSession?: string;
+  scenarios?: { sessionId: string; revision: string };
+  verification?: string;
+  lostRetries?: number; resume?: { sessionId?: string; revision?: string; at: string; phase: Phase; count: number; model?: string; effort?: string; attempt?: string; mode?: string };
   updatedFor?: string; ci?: CiState; platform?: boolean;
   rebased?: RebaseState; noRebaseFor?: string; ready?: { phase: Phase; mode: string; at: string };
 };
 /** Was nach einem beendeten Lauf vom Zustand bleibt: Update-Stand, CI-Gate, Art der Spec */
 export const keptState = (s: IssueState): IssueState => ({
+  ...(s.scenarios ? { scenarios: s.scenarios } : {}),
+  ...(s.verification ? { verification: s.verification } : {}),
+  ...(s.lastSession ? { lastSession: s.lastSession } : {}),
   ...(s.updatedFor ? { updatedFor: s.updatedFor } : {}), ...(s.noRebaseFor ? { noRebaseFor: s.noRebaseFor } : {}),
   ...(s.ci ? { ci: s.ci } : {}), ...(typeof s.platform === "boolean" ? { platform: s.platform } : {}),
 });
 export const stateFile = (cfg: Config, repo: string, n: number) => join(cfg.dataDir, "state", `${repo.replace("/", "__")}__${n}.json`);
 export function getState(cfg: Config, repo: string, n: number): IssueState {
-  try { return JSON.parse(readFileSync(stateFile(cfg, repo, n), "utf8")); } catch { return {}; }
+  try { return JSON.parse(readFileSync(stateFile(cfg, repo, n), "utf8")); } catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return {}; throw e; }
 }
 export function setState(cfg: Config, repo: string, n: number, s: IssueState) {
   mkdirSync(join(cfg.dataDir, "state"), { recursive: true });
-  writeFileSync(stateFile(cfg, repo, n), JSON.stringify(s));
+  atomic(stateFile(cfg, repo, n), JSON.stringify(s));
 }
 
 // ---------- GitHub ----------

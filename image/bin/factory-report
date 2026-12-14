@@ -29,6 +29,12 @@
 # These fields go into status.json; the runner copies them into the run summary under runs/ (admin board).
 set -euo pipefail
 
+# Local only. Never post handovers to GitHub or change terminal status.
+if [[ "${1:-}" == checkpoint ]]; then
+  [[ $# == 3 && "$2" == --file ]] || { echo "factory-report checkpoint --file handover.md" >&2; exit 2; }
+  exec node "$(dirname "$0")/factory-checkpoint.mjs" "$2" "$3"
+fi
+
 STAGE="${1:-}"; SUMMARY="${2:-}"
 shift 2 || true
 QUESTION=""; PR_URL=""; BODY_FILE=""; NEEDS=""

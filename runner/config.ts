@@ -37,6 +37,7 @@ export type Config = {
   jobTimeoutMinutes: number;
   image: string;
   dataDir: string;
+  sessionLocalDays?: Record<string, number>;
   containerMemory: string;
   /** Wie oft die Abnahme zurück in die Entwicklung geben darf. Danach entscheidet der Mensch. */
   maxReworks: number;
@@ -96,6 +97,7 @@ export type Container = {
   model?: string; effort?: string;
   /** Fakten des Versuchs (#86, Labels sf.attempt, sf.origin, sf.continues, sf.origin-mode, sf.answer-at, sf.ready-at, sf.head);
    *  fehlen bei Containern von vor #86 */
+  sessionId?: string;
   attempt?: string; origin?: string; continues?: string; originMode?: string; answerAt?: string; readyAt?: string; head?: string;
   /** Label sf.slot-wait (1/0): readyAt stammt von markReady, der Versuch wartete auf einen Platz. Fehlt bei älteren Containern. */
   slotWait?: boolean;

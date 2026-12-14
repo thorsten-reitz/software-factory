@@ -1,6 +1,6 @@
 // Host-only session history. No Docker, scheduler or provider dependencies.
 import { createHash, randomUUID } from "node:crypto";
-import { lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { Mode, Phase } from "./config.ts";
 import { redact } from "./jobfiles.ts";
@@ -60,7 +60,7 @@ function validate(s: Session, id: string) {
     (matches(s.parentSessionId, uuid) && s.parentSessionId !== id)));
   check(matches(s.repo, /^[\w-]+\/[\w.-]+$/) && !/\/\.{1,2}$/.test(s.repo) && Number.isSafeInteger(s.issue) && s.issue > 0);
   check(["check", "build", "accept"].includes(s.phase) && [s.role, s.driver, s.effort].every(v => matches(v, token)));
-  check(matches(s.model, /^[\w][\w.:/+@-]{0,199}$/));
+  check(matches(s.model, /^[\w][\w.:/+@\[\]-]{0,199}$/));
   check(["new", "answer", "change-request", "retry", "rework", "dependencies-merged", "update", "reverify", "ci-failed"].includes(s.originalMode));
   check(["active", "paused", "completed", "failed", "stopped"].includes(s.status));
   check(timestamp(s.createdAt) && timestamp(s.updatedAt) && s.updatedAt >= s.createdAt);
@@ -106,7 +106,7 @@ function read(path: string) {
   check(st.isFile() && st.nlink === 1, "Unsafe session file");
   return readFileSync(path, "utf8");
 }
-function atomic(path: string, data: string) {
+export function atomic(path: string, data: string) {
   const tmp = path + "." + randomUUID() + ".tmp";
   try {
     writeFileSync(tmp, data, { flag: "wx", mode: 0o600, flush: true });
@@ -122,6 +122,7 @@ function safeText(text: string) {
   check(typeof text === "string" && !/-----BEGIN [^\n]*PRIVATE KEY-----/.test(text), "Unsafe text");
   return redact(text);
 }
+const nextSweep = new Map<string, number>();
 export class SessionStore {
   readonly root: string;
   readonly retention: Readonly<Record<string, number>>;
@@ -131,7 +132,7 @@ export class SessionStore {
     this.retention = retention;
   }
 
-  private path(id: string) {
+  path(id: string) {
     check(matches(id, uuid), "Invalid session ID");
     return directory(join(this.root, id));
   }
@@ -204,6 +205,63 @@ export class SessionStore {
     } finally { rmdirSync(lock); }
   }
 
+  // At merge, drop the recoverable working data of every finished session of the issue and keep its history.
+  // Record expiry eligibility per session so a reopened issue cannot expire new work. One damaged or locked
+  // session never stops the others: failures are returned for the caller to log.
+  markMerged(repo: string, issue: number) {
+    const failed: { sessionId: string; error: string }[] = [];
+    for (const s of this.list().sessions) {
+      if (s.repo !== repo || s.issue !== issue) continue;
+      try {
+        this.pruneRecoverable(s.sessionId);
+        if (s.localDays !== null && !this.expire(s.sessionId)) atomic(join(this.path(s.sessionId), "merged"), "merged\n");
+      } catch (e) { failed.push({ sessionId: s.sessionId, error: String(e) }); }
+    }
+    return failed;
+  }
+
+  sweepMerged(now = Date.now()) {
+    const failed: { sessionId: string; error: string }[] = [];
+    if ((nextSweep.get(this.root) ?? 0) > now) return failed;
+    nextSweep.set(this.root, now + 3600000);
+    for (const id of readdirSync(this.root).filter(name => uuid.test(name))) {
+      try {
+        if (lstatSync(join(this.root, id)).isDirectory() &&
+            lstatSync(join(this.root, id, "merged"), { throwIfNoEntry: false })?.isFile())
+          this.expire(id, now);
+      } catch (e) { failed.push({ sessionId: id, error: String(e) }); }
+    }
+    return failed;
+  }
+
+  // Checkout, provider state and raw container output (attempts/*/work) are recoverable working data, not history.
+  // Removed for finished sessions unless preserved or awaiting backup. rmSync removes links, never their targets.
+  pruneRecoverable(id: string) {
+    const dir = this.path(id), lock = join(dir, ".writing");
+    mkdirSync(lock, { mode: 0o700 });
+    try {
+      const s = this.load(id);
+      if (s.preserve || s.pendingBackup || !["completed", "failed", "stopped"].includes(s.status)) return false;
+      for (const name of ["workspace", "native"]) rmSync(join(dir, name), { recursive: true, force: true });
+      for (const a of s.attempts) rmSync(join(dir, "attempts", a, "work"), { recursive: true, force: true });
+      return true;
+    } finally { rmdirSync(lock); }
+  }
+
+  // Move expired records out of the namespace while holding the same lock
+  // as preserve/update. A job never receives the session root as a mount.
+  expire(id: string, now = Date.now()) {
+    const dir = this.path(id), lock = join(dir, ".writing");
+    mkdirSync(lock, { mode: 0o700 });
+    const trash = join(this.root, ".expired-" + id);
+    try {
+      if (!canExpire(this.load(id), now)) { rmdirSync(lock); return false; }
+      renameSync(dir, trash);
+    } catch (e) { rmdirSync(lock); throw e; }
+    rmSync(trash, { recursive: true });
+    return true;
+  }
+
   update(id: string, patch: Update) {
     fields(patch, mutable);
     return this.change(id, s => ({ ...s, ...patch }));
@@ -224,11 +282,11 @@ export class SessionStore {
     });
   }
 
-  finishAttempt(id: string, attempt: string, outcome: Exclude<Attempt["outcome"], "running">, endedAt: string) {
+  finishAttempt(id: string, attempt: string, outcome: Exclude<Attempt["outcome"], "running">, endedAt: string, meta: Pick<Partial<Attempt>, "nativeId" | "cliVersion"> = {}) {
     return this.change(id, (s, dir) => {
       const last = this.attempts(s).at(-1);
       check(last && last.attempt === attempt && last.outcome === "running");
-      const done = validateAttempt({ ...last, outcome, endedAt }, id, attempt, last.continues);
+      const done = validateAttempt({ ...last, ...meta, outcome, endedAt }, id, attempt, last.continues);
       atomic(join(dir, "attempts", attempt, "attempt.json"), json(done));
       return s;
     });

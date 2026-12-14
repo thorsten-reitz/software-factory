@@ -1,6 +1,9 @@
 // Regressionstests für die sicherheitsrelevanten Teile des Runners und für factory-verify.
 // Ausführen: node --test runner/main.test.ts   (Node 22.6+; braucht kein GitHub, kein Docker, keine Tokens)
 
+import { SessionStore } from "./sessions.ts";
+import { getState, setState } from "./issues.ts";
+import { mounts, revisionOf } from "./session-work.ts";
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
@@ -25,6 +28,26 @@ const cfg = (extra: Partial<Config> = {}): Config => ({
 });
 const c = (login: string, body: string) => ({ author: { login }, body, createdAt: "2026-11-11T10:00:00Z" });
 const issue = (comments: any[]) => ({ number: 7, title: "T", body: "B", url: "u", labels: [], comments });
+
+function workOf(dataDir: string, repo = "a/b") {
+  const active = getState(cfg({ dataDir }), repo, 7).active!;
+  return join(dataDir, "sessions", active.sessionId, "attempts", active.attempt, "work");
+}
+
+async function pausedSession(config: Config, mode: "rework" | "update" = "rework", model = "opus", effort?: string) {
+  const store = new SessionStore(config.dataDir);
+  const { sessionId } = store.create({ repo: "a/b", issue: 7, phase: "build", role: "builder", driver: "claude-code",
+    model, effort: effort ?? "default", originalMode: mode }, "task");
+  const attempt = "a__b-7-build-20261211T080000000Z-abcdef";
+  const revision = await revisionOf(config, "a/b", issue([]));
+  const s = store.recordAttempt(sessionId, { sessionId, attempt, startedAt: new Date().toISOString(), schemaVersion: 1,
+    cliVersion: "1", imageDigest: "sha256:" + "a".repeat(64), outcome: "running" }, "prompt");
+  mounts(config, s, revision);
+  store.finishAttempt(sessionId, attempt, "interrupted", new Date().toISOString());
+  store.update(sessionId, { status: "paused" });
+  setState(config, "a/b", 7, { resume: { sessionId, revision, at: new Date().toISOString(), phase: "build", count: 1,
+    model, effort, attempt, mode } });
+}
 
 // ---------- Dateien aus dem Job-Ordner ----------
 
@@ -289,6 +312,7 @@ import { limitResumeAt, limitUntil } from "./limit.ts";
 
 type Call = { cmd: string[]; stdin: string; env?: Record<string, string | undefined> };
 const calls: Call[] = [];
+let failSessionLaunch = false;
 let headSha = "abc1234";
 let containerLog = "";
 let listIssues = "[]";
@@ -348,6 +372,8 @@ const ALL_STATUS_LABELS =["new", "checking", "question", "rejected", "waiting", 
     if (err !== null) {
       return { stdout: new Blob([""]).stream(), stderr: new Blob([err]).stream(), kill() {}, exited: Promise.resolve(1) };
     }
+    if (failSessionLaunch && cmd[0] === "docker" && cmd[1] === "run" && cmd.includes("software-factory=1"))
+      return { stdout: new Blob([]).stream(), stderr: new Blob(["launch failed"]).stream(), kill() {}, exited: Promise.resolve(1) };
     let out = "";
     if (cmd[0] === "git") out = gitOut[cmd[3]] ?? "";
     if (cmd[0] === "docker" && cmd[1] === "ps" && cmd.includes("label=software-factory=1")) out = Object.keys(runningContainers).join("\n");
@@ -357,7 +383,7 @@ const ALL_STATUS_LABELS =["new", "checking", "question", "rejected", "waiting", 
       out = JSON.stringify([{ Config: { Labels: { "sf.repo": repo, "sf.issue": String(n), "sf.phase": phase, "sf.mode": "new", ...(extra.labels ?? {}) } },
         State: { Running: true, StartedAt: new Date().toISOString(), FinishedAt: "", ExitCode: 0, ...(extra.state ?? {}) } }]);
     }
-    if (cmd[0] === "docker" && cmd[1] === "image" && cmd[2] === "inspect") out = "2026-11-20T08:00:00Z\n";
+    if (cmd[0] === "docker" && cmd[1] === "image" && cmd[2] === "inspect") out = cmd.includes("{{.Id}}") ? "sha256:" + "a".repeat(64) : "2026-11-20T08:00:00Z\n";
     if (cmd[0] === "docker" && cmd[1] === "run" && cmd.includes("id")) out = "1001\n";
     if (cmd[0] === "docker" && cmd[1] === "run" && cmd.includes("claude") && cmd.includes("--help")) out = claudeHelp;
     const setupRepo = cmd[0] === "gh" && cmd[1] === "api" && String(cmd[2]).match(/^repos\/(.+)\/contents\/\.factory\/setup\.json$/)?.[1];
@@ -529,14 +555,15 @@ test("Fehlerkommentar enthält keine Server-Dateien und keine Tokens", async () 
 
 // ---------- Veraltete Ausgaben früherer Läufe ----------
 
-test("Ein neuer Lauf entfernt die Ausgaben des vorigen, der Klon bleibt", async () => {
+test("Neue Versuche isolieren Altbestände ohne diese zu löschen", async () => {
   const config = cfg();
   const dir = join(config.dataDir, "jobs", "a__b__7");
   mkdirSync(join(dir, "repo"), { recursive: true });
   for (const f of JOB_OUTPUTS) writeFileSync(join(dir, f), "alt");
   await launch(config, "a/b", issue([]) as any, "build", "retry");
-  for (const f of ["claude.jsonl", "claude.err", "status.json", "setup.log"]) assert.ok(!existsSync(join(dir, f)), `${f} sollte weg sein`);
-  assert.ok(existsSync(join(dir, "repo")));
+  for (const f of JOB_OUTPUTS) assert.ok(!existsSync(join(workOf(config.dataDir), f)));
+  assert.ok(!existsSync(dir));
+  assert.ok(existsSync(join(config.dataDir, "quarantine")));
 });
 
 test("Bricht ein Job vor Claude ab, steht der Grund aus dem Container-Log im Kommentar, nicht ein alter Fehler", async () => {
@@ -597,7 +624,7 @@ test("Globale Limit-Sperre: wird nie verkürzt, und tick startet keinen Lauf", a
     // Gegenprobe ohne Sperre: der Runner startet den Lauf
     const free = tmp();
     await tick(cfg({ dataDir: free, repos: ["a/b"], maxParallel: 2 }));
-    assert.ok(existsSync(join(free, "jobs", "a__b__7")), "ohne Sperre wird gestartet");
+    assert.ok(existsSync(join(workOf(free, "a/b"))), "ohne Sperre wird gestartet");
   } finally { listIssues = "[]"; }
 });
 
@@ -618,7 +645,10 @@ test("Fortsetzung übergibt RESUME=1 und verweist im Prompt auf den Arbeitsstand
   const p = buildPrompt(cfg(), "a/b", issue([]) as any, "build", "resume");
   assert.ok(p.includes("usage limit") && p.includes("/work/repo"), p);
   calls.length = 0;
-  await launch(cfg(), "a/b", issue([]) as any, "build", "resume");
+  const config = cfg();
+  await assert.rejects(launch(config, "a/b", issue([]) as any, "build", "resume"), /Explicit retry/);
+  await pausedSession(config);
+  await launch(config, "a/b", issue([]) as any, "build", "resume");
   const run = calls.find((x) => x.cmd[0] === "docker" && x.cmd[1] === "run");
   assert.ok(run?.cmd.includes("RESUME=1"));
   calls.length = 0;
@@ -637,11 +667,11 @@ test("Englisches Projekt: FACTORY_LANGUAGE und Prompt auf Englisch, Kommentare d
   assert.ok(run?.cmd.includes("FACTORY_LANGUAGE=en"), run?.cmd.join(" "));
   const claimed = calls.find((x) => x.cmd[1] === "issue" && x.cmd[2] === "comment")?.stdin ?? "";
   assert.ok(claimed.includes("software-factory:claimed") && claimed.includes("The factory has picked up this issue"), claimed);
-  const prompt = readFileSync(join(config.dataDir, "jobs", "en__app__7", "prompt.md"), "utf8");
+  const prompt = readFileSync(join(workOf(config.dataDir, "en/app"), "prompt.md"), "utf8");
   assert.ok(prompt.includes("Output language: English (`en`)"), prompt);
 
   // Fehlschlag: Grund und Rahmen des Kommentars auf Englisch
-  const dir = join(config.dataDir, "jobs", "en__app__7");
+  const dir = join(config.dataDir, "jobs", "en__app__7"); mkdirSync(dir, { recursive: true });
   writeFileSync(join(dir, "status.json"), '{"status":"accepting","pr":"https://x/pull/1"}');
   writeFileSync(join(dir, "claude.jsonl"), result());
   calls.length = 0;
@@ -721,7 +751,7 @@ test("Übergabe: Setzt der Mensch factory an ein incident- oder deploy-failed-Is
       const dataDir = tmp();
       calls.length = 0;
       await tick(cfg({ dataDir, repos: ["a/b"], maxParallel: 2 }));
-      assert.ok(existsSync(join(dataDir, "jobs", "a__b__7")), label);
+      assert.ok(existsSync(join(workOf(dataDir, "a/b"))), label);
       assert.ok(calls.some((x) => x.cmd[0] === "docker" && x.cmd[1] === "run"), label);
     } finally { listIssues = "[]"; }
   }
@@ -1042,7 +1072,7 @@ test("Admin-Seite: Haltesignal verhindert neue Läufe und läuft von selbst ab",
     writeFileSync(join(expired, "hold.json"), JSON.stringify({ until: "2020-01-01T00:00:00Z" }));
     assert.equal(heldUntil(cfg({ dataDir: expired })), 0);
     await tick(cfg({ dataDir: expired, repos: ["a/b"], maxParallel: 2 }));
-    assert.ok(existsSync(join(expired, "jobs", "a__b__7")), "abgelaufenes Haltesignal blockiert nicht");
+    assert.ok(existsSync(join(workOf(expired, "a/b"))), "abgelaufenes Haltesignal blockiert nicht");
   } finally { listIssues = "[]"; }
 });
 
@@ -1213,7 +1243,7 @@ test("Wartendes Issue: sind alle Abhängigkeiten gemergt, startet ohne Kommentar
   assert.ok(r.run, "Lauf gestartet");
   assert.ok(r.run!.cmd.includes("PHASE=check") && r.run!.cmd.includes("sf.mode=dependencies-merged"), r.run!.cmd.join(" "));
   assert.ok(r.posted.some((t) => t.startsWith("<!-- software-factory:released:check -->") && t.includes("#3, #5 sind gemergt")), r.posted.join("\n---\n"));
-  const prompt = readFileSync(join(r.dataDir, "jobs", "a__b__7", "prompt.md"), "utf8");
+  const prompt = readFileSync(join(workOf(r.dataDir, "a/b"), "prompt.md"), "utf8");
   assert.ok(prompt.includes("Merged dependencies: #3, #5") && prompt.includes("Dependencies merged"), prompt);
 });
 
@@ -1598,7 +1628,7 @@ test("Nach bestandener Abnahme mit Update-Marker startet ein Update-Lauf, kein n
   finally { listIssues = "[]"; }
   const run = calls.find((x) => x.cmd[0] === "docker" && x.cmd[1] === "run");
   assert.ok(run?.cmd.includes("sf.mode=update") && run.cmd.includes("PHASE=build"), run?.cmd.join(" "));
-  const prompt = readFileSync(join(dataDir, "jobs", "a__b__7", "prompt.md"), "utf8");
+  const prompt = readFileSync(join(workOf(dataDir, "a/b"), "prompt.md"), "utf8");
   assert.ok(prompt.includes("Update: the acceptance") && prompt.includes("update only"), prompt);
 });
 
@@ -1693,9 +1723,12 @@ test("PR im Review veraltet: die Factory aktualisiert ihn selbst, einmal je Stan
   const first = await tickReview({ mergeable: "MERGEABLE", mergeStateStatus: "BEHIND" });
   assert.ok(first.run?.cmd.includes("sf.mode=update") && first.run.cmd.includes("PHASE=build"), first.run?.cmd.join(" "));
   assert.ok(first.posted.some((t) => t.startsWith("<!-- software-factory:update:review -->") && t.includes("neue Commits") && t.includes("nicht `main` in den Branch mergen")), first.posted.join("\n---\n"));
-  const prompt = readFileSync(join(first.dataDir, "jobs", "a__b__7", "prompt.md"), "utf8");
+  const prompt = readFileSync(join(workOf(first.dataDir, "a/b"), "prompt.md"), "utf8");
   assert.ok(prompt.includes("https://x/pull/8") && prompt.includes("Reason: the default branch has new commits"), prompt);
   // Gleicher Stand von main (abc1234): kein zweites Update, auch nicht, wenn GitHub den PR noch als veraltet meldet
+  // Simulate completed update before the next review tick.
+  const updated = cfg({ dataDir: first.dataDir });
+  setState(updated, "a/b", 7, { ...getState(updated, "a/b", 7), active: undefined });
   const again = await tickReview({ mergeable: "MERGEABLE", mergeStateStatus: "BEHIND" }, first.dataDir);
   assert.equal(again.run, undefined);
   assert.deepEqual(again.posted, []);
@@ -1724,7 +1757,7 @@ test("Nach dem Erneut-prüfen-Marker startet ein Lauf im Modus reverify, der mit
   finally { listIssues = "[]"; }
   const run = calls.find((x) => x.cmd[0] === "docker" && x.cmd[1] === "run");
   assert.ok(run?.cmd.includes("sf.mode=reverify"), run?.cmd.join(" "));
-  const prompt = readFileSync(join(dataDir, "jobs", "a__b__7", "prompt.md"), "utf8");
+  const prompt = readFileSync(join(workOf(dataDir, "a/b"), "prompt.md"), "utf8");
   assert.ok(prompt.includes("Re-verify") && prompt.includes("re-verify only") && prompt.includes("report `built`"), prompt);
 });
 
@@ -1749,6 +1782,8 @@ test("events.jsonl: eine Zeile je Statuswechsel, vom Runner gesetzt oder beim Du
   assert.equal(first.repo, "a/b");
   assert.equal(first.issue, 7);
   assert.ok(Number.isFinite(Date.parse(first.t)));
+  // Simulate completion of the check container.
+  setState(config, "a/b", 7, {});
   // Der Agent setzt per factory-report eine Rückfrage: beim nächsten Durchlauf erfasst
   await statusTick(config, ["factory", "factory:question"]);
   assert.deepEqual(events(config).slice(2).map((e) => [e.from, e.to]), [["checking", "question"]]);
@@ -1827,7 +1862,7 @@ test("Intake schreibt alle Checks ohne Ping-URL in den Runner-Zustand; ohne Schl
 import { evaluateGate, NO_CHECKS_GRACE_MS, type CiCheck } from "./ci.ts";
 import { stepSeconds } from "./jobs.ts";
 
-const HEAD = "head000000000000000000000000000000000001";
+const HEAD = "dead000000000000000000000000000000000001";
 const check = (name: string, state: CiCheck["state"], extra: Partial<CiCheck> = {}): CiCheck => ({ name, state, url: `https://x/${name}`, ...extra });
 
 test("CI-Gate: Pflicht-Checks entscheiden; fehlt einer noch, läuft er; ein roter genügt für rot", () => {
@@ -1854,7 +1889,7 @@ test("CI-Gate: ohne Pflicht-Checks zählen alle Checks; ganz ohne Checks besteht
 /** Ein Durchlauf mit Issue 7, offenem PR #8 (Head HEAD) und dem CI-Stand aus `ci` */
 async function tickGate(o: { labels: string[]; comments?: any[]; dataDir?: string; running?: string; extra?: Partial<Config>; body?: string; pr?: Record<string, string> }) {
   const dataDir = o.dataDir ?? tmp();
-  listIssues = JSON.stringify([{ ...issue(o.comments ?? []), body: o.body ?? "Spec: features/PROJ-2-ci/spec.md", labels: o.labels.map((name) => ({ name })) }]);
+  listIssues = JSON.stringify([{ ...issue(o.comments ?? []), body: o.body ?? (rawFiles["features/PROJ-2-ci/spec.md"] ? "Spec: features/PROJ-2-ci/spec.md" : "B"), labels: o.labels.map((name) => ({ name })) }]);
   openPrs["a/b:factory/7"] = { id: "PR_kw8", url: "https://x/pull/8", number: 8, headRefOid: HEAD, baseRefName: "main", mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", ...(o.pr ?? {}) };
   if (o.running) runningContainers = { "sf-a-b-7": ["a/b", 7, o.running] };
   calls.length = 0;
@@ -1910,7 +1945,7 @@ test("CI-Gate: Abnahme startet, bevor CI fertig ist; kein Platz für das Warten 
   try {
     const r = await tickGate({ labels: ACCEPTING, comments: built, extra: { maxParallel: 1 } });
     assert.ok(r.run?.cmd.includes("PHASE=accept"), r.run?.cmd.join(" "));
-    const prompt = readFileSync(join(r.dataDir, "jobs", "a__b__7", "prompt.md"), "utf8");
+    const prompt = readFileSync(join(workOf(r.dataDir, "a/b"), "prompt.md"), "utf8");
     assert.ok(prompt.includes("Do not wait for or judge the CI checks"), prompt);
     // Bestanden, CI läuft noch: kein Container, also kein Platz belegt
     const waiting = await tickGate({ labels: ACCEPTING, comments: passed, extra: { maxParallel: 1 } });
@@ -1949,9 +1984,9 @@ test("CI-Gate: rot → zurück in den Bau mit dem Log; laufende Abnahme wird ang
     // Nächster Durchlauf: Bau im Modus ci-failed mit dem Log (ohne Zugangsdaten)
     const fix = await tickGate({ labels: ["factory", "factory:working"], comments: [...built, c("alex", note)], dataDir: stopped.dataDir });
     assert.ok(fix.run?.cmd.includes("sf.mode=ci-failed") && fix.run.cmd.includes("PHASE=build"), fix.run?.cmd.join(" "));
-    const log = readFileSync(join(stopped.dataDir, "jobs", "a__b__7", "ci-failed.log"), "utf8");
+    const log = readFileSync(join(workOf(stopped.dataDir, "a/b"), "ci-failed.log"), "utf8");
     assert.ok(log.includes("FAIL LoginTest") && log.includes("=== test") && !log.includes("geheim"), log);
-    const prompt = readFileSync(join(stopped.dataDir, "jobs", "a__b__7", "prompt.md"), "utf8");
+    const prompt = readFileSync(join(workOf(stopped.dataDir, "a/b"), "prompt.md"), "utf8");
     assert.ok(prompt.includes("CI failed") && prompt.includes("/work/ci-failed.log"), prompt);
     // Zwei Rückgaben seit der Freigabe: das dritte Rot geht an den Menschen
     const twice = [...built, c("alex", "<!-- software-factory:cifailed:build -->\nrot"), c("alex", "<!-- software-factory:cifailed:build -->\nrot"),
@@ -2162,20 +2197,25 @@ test("Abnahme übernimmt die Prüfung des Baus für denselben Commit, für einen
   ci.rules = ["test"]; ci.runs = [{ name: "test", status: "queued", conclusion: null, id: 91 }];
   try {
     const dataDir = tmp();
-    const dir = join(dataDir, "jobs", "a__b__7");
+    const store = new SessionStore(dataDir), b = store.create({ repo: "a/b", issue: 7, phase: "build", role: "builder",
+      originalMode: "new", driver: "claude-code", model: "opus", effort: "default" }, "test");
+    store.update(b.sessionId, { status: "completed", headSha: HEAD });
+    setState(cfg({ dataDir }), "a/b", 7, { verification: b.sessionId });
+    const dir = join(store.path(b.sessionId), "evidence");
     mkdirSync(dir, { recursive: true });
-    writeFileSync(join(dir, "build-verify.json"), JSON.stringify({ sha: HEAD, ok: true, results: [{ name: "secret-scan", exit: 0 }] }));
-    writeFileSync(join(dir, "build-verify.md"), "**Checks auf Commit `head000`**");
+    writeFileSync(join(dir, "verify.json"), JSON.stringify({ sha: HEAD, ok: true, results: [{ name: "secret-scan", exit: 0 }] }));
+    writeFileSync(join(dir, "verify.md"), "**Checks auf Commit `dead000`**");
     const same = await tickGate({ labels: ACCEPTING, comments: built, dataDir });
     assert.ok(same.run?.cmd.includes("PHASE=accept"));
-    const prompt = readFileSync(join(dir, "prompt.md"), "utf8");
-    assert.ok(prompt.includes("factory-verify was green on exactly this commit (head000)") && prompt.includes("Do not run factory-verify again"), prompt);
-    assert.equal(JSON.parse(readFileSync(join(dir, "verify.json"), "utf8")).sha, HEAD);
+    const prompt = readFileSync(join(workOf(dataDir), "prompt.md"), "utf8");
+    assert.ok(prompt.includes("factory-verify was green on exactly this commit (dead000)") && prompt.includes("Do not run factory-verify again"), prompt);
+    assert.equal(JSON.parse(readFileSync(join(workOf(dataDir), "verify.json"), "utf8")).sha, HEAD);
     // Anderer Commit: normal prüfen
-    writeFileSync(join(dir, "build-verify.json"), JSON.stringify({ sha: "anders", ok: true, results: [] }));
+    writeFileSync(join(dir, "verify.json"), JSON.stringify({ sha: "anders", ok: true, results: [] }));
+    setState(cfg({ dataDir }), "a/b", 7, { verification: b.sessionId });
     await tickGate({ labels: ACCEPTING, comments: built, dataDir });
-    assert.ok(!readFileSync(join(dir, "prompt.md"), "utf8").includes("Do not run factory-verify again"));
-    assert.ok(!existsSync(join(dir, "verify.json")));
+    assert.ok(!readFileSync(join(workOf(dataDir), "prompt.md"), "utf8").includes("Do not run factory-verify again"));
+    assert.ok(!existsSync(join(workOf(dataDir), "verify.json")));
     // Der Bau legt die Kopie an
     const r = await finishBuild();
     assert.equal(JSON.parse(readFileSync(join(r.dir, "build-verify.json"), "utf8")).sha, headSha);
@@ -2273,6 +2313,7 @@ test("Lauf startet mit Modell und Aufwand seiner Phase; metrics.jsonl und Zusamm
   const state = JSON.parse(readFileSync(join(config.dataDir, "state", "a__b__7.json"), "utf8"));
   assert.equal(state.resume.model, "sonnet");
   calls.length = 0;
+  await pausedSession(config, "update", "sonnet", "high");
   await launch(config, "a/b", issue([]) as any, "build", "resume");
   run = calls.find((x) => x.cmd[0] === "docker" && x.cmd[1] === "run")!.cmd;
   assert.ok(run.includes("MODEL=sonnet") && run.includes("EFFORT=high") && run.includes("RESUME=1"), run.join(" "));
@@ -2792,7 +2833,7 @@ test("Antwort nur 'B' auf eine Rückfrage mit Optionen: der Auftrag des nächste
   try { await tick(cfg({ dataDir, repos: ["a/b"], maxParallel: 2 })); } finally { listIssues = "[]"; }
   const run = calls.find((x) => x.cmd[0] === "docker" && x.cmd[1] === "run");
   assert.ok(run?.cmd.includes("sf.mode=answer") && run.cmd.includes("PHASE=build"), run?.cmd.join(" "));
-  const prompt = readFileSync(join(dataDir, "jobs", "a__b__7", "prompt.md"), "utf8");
+  const prompt = readFileSync(join(workOf(dataDir, "a/b"), "prompt.md"), "utf8");
   assert.ok(prompt.includes('the human chose option B, "Metrik-Port im Runner"'), prompt);
   assert.ok(!prompt.includes("the option you recommended"), prompt);
 
@@ -2869,7 +2910,7 @@ test("Board-Antwort führt weiter wie eine Antwort auf GitHub: der nächste Lauf
   try { await tick(cfg({ dataDir, repos: ["a/b"], maxParallel: 2, allowedUsers: ["bob"] })); } finally { listIssues = "[]"; }
   const run = calls.find((x) => x.cmd[0] === "docker" && x.cmd[1] === "run");
   assert.ok(run?.cmd.includes("sf.mode=answer"), run?.cmd.join(" "));
-  const prompt = readFileSync(join(dataDir, "jobs", "a__b__7", "prompt.md"), "utf8");
+  const prompt = readFileSync(join(workOf(dataDir, "a/b"), "prompt.md"), "utf8");
   assert.ok(prompt.includes('the human chose option B, "Metrik-Port im Runner"'), prompt);
   assert.ok(prompt.includes("### bob (sent from the admin board)") && !prompt.includes("software-factory-board"), prompt);
   assert.equal(humanCommentsSinceFactory(config, issue([qComment(), board]) as any).length, 1);
@@ -3032,7 +3073,7 @@ test("Pause: ein pausiertes Repo startet keinen Lauf; nach dem Fortsetzen starte
     // Fortsetzen: Eintrag weg, das wartende Issue startet
     const resumed = tmp();
     const after = await captureLog(() => tick(cfg({ dataDir: resumed, repos: ["a/b"], maxParallel: 2 })));
-    assert.ok(existsSync(join(resumed, "jobs", "a__b__7")), "nach dem Fortsetzen wird gestartet");
+    assert.ok(existsSync(join(workOf(resumed, "a/b"))), "nach dem Fortsetzen wird gestartet");
     assert.ok(after.some((l) => l.event === "repo:resumed" && l.repo === "a/b"));
   } finally { listIssues = "[]"; }
 });
@@ -3384,7 +3425,7 @@ test("#86 Neustart mitten im Lauf und Aufräumen bei done: Versuch, Schritte, vo
     assert.equal(startEvent.attempt, attempt);
 
     // Der Container meldet Schritte (implementing und verifying zweimal); eine fremde Zeile zählt nicht. Dann Neustart des Runners.
-    const dir = join(config.dataDir, "jobs", "a__b__7");
+    const dir = join(workOf(config.dataDir, "a/b"));
     const steps = [["architecture", "10:01"], ["implementing", "10:05"], ["verifying", "10:20"], ["implementing", "10:25"], ["verifying", "10:40"]];
     writeFileSync(join(dir, "steps.jsonl"), steps.map(([step, t]) => JSON.stringify({ step, at: `2026-12-11T${t}:00Z`, attempt })).join("\n") + "\n"
       + JSON.stringify({ step: "implementing", at: "2026-12-11T10:30:00Z", attempt: "a__b-7-build-other" }) + "\n");
@@ -3405,7 +3446,7 @@ test("#86 Neustart mitten im Lauf und Aufräumen bei done: Versuch, Schritte, vo
     await finish(config, ended); // dieselbe Auswertung noch einmal (Neustart, bevor der Container entfernt war)
 
     const lines = jsonLines(join(config.dataDir, "metrics.jsonl"));
-    assert.equal(lines.length, 2);
+    assert.equal(lines.length, 1);
     const m = lines[0];
     assert.equal(m.attempt, attempt);
     assert.equal(m.origin, "build");
@@ -3449,9 +3490,7 @@ test("#86 Neustart mitten im Lauf und Aufräumen bei done: Versuch, Schritte, vo
 
 test("#86 Fortsetzung nennt den unterbrochenen Versuch; Antwortzeit; Abnahme gilt für den Head beim Start", async () => {
   const config = cfg({ allowedUsers: ["mensch"] });
-  mkdirSync(join(config.dataDir, "state"), { recursive: true });
-  writeFileSync(join(config.dataDir, "state", "a__b__7.json"), JSON.stringify({
-    resume: { at: "2026-12-11T09:00:00Z", phase: "build", count: 1, model: "opus", attempt: "a__b-7-build-20261211T080000000Z-abcdef", mode: "rework" } }));
+  await pausedSession(config);
   calls.length = 0;
   await launch(config, "a/b", issue([{ author: { login: "mensch" }, body: "weiter", createdAt: "2026-12-11T09:30:00Z" }]) as any, "build", "resume");
   let run = lastRun();
@@ -3461,7 +3500,7 @@ test("#86 Fortsetzung nennt den unterbrochenen Versuch; Antwortzeit; Abnahme gil
   assert.equal(labelOf(run, "sf.answer-at"), "2026-12-11T09:30:00.000Z");
 
   calls.length = 0;
-  await launch(config, "a/b", issue([]) as any, "accept", "new", "https://x/pull/1", undefined, {}, { head: FULL_SHA });
+  await launch(cfg(), "a/b", issue([]) as any, "accept", "new", "https://x/pull/1", undefined, {}, { head: FULL_SHA });
   run = lastRun();
   assert.equal(labelOf(run, "sf.head"), FULL_SHA);
   assert.equal(labelOf(run, "sf.slot-wait"), "0", "ohne markReady: kein Warten auf einen Platz");
@@ -3502,4 +3541,93 @@ test("#86 CI-Zeile mit vollem Head; Statuswechsel im Lauf tragen den Versuch", a
   recordStatus(config, "a/b", 7, "accepting", { attempt: "k-2" }); // wiederholter Durchlauf: keine zweite Zeile
   const evs = jsonLines(join(config.dataDir, "events.jsonl"));
   assert.deepEqual(evs.map((e) => [e.to, e.attempt]), [["working", "k-2"], ["accepting", "k-2"]]);
+});
+
+test("#108 concurrent ticks reserve once, restart reattaches, lost launch fails closed", async () => {
+  const { reconcile } = await import("./jobs.ts");
+  const config = cfg({ repos: ["a/b"] });
+  const i = issue([]) as any;
+  listIssues = JSON.stringify([{ ...i, labels: [{ name: "factory" }] }]);
+  calls.length = 0;
+  try {
+    await Promise.all([tick(config), tick(config)]);
+    const run = lastRun(), active = getState(config, "a/b", 7).active!;
+    assert.equal(labelOf(run, "sf.session"), active.sessionId);
+    assert.equal(calls.filter(r => r.cmd.includes("software-factory=1")).length, 1);
+    const store = new SessionStore(config.dataDir);
+    const live = { name: "sf-a-b-7", ...active, repo: "a/b", issue: 7, phase: "check", running: true } as any;
+    assert.equal(await reconcile(config, "a/b", i, [live]), false);
+    await assert.rejects(launch(config, "a/b", i, "check", "new"), /reserved/);
+    assert.equal(store.load(active.sessionId).attempts.length, 1);
+    calls.length = 0;
+    assert.equal(await reconcile(config, "a/b", i, []), true);
+    assert.equal(store.load(active.sessionId).status, "failed");
+    assert.equal(getState(config, "a/b", 7).active, undefined);
+    const lostComment = calls.find((x) => x.cmd[1] === "issue" && x.cmd[2] === "comment")?.stdin ?? "";
+    assert.match(lostComment, /Der Lauf ist verloren gegangen/, "localised like every other factory comment");
+
+    failSessionLaunch = true;
+    await assert.rejects(launch(config, "a/b", i, "build", "retry"), /launch failed/);
+    const next = getState(config, "a/b", 7).active!;
+    assert.notEqual(next.sessionId, active.sessionId);
+    assert.equal(next.launchFailed, true);
+    calls.length = 0;
+    assert.equal(await reconcile(config, "a/b", i, []), true);
+    // docker run failed and no container exists: the start is rolled back, the issue is not failed
+    assert.equal(store.load(next.sessionId).status, "failed");
+    assert.equal(getState(config, "a/b", 7).active, undefined);
+    assert.ok(!calls.some((x) => x.cmd[1] === "issue" && (x.cmd[2] === "comment" || x.cmd.includes("factory:failed"))));
+    assert.equal(store.list().sessions.length, 2);
+  } finally { failSessionLaunch = false; listIssues = "[]"; }
+});
+
+test("#108 failure comments cannot publish private check or acceptance output", async () => {
+  for (const phase of ["check", "accept"] as const) {
+    const r = await finishRun(phase, { "claude.jsonl": result({ result: "SCENARIO_MARKER", is_error: true }),
+      "claude.err": "SCENARIO_MARKER" }, 1);
+    assert.match(r.failedComment, /software-factory:failed/);
+    assert.doesNotMatch(r.failedComment, /SCENARIO_MARKER/);
+  }
+});
+
+test("#108 a transient error before docker run rolls the start back instead of failing the issue", async () => {
+  const config = cfg();
+  const i = issue([]) as any;
+  const store = new SessionStore(config.dataDir);
+  try {
+    calls.length = 0;
+    failWith = (cmd) => cmd[1] === "issue" && cmd[2] === "edit" && cmd.includes("factory:working") ? "HTTP 502" : null;
+    await assert.rejects(launch(config, "a/b", i, "build", "retry"), /502/);
+    assert.equal(getState(config, "a/b", 7).active, undefined);
+    const [first] = store.list().sessions;
+    assert.equal(first.status, "failed");
+    assert.match(readFileSync(join(store.path(first.sessionId), "SESSION.md"), "utf8"), /launch failed/);
+    assert.ok(!calls.some((x) => x.cmd.includes("software-factory=1")), "no container was started");
+    failWith = () => null;
+    await launch(config, "a/b", i, "build", "retry");
+    assert.ok(getState(config, "a/b", 7).active);
+
+    // A continuation goes back to paused and stays resumable
+    const resumed = cfg();
+    await pausedSession(resumed);
+    const paused = getState(resumed, "a/b", 7).resume!;
+    failWith = (cmd) => cmd[1] === "issue" && cmd[2] === "edit" && cmd.includes("factory:working") ? "HTTP 502" : null;
+    await assert.rejects(launch(resumed, "a/b", i, "build", "resume"), /502/);
+    const rs = new SessionStore(resumed.dataDir), s = rs.load(paused.sessionId!);
+    assert.equal(s.status, "paused");
+    assert.equal(rs.attempts(s).at(-1)!.outcome, "interrupted");
+    assert.equal(getState(resumed, "a/b", 7).resume!.attempt, s.attempts.at(-1));
+    failWith = () => null;
+    calls.length = 0;
+    await launch(resumed, "a/b", i, "build", "resume");
+    assert.ok(calls.find((x) => x.cmd[0] === "docker" && x.cmd[1] === "run" && x.cmd.includes("software-factory=1"))?.cmd.includes("RESUME=1"));
+    assert.equal(rs.load(paused.sessionId!).attempts.length, 3);
+  } finally { failWith = () => null; }
+});
+
+test("#108 scenarios and pauses are bound to the spec, not to the issue title", async () => {
+  const config = cfg();
+  const base = await revisionOf(config, "a/b", issue([]) as any);
+  assert.equal(await revisionOf(config, "a/b", { ...issue([]), title: "Renamed" } as any), base);
+  assert.notEqual(await revisionOf(config, "a/b", { ...issue([]), body: "Changed spec" } as any), base);
 });
