@@ -1,0 +1,27 @@
+name: Session isolation
+on:
+  pull_request:
+    paths:
+      - 'runner/**'
+      - 'image/**'
+      - '.github/workflows/session-isolation.yml'
+permissions:
+  contents: read
+jobs:
+  isolation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v6
+        with:
+          node-version: 24
+      - name: Check shell scripts and exercise real container boundaries
+        env:
+          FACTORY_DOCKER_TEST: "1"
+        run: |
+          bash -n image/bin/factory-report
+          bash -n image/entrypoint.sh
+          node --test runner/sessions.test.ts runner/session-work.test.ts

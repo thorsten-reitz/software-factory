@@ -1,0 +1,50 @@
+// Run only in the job container. No Git commands against job files on the host.
+import { closeSync, constants, fstatSync, openSync, readSync, renameSync, writeFileSync } from "node:fs";
+import { execFileSync } from "node:child_process";
+import { createHash, randomUUID } from "node:crypto";
+import { join } from "node:path";
+
+const work = process.env.FACTORY_WORK || "/work", attempt = process.env.ATTEMPT;
+function snapshot() {
+  const git = (...args) => execFileSync("git", ["--no-optional-locks", ...args], {
+    cwd: join(work, "repo"), encoding: "utf8", timeout: 10000, stdio: ["ignore", "pipe", "ignore"],
+  });
+  try {
+    const head = git("rev-parse", "HEAD").trim();
+    const status = git("status", "--porcelain=v1", "--untracked-files=all");
+    const fingerprint = createHash("sha256").update(head).update(status)
+      .update(git("diff", "--no-ext-diff", "--no-textconv", "--binary", "HEAD")).digest("hex");
+    return { head, dirty: !!status, fingerprint };
+  } catch { return null; }
+}
+
+function handover(file) {
+  // Only a filename in the current directory. Never follow links or read a FIFO.
+  if (!/^[\w-][\w.-]*\.md$/.test(file)) throw Error("Use a local Markdown filename");
+  const fd = openSync(file, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.nlink !== 1 || st.size > 65536) throw Error("Unsafe or oversized handover");
+    const data = Buffer.alloc(65537);
+    const n = readSync(fd, data, 0, data.length, 0);
+    const text = new TextDecoder("utf-8", { fatal: true }).decode(data.subarray(0, n));
+    if (n !== st.size || !text.trim() || text.includes("\0") || text.includes("PRIVATE KEY-----"))
+      throw Error("Invalid handover");
+    return text.replace(/(?:[\w]*(?:TOKEN|PASSWORD|SECRET|API_KEY)=\S+|sk-ant-[\w-]+|gh[pousr]_[\w-]+|github_pat_[\w-]+)/gi, "[redacted]");
+  } finally { closeSync(fd); }
+}
+
+try {
+  if (!/^[\w-][\w.-]{0,199}$/.test(attempt || "")) throw Error("Invalid attempt");
+  const [mode, file, ...rest] = process.argv.slice(2);
+  const observe = mode === "--observe";
+  if (rest.length || (observe ? file : mode !== "--file" || !file)) throw Error("Expected --file handover.md");
+  const text = observe ? undefined : handover(file);
+  const record = { attempt, at: new Date().toISOString(), git: snapshot(), text };
+  const tmp = join(work, "." + randomUUID());
+  writeFileSync(tmp, JSON.stringify(record), { flag: "wx", mode: 0o600, flush: true });
+  renameSync(tmp, join(work, observe ? "workspace.json" : "checkpoint.json"));
+} catch (e) {
+  console.error("Checkpoint failed:", e.message);
+  process.exitCode = 2;
+}

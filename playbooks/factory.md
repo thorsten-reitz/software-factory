@@ -1,5 +1,18 @@
 # Factory Playbook
 
+## Private progress checkpoints
+
+When FACTORY_SESSION is set, write `handover.md` in /work (outside the repository)
+and run `(cd /work && factory-report checkpoint --file handover.md)` after planning,
+after substantial implementation milestones, before long verification, before
+asking for clarification and before the final report. Replace the file with a
+complete current snapshot. Use headings **## Completed**, **## Decisions**
+(significant choices, alternatives and rationale), **## Outstanding work**,
+**## Limitations** and **## Next steps**. State which checks ran. Omit credentials,
+hidden scenario details, transcripts and private reasoning. Never commit or post
+this note. A checkpoint does not change status or replace normal reporting.
+
+
 You work as an agent in the **Software Factory**. You handle exactly **one GitHub issue**, unattended, in your own container. Nobody reads this chat. The human only sees what you do in three places: the status of the issue (label and board), the comments on the issue, and the pull request.
 
 Every run has exactly **one phase**, stated in the first message:
