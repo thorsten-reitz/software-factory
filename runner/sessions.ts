@@ -1,6 +1,7 @@
 // Host-only session history. No Docker, scheduler or provider dependencies.
 import { createHash, randomUUID } from "node:crypto";
-import { lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, rmdirSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
+import { hostname } from "node:os";
 import { join } from "node:path";
 import type { Mode, Phase } from "./config.ts";
 import { redact } from "./jobfiles.ts";
@@ -53,7 +54,7 @@ function fields(value: object, allowed: string) {
   check(redact(raw) === raw, "Credential in metadata");
 }
 const mutable = "status branch baseSha headSha preserve pendingBackup";
-function validate(s: Session, id: string) {
+export function validateSession(s: Session, id: string) {
   check(s?.schemaVersion === 1, "Unsupported session schema");
   fields(s, mutable + " schemaVersion sessionId repo issue phase role originalMode driver model effort parentSessionId taskDigest createdAt updatedAt attempts localDays");
   check(matches(id, uuid) && s.sessionId === id && (s.parentSessionId === undefined ||
@@ -73,7 +74,7 @@ function validate(s: Session, id: string) {
   return s;
 }
 
-function validateAttempt(a: Attempt, sessionId: string, attempt: string, previous?: string) {
+export function validateAttempt(a: Attempt, sessionId: string, attempt: string, previous?: string) {
   check(a?.schemaVersion === 1, "Unsupported attempt schema");
   fields(a, "schemaVersion sessionId attempt continues cliVersion imageDigest nativeId startedAt endedAt outcome");
   check(a.sessionId === sessionId && matches(attempt, token) && a.attempt === attempt && a.continues === previous);
@@ -123,6 +124,27 @@ function safeText(text: string) {
   return redact(text);
 }
 const nextSweep = new Map<string, number>();
+
+// ---------- Writer lock ----------
+// mkdir is the lock; owner.json names the holder so a lock left by a crashed process can be told apart from a live one.
+type LockOwner = { pid: number; started: string | null; host: string; at: string };
+function processStart(pid: number): string | null {
+  try { return readFileSync(`/proc/${pid}/stat`, "utf8").split(") ").at(-1)!.split(" ")[19] ?? null; } catch { return null; }
+}
+function holderAlive(owner: LockOwner) {
+  const started = processStart(owner.pid);
+  if (started !== null) return owner.started === null || started === owner.started;
+  try { process.kill(owner.pid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === "EPERM"; }
+}
+function acquire(dir: string) {
+  const lock = join(dir, ".writing");
+  mkdirSync(lock, { mode: 0o700 });
+  try {
+    const owner: LockOwner = { pid: process.pid, started: processStart(process.pid), host: hostname(), at: new Date().toISOString() };
+    writeFileSync(join(lock, "owner.json"), JSON.stringify(owner), { flag: "wx", mode: 0o600 });
+  } catch (e) { rmSync(lock, { recursive: true, force: true }); throw e; }
+  return () => rmSync(lock, { recursive: true, force: true });
+}
 export class SessionStore {
   readonly root: string;
   readonly retention: Readonly<Record<string, number>>;
@@ -140,7 +162,7 @@ export class SessionStore {
   create(identity: Identity, task: string): Session {
     fields(identity, "repo issue phase role originalMode driver model effort parentSessionId");
     const id = randomUUID(), now = new Date().toISOString(), snapshot = safeText(task);
-    const s = validate({
+    const s = validateSession({
       ...identity, sessionId: id, schemaVersion: 1, status: "active", attempts: [],
       createdAt: now, updatedAt: now, taskDigest: digest(snapshot),
       localDays: this.retention[identity.repo] ?? null, preserve: false, pendingBackup: false,
@@ -167,7 +189,7 @@ export class SessionStore {
 
   load(id: string): Session {
     const dir = this.path(id);
-    const s = validate(JSON.parse(read(join(dir, "session.json"))), id);
+    const s = validateSession(JSON.parse(read(join(dir, "session.json"))), id);
     check(digest(read(join(dir, "task.md"))) === s.taskDigest, "Task digest mismatch");
     return s;
   }
@@ -194,15 +216,64 @@ export class SessionStore {
   }
 
   // Serialise admin and runner updates. A stale lock fails closed after a crash.
+  // Local snapshot readers use the same exclusion as resume, preserve and pruning.
+  withSnapshot<T>(id: string, readSnapshot: (session: Session, dir: string) => T): T {
+    const dir = this.path(id), release = acquire(dir);
+    try { return readSnapshot(this.load(id), dir); }
+    finally { release(); }
+  }
+
+  /**
+   * Clear a writer lock whose holder is gone, e.g. after a crash or an out-of-memory kill. Refuses while the recorded
+   * process still runs on this host. `force` covers a lock without owner record or from another host only.
+   */
+  unlock(id: string, force = false) {
+    const lock = join(this.path(id), ".writing");
+    const st = lstatSync(lock, { throwIfNoEntry: false });
+    if (!st) return "Not locked";
+    check(st.isDirectory(), "Unsafe lock");
+    let owner: LockOwner | null = null;
+    try {
+      const v = JSON.parse(read(join(lock, "owner.json")));
+      if (Number.isSafeInteger(v?.pid) && v.pid > 0 && typeof v.host === "string") owner = v;
+    } catch { owner = null; }
+    if (owner && owner.host === hostname()) check(!holderAlive(owner), `Lock holder ${owner.pid} is still running`);
+    else check(force, owner ? `Lock belongs to host ${owner.host}. Pass --force only if that host no longer writes here`
+      : "Lock has no owner record. Make sure no factory process uses this session, then pass --force");
+    rmSync(lock, { recursive: true, force: true });
+    return owner ? `Released lock of process ${owner.pid} on ${owner.host} from ${owner.at}` : "Released lock without owner record";
+  }
+
+  // ---------- Quarantine (#102): unsafe capture input keeps the session out of pruning and expiry ----------
+  markQuarantined(id: string, reason: string) {
+    atomic(join(this.path(id), "quarantined"), JSON.stringify({ at: new Date().toISOString(), reason: redact(reason).slice(0, 500) }) + "\n");
+  }
+  quarantine(id: string): { at?: string; reason: string } | null {
+    const file = join(this.path(id), "quarantined");
+    if (!lstatSync(file, { throwIfNoEntry: false })) return null;
+    const text = read(file);
+    try { const v = JSON.parse(text); return { at: String(v.at), reason: String(v.reason) }; }
+    catch { return { reason: text.trim().slice(0, 500) }; }
+  }
+  releaseQuarantine(id: string) {
+    const dir = this.path(id), release = acquire(dir);
+    try {
+      const file = join(dir, "quarantined"), st = lstatSync(file, { throwIfNoEntry: false });
+      if (!st) return false;
+      check(st.isFile(), "Unsafe quarantine marker");
+      unlinkSync(file);
+      return true;
+    } finally { release(); }
+  }
+
   private change(id: string, apply: (s: Session, dir: string) => Session) {
-    const dir = this.path(id), lock = join(dir, ".writing");
-    mkdirSync(lock, { mode: 0o700 });
+    const dir = this.path(id), release = acquire(dir);
     try {
       const current = this.load(id);
-      const next = validate({ ...apply(current, dir), updatedAt: new Date().toISOString() }, id);
+      const next = validateSession({ ...apply(current, dir), updatedAt: new Date().toISOString() }, id);
       atomic(join(dir, "session.json"), json(next));
       return next;
-    } finally { rmdirSync(lock); }
+    } finally { release(); }
   }
 
   // At merge, drop the recoverable working data of every finished session of the issue and keep its history.
@@ -237,27 +308,25 @@ export class SessionStore {
   // Checkout, provider state and raw container output (attempts/*/work) are recoverable working data, not history.
   // Removed for finished sessions unless preserved or awaiting backup. rmSync removes links, never their targets.
   pruneRecoverable(id: string) {
-    const dir = this.path(id), lock = join(dir, ".writing");
-    mkdirSync(lock, { mode: 0o700 });
+    const dir = this.path(id), release = acquire(dir);
     try {
       const s = this.load(id);
-      if (s.preserve || s.pendingBackup || !["completed", "failed", "stopped"].includes(s.status)) return false;
+      if (lstatSync(join(dir, "quarantined"), { throwIfNoEntry: false }) || s.preserve || s.pendingBackup || !["completed", "failed", "stopped"].includes(s.status)) return false;
       for (const name of ["workspace", "native"]) rmSync(join(dir, name), { recursive: true, force: true });
       for (const a of s.attempts) rmSync(join(dir, "attempts", a, "work"), { recursive: true, force: true });
       return true;
-    } finally { rmdirSync(lock); }
+    } finally { release(); }
   }
 
   // Move expired records out of the namespace while holding the same lock
   // as preserve/update. A job never receives the session root as a mount.
   expire(id: string, now = Date.now()) {
-    const dir = this.path(id), lock = join(dir, ".writing");
-    mkdirSync(lock, { mode: 0o700 });
+    const dir = this.path(id), release = acquire(dir);
     const trash = join(this.root, ".expired-" + id);
     try {
-      if (!canExpire(this.load(id), now)) { rmdirSync(lock); return false; }
+      if (lstatSync(join(dir, "quarantined"), { throwIfNoEntry: false }) || !canExpire(this.load(id), now)) { release(); return false; }
       renameSync(dir, trash);
-    } catch (e) { rmdirSync(lock); throw e; }
+    } catch (e) { release(); throw e; }
     rmSync(trash, { recursive: true });
     return true;
   }
