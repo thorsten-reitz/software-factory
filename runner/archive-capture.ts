@@ -55,13 +55,16 @@ function factoryFiles(cfg: Config, release: string) {
   f.json("factory/config.json", config);
   f.json("factory/version.json", { release, sessionSchema: 1, archiveSchema: 1 });
   const allowed = cfg.repos.filter(r => REPO_NAME.test(r) && policy(cfg, r).mode !== "off");
-  const include = (record: any) => allowed.includes(record.repo);
+  const include = (record: any) => allowed.includes(record?.repo);
+  // Exactly <owner>__<repo>__<n>.json: a prefix match would let an allowed one/app pick up an opted-out one/app__x
+  const stateOf = (file: string) => allowed.some(r => file.length > r.length + 2 && file.startsWith(r.replace("/", "__") + "__") &&
+    /^\d+\.json$/.test(file.slice(r.length + 3)));
   for (const name of ["state", "runs"]) {
     const root = join(cfg.dataDir, name);
     if (!existsSync(root)) continue;
     for (const file of readdirSync(directory(root)).sort()) {
       if (!file.endsWith(".json")) continue;
-      if (name === "state" && !allowed.some(r => file.startsWith(r.replace("/", "__") + "__") && /__\d+\.json$/.test(file))) continue;
+      if (name === "state" && !stateOf(file)) continue;
       const record = jsonFile(join(root, file));
       if (name === "state") f.json("factory/state/" + file, pick(record, issueFields));
       else if (include(record)) f.json("factory/runs/" + file, {
@@ -72,8 +75,11 @@ function factoryFiles(cfg: Config, release: string) {
   for (const name of ["metrics.jsonl", "events.jsonl"]) {
     const path = join(cfg.dataDir, name);
     if (!existsSync(path)) continue;
-    const lines = regular(path, f.remaining).data.toString().split("\n").filter(Boolean).map(line => JSON.parse(line))
-      .filter(include).map(v => JSON.stringify(pick(v, runFields + " t at kind from to needs sha head result seconds steps checks")));
+    // A line torn by a crash during append is not a record; skip it instead of blocking every factory archive
+    const parse = (line: string) => { try { return JSON.parse(line); } catch { return null; } };
+    const lines = regular(path, f.remaining).data.toString().split("\n").filter(Boolean).map(parse)
+      .filter(v => v && typeof v === "object" && include(v))
+      .map(v => JSON.stringify(pick(v, runFields + " t at kind from to needs sha head result seconds steps checks")));
     f.add("factory/" + name, Buffer.from(lines.join("\n") + "\n"));
   }
   return f.entries;

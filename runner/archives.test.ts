@@ -112,16 +112,18 @@ test("factory archive selects durable state and credential references only", t =
   for (const name of ["state", "runs", "actions"]) mkdirSync(join(cfg.dataDir, name));
   const put = (file: string, obj: object) => writeFileSync(join(cfg.dataDir, file), JSON.stringify(obj));
   put("state/one__example__7.json", { lastSession: "last", token: "PRIVATE" });
+  // An opted-out repository whose name extends an allowed one stays out
+  put("state/one__example__x__7.json", { lastSession: "OPTED_OUT" });
   put("runs/run.json", { repo, attempt: "a", result: "PRIVATE", acceptance: { decision: "passed" } });
   put("events.jsonl", { repo, issue: 7, from: "new", to: "checking" });
-  put("metrics.jsonl", { repo, seconds: 15 });
+  writeFileSync(join(cfg.dataDir, "metrics.jsonl"), JSON.stringify({ repo, seconds: 15 }) + "\n" + '{"repo":"one/exa');
   put("actions/stop.json", { command: "PRIVATE" });
   put("secrets.env", { gh: "PRIVATE" });
   const file = archiveFactory(cfg, "v1", writeKeys);
   const { snapshot } = verifyArchive(file, readKeys);
   const text = snapshot.entries.map(e => Buffer.from(e.data, "base64").toString()).join("");
   for (const word of ["owner-ref", "lastSession", "passed", "checking", "seconds", "sessionSchema"]) assert.ok(text.includes(word));
-  assert.ok(!text.includes("PRIVATE"));
+  assert.ok(!text.includes("PRIVATE") && !text.includes("OPTED_OUT"));
 });
 
 test("recover staged and unstaged edits, untracked work and local commits after source loss", {
