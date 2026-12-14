@@ -155,7 +155,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       await setStage(cfg, repo, issue, "done");
       await syncBoard(cfg, issue.url, "done");
       quarantine(cfg, repo, issue.number);
-      sessions(cfg).markMerged(repo, issue.number);
+      for (const f of sessions(cfg).markMerged(repo, issue.number)) log("retention:error", { repo, issue: issue.number, ...f });
       rmSync(stateFile(cfg, repo, issue.number), { force: true });
       log("job:done", { repo, issue: issue.number });
     }
@@ -164,7 +164,10 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
   try { await syncIndex(cfg, repo, merged); } catch (e) { log("index:error", { repo, error: String(e).slice(0, 500) }); }
 
   for (const issue of issues) {
-    if (merged.includes(issue) || await reconcile(cfg, repo, issue, containers)) continue;
+    if (merged.includes(issue)) continue;
+    // A reservation that does not match its session or container concerns only this issue, not the whole repo
+    try { if (await reconcile(cfg, repo, issue, containers)) continue; }
+    catch (e) { log("session:reconcile-error", { repo, issue: issue.number, error: String(e).slice(0, 300) }); continue; }
     const status = stageOf(issue);
     const running = containers.find((c) => c.repo === repo && c.issue === issue.number && openNumbers.has(c.issue));
     // Wechsel durch andere (factory-report im Lauf, ein Mensch) seit dem letzten Durchlauf; im Lauf mit dessen Versuch (#86)
@@ -270,7 +273,8 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       if (!r?.sessionId) {
         quarantine(cfg, repo, issue.number);
         await setStage(cfg, repo, issue, "failed");
-        await comment(repo, issue.number, `failed:${phase}`, "Legacy history quarantined. Request a fresh retry.");
+        await syncBoard(cfg, issue.url, "failed");
+        await comment(repo, issue.number, `failed:${phase}`, texts(await projectLanguage(repo)).legacyPaused);
         continue;
       }
       mode = "resume";
@@ -363,7 +367,7 @@ async function runTick(cfg: Config) {
   // Board (#77): nur neu einrichten, wenn sich project in der Config geändert hat; ohne Board nichts
   await ensureBoard(cfg).catch((e) => log("board:error", { error: String(e).slice(0, 500) }));
   let containers = await listContainers();
-  try { sessions(cfg).sweepMerged(); } catch (e) { log("retention:error", { error: String(e) }); }
+  try { for (const f of sessions(cfg).sweepMerged()) log("retention:error", f); } catch (e) { log("retention:error", { error: String(e) }); }
   const stops = stopRequests(cfg);
 
   // 1. Beendete Container auswerten, auf der Admin-Seite gestoppte und zu lange laufende beenden und als Fehlschlag erfassen

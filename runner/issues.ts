@@ -46,7 +46,8 @@ export type CiState = {
 export type RebaseState = { from: string; base: string; at: string; sha?: string; verified?: boolean };
 /** resume.attempt, resume.mode: Versuch und Modus des unterbrochenen Laufs (#86, die Fortsetzung nennt ihn als `continues`) */
 /** ready: seit wann der nächste Lauf (Phase, Modus) starten könnte und nur auf einen freien Platz wartet (#86); gelöscht beim Start */
-export type Reservation = { sessionId: string; attempt: string; revision: string };
+/** launchFailed: docker run returned an error. Whether a container exists is unknown until the next inventory (#108). */
+export type Reservation = { sessionId: string; attempt: string; revision: string; launchFailed?: boolean };
 export type IssueState = {
   active?: Reservation;
   lastSession?: string;

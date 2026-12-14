@@ -5,7 +5,7 @@ import { join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { Config, Container, Issue } from "./config.ts";
 import { specPath } from "./ci.ts";
-import { gh } from "./shell.ts";
+import { gh, log } from "./shell.ts";
 import { CONTAINER_UID, readJobFile } from "./jobfiles.ts";
 import { eligibleFor, SessionStore, type Session } from "./sessions.ts";
 import { getState } from "./issues.ts";
@@ -29,8 +29,12 @@ export async function revisionOf(cfg: Config, repo: string, issue: Issue) {
   const path = specPath(cfg, issue, repo);
   if (path && !/^features\/(?:[\w.-]+\/)+spec\.md$/.test(path)) throw new Error("Unsafe spec path");
   if (path?.split("/").includes("..")) throw new Error("Unsafe spec path");
-  const spec = path ? await gh(["api", "-H", "Accept: application/vnd.github.raw", `repos/${repo}/contents/${path}`]) : "";
-  return createHash("sha256").update(JSON.stringify([issue.title, issue.body, path, spec])).digest("hex");
+  // Only the specification counts: the spec file if the issue has one, otherwise the issue body. A title edit or a
+  // comment never invalidates scenarios or a pause (#108: bound to the check and the spec revision).
+  const material = path
+    ? ["spec", path, await gh(["api", "-H", "Accept: application/vnd.github.raw", `repos/${repo}/contents/${path}`])]
+    : ["body", issue.body ?? ""];
+  return createHash("sha256").update(JSON.stringify(material)).digest("hex");
 }
 
 export function checkedDir(path: string) {
@@ -60,6 +64,25 @@ function writable(path: string, resume = false) {
   return checkedDir(path);
 }
 
+/**
+ * The scenario folder an acceptance of this spec revision may read, or null. Scenarios of another revision are stale:
+ * acceptance then derives its scenarios from the current spec, as it does without a check. An unsafe folder throws.
+ * The runner calls this before reserving an attempt, so a refusal never leaves a reservation behind.
+ */
+export function scenarioSource(cfg: Config, repo: string, issue: number, revision: string) {
+  const ref = getState(cfg, repo, issue).scenarios;
+  if (!ref) return null;
+  const store = sessions(cfg);
+  let source: Session | null = null;
+  try { source = store.load(ref.sessionId); } catch { source = null; }
+  if (!source || !eligibleFor("accept", "scenarios") || source.phase !== "check" || source.status !== "completed" ||
+      source.repo !== repo || source.issue !== issue || ref.revision !== revision) {
+    log("scenarios:stale", { repo, issue, sessionId: ref.sessionId });
+    return null;
+  }
+  return checkedDir(join(store.path(ref.sessionId), "scenarios"));
+}
+
 export function mounts(cfg: Config, s: Session, revision: string) {
   const store = sessions(cfg), root = store.path(s.sessionId);
   const work = writable(join(attemptDir(store, s, s.attempts.at(-1)!), "work"));
@@ -72,14 +95,8 @@ export function mounts(cfg: Config, s: Session, revision: string) {
   mount(writable(join(root, "native"), resume), "/work/claude-sessions");
   if (s.phase === "check") mount(writable(join(root, "scenarios"), resume), "/scenarios");
   if (s.phase === "accept") {
-    const ref = getState(cfg, s.repo, s.issue).scenarios;
-    if (ref) {
-      const source = store.load(ref.sessionId);
-      if (!eligibleFor("accept", "scenarios") || source.phase !== "check" || source.status !== "completed" ||
-          source.repo !== s.repo || source.issue !== s.issue || ref.revision !== revision)
-        throw new Error("Scenarios no longer match. Run check again.");
-      mount(checkedDir(join(store.path(ref.sessionId), "scenarios")), "/scenarios", true);
-    }
+    const source = scenarioSource(cfg, s.repo, s.issue, revision);
+    if (source) mount(source, "/scenarios", true);
   }
   return { work, args };
 }

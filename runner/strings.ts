@@ -139,6 +139,10 @@ type ProjectText = {
   paused: (when: string, n: number, max: number) => string;
   failed: (problem: string, detail: string) => string;
   lost: string;
+  /** #108: Der reservierte Container ist verschwunden (z. B. Neustart des Servers) */
+  reservationLost: string;
+  /** #108: Eine Pause aus der Zeit vor den Sessions kann nicht fortgesetzt werden */
+  legacyPaused: string;
   /** Alle Abhängigkeiten eines wartenden Issues sind gemergt */
   released: (needs: number[]) => string;
   /** Eine Abhängigkeit wurde ohne Merge geschlossen oder existiert nicht */
@@ -228,6 +232,8 @@ export const TEXT: Record<Lang, ProjectText> = {
       (detail ? "Letzte Ausgabe:\n```\n" + detail + "\n```\n\n" : "") +
       `_Schreib einen Kommentar mit einem Hinweis, dann versucht die Factory es erneut._`,
     lost: `### ⚠️ Der Lauf ist wiederholt verloren gegangen\n\nDie Factory startet ihn nicht noch einmal automatisch, damit keine Endlosschleife entsteht.\n\n_Schreib einen Kommentar, dann versucht sie es erneut._`,
+    reservationLost: `### ⚠️ Der Lauf ist verloren gegangen\n\nSein Container existiert nicht mehr. Der Arbeitsstand bleibt auf dem Server erhalten, die Factory setzt ihn aber nicht automatisch fort.\n\n_Schreib einen Kommentar, dann startet sie einen neuen Versuch._`,
+    legacyPaused: `### ⚠️ Fortsetzung nicht möglich\n\nDer unterbrochene Lauf stammt aus einer älteren Version der Factory. Sein Arbeitsstand liegt zur Prüfung auf dem Server und wird nicht fortgesetzt.\n\n_Schreib einen Kommentar, dann startet die Factory einen neuen Versuch._`,
     released: (needs) =>
       `### 🔓 Abhängigkeiten gemergt\n\n${refs(needs)} ${needs.length === 1 ? "ist" : "sind"} gemergt. ` +
       `Die Factory gleicht die Spec jetzt mit dem neuen Stand ab und baut dann.`,
@@ -347,6 +353,8 @@ export const TEXT: Record<Lang, ProjectText> = {
       (detail ? "Last output:\n```\n" + detail + "\n```\n\n" : "") +
       `_Write a comment with a hint and the factory will try again._`,
     lost: `### ⚠️ The run was lost repeatedly\n\nThe factory will not restart it automatically again, to avoid an endless loop.\n\n_Write a comment and it will try again._`,
+    reservationLost: `### ⚠️ The run was lost\n\nIts container no longer exists. The working state stays on the server, but the factory does not resume it automatically.\n\n_Write a comment and it will start a new attempt._`,
+    legacyPaused: `### ⚠️ Cannot resume\n\nThe interrupted run comes from an older version of the factory. Its working state is kept on the server for inspection and will not be resumed.\n\n_Write a comment and the factory will start a new attempt._`,
     released: (needs) =>
       `### 🔓 Dependencies merged\n\n${refs(needs)} ${needs.length === 1 ? "is" : "are"} merged. ` +
       `The factory now compares the spec with the new state and then builds.`,

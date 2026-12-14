@@ -3,11 +3,11 @@ import { test, type TestContext } from "node:test";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import type { Config, Phase } from "./config.ts";
 import { setContainerUid } from "./jobfiles.ts";
 import { setState } from "./issues.ts";
-import { mounts, sessions, attemptDir } from "./session-work.ts";
+import { mounts, sessions, attemptDir, scenarioSource } from "./session-work.ts";
 import { capture, render } from "./session-history.ts";
 
 const uid = process.getuid?.() ?? 1001;
@@ -44,12 +44,15 @@ test("scenario provenance, separate repositories, unsafe resume path and retenti
   assert.ok(!b.args.join(" ").includes("/scenarios"));
   const other = mounts(cfg, create("accept", "two/app"), "v1");
   assert.ok(!other.args.join(" ").includes(s.sessionId));
-  assert.throws(() => mounts(cfg, create("accept"), "v2"), /no longer match/);
+  // Another spec revision: stale scenarios are not mounted, acceptance derives them from the current spec
+  assert.ok(!mounts(cfg, create("accept"), "v2").args.join(" ").includes("/scenarios"));
+  assert.equal(scenarioSource(cfg, "one/app", 7, "v2"), null);
   assert.match(mounts(cfg, create("accept"), "v1").args.join(" "), /target=\/scenarios,readonly$/);
   const source = join(store.path(s.sessionId), "scenarios");
   rmSync(source, { recursive: true });
   symlinkSync(store.root, source, "junction");
   assert.throws(() => mounts(cfg, create("accept"), "v1"), /Unsafe/);
+  assert.throws(() => scenarioSource(cfg, "one/app", 7, "v1"), /Unsafe/);
   assert.equal(store.expire(build.sessionId), false);
   store.update(s.sessionId, { pendingBackup: true });
   assert.equal(store.expire(s.sessionId), false);
@@ -154,4 +157,41 @@ test("real Docker phase mounts isolate histories, handovers, worktrees and stash
     if grep -rE 'hidden|builder' /work; then exit 1; fi
   `);
   assert.equal(store.load(s.sessionId).status, "completed");
+});
+
+test("merge drops checkouts, provider files and raw output but keeps history; one bad session never stops the rest", t => {
+  const dataDir = mkdtempSync(join(tmpdir(), "sf-retention-"));
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const cfg = { dataDir, sessionLocalDays: { "one/app": 30 } } as Config;
+  const store = sessions(cfg);
+  const make = (status: "completed" | "active", preserve = false) => {
+    const { sessionId } = store.create({ repo: "one/app", issue: 7, phase: "build", role: "builder", originalMode: "new",
+      driver: "claude-code", model: "opus", effort: "default" }, "Task");
+    const s = store.recordAttempt(sessionId, { schemaVersion: 1, sessionId, attempt: "first", startedAt: new Date().toISOString(),
+      outcome: "running", imageDigest: "sha256:" + "a".repeat(64), cliVersion: "1" }, "prompt");
+    const { work } = mounts(cfg, s, "v1");
+    writeFileSync(join(work, "claude.jsonl"), "TRANSCRIPT");
+    writeFileSync(join(store.path(sessionId), "workspace", "file"), "CHECKOUT");
+    writeFileSync(join(attemptDir(store, s, "first"), "handover.md"), "## Completed\nDone");
+    if (status === "completed") {
+      store.finishAttempt(sessionId, "first", "completed", new Date().toISOString());
+      store.update(sessionId, { status, preserve });
+    }
+    return sessionId;
+  };
+  const done = make("completed"), kept = make("completed", true), live = make("active"), locked = make("completed");
+  mkdirSync(join(store.path(locked), ".writing"));
+  const failed = store.markMerged("one/app", 7);
+  assert.deepEqual(failed.map(f => f.sessionId), [locked]);
+  const root = (id: string, ...p: string[]) => join(store.path(id), ...p);
+  for (const p of ["workspace", "native", "attempts/first/work"]) assert.ok(!existsSync(root(done, p)), p);
+  for (const p of ["SESSION.md", "session.json", "task.md", "attempts/first/attempt.json", "attempts/first/handover.md"])
+    assert.ok(existsSync(root(done, p)), p);
+  for (const id of [kept, live, locked]) assert.ok(existsSync(root(id, "workspace", "file")), id);
+  assert.ok(existsSync(root(done, "merged")) && !existsSync(root(locked, "merged")));
+  const later = Date.now() + 31 * 86400000;
+  const sweep = store.sweepMerged(later);
+  assert.deepEqual(sweep, []);
+  assert.ok(!existsSync(join(store.root, done)), "expired after its local lifetime");
+  for (const id of [kept, live, locked]) assert.ok(existsSync(join(store.root, id)));
 });

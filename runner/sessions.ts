@@ -205,22 +205,47 @@ export class SessionStore {
     } finally { rmdirSync(lock); }
   }
 
-  // Record eligibility per session so a reopened issue cannot expire new work.
+  // At merge, drop the recoverable working data of every finished session of the issue and keep its history.
+  // Record expiry eligibility per session so a reopened issue cannot expire new work. One damaged or locked
+  // session never stops the others: failures are returned for the caller to log.
   markMerged(repo: string, issue: number) {
+    const failed: { sessionId: string; error: string }[] = [];
     for (const s of this.list().sessions) {
-      if (s.repo !== repo || s.issue !== issue || s.localDays === null) continue;
-      if (!this.expire(s.sessionId)) atomic(join(this.path(s.sessionId), "merged"), "merged\n");
+      if (s.repo !== repo || s.issue !== issue) continue;
+      try {
+        this.pruneRecoverable(s.sessionId);
+        if (s.localDays !== null && !this.expire(s.sessionId)) atomic(join(this.path(s.sessionId), "merged"), "merged\n");
+      } catch (e) { failed.push({ sessionId: s.sessionId, error: String(e) }); }
     }
+    return failed;
   }
 
   sweepMerged(now = Date.now()) {
-    if ((nextSweep.get(this.root) ?? 0) > now) return;
+    const failed: { sessionId: string; error: string }[] = [];
+    if ((nextSweep.get(this.root) ?? 0) > now) return failed;
     nextSweep.set(this.root, now + 3600000);
     for (const id of readdirSync(this.root).filter(name => uuid.test(name))) {
-      if (lstatSync(join(this.root, id)).isDirectory() &&
-          lstatSync(join(this.root, id, "merged"), { throwIfNoEntry: false })?.isFile())
-        this.expire(id, now);
+      try {
+        if (lstatSync(join(this.root, id)).isDirectory() &&
+            lstatSync(join(this.root, id, "merged"), { throwIfNoEntry: false })?.isFile())
+          this.expire(id, now);
+      } catch (e) { failed.push({ sessionId: id, error: String(e) }); }
     }
+    return failed;
+  }
+
+  // Checkout, provider state and raw container output (attempts/*/work) are recoverable working data, not history.
+  // Removed for finished sessions unless preserved or awaiting backup. rmSync removes links, never their targets.
+  pruneRecoverable(id: string) {
+    const dir = this.path(id), lock = join(dir, ".writing");
+    mkdirSync(lock, { mode: 0o700 });
+    try {
+      const s = this.load(id);
+      if (s.preserve || s.pendingBackup || !["completed", "failed", "stopped"].includes(s.status)) return false;
+      for (const name of ["workspace", "native"]) rmSync(join(dir, name), { recursive: true, force: true });
+      for (const a of s.attempts) rmSync(join(dir, "attempts", a, "work"), { recursive: true, force: true });
+      return true;
+    } finally { rmdirSync(lock); }
   }
 
   // Move expired records out of the namespace while holding the same lock

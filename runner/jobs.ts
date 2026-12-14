@@ -6,7 +6,7 @@ import { randomBytes } from "node:crypto";
 import { type Config, type Issue, type Container, type Phase, type Mode, runModel } from "./config.ts";
 import { atomic, type Session } from "./sessions.ts";
 import { capture, render, saveVerification } from "./session-history.ts";
-import { attemptDir, containerWork, evidence, legacyDir, mounts, quarantine, revisionOf, sessions } from "./session-work.ts";
+import { attemptDir, containerWork, evidence, legacyDir, mounts, quarantine, revisionOf, scenarioSource, sessions } from "./session-work.ts";
 import { log, gh, docker } from "./shell.ts";
 import { REFUSED_LOG, canPush, endRunToken, logRefusals, runGitHub } from "./run-tokens.ts";
 import { uploadScreenshots } from "./screenshots.ts";
@@ -178,6 +178,12 @@ export async function reconcile(cfg: Config, repo: string, issue: Issue, invento
     if (c.sessionId !== ref.sessionId || c.attempt !== ref.attempt) throw new Error("Container reservation mismatch");
     return false;
   }
+  if (ref.launchFailed) {
+    // docker run failed and the inventory shows no container: the attempt never started, no work exists.
+    await abandonLaunch(cfg, repo, issue.number, ref.attempt, "docker run failed");
+    await endRunToken(cfg, name);
+    return true;
+  }
   const last = store.attempts(s).at(-1);
   if (last?.attempt === ref.attempt && last.outcome === "running") {
     // A launch can fail before its work mount exists.
@@ -187,9 +193,31 @@ export async function reconcile(cfg: Config, repo: string, issue: Issue, invento
   render(store, store.update(s.sessionId, { status: "failed" }));
   await endRunToken(cfg, name);
   await setStage(cfg, repo, issue, "failed", { attempt: ref.attempt });
-  await comment(repo, issue.number, `failed:${s.phase}`, "Reserved container missing. Work retained. Request a fresh retry.");
+  await syncBoard(cfg, issue.url, "failed");
+  await comment(repo, issue.number, `failed:${s.phase}`, texts(await projectLanguage(repo)).reservationLost);
   setState(cfg, repo, issue.number, { ...state, active: undefined, resume: undefined, lastSession: s.sessionId });
   return true;
+}
+
+/**
+ * A start that provably produced no container (#108): nothing ran, so nothing is lost. A fresh session is closed as
+ * failed, a continuation goes back to paused and stays resumable. The issue then continues as before: the next tick
+ * starts again, and a stage that was already set counts as a lost run (lostJob: one automatic restart).
+ */
+async function abandonLaunch(cfg: Config, repo: string, n: number, attempt: string, reason: string) {
+  const state = getState(cfg, repo, n), ref = state.active;
+  if (!ref || ref.attempt !== attempt) return;
+  const store = sessions(cfg), s = store.load(ref.sessionId);
+  const resumed = state.resume?.sessionId === ref.sessionId;
+  const last = store.attempts(s).at(-1), recorded = last?.attempt === ref.attempt;
+  if (recorded && last.outcome === "running") {
+    store.finishAttempt(s.sessionId, ref.attempt, resumed ? "interrupted" : "failed", new Date().toISOString());
+    atomic(join(attemptDir(store, s, ref.attempt), "facts.json"), JSON.stringify({ reason: "launch failed: " + redact(reason).slice(0, 300) }));
+  }
+  render(store, store.update(s.sessionId, { status: resumed ? "paused" : "failed" }));
+  setState(cfg, repo, n, { ...state, active: undefined,
+    ...(resumed && recorded ? { resume: { ...state.resume!, attempt: ref.attempt } } : {}) });
+  log("job:launch-abandoned", { repo, issue: n, sessionId: s.sessionId, attempt: ref.attempt, reason: redact(reason).slice(0, 300) });
 }
 
 async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string, files: Record<string, string> = {},
@@ -211,6 +239,12 @@ async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode
   const imageDigest = (await docker(["image", "inspect", image, "--format", "{{.Id}}"])).trim();
   if (!/^sha256:[a-f0-9]{64}$/.test(imageDigest)) throw new Error("Invalid job image ID");
   const attempt = newAttempt(repo, issue.number, phase);
+  // Everything that can fail without side effects runs before the reservation (#108)
+  for (const f of Object.keys(files)) {
+    if (!(phase === "accept" && ["verify.json", "verify.md"].includes(f)) && !(phase === "build" && f === "ci-failed.log"))
+      throw new Error("Unexpected phase input");
+  }
+  if (phase === "accept") scenarioSource(cfg, repo, issue.number, revision);
   let session: Session;
   if (mode === "resume") {
     if (!paused?.sessionId || paused.revision !== revision) throw new Error("Unbound or changed session. Explicit retry required.");
@@ -219,66 +253,79 @@ async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode
         s.driver !== "claude-code" || s.originalMode !== paused.mode || s.model !== run.model ||
         s.effort !== (run.effort ?? "default") || s.attempts.at(-1) !== paused.attempt)
       throw new Error("Resume identity mismatch");
-    session = store.update(s.sessionId, { status: "active" });
-  } else {
-    quarantine(cfg, repo, issue.number);
-    session = store.create({ repo, issue: issue.number, phase, originalMode: mode,
-      role: { check: "checker", build: "builder", accept: "acceptor" }[phase],
-      driver: "claude-code", model: run.model, effort: run.effort ?? "default",
-      ...(mode === "retry" && before.lastSession ? { parentSessionId: before.lastSession } : {}),
-    }, "# " + issue.title + "\n\n" + (issue.body ?? ""));
-  }
-  const sessionId = session.sessionId;
-  setState(cfg, repo, issue.number, { ...before, ready: undefined, active: { sessionId, attempt, revision },
-    ...(phase === "check" ? { scenarios: undefined } : {}) });
-  session = store.recordAttempt(sessionId, { sessionId, schemaVersion: 1, attempt, continues: paused?.attempt,
-    imageDigest, cliVersion: "unknown", outcome: "running", startedAt: new Date().toISOString() }, prompt);
-  render(store, session);
-  const { work: dir, args } = mounts(cfg, session, revision);
-  writeJobFile(join(dir, "prompt.md"), prompt);
-  for (const [f, content] of Object.entries(files)) {
-    if (!(phase === "accept" && ["verify.json", "verify.md"].includes(f)) && !(phase === "build" && f === "ci-failed.log"))
-      throw new Error("Unexpected phase input");
-    writeJobFile(join(dir, f), content);
   }
   const github = await runGitHub(cfg, name, repo, { kind: "job", phase, mode: tokenMode, platform });
-  if (phase === "check" && !issue.comments.some((c) => isFactoryComment(c, cfg, repo) && c.body.includes(`${MARK}claimed`))) {
-    await comment(repo, issue.number, "claimed", texts(language).claimed);
+  let ran = false;
+  try {
+    if (mode === "resume") {
+      session = store.update(paused!.sessionId!, { status: "active" });
+    } else {
+      quarantine(cfg, repo, issue.number);
+      session = store.create({ repo, issue: issue.number, phase, originalMode: mode,
+        role: { check: "checker", build: "builder", accept: "acceptor" }[phase],
+        driver: "claude-code", model: run.model, effort: run.effort ?? "default",
+        ...(mode === "retry" && before.lastSession ? { parentSessionId: before.lastSession } : {}),
+      }, "# " + issue.title + "\n\n" + (issue.body ?? ""));
+    }
+    const sessionId = session.sessionId;
+    setState(cfg, repo, issue.number, { ...before, ready: undefined, active: { sessionId, attempt, revision },
+      ...(phase === "check" ? { scenarios: undefined } : {}) });
+    session = store.recordAttempt(sessionId, { sessionId, schemaVersion: 1, attempt, continues: paused?.attempt,
+      imageDigest, cliVersion: "unknown", outcome: "running", startedAt: new Date().toISOString() }, prompt);
+    render(store, session);
+    const { work: dir, args } = mounts(cfg, session, revision);
+    writeJobFile(join(dir, "prompt.md"), prompt);
+    for (const [f, content] of Object.entries(files)) writeJobFile(join(dir, f), content);
+    if (phase === "check" && !issue.comments.some((c) => isFactoryComment(c, cfg, repo) && c.body.includes(`${MARK}claimed`))) {
+      await comment(repo, issue.number, "claimed", texts(language).claimed);
+    }
+    const status = phase === "check" ? "checking" : phase === "build" ? "working" : "accepting";
+    const readyAt = before.ready?.phase === phase && before.ready.mode === mode ? sourceTime(before.ready.at) : null;
+
+    const answers = ["answer", "change-request", "retry", "resume"].includes(mode) ? humanCommentsSinceFactory(cfg, issue, repo) : [];
+    const answerAt = sourceTime(answers[answers.length - 1]?.createdAt);
+    const head = shaOf(opts.head);
+    const facts = [
+      "--label", `sf.session=${sessionId}`, "-e", `FACTORY_SESSION=${sessionId}`,
+      "--label", `sf.attempt=${attempt}`, "--label", `sf.origin=${paused?.phase ?? phase}`,
+      ...(paused?.attempt && ATTEMPT_KEY.test(paused.attempt) ? ["--label", `sf.continues=${paused.attempt}`] : []),
+      ...(paused?.mode && /^[a-z-]{1,40}$/.test(paused.mode) ? ["--label", `sf.origin-mode=${paused.mode}`] : []),
+      ...(answerAt ? ["--label", `sf.answer-at=${answerAt}`] : []),
+      "--label", `sf.ready-at=${readyAt ?? new Date().toISOString()}`, "--label", `sf.slot-wait=${readyAt ? 1 : 0}`,
+      ...(head ? ["--label", `sf.head=${head}`] : []),
+    ];
+    await setStage(cfg, repo, issue, status, { attempt });
+    await syncBoard(cfg, issue.url, status);
+
+    const authVar = process.env.CLAUDE_CODE_OAUTH_TOKEN ? "CLAUDE_CODE_OAUTH_TOKEN" : "ANTHROPIC_API_KEY";
+    ran = true;
+    await docker([
+      "run", "-d", "--name", name,
+      "--label", "software-factory=1", "--label", `sf.repo=${repo}`, "--label", `sf.issue=${issue.number}`, "--label", `sf.phase=${phase}`, "--label", `sf.mode=${mode}`,
+      "--label", `sf.model=${run.model}`, ...(run.effort ? ["--label", `sf.effort=${run.effort}`] : []), ...facts,
+      ...agentLimits(cfg),
+      "-e", `REPO=${repo}`, "-e", `ISSUE=${issue.number}`, "-e", `BRANCH=factory/${issue.number}`,
+      "-e", `MODEL=${run.model}`, ...(run.effort ? ["-e", `EFFORT=${run.effort}`] : []),
+      "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`, "-e", `FACTORY_LANGUAGE=${language}`, "-e", `ATTEMPT=${attempt}`,
+      ...(mode === "resume" ? ["-e", "RESUME=1"] : []),
+      // GitHub: im App-Modus Token als Datei (#76), sonst GH_TOKEN. Werte kommen aus der Umgebung, nicht aus der Kommandozeile.
+      ...github.args, ...(github.app && !canPush(github.permissions!) ? ["-e", "FACTORY_SCREENSHOT_UPLOAD=runner"] : []),
+      "-e", authVar,
+      ...args, imageDigest,
+    ], github.env);
+  } catch (e) {
+    if (!ran) {
+      // No docker run: provably no container. Roll back so a transient error does not fail the issue.
+      await abandonLaunch(cfg, repo, issue.number, attempt, String(e))
+        .catch((x) => log("job:abandon-error", { repo, issue: issue.number, error: String(x).slice(0, 300) }));
+      await endRunToken(cfg, name).catch(() => {});
+    } else {
+      // The response of docker run is ambiguous; reconcile decides after the next inventory.
+      const st = getState(cfg, repo, issue.number);
+      if (st.active?.attempt === attempt) setState(cfg, repo, issue.number, { ...st, active: { ...st.active, launchFailed: true } });
+    }
+    throw e;
   }
-  const status = phase === "check" ? "checking" : phase === "build" ? "working" : "accepting";
-  const readyAt = before.ready?.phase === phase && before.ready.mode === mode ? sourceTime(before.ready.at) : null;
-
-  const answers = ["answer", "change-request", "retry", "resume"].includes(mode) ? humanCommentsSinceFactory(cfg, issue, repo) : [];
-  const answerAt = sourceTime(answers[answers.length - 1]?.createdAt);
-  const head = shaOf(opts.head);
-  const facts = [
-    "--label", `sf.session=${sessionId}`, "-e", `FACTORY_SESSION=${sessionId}`,
-    "--label", `sf.attempt=${attempt}`, "--label", `sf.origin=${paused?.phase ?? phase}`,
-    ...(paused?.attempt && ATTEMPT_KEY.test(paused.attempt) ? ["--label", `sf.continues=${paused.attempt}`] : []),
-    ...(paused?.mode && /^[a-z-]{1,40}$/.test(paused.mode) ? ["--label", `sf.origin-mode=${paused.mode}`] : []),
-    ...(answerAt ? ["--label", `sf.answer-at=${answerAt}`] : []),
-    "--label", `sf.ready-at=${readyAt ?? new Date().toISOString()}`, "--label", `sf.slot-wait=${readyAt ? 1 : 0}`,
-    ...(head ? ["--label", `sf.head=${head}`] : []),
-  ];
-  await setStage(cfg, repo, issue, status, { attempt });
-  await syncBoard(cfg, issue.url, status);
-
-  const authVar = process.env.CLAUDE_CODE_OAUTH_TOKEN ? "CLAUDE_CODE_OAUTH_TOKEN" : "ANTHROPIC_API_KEY";
-
-  await docker([
-    "run", "-d", "--name", name,
-    "--label", "software-factory=1", "--label", `sf.repo=${repo}`, "--label", `sf.issue=${issue.number}`, "--label", `sf.phase=${phase}`, "--label", `sf.mode=${mode}`,
-    "--label", `sf.model=${run.model}`, ...(run.effort ? ["--label", `sf.effort=${run.effort}`] : []), ...facts,
-    ...agentLimits(cfg),
-    "-e", `REPO=${repo}`, "-e", `ISSUE=${issue.number}`, "-e", `BRANCH=factory/${issue.number}`,
-    "-e", `MODEL=${run.model}`, ...(run.effort ? ["-e", `EFFORT=${run.effort}`] : []),
-    "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`, "-e", `FACTORY_LANGUAGE=${language}`, "-e", `ATTEMPT=${attempt}`,
-    ...(mode === "resume" ? ["-e", "RESUME=1"] : []),
-    // GitHub: im App-Modus Token als Datei (#76), sonst GH_TOKEN. Werte kommen aus der Umgebung, nicht aus der Kommandozeile.
-    ...github.args, ...(github.app && !canPush(github.permissions!) ? ["-e", "FACTORY_SCREENSHOT_UPLOAD=runner"] : []),
-    "-e", authVar,
-    ...args, imageDigest,
-  ], github.env);
   log("job:started", { repo, issue: issue.number, phase, mode, container: name, model: run.model, effort: run.effort ?? null, attempt });
 }
 

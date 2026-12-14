@@ -3559,16 +3559,24 @@ test("#108 concurrent ticks reserve once, restart reattaches, lost launch fails 
     assert.equal(await reconcile(config, "a/b", i, [live]), false);
     await assert.rejects(launch(config, "a/b", i, "check", "new"), /reserved/);
     assert.equal(store.load(active.sessionId).attempts.length, 1);
+    calls.length = 0;
     assert.equal(await reconcile(config, "a/b", i, []), true);
     assert.equal(store.load(active.sessionId).status, "failed");
     assert.equal(getState(config, "a/b", 7).active, undefined);
+    const lostComment = calls.find((x) => x.cmd[1] === "issue" && x.cmd[2] === "comment")?.stdin ?? "";
+    assert.match(lostComment, /Der Lauf ist verloren gegangen/, "localised like every other factory comment");
 
     failSessionLaunch = true;
     await assert.rejects(launch(config, "a/b", i, "build", "retry"), /launch failed/);
     const next = getState(config, "a/b", 7).active!;
     assert.notEqual(next.sessionId, active.sessionId);
-    await reconcile(config, "a/b", i, []);
+    assert.equal(next.launchFailed, true);
+    calls.length = 0;
+    assert.equal(await reconcile(config, "a/b", i, []), true);
+    // docker run failed and no container exists: the start is rolled back, the issue is not failed
     assert.equal(store.load(next.sessionId).status, "failed");
+    assert.equal(getState(config, "a/b", 7).active, undefined);
+    assert.ok(!calls.some((x) => x.cmd[1] === "issue" && (x.cmd[2] === "comment" || x.cmd.includes("factory:failed"))));
     assert.equal(store.list().sessions.length, 2);
   } finally { failSessionLaunch = false; listIssues = "[]"; }
 });
@@ -3580,4 +3588,46 @@ test("#108 failure comments cannot publish private check or acceptance output", 
     assert.match(r.failedComment, /software-factory:failed/);
     assert.doesNotMatch(r.failedComment, /SCENARIO_MARKER/);
   }
+});
+
+test("#108 a transient error before docker run rolls the start back instead of failing the issue", async () => {
+  const config = cfg();
+  const i = issue([]) as any;
+  const store = new SessionStore(config.dataDir);
+  try {
+    calls.length = 0;
+    failWith = (cmd) => cmd[1] === "issue" && cmd[2] === "edit" && cmd.includes("factory:working") ? "HTTP 502" : null;
+    await assert.rejects(launch(config, "a/b", i, "build", "retry"), /502/);
+    assert.equal(getState(config, "a/b", 7).active, undefined);
+    const [first] = store.list().sessions;
+    assert.equal(first.status, "failed");
+    assert.match(readFileSync(join(store.path(first.sessionId), "SESSION.md"), "utf8"), /launch failed/);
+    assert.ok(!calls.some((x) => x.cmd.includes("software-factory=1")), "no container was started");
+    failWith = () => null;
+    await launch(config, "a/b", i, "build", "retry");
+    assert.ok(getState(config, "a/b", 7).active);
+
+    // A continuation goes back to paused and stays resumable
+    const resumed = cfg();
+    await pausedSession(resumed);
+    const paused = getState(resumed, "a/b", 7).resume!;
+    failWith = (cmd) => cmd[1] === "issue" && cmd[2] === "edit" && cmd.includes("factory:working") ? "HTTP 502" : null;
+    await assert.rejects(launch(resumed, "a/b", i, "build", "resume"), /502/);
+    const rs = new SessionStore(resumed.dataDir), s = rs.load(paused.sessionId!);
+    assert.equal(s.status, "paused");
+    assert.equal(rs.attempts(s).at(-1)!.outcome, "interrupted");
+    assert.equal(getState(resumed, "a/b", 7).resume!.attempt, s.attempts.at(-1));
+    failWith = () => null;
+    calls.length = 0;
+    await launch(resumed, "a/b", i, "build", "resume");
+    assert.ok(calls.find((x) => x.cmd[0] === "docker" && x.cmd[1] === "run" && x.cmd.includes("software-factory=1"))?.cmd.includes("RESUME=1"));
+    assert.equal(rs.load(paused.sessionId!).attempts.length, 3);
+  } finally { failWith = () => null; }
+});
+
+test("#108 scenarios and pauses are bound to the spec, not to the issue title", async () => {
+  const config = cfg();
+  const base = await revisionOf(config, "a/b", issue([]) as any);
+  assert.equal(await revisionOf(config, "a/b", { ...issue([]), title: "Renamed" } as any), base);
+  assert.notEqual(await revisionOf(config, "a/b", { ...issue([]), body: "Changed spec" } as any), base);
 });
