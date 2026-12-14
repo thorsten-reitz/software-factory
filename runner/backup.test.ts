@@ -66,7 +66,10 @@ function fixture(t: TestContext, mode = "history") {
 test("lost PUT response, merge before first scan, restart, duplicate pass and independent discovery", async t => {
   const { cfg, store, workspace, run, id, objects, fault, connect, root } = fixture(t);
   store.update(id, { status: "completed" });
-  store.markMerged(repo, 7);
+  store.withSnapshot(id, () => {
+    assert.equal(store.markMerged(repo, 7).length, 1);
+    assert.ok(existsSync(join(store.path(id), "merged")));
+  });
   assert.ok(existsSync(workspace));
   fault.interrupt = true;
   const result = await run();

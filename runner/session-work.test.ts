@@ -116,12 +116,21 @@ test("real Docker phase mounts isolate histories, handovers, worktrees and stash
   skip: process.env.FACTORY_DOCKER_TEST !== "1", timeout: 180000,
 }, t => {
   const { cfg, create, store } = fixture(t);
+  cfg.repos = ["one/app"];
+  cfg.backup = { enabled: true, bucket: "private", endpoint: "https://fixture.invalid" };
+  mkdirSync(join(cfg.dataDir, "archives"));
+  writeFileSync(join(cfg.dataDir, "archives/worker.json"), "PRIVATE_QUEUE");
+  writeFileSync(join(cfg.dataDir, "infisical-backup.json"), '{"clientSecret":"TEST_BACKUP_SECRET"}');
   const image = "node:24-bookworm";
   const run = (args: string[], script: string) => execFileSync("docker", ["run", "--rm", "--network=none",
     "--user", String(uid), "--mount", `type=bind,source=${join(import.meta.dirname, "../image/bin")},target=/tools,readonly`,
     ...args, image, "bash", "-euc", script], { timeout: 150000 });
   const s = create("check"), check = mounts(cfg, s, "v1");
   run(check.args, `
+    test ! -e /etc/software-factory/credentials/infisical-backup.json
+    test ! -e /run/credentials/software-factory-backup.service
+    if env | grep -E 'R2_ACCESS_KEY_ID|R2_SECRET_ACCESS_KEY|TEST_BACKUP_SECRET'; then exit 1; fi
+    if grep -rE 'PRIVATE_QUEUE|TEST_BACKUP_SECRET' /work /scenarios; then exit 1; fi
     echo hidden > /scenarios/scenarios.md
     echo hidden > /work/claude-sessions/secret
     echo hidden > /work/claude.err
@@ -157,6 +166,7 @@ test("real Docker phase mounts isolate histories, handovers, worktrees and stash
     if grep -rE 'hidden|builder' /work; then exit 1; fi
   `);
   assert.equal(store.load(s.sessionId).status, "completed");
+  assert.equal(store.load(s.sessionId).pendingBackup, true);
 });
 
 test("merge drops checkouts, provider files and raw output but keeps history; one bad session never stops the rest", t => {

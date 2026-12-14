@@ -286,10 +286,12 @@ export class SessionStore {
     for (const s of this.list().sessions) {
       if (s.repo !== repo || s.issue !== issue) continue;
       try {
-        // Persist the cleanup intent even if a capture currently owns the lock.
-        atomic(join(this.path(s.sessionId), "merged"), "merged\n");
+        // A pending capture may own the lock. Leave an intent for the worker
+        // even in that case. Other sessions keep the original locking order.
+        const mark = () => atomic(join(this.path(s.sessionId), "merged"), "merged\n");
+        if (s.pendingBackup) mark();
         this.pruneRecoverable(s.sessionId);
-        if (s.localDays !== null) this.expire(s.sessionId);
+        if (s.localDays !== null && !this.expire(s.sessionId) && !s.pendingBackup) mark();
       } catch (e) { failed.push({ sessionId: s.sessionId, error: String(e) }); }
     }
     return failed;
@@ -303,7 +305,7 @@ export class SessionStore {
       try {
         if (lstatSync(join(this.root, id)).isDirectory() &&
             lstatSync(join(this.root, id, "merged"), { throwIfNoEntry: false })?.isFile()) {
-          this.pruneRecoverable(id);
+          if (this.backedUp(this.load(id).repo)) this.pruneRecoverable(id);
           this.expire(id, now);
         }
       } catch (e) { failed.push({ sessionId: id, error: String(e) }); }
