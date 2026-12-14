@@ -30,7 +30,7 @@ import { OPTION_LETTERS } from "../runner/report.ts";
 import { listTriageContainers, triagePending, triageRequestDir, triageRequestFile, triageView } from "../runner/triage.ts";
 import { comparePeriods, computeStats, statRows, statsCommand, type Lang } from "./stats.ts";
 import { ciWaiting, currentStep, eventsAll, issueTimeline, knownGates, metricsOf, needsOf, refreshRepoGates } from "./timeline.ts";
-import { checksView, grafanaLinks, serverCapacity } from "./health.ts";
+import { backupView, checksView, grafanaLinks, serverCapacity } from "./health.ts";
 import { indexByIssue, repoLanes } from "./overview.ts";
 import { fetchReleases, highestTag, readReleaseState, repoFromRemote, rollbackTarget, versionView } from "./release.ts";
 import { REPO_ACTIONS, attachableRepos, repoCommand, resetRepoCaches, type RepoActionKind } from "./repos.ts";
@@ -689,6 +689,7 @@ export async function status(cfg: Config, login: string) {
     holdUntil: heldUntil(cfg) ? new Date(heldUntil(cfg)).toISOString() : null,
     previews: previews.filter((p) => p.running).map((p) => ({ repo: p.repo, issue: p.issue, link: previewLink(cfg, p.slot) })),
     heartbeat: { configured: !!cfg.heartbeatUrl, ...(state.heartbeat ?? {}) },
+    backup: backupView(cfg, now),
     projectBoard: boardView(cfg, state),
     incidents: !!cfg.incidents?.enabled,
     action,

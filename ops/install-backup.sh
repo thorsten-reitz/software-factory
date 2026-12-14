@@ -10,6 +10,10 @@ export FACTORY_ARCHIVE_SIGNING_KEY=/etc/software-factory/credentials/signing.pem
 if [ "\$1" = run ]; then
   exec flock -n /run/software-factory-backup.lock /root/.bun/bin/bun "$root/scripts/factory-backup.ts" "\$@"
 fi
+# A release waits for a running pass instead of racing it
+if [ "\$1" = release ]; then
+  exec flock -w 3600 /run/software-factory-backup.lock /root/.bun/bin/bun "$root/scripts/factory-backup.ts" "\$@"
+fi
 exec /root/.bun/bin/bun "$root/scripts/factory-backup.ts" "\$@"
 EOF
 chmod 700 /usr/local/bin/factory-backup

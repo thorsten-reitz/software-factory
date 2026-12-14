@@ -50,7 +50,8 @@ the example endpoint, bucket and repo. Start with the timer disabled.
     "staleMinutes": 120,
     "minFreeMiB": 1024,
     "factoryLocalDays": 7,
-    "factoryRemoteDays": 90
+    "factoryRemoteDays": 90,
+    "heartbeatUrl": "https://hc-ping.com/YOUR-PRIVATE-UUID"
   },
   "archives": {
     "owner/repo": {
@@ -96,19 +97,38 @@ journalctl -u software-factory-backup.service -n 30
 
 - The timer checks once a minute. A terminal or interrupted session write
   sets a pending flag before merge cleanup can run. The worker scans for
-  changes and backfills existing sessions. Paused sessions are captured
-  every interval. An active attempt cannot be captured consistently by the
-  local producer. After the interval the worker alerts and defers until it
-  stops. A pause that ends between scans can be superseded. Already sealed
-  snapshots remain queued. Factory snapshots run on config or release
-  changes and daily.
-- Monitor the timer, service failures and the exit code of `factory-backup
-  status` externally. Times are Unix milliseconds. A missing or five-minute
-  old heartbeat, failed captures or uploads, unverified work older than
+  changes and backfills existing sessions. Each session is captured once per
+  change of its state; an unchanged paused workspace is not captured again.
+  An active attempt cannot be captured consistently by the local producer:
+  it waits until the attempt is interrupted or completes. That is routine and
+  no alert; `status` lists such sessions under `deferred` once they have run
+  longer than intervalMinutes, and the admin page counts them. A pause that
+  ends between scans can be superseded. Already sealed snapshots remain
+  queued. Factory snapshots run on config or release changes and daily.
+- Set `backup.heartbeatUrl` to a private healthchecks.io ping URL. After
+  each pass without alerts the worker pings it; after alerts or an error it
+  pings `URL/fail`. Give the check a one-minute period and a grace period
+  such as ten minutes, so a stopped timer, broken credentials or a full disk
+  reach you. The admin page shows the last verified copy, open work and
+  alerts under **System → State**. Times in `factory-backup status` are Unix
+  milliseconds. Failed captures or uploads, unverified work older than
   staleMinutes and low disk space generate alerts. Check credentials,
   available space, Git state and [quarantine](local-archives.md). Resolve
   the cause and restart the oneshot. Retries back off from one to 60
   minutes. Low space blocks new captures. Uploads of sealed files continue.
+- A session whose recoverable capture is rejected for good (size limits,
+  symbolic links, quarantine) or whose repository no longer has backups
+  keeps its workspace after merge. Release that hold explicitly:
+
+  ```sh
+  factory-backup release "$id"
+  ```
+
+  With backups requested it requires a verified history (or metadata) copy
+  of the session's current state that reads back intact. It records who
+  released it and why in `backup-released.json` in the session folder,
+  stops the worker from retrying the recoverable capture of that state and
+  prunes a merged workspace at once. It waits for a running pass.
 - The private `archives/worker.json` under dataDir records requests, opaque
   keys and receipts. No secrets are needed to inspect status. Keep it with
   the local sealed files. An endpoint or bucket change requires a planned
@@ -124,8 +144,11 @@ journalctl -u software-factory-backup.service -n 30
   adds eligible provider state. Old pruned workspaces cannot be recovered.
   The producer's size, Git and screening limits still apply.
 - Lifetimes are in days from scheduling, recorded per copy. Omitted session
-  lifetimes retain the corresponding archives indefinitely. Keep recovery
-  for less time than history. The factory defaults are shown above. The
+  lifetimes default to 7 days local and 30 days remote for recovery copies,
+  30 days local and 365 days remote for history. Keep recovery for less time
+  than history. The factory defaults are shown above. Records of copies that
+  are gone both locally and remotely leave `worker.json`; the newest record
+  per session and kind stays so the same state is not captured twice. The
   latest paused and factory remote copies wait for a verified successor.
   Local session history follows sessionLocalDays independently. Merge
   prunes eligible working data only after the required remote checks.

@@ -1,5 +1,6 @@
 // Host worker. Never imported by the job image or run as part of a scheduler tick.
 import { existsSync, writeFileSync, statfsSync, unlinkSync } from "node:fs";
+import { userInfo } from "node:os";
 import { basename, join } from "node:path";
 import type { Config } from "./config.ts";
 import { atomic, SessionStore, type Session } from "./sessions.ts";
@@ -16,7 +17,12 @@ type Task = {
   localDays?: number; remoteDays?: number; localDeleted?: boolean; remoteDeleted?: boolean;
   failures: number; retry: number; error?: string;
 };
-type State = { version: 1; destination: string; tasks: Task[]; checked: number; alerts: string[] };
+/** deferred: running sessions whose capture waits for interruption or completion. Informational, not an alert. */
+type State = { version: 1; destination: string; tasks: Task[]; checked: number; alerts: string[]; deferred?: string[] };
+/** Lifetimes in days when a repository's archive policy sets none: recovery copies are short-lived, history lasts longer */
+export const DEFAULT_DAYS = { localRecovery: 7, remoteRecovery: 30, localHistory: 30, remoteHistory: 365 };
+/** Record of an operator releasing a session's backup hold, kept in the session folder */
+const RELEASED = "backup-released.json";
 export type WorkerOptions = {
   now?: number; freeMiB?: number; release: string; keys: SealKeys;
   connect: () => Promise<Storage>;
@@ -50,6 +56,12 @@ function revision(s: Session, cfg: Config) {
 function enabled(cfg: Config, repo: string) {
   return cfg.repos.includes(repo) && policy(cfg, repo).mode !== "off";
 }
+function releasedRevision(store: SessionStore, id: string): string | null {
+  const file = join(store.path(id), RELEASED);
+  if (!existsSync(file)) return null;
+  try { return String(JSON.parse(regular(file, 65536).data.toString()).revision); } catch { return null; }
+}
+
 function local(root: string, t: Task) {
   const data = regular(join(root, t.file!), maxArchive).data;
   requireValid(hash(data) === t.sha && data.subarray(0, 8).toString() === "SFARCH01", "Damaged local archive");
@@ -74,7 +86,7 @@ export function backupStatus(cfg: Config, now = Date.now()) {
   const latest = Math.max(0, ...state.tasks.filter(t => verified(t, state)).map(t => t.receipt!.verified));
   return { checked: state.checked, latestVerified: latest, pending: pending.length,
     failures: state.tasks.filter(t => t.error).map(t => ({ source: t.source, kind: t.kind, reason: t.error, retry: t.retry })),
-    alerts: [...new Set(alerts)] };
+    deferred: state.deferred ?? [], alerts: [...new Set(alerts)] };
 }
 
 export async function backupPass(cfg: Config, opts: WorkerOptions) {
@@ -89,6 +101,7 @@ export async function backupPass(cfg: Config, opts: WorkerOptions) {
   const byId = new Map(sessions.map(s => [s.sessionId, s]));
   const alert = (msg: string) => state.alerts.push(msg);
   state.alerts = [];
+  state.deferred = [];
   if (invalid.length) alert("Unreadable sessions: " + invalid.length);
   let connection: Promise<Storage> | undefined;
   const remote = () => connection ??= opts.connect();
@@ -98,15 +111,18 @@ export async function backupPass(cfg: Config, opts: WorkerOptions) {
   const fresh = new Set<Task>();
   const scope = hash(JSON.stringify(cfg.repos.filter(repo => enabled(cfg, repo)).sort()));
   function schedule(source: string, rev: string, kind: Task["kind"], s?: Session) {
+    // A session is captured once per change; an unchanged paused workspace gives an identical copy.
+    // The factory is captured again daily.
     const latest = state.tasks.findLast(t => t.source === source && t.kind === kind);
-    if (latest && latest.revision === rev && (!verified(latest, state) ||
-        (kind === "factory" ? now - latest.created < day : s?.status !== "paused" || now - latest.created < interval))) return;
+    if (latest && latest.revision === rev && (kind !== "factory" || !verified(latest, state) || now - latest.created < day)) return;
     const p = s && policy(cfg, s.repo), keep = s?.preserve ?? false;
     state.tasks.push({ source, revision: rev, repo: s?.repo, kind, created: now, key: objectName(keep), keep,
       scope: s ? undefined : scope, native: kind === "recoverable" && p?.native,
       failures: 0, retry: 0,
-      localDays: p ? kind === "recoverable" ? p.localRecoveryDays : p.localHistoryDays : setting(dest!.factoryLocalDays, 7, 0),
-      remoteDays: p ? kind === "recoverable" ? p.remoteRecoveryDays : p.remoteHistoryDays : setting(dest!.factoryRemoteDays, 90),
+      localDays: p ? kind === "recoverable" ? p.localRecoveryDays ?? DEFAULT_DAYS.localRecovery : p.localHistoryDays ?? DEFAULT_DAYS.localHistory
+        : setting(dest!.factoryLocalDays, 7, 0),
+      remoteDays: p ? kind === "recoverable" ? p.remoteRecoveryDays ?? DEFAULT_DAYS.remoteRecovery : p.remoteHistoryDays ?? DEFAULT_DAYS.remoteHistory
+        : setting(dest!.factoryRemoteDays, 90),
     });
   }
 
@@ -115,15 +131,17 @@ export async function backupPass(cfg: Config, opts: WorkerOptions) {
   for (const s of sessions) {
     if (!enabled(cfg, s.repo)) continue;
     if (s.status === "active") {
-      if (now - Date.parse(s.updatedAt) >= interval) alert(s.sessionId + ": active workspace, capture deferred until interruption or completion");
+      // A running build is routine. It is captured at its next interruption or completion.
+      if (now - Date.parse(s.updatedAt) >= interval) state.deferred!.push(s.sessionId);
       continue;
     }
     const mode = policy(cfg, s.repo).mode;
     const rev = revision(s, cfg);
     if (mode === "recoverable") {
       schedule(s.sessionId, rev, "history", s);
-      // A pre-installation history may already have been pruned at merge.
+      // A pre-installation history may already have been pruned at merge; an operator may have released this revision.
       if (!s.pendingBackup && !existsSync(join(store.path(s.sessionId), "workspace"))) continue;
+      if (releasedRevision(store, s.sessionId) === rev) continue;
     }
     if (mode !== "off") schedule(s.sessionId, rev, mode, s);
   }
@@ -139,6 +157,7 @@ export async function backupPass(cfg: Config, opts: WorkerOptions) {
     if (t.file || t.receipt) return true;
     if (t.kind === "factory") return t.revision === configHash;
     const s = byId.get(t.source);
+    if (s && t.kind === "recoverable" && releasedRevision(store, s.sessionId) === t.revision) return false;
     return !s || (enabled(cfg, s.repo) && t.revision === revision(s, cfg));
   });
   save();
@@ -287,10 +306,54 @@ export async function backupPass(cfg: Config, opts: WorkerOptions) {
       t.error = undefined;
     } catch { failed(t, "Retention or receipt verification failed"); }
   }
+  // Forget copies that are gone locally and remotely. The newest record per source and kind stays while its session
+  // exists: it stops an unchanged revision from being captured again.
+  state.tasks = state.tasks.filter(t => !(t.localDeleted && t.remoteDeleted) ||
+    (state.tasks.findLast(n => n.source === t.source && n.kind === t.kind) === t &&
+      (t.kind === "factory" || byId.has(t.source) || invalid.some(i => i.sessionId === t.source))));
   if (state.tasks.some(t => !permitted(t) && !verified(t, state))) alert("Queued upload blocked by current policy");
   if (state.tasks.some(t => t.error)) alert("Backup failures. Inspect factory-backup status");
   if (state.tasks.some(t => !verified(t, state) && now - t.created >= stale)) alert("Stale unverified backups");
   state.checked = now;
   save();
   return backupStatus(cfg, now);
+}
+
+/**
+ * Release a session's backup hold by operator decision, for example when its recoverable capture is rejected for good
+ * (size, links, quarantine) or backups no longer apply to its repository. With backups requested, a verified history
+ * (or metadata) copy of the current revision must exist and read back intact. The decision is recorded in the session
+ * folder; the worker stops retrying the recoverable capture of that revision. Merged sessions are pruned at once.
+ */
+export async function releaseHold(cfg: Config, id: string, opts: { connect?: () => Promise<Storage>; by?: string; now?: number } = {}) {
+  const store = new SessionStore(cfg.dataDir), s = store.load(id), now = opts.now ?? Date.now();
+  requireValid(s.pendingBackup, "No backup hold on this session");
+  requireValid(s.status !== "active", "Session is running");
+  let reason = "backups not requested for this repository";
+  if (cfg.backup?.enabled === true && enabled(cfg, s.repo)) {
+    const state = stateOf(cfg, cfg.backup), rev = revision(s, cfg);
+    const kind = policy(cfg, s.repo).mode === "metadata" ? "metadata" : "history";
+    const t = state.tasks.findLast(t => t.source === id && t.kind === kind && t.revision === rev && verified(t, state) && !t.remoteDeleted);
+    requireValid(t && opts.connect, "No verified " + kind + " backup of the current session state. Wait for the worker or check factory-backup status");
+    const data = await (await opts.connect()).get(t.key);
+    requireValid(data && hash(data) === t.sha, "The remote " + kind + " copy does not read back intact");
+    reason = "operator accepted the verified " + kind + " backup " + t.key;
+  }
+  atomic(join(store.path(id), RELEASED), JSON.stringify({ revision: revision(s, cfg), at: new Date(now).toISOString(),
+    by: opts.by ?? process.env.SUDO_USER ?? userInfo().username, reason }) + "\n");
+  requireValid(store.acknowledgeBackup(s), "The session changed meanwhile. Run the command again");
+  const pruned = existsSync(join(store.path(id), "merged")) && store.pruneRecoverable(id);
+  return { sessionId: id, released: true, reason, pruned };
+}
+
+/** healthchecks.io-style ping: the URL after a clean pass, URL/fail otherwise. Never throws. */
+export async function pingHeartbeat(url: string | undefined, ok: boolean) {
+  if (!url) return null;
+  try {
+    const u = new URL(url);
+    if (u.protocol !== "https:" || u.username || u.password) return false;
+    const res = await fetch(url.replace(/\/+$/, "") + (ok ? "" : "/fail"), { signal: AbortSignal.timeout(10_000), redirect: "error" });
+    await res.body?.cancel();
+    return res.ok;
+  } catch { return false; }
 }

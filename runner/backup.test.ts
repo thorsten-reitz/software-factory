@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { SessionStore } from "./sessions.ts";
 import type { Config } from "./config.ts";
 import { verifyArchive } from "./archive-restore.ts";
-import { backupPass, backupStatus } from "./backup-worker.ts";
+import { backupPass, backupStatus, DEFAULT_DAYS, releaseHold } from "./backup-worker.ts";
 import { hash, storage } from "./backup-storage.ts";
 
 const rsa = generateKeyPairSync("rsa", { modulusLength: 3072 }), ed = generateKeyPairSync("ed25519");
@@ -129,19 +129,21 @@ test("recoverable expires separately from history, merge after verification", { 
   assert.ok(objects.has(queue().find((x: any) => x.kind === "history").key));
 });
 
-test("paused intervals, pressure, stale worker, config change and indefinite preservation", async t => {
+test("running builds wait without alarm, paused sessions once per change, pressure, stale worker, config change and indefinite preservation", async t => {
   const { store, run, id, objects, queue, cfg, start } = fixture(t);
-  assert.ok((await run(31 * minute, 0)).alerts.some(x => x.includes("active")));
+  const busy = await run(31 * minute, 0);
+  assert.ok(!busy.alerts.some(x => x.includes(id)), "a long build is routine, not an alert");
+  assert.deepEqual(busy.deferred, [id]);
   store.update(id, { status: "paused" });
   assert.ok((await run(32 * minute, 0)).alerts.includes("Low disk space"));
   await run(35 * minute);
   assert.ok(backupStatus(cfg, start + 45 * minute).alerts.length);
   await run(65 * minute);
-  assert.equal(objects.size, 3);
+  assert.equal(objects.size, 2, "an unchanged paused workspace is not captured again");
   store.update(id, { preserve: true, status: "completed" });
   cfg.label = "changed";
   await run(66 * minute);
-  assert.equal(objects.size, 5);
+  assert.equal(objects.size, 4);
   await run(100 * day);
   for (const x of queue().filter((x: any) => x.source === id)) {
     assert.match(x.key, /\/keep\//);
@@ -182,4 +184,50 @@ test("a factory capture sealed before a repository change is dropped instead of 
   assert.equal(factory.length, 1);
   assert.ok(factory[0].receipt && factory[0].file !== sealed);
   assert.ok(!existsSync(join(archives, sealed)));
+});
+
+test("default lifetimes, queue pruning and an operator release of a stuck hold", async t => {
+  const { cfg, store, run, id, queue, objects, connect } = fixture(t, "recoverable");
+  for (const k of ["remoteRecoveryDays", "localRecoveryDays", "remoteHistoryDays", "localHistoryDays"]) delete (cfg.archives as any)[repo][k];
+  store.update(id, { status: "completed" });
+  // The workspace is not a Git checkout: the recoverable capture is rejected on every pass and holds the workspace
+  await run(1 * minute);
+  await run(200 * minute);
+  const history = queue().find((x: any) => x.kind === "history");
+  assert.deepEqual([history.localDays, history.remoteDays], [DEFAULT_DAYS.localHistory, DEFAULT_DAYS.remoteHistory]);
+  assert.ok(history.receipt);
+  const stuck = queue().find((x: any) => x.kind === "recoverable");
+  assert.deepEqual([stuck.localDays, stuck.remoteDays, !!stuck.error], [DEFAULT_DAYS.localRecovery, DEFAULT_DAYS.remoteRecovery, true]);
+  assert.equal(store.load(id).pendingBackup, true);
+  store.markMerged(repo, 7);
+  assert.ok(existsSync(join(store.path(id), "workspace")), "held until released");
+  await assert.rejects(releaseHold(cfg, id, {}), /No verified history/);
+  const result = await releaseHold(cfg, id, { connect, by: "operator" });
+  assert.deepEqual([result.released, result.pruned], [true, true]);
+  assert.ok(!existsSync(join(store.path(id), "workspace")));
+  assert.match(readFileSync(join(store.path(id), "backup-released.json"), "utf8"), /"by":"operator".*verified history/);
+  assert.equal(store.load(id).pendingBackup, false);
+  const after = await run(201 * minute);
+  assert.ok(!queue().some((x: any) => x.kind === "recoverable"), "the released capture is not retried");
+  assert.deepEqual(after.alerts, []);
+  // Both copies past their lifetimes: older factory records go, the newest record per source stays
+  for (const days of [400, 401, 800]) await run(days * day);
+  const factory = queue().filter((x: any) => x.kind === "factory");
+  assert.equal(factory.length, 1, "superseded factory records whose copies are gone are forgotten");
+  const kept = queue().filter((x: any) => x.source === id && x.kind === "history");
+  assert.equal(kept.length, 1);
+  assert.ok(kept[0].localDeleted && kept[0].remoteDeleted, "the newest record stays and prevents a second capture");
+  assert.ok(objects.size >= 1);
+  await assert.rejects(releaseHold(cfg, id, { connect }), /No backup hold/);
+});
+
+test("the admin page reads the worker state without credentials", async t => {
+  const { cfg, store, id, run } = fixture(t);
+  const { backupView } = await import("../admin/health.ts");
+  assert.deepEqual(backupView({ ...cfg, backup: undefined } as Config), { enabled: false });
+  store.update(id, { status: "completed" });
+  const r = await run(minute);
+  const view = backupView(cfg, Date.now() + minute) as any;
+  assert.equal(view.enabled, true);
+  assert.ok(view.latestVerified && view.pending === r.pending && Array.isArray(view.alerts) && view.heartbeat === false);
 });

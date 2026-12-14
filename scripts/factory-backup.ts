@@ -5,21 +5,33 @@ import { writeKeys } from "../runner/archive-cli.ts";
 import { seal, requireValid } from "../runner/archive-envelope.ts";
 import { regular } from "../runner/archive-files.ts";
 import { hash, objectName, remote } from "../runner/backup-storage.ts";
-import { backupPass, backupStatus } from "../runner/backup-worker.ts";
+import { backupPass, backupStatus, pingHeartbeat, releaseHold } from "../runner/backup-worker.ts";
 
 async function main() {
   const [command, ...args] = process.argv.slice(2);
   const cfg = loadConfig();
   if (command === "status" || command === "run") {
     if (!cfg.backup?.enabled) { console.log("Backup disabled"); return; }
-    const runner = join(cfg.dataDir, "runner.json");
-    const version = command === "run" && existsSync(runner) ?
-      JSON.parse(regular(runner, 1_000_000).data.toString()).version : null;
-    const result = command === "status" ? backupStatus(cfg) : await backupPass(cfg, {
-      release: typeof version === "string" ? version : "unknown", keys: writeKeys(), connect: () => remote(cfg),
-    });
+    let result;
+    try {
+      const runner = join(cfg.dataDir, "runner.json");
+      const version = command === "run" && existsSync(runner) ?
+        JSON.parse(regular(runner, 1_000_000).data.toString()).version : null;
+      result = command === "status" ? backupStatus(cfg) : await backupPass(cfg, {
+        release: typeof version === "string" ? version : "unknown", keys: writeKeys(), connect: () => remote(cfg),
+      });
+    } catch (e) {
+      if (command === "run") await pingHeartbeat(cfg.backup.heartbeatUrl, false);
+      throw e;
+    }
+    if (command === "run") await pingHeartbeat(cfg.backup.heartbeatUrl, result.alerts.length === 0);
     console.log(JSON.stringify(result, null, 2));
     if (result.alerts.length) process.exitCode = 1;
+  } else if (command === "release" && args.length === 1) {
+    const backups = cfg.backup?.enabled === true;
+    // Its refusals are operator guidance and contain no secrets
+    try { console.log(JSON.stringify(await releaseHold(cfg, args[0], backups ? { connect: () => remote(cfg) } : {}), null, 2)); }
+    catch (e) { console.error(e instanceof Error ? e.message : "Release failed"); process.exitCode = 1; }
   } else if (command === "list") {
     for (const key of await (await remote(cfg)).list()) console.log(key);
   } else if (command === "download" && args.length === 2) {
@@ -37,7 +49,7 @@ async function main() {
     requireValid(await client.get(key) === null, "Probe still present");
     console.log("Verified upload, listing, readback and removal");
   } else {
-    console.error("Usage: factory-backup status | run | list | download KEY NEW_FILE | smoke");
+    console.error("Usage: factory-backup status | run | release SESSION_ID | list | download KEY NEW_FILE | smoke");
     process.exitCode = 2;
   }
 }
