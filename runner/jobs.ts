@@ -453,9 +453,11 @@ export async function finish(cfg: Config, c: Container, reason?: string, opts: {
     const when = resumeAt.toISOString().replace("T", " ").slice(0, 16) + " UTC";
     await comment(c.repo, c.issue, `paused:${c.phase}`, t.paused(when, resumeCount, MAX_RESUMES));
   } else {
+    // The issue is visible to subsequent phases. Check and acceptance logs are private.
     let detail = typeof result.result === "string" ? result.result.slice(-1500) : "";
     if (!detail) detail = errTail.slice(-800);
     if (!detail) detail = containerLog.slice(-800);
+    if (c.phase !== "build") detail = "";
     detail = redact(detail).replace(/```/g, "'''").trim();
     if (state.resume) setState(cfg, c.repo, c.issue, { ...state, resume: undefined });
     const issue = JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo, "--json", "number,title,body,url,labels,comments"]));

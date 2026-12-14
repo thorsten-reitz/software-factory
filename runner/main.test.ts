@@ -3572,3 +3572,12 @@ test("#108 concurrent ticks reserve once, restart reattaches, lost launch fails 
     assert.equal(store.list().sessions.length, 2);
   } finally { failSessionLaunch = false; listIssues = "[]"; }
 });
+
+test("#108 failure comments cannot publish private check or acceptance output", async () => {
+  for (const phase of ["check", "accept"] as const) {
+    const r = await finishRun(phase, { "claude.jsonl": result({ result: "SCENARIO_MARKER", is_error: true }),
+      "claude.err": "SCENARIO_MARKER" }, 1);
+    assert.match(r.failedComment, /software-factory:failed/);
+    assert.doesNotMatch(r.failedComment, /SCENARIO_MARKER/);
+  }
+});

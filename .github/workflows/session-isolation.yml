@@ -24,4 +24,4 @@ jobs:
         run: |
           bash -n image/bin/factory-report
           bash -n image/entrypoint.sh
-          node --test runner/sessions.test.ts runner/session-work.test.ts
+          node --test runner/*.test.ts admin/main.test.ts scripts/pipelines-version.test.ts
