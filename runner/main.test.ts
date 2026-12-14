@@ -1,6 +1,7 @@
 // Regressionstests für die sicherheitsrelevanten Teile des Runners und für factory-verify.
 // Ausführen: node --test runner/main.test.ts   (Node 22.6+; braucht kein GitHub, kein Docker, keine Tokens)
 
+import { recoveryDecision, RecoveryError, runtimeBinding, retryRequested } from "./recovery.ts";
 import { SessionStore } from "./sessions.ts";
 import { getState, setState } from "./issues.ts";
 import { mounts, revisionOf } from "./session-work.ts";
@@ -34,7 +35,7 @@ function workOf(dataDir: string, repo = "a/b") {
   return join(dataDir, "sessions", active.sessionId, "attempts", active.attempt, "work");
 }
 
-async function pausedSession(config: Config, mode: "rework" | "update" = "rework", model = "opus", effort?: string) {
+async function pausedSession(config: Config, mode: "rework" | "update" | "reverify" = "rework", model = "opus", effort?: string) {
   const store = new SessionStore(config.dataDir);
   const { sessionId } = store.create({ repo: "a/b", issue: 7, phase: "build", role: "builder", driver: "claude-code",
     model, effort: effort ?? "default", originalMode: mode }, "task");
@@ -43,10 +44,18 @@ async function pausedSession(config: Config, mode: "rework" | "update" = "rework
   const s = store.recordAttempt(sessionId, { sessionId, attempt, startedAt: new Date().toISOString(), schemaVersion: 1,
     cliVersion: "1", imageDigest: "sha256:" + "a".repeat(64), outcome: "running" }, "prompt");
   mounts(config, s, revision);
-  store.finishAttempt(sessionId, attempt, "interrupted", new Date().toISOString());
+  const root = store.path(sessionId);
+  mkdirSync(join(root, "workspace/.git"));
+  writeFileSync(join(root, "workspace/.git/HEAD"), "ref: refs/heads/factory/7\n");
+  mkdirSync(join(root, "native/project"));
+  writeFileSync(join(root, "native/.factory-current"), "original\n");
+  writeFileSync(join(root, "native/project/original.jsonl"), '{"sessionId":"original"}\n');
+  writeFileSync(join(root, "runtime.sha256"), runtimeBinding(config, "a/b", { app: false, args: [], env: { GH_TOKEN: "mock-token" } }));
+  store.finishAttempt(sessionId, attempt, "interrupted", new Date().toISOString(), { nativeId: "original" });
   store.update(sessionId, { status: "paused" });
   setState(config, "a/b", 7, { resume: { sessionId, revision, at: new Date().toISOString(), phase: "build", count: 1,
-    model, effort, attempt, mode } });
+    model, effort, attempt, mode, fingerprint: "b".repeat(64) } });
+  return { store, sessionId, root, revision };
 }
 
 // ---------- Dateien aus dem Job-Ordner ----------
@@ -375,6 +384,7 @@ const ALL_STATUS_LABELS =["new", "checking", "question", "rejected", "waiting", 
     if (failSessionLaunch && cmd[0] === "docker" && cmd[1] === "run" && cmd.includes("software-factory=1"))
       return { stdout: new Blob([]).stream(), stderr: new Blob(["launch failed"]).stream(), kill() {}, exited: Promise.resolve(1) };
     let out = "";
+    if (cmd.join(" ") === "gh auth token") out = "mock-token";
     if (cmd[0] === "git") out = gitOut[cmd[3]] ?? "";
     if (cmd[0] === "docker" && cmd[1] === "ps" && cmd.includes("label=software-factory=1")) out = Object.keys(runningContainers).join("\n");
     if (cmd[0] === "docker" && cmd[1] === "inspect" && runningContainers[cmd[2]]) {
@@ -3630,4 +3640,82 @@ test("#108 scenarios and pauses are bound to the spec, not to the issue title", 
   const base = await revisionOf(config, "a/b", issue([]) as any);
   assert.equal(await revisionOf(config, "a/b", { ...issue([]), title: "Renamed" } as any), base);
   assert.notEqual(await revisionOf(config, "a/b", { ...issue([]), body: "Changed spec" } as any), base);
+});
+
+test("#101 local decisions use the bound session, a fake clock and a bounded budget", async () => {
+  const config = cfg();
+  const { store, sessionId, revision, root } = await pausedSession(config);
+  const state = getState(config, "a/b", 7), r = state.resume!;
+  const request = { action: "resume", repo: "a/b", issue: 7, phase: "build", imageDigest: "sha256:" + "a".repeat(64),
+    revision, now: Date.parse(r.at) } as const;
+  const decide = (patch = {}, override = {}) => recoveryDecision(store, { resume: { ...r, ...patch } }, { ...request, ...override });
+  assert.equal(decide().action, "resume");
+  assert.equal(decide({}, { now: request.now - 1 }).action, "wait");
+  assert.equal(decide({ count: 6 }).code, "invalid_budget");
+  for (const change of [{ phase: "check" }, { model: "sonnet" }, { effort: "max" }, { mode: "retry" }])
+    assert.equal(decide(change).code, "identity_mismatch");
+  assert.equal(decide({ attempt: "older" }).code, "invalid_attempt");
+  assert.equal(decide({ revision: "changed" }).code, "task_changed");
+  assert.equal(decide({}, { imageDigest: "changed" }).code, "runtime_incompatible");
+  assert.equal(decide({ fingerprint: undefined }).code, "workspace_missing");
+  writeFileSync(join(root, "native/.factory-current"), "different");
+  assert.equal(decide().code, "native_missing");
+  await assert.rejects(launch(config, "a/b", issue([]) as any, "build", "resume"),
+    (err: any) => err instanceof RecoveryError && err.decision.code === "native_missing");
+  assert.equal(store.load(sessionId).status, "paused");
+  assert.equal(store.load(sessionId).attempts.length, 1);
+});
+
+test("#101 retry uses today's defaults, no private work and a new linked session", async () => {
+  const config = cfg({ model: "sonnet" });
+  const { store, root, sessionId } = await pausedSession(config);
+  writeFileSync(join(root, "workspace/private"), "uncommitted");
+  writeFileSync(join(root, "runtime.sha256"), "different");
+  calls.length = 0;
+  await assert.rejects(launch(config, "a/b", issue([]) as any, "build", "resume"), /identity/);
+  assert.ok(!calls.some(x => x.cmd.includes("RESUME=1")));
+  assert.ok(retryRequested(" /factory retry\n"));
+  assert.ok(!retryRequested("example: /factory retry"));
+  await launch(config, "a/b", issue([]) as any, "build", "retry");
+  const state = getState(config, "a/b", 7), next = store.load(state.active!.sessionId);
+  assert.equal(next.parentSessionId, sessionId);
+  assert.equal(next.model, "sonnet");
+  assert.equal(state.resume, undefined);
+  assert.equal(store.attempts(next)[0].continues, undefined);
+  assert.ok(!existsSync(join(store.path(next.sessionId), "workspace/private")));
+  assert.ok(!existsSync(join(store.path(next.sessionId), "native/.factory-current")));
+  assert.equal(readFileSync(join(root, "workspace/private"), "utf8"), "uncommitted");
+  assert.equal(store.load(sessionId).status, "paused");
+});
+
+test("#101 a repeated interruption retains the original task and settings", async () => {
+  for (const mode of ["update", "reverify"] as const) {
+    const config = cfg({ model: "haiku" });
+    const { store, sessionId } = await pausedSession(config, mode, "sonnet", "high");
+    for (let round = 0; round < 2; round++) {
+      calls.length = 0;
+      await launch(config, "a/b", issue([]) as any, "build", "resume");
+      const args = lastRun(), dir = workOf(config.dataDir);
+      const attempt = getState(config, "a/b", 7).active!.attempt;
+      assert.equal(labelOf(args, "sf.origin-mode"), mode);
+      assert.ok(args.includes("MODEL=sonnet") && args.includes("EFFORT=high") && args.includes("RESUME_NATIVE=original"));
+      const prompt = readFileSync(join(dir, "prompt.md"), "utf8");
+      assert.match(prompt, mode === "update" ? /update only/ : /re-verify only/);
+      assert.match(prompt, /Continuation after the usage limit/);
+      if (round) break;
+      writeFileSync(join(dir, "claude.jsonl"), result({ result: LIMIT }));
+      writeFileSync(join(dir, "workspace.json"), JSON.stringify({ attempt, at: new Date().toISOString(),
+        git: { head: FULL_SHA, fingerprint: "c".repeat(64), dirty: true } }));
+      await finish(config, { name: "sf-a-b-7", repo: "a/b", issue: 7, phase: "build", mode: "resume", model: "sonnet",
+        effort: "high", running: false, sessionId, attempt, startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(), exitCode: 1 });
+      const paused = getState(config, "a/b", 7);
+      assert.equal(paused.resume!.mode, mode);
+      assert.equal(paused.resume!.count, 2);
+      assert.equal(JSON.parse(readFileSync(join(config.dataDir, "metrics.jsonl"), "utf8")).mode, mode);
+      paused.resume!.at = new Date(0).toISOString();
+      setState(config, "a/b", 7, paused);
+    }
+    const attempts = store.attempts(store.load(sessionId));
+    assert.equal(attempts[2].continues, attempts[1].attempt);
+  }
 });

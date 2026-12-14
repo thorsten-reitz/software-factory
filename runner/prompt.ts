@@ -13,7 +13,7 @@ export function languageRule(language: string): string {
     `Code identifiers, code comments and conventional-commit prefixes (\`feat(PROJ-3):\`) stay in English.`;
 }
 
-export function buildPrompt(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string, language = DEFAULT_LANGUAGE): string {
+export function buildPrompt(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string, language = DEFAULT_LANGUAGE, continuing = false): string {
   const modeText: Record<Mode, string> = {
     new: "New run",
     answer: "Continuation after an answer from the human (see the latest comments)",
@@ -61,6 +61,7 @@ export function buildPrompt(cfg: Config, repo: string, issue: Issue, phase: Phas
     `- Workflow: ${cfg.workflow} (description: /factory/workflows/${cfg.workflow}/workflow.md)`,
     `- Phase: ${phase === "check" ? "Check" : phase === "build" ? "Build" : "Acceptance"}`,
     `- Mode: ${modeText[mode]}`,
+    ...(continuing ? [`- Startup: ${modeText.resume}`] : []),
     ...(extra ? [`- ${extra}`] : []),
     ``, `## Issue: ${issue.title}`, ``, issue.body || "_(no text)_",
     ``, `## History`, ``, comments || "_(no comments)_",

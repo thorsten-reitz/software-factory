@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { type Config, type Issue, type Container, type Phase, type Mode, CONFIG_PATH, EFFORTS, FACTORY_DIR, isPaused, loadConfig, modelConfigErrors } from "./config.ts";
 import { configureGitHub, log, run, gh, docker } from "./shell.ts";
 import { CONTAINER_UID, setContainerUid, readJobJson } from "./jobfiles.ts";
+import { RecoveryError, retryRequested } from "./recovery.ts";
 import { limitUntil } from "./limit.ts";
 import { heldUntil, stopDir, stopRequests, updateRunnerState } from "./control.ts";
 import { recordStatus } from "./events.ts";
@@ -25,7 +26,7 @@ import { pipelinesPass } from "./pipelines.ts";
 import { branchRules, isOwnRebase, reviewUpdateReason } from "./build-check.ts";
 import { capture } from "./session-history.ts";
 import { containerWork, quarantine, sessions } from "./session-work.ts";
-import { reconcile, listContainers, launch, finish, reusableVerify, markReady } from "./jobs.ts";
+import { reconcile, listContainers, launch as startJob, finish, reusableVerify, markReady } from "./jobs.ts";
 import {
   type CiCheck, REBASE_WAIT_MS, ciGate, failingLog, gateRed, gateTimeout, gateToReview, isPlatformSpec, requestRebase, requiredChecks, startGate,
 } from "./ci.ts";
@@ -122,6 +123,18 @@ async function stopRun(cfg: Config, c: Container, why: string) {
 }
 
 async function tickRepo(cfg: Config, repo: string, containers: Container[], slots: { free: number }) {
+  // Ineligibility affects only this issue. It does not consume a slot or
+  // change the paused session into a failure or an implicit fresh run.
+  async function launch(...args: Parameters<typeof startJob>) {
+    try {
+      await startJob(...args);
+      slots.free--;
+    } catch (e) {
+      if (!(e instanceof RecoveryError)) throw e;
+      const { action, code, reason } = e.decision;
+      log("session:recovery", { repo, issue: args[2].number, action, code, reason });
+    }
+  }
   // Auch Issues mit "incident" oder "deploy-failed": Setzt der Mensch das Label "factory", übernimmt die Factory sie
   const issues: Issue[] = JSON.parse(await gh(["issue", "list", "-R", repo, "--label", cfg.label, "--state", "open",
     "--json", "number,title,body,url,labels,comments", "--limit", "100"]));
@@ -192,7 +205,8 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     if (!status) { await setStage(cfg, repo, issue, "new"); }
     const current = stageOf(issue)!;
     const marker = lastFactoryMarker(issue, cfg, repo);
-    const answered = humanCommentsSinceFactory(cfg, issue, repo).length > 0;
+    const answers = humanCommentsSinceFactory(cfg, issue, repo);
+    const answered = answers.length > 0;
 
     // CI-Gate (#59): Review erst, wenn die Abnahme bestanden hat (bzw. das Update fertig ist) und die Checks des
     // Head-Commits grün sind. Rot: zurück in die Entwicklung. Plattform-Specs: Abnahme erst mit einem Ergebnis.
@@ -268,7 +282,8 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     else if (answered && current === "failed") { phase = (marker?.phase as Phase) ?? "build"; mode = "retry"; }
     else if (current === "paused") {
       const r = getState(cfg, repo, issue.number).resume;
-      if (r && !answered && Date.now() < Date.parse(r.at)) continue;                           // Limit noch nicht zurückgesetzt
+      const retry = retryRequested(answers.at(-1)?.body);
+      if (r && !retry && Date.now() < Date.parse(r.at)) continue;
       phase = r?.phase ?? (marker?.phase as Phase) ?? "build";
       if (!r?.sessionId) {
         quarantine(cfg, repo, issue.number);
@@ -277,7 +292,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
         await comment(repo, issue.number, `failed:${phase}`, texts(await projectLanguage(repo)).legacyPaused);
         continue;
       }
-      mode = "resume";
+      mode = retry ? "retry" : "resume";
       if (phase !== "check") prUrl = (await findPr(repo, issue.number, "open"))?.url;
     }
     else if (answered && current === "review") {
@@ -319,6 +334,11 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     if (lost && !(await lostJob(cfg, repo, issue))) continue;
 
     if (phase === "accept") {
+      if (mode === "resume" || mode === "retry") {
+        gatePr = await openPr(repo, issue.number);
+        if (!gatePr) { log("session:recovery", { repo, issue: issue.number, action: "blocked", code: "missing_pr" }); continue; }
+        prUrl = gatePr.url;
+      }
       if (!prUrl) prUrl = (await findPr(repo, issue.number, "open"))?.url;
       const reworks = reworksSinceApproval(issue, cfg, repo);
       const last = reworks >= cfg.maxReworks;
@@ -336,7 +356,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       await launch(cfg, repo, issue, phase, mode, prUrl, reviewUpdate.why === "conflict"
         ? "Reason: the PR conflicts with the default branch."
         : "Reason: the default branch has new commits, and the required checks need an up-to-date branch.");
-    } else if (mode === "ci-failed") {
+    } else if (mode === "ci-failed" || (mode === "resume" && getState(cfg, repo, issue.number).resume?.mode === "ci-failed")) {
       // Der Lauf bekommt die roten Checks mit dem Ende ihrer Logs (/work/ci-failed.log)
       const failing = (getState(cfg, repo, issue.number).ci?.failing ?? []) as CiCheck[];
       await launch(cfg, repo, issue, phase, mode, prUrl, undefined, { "ci-failed.log": await failingLog(repo, failing) });
@@ -349,7 +369,6 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       const choice = mode === "answer" && marker?.status === "question" ? chosenOption(cfg, repo, issue) : null;
       await launch(cfg, repo, issue, phase, mode, prUrl, choice ? answerLine(choice) : undefined);
     }
-    slots.free--;
   }
 
   await syncPreviews(cfg, repo, issues).catch((e) => log("preview:error", { repo, error: String(e) }));

@@ -205,3 +205,38 @@ test("merge drops checkouts, provider files and raw output but keeps history; on
   assert.ok(!existsSync(join(store.root, done)), "expired after its local lifetime");
   for (const id of [kept, live, locked]) assert.ok(existsSync(join(store.root, id)));
 });
+
+test("#101 verify staged, unstaged and untracked content without modifying the checkout", t => {
+  const work = mkdtempSync(join(tmpdir(), "sf-integrity-"));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const repo = join(work, "repo");
+  mkdirSync(repo);
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@e", ...args], { cwd: repo });
+  const cli = join(import.meta.dirname, "../image/bin/factory-checkpoint.mjs");
+  const invoke = (mode: string, expected = "") => execFileSync(process.execPath, [cli, mode], {
+    env: { ...process.env, ATTEMPT: "one", FACTORY_WORK: work, RESUME_WORKSPACE: expected }, stdio: "pipe",
+  });
+  git("init", "-q");
+  const tracked = join(repo, "tracked"), other = join(repo, "other");
+  writeFileSync(tracked, "base");
+  git("add", ".");
+  git("commit", "-qm", "local commit");
+  writeFileSync(tracked, "staged");
+  git("add", ".");
+  writeFileSync(tracked, "unstaged");
+  writeFileSync(other, "one");
+  invoke("--observe");
+  const fingerprint = JSON.parse(readFileSync(join(work, "workspace.json"), "utf8")).git.fingerprint;
+  invoke("--verify", fingerprint);
+  assert.equal(git("show", ":tracked").toString(), "staged");
+  assert.equal(readFileSync(tracked, "utf8"), "unstaged");
+  writeFileSync(other, "two");
+  assert.throws(() => invoke("--verify", fingerprint));
+  writeFileSync(other, "one");
+  writeFileSync(tracked, "new work");
+  assert.throws(() => invoke("--verify", fingerprint));
+  writeFileSync(tracked, "other staged");
+  git("add", "tracked");
+  writeFileSync(tracked, "unstaged");
+  assert.throws(() => invoke("--verify", fingerprint));
+});
