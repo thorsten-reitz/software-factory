@@ -1,5 +1,5 @@
 // Run only in the job container. No Git commands against job files on the host.
-import { closeSync, constants, fstatSync, openSync, readSync, renameSync, writeFileSync } from "node:fs";
+import { lstatSync, readlinkSync, closeSync, constants, fstatSync, openSync, readSync, renameSync, writeFileSync } from "node:fs";
 import { execFileSync } from "node:child_process";
 import { createHash, randomUUID } from "node:crypto";
 import { join } from "node:path";
@@ -12,8 +12,33 @@ function snapshot() {
   try {
     const head = git("rev-parse", "HEAD").trim();
     const status = git("status", "--porcelain=v1", "--untracked-files=all");
-    const fingerprint = createHash("sha256").update(head).update(status)
-      .update(git("diff", "--no-ext-diff", "--no-textconv", "--binary", "HEAD")).digest("hex");
+    // Include the index independently of the worktree, plus the actual
+    // contents of untracked files. Never follow an untracked symlink.
+    if (git("ls-files", "-u")) return null;
+    const digest = createHash("sha256").update(head).update(status)
+      .update(git("ls-files", "--stage", "-z"))
+      .update(git("diff", "--no-ext-diff", "--no-textconv", "--binary", "HEAD"));
+    // Content up to the budget; beyond it, name, mode, size and modification time (e.g. large build output)
+    let budget = Number(process.env.FACTORY_CHECKPOINT_BUDGET) || 128 * 1024 * 1024;
+    const buf = Buffer.alloc(65536);
+    for (const name of git("ls-files", "--others", "--exclude-standard", "-z").split("\0").filter(Boolean)) {
+      const path = join(work, "repo", name);
+      const st = lstatSync(path);
+      digest.update(JSON.stringify([name, st.mode, st.size]));
+      if (st.isSymbolicLink()) { digest.update(readlinkSync(path)); continue; }
+      if (!st.isFile()) return null;
+      if ((budget -= st.size) < 0) { digest.update(JSON.stringify([st.mtimeMs])); continue; }
+      const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+      try {
+        for (let remaining = st.size; remaining > 0;) {
+          const n = readSync(fd, buf, 0, Math.min(buf.length, remaining), null);
+          if (!n) return null;
+          digest.update(buf.subarray(0, n));
+          remaining -= n;
+        }
+      } finally { closeSync(fd); }
+    }
+    const fingerprint = digest.digest("hex");
     return { head, dirty: !!status, fingerprint };
   } catch { return null; }
 }
@@ -37,6 +62,12 @@ function handover(file) {
 try {
   if (!/^[\w-][\w.-]{0,199}$/.test(attempt || "")) throw Error("Invalid attempt");
   const [mode, file, ...rest] = process.argv.slice(2);
+  if (mode === "--verify") {
+    const expected = process.env.RESUME_WORKSPACE;
+    if (!/^[a-f0-9]{64}$/.test(expected || "") || snapshot()?.fingerprint !== expected)
+      throw Error("Workspace changed or unverifiable. Explicit retry required.");
+    process.exit(0);
+  }
   const observe = mode === "--observe";
   if (rest.length || (observe ? file : mode !== "--file" || !file)) throw Error("Expected --file handover.md");
   const text = observe ? undefined : handover(file);

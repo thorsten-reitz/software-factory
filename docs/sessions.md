@@ -152,6 +152,54 @@ directory. Never mount the entire session into a container.
   Sessions of issues that are never merged and quarantine have no automatic
   expiry. Monitor disk usage.
 
+## Resume or retry an interrupted phase
+
+When a provider limit clears, the runner checks the paused session. An eligible
+continuation creates a new attempt with `continues` in that session, even if
+the configured default has changed. It uses the recorded model, effort, role
+and original mode. An update stays an update, including its prompt, permissions,
+verification, completion rules and reporting. The attempt gets fresh job
+credentials and output files. Ordinary replies cannot override the cooldown.
+
+To start over instead, an authorised user can post **`/factory retry`** as
+the entire latest trusted comment on a paused issue. Global holds, repository
+pauses and usage limits still apply. The new session records `parentSessionId`,
+uses the current phase settings and clones committed state. The old checkout,
+native conversation, private handovers and conclusions remain separate. The
+replaced paused session is marked `stopped` once the retry has started, so merge
+cleanup and backup lifetimes apply to it; its files stay inspectable. Use
+this path to switch models. It also works when the paused session can no
+longer be resumed or read; a previous session that is gone or unreadable is
+simply not linked. The existing failed-issue reply path also creates a fresh
+session.
+
+Check the runner log for `session:recovery` with action, stable code and reason.
+A blocked continuation leaves the session paused for inspection or explicit
+retry. The runner posts one localized comment per reason code on the issue,
+naming the reason and pointing to `/factory retry`, and checks again every
+15 minutes (at once after `/factory retry`). Host checks include the task
+revision, attempt chain, Claude Code version, native session ID, checkout
+branch and acceptance head. A rebuilt job image (rollout or project image)
+does not block a resume while its `claude --version` matches the interrupted
+attempt; the runner reads it from the new image before launching. A private `runtime.sha256`
+in the session root binds the workflow, provider credential and GitHub identity
+and permissions. It is excluded from job mounts and archives. GitHub App token
+renewal works under the same installation and scope. Rotating an opaque
+provider or legacy GitHub token, including a renewed Claude token, requires a
+fresh session until the account can be revalidated; the issue comment names
+this cause. Roll out the runner and job image together. Existing
+pauses without this binding or a final observation require a fresh retry.
+
+The job container verifies the exact CLI version and compares the final Git
+observation before starting the agent. The observation includes HEAD, the
+index, tracked changes and non-ignored untracked content. Untracked content
+beyond 128 MiB counts by name, mode, size and modification time instead.
+Resume skips repository installation scripts to protect in-progress files.
+Missing or inconsistent evidence stops startup. A stale Markdown handover
+alone neither authorises nor prevents recovery. This path covers ordinary
+usage-limit pauses. Crash reconciliation and restored-session activation
+are separate steps.
+
 ## Report progress privately
 
 Write a complete snapshot outside Git. For example, from the job container:
