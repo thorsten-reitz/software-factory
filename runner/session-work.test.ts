@@ -3,7 +3,7 @@ import { test, type TestContext } from "node:test";
 import { execFileSync } from "node:child_process";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import type { Config, Phase } from "./config.ts";
 import { setContainerUid } from "./jobfiles.ts";
 import { setState } from "./issues.ts";
@@ -239,4 +239,29 @@ test("#101 verify staged, unstaged and untracked content without modifying the c
   git("add", "tracked");
   writeFileSync(tracked, "unstaged");
   assert.throws(() => invoke("--verify", fingerprint));
+});
+
+test("#101 untracked content beyond the budget counts by name, size and modification time", t => {
+  const work = mkdtempSync(join(tmpdir(), "sf-budget-"));
+  t.after(() => rmSync(work, { recursive: true, force: true }));
+  const repo = join(work, "repo");
+  mkdirSync(repo);
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@e", ...args], { cwd: repo });
+  const cli = join(import.meta.dirname, "../image/bin/factory-checkpoint.mjs");
+  const observe = () => {
+    execFileSync(process.execPath, [cli, "--observe"], { env: { ...process.env, ATTEMPT: "one", FACTORY_WORK: work,
+      FACTORY_CHECKPOINT_BUDGET: "8" }, stdio: "pipe" });
+    return JSON.parse(readFileSync(join(work, "workspace.json"), "utf8")).git?.fingerprint;
+  };
+  git("init", "-q");
+  writeFileSync(join(repo, "tracked"), "base");
+  git("add", ".");
+  git("commit", "-qm", "c");
+  const big = join(repo, "build.out");
+  writeFileSync(big, "x".repeat(64));
+  const first = observe();
+  assert.match(first ?? "", /^[a-f0-9]{64}$/, "no longer refused over the budget");
+  assert.equal(observe(), first);
+  utimesSync(big, new Date(), new Date(Date.now() + 60_000));
+  assert.notEqual(observe(), first);
 });

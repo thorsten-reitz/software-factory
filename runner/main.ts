@@ -122,6 +122,23 @@ async function stopRun(cfg: Config, c: Container, why: string) {
   await finish(cfg, { ...c, running: false, exitCode: 137, finishedAt: new Date().toISOString() }, why, { stopped: true });
 }
 
+/** A paused session that cannot continue is checked again after this long (sooner on /factory retry) */
+const RECOVERY_RECHECK_MS = 15 * 60_000;
+
+/**
+ * #101: tell the human once per reason why a session cannot continue, and how to start fresh. The comment carries the
+ * issue's current status marker, so it never changes the factory state the board and the runner read from markers.
+ */
+async function recoveryBlocked(cfg: Config, repo: string, issue: Issue, phase: Phase, code: string) {
+  const state = getState(cfg, repo, issue.number);
+  if (code !== "reserved" && state.recoveryBlocked?.code !== code) {
+    const t = texts(await projectLanguage(repo));
+    const status = stageOf(issue) === "failed" ? "failed" : "paused";
+    await comment(repo, issue.number, `${status}:${phase}`, t.resumeBlocked(t.recoveryReasons[code] ?? code));
+  }
+  setState(cfg, repo, issue.number, { ...getState(cfg, repo, issue.number), recoveryBlocked: { code, at: new Date().toISOString() } });
+}
+
 async function tickRepo(cfg: Config, repo: string, containers: Container[], slots: { free: number }) {
   // Ineligibility affects only this issue. It does not consume a slot or
   // change the paused session into a failure or an implicit fresh run.
@@ -133,6 +150,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       if (!(e instanceof RecoveryError)) throw e;
       const { action, code, reason } = e.decision;
       log("session:recovery", { repo, issue: args[2].number, action, code, reason });
+      if (action === "blocked") await recoveryBlocked(cfg, repo, args[2], args[3], code);
     }
   }
   // Auch Issues mit "incident" oder "deploy-failed": Setzt der Mensch das Label "factory", übernimmt die Factory sie
@@ -284,6 +302,8 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       const r = getState(cfg, repo, issue.number).resume;
       const retry = retryRequested(answers.at(-1)?.body);
       if (r && !retry && Date.now() < Date.parse(r.at)) continue;
+      const blockedAt = Date.parse(getState(cfg, repo, issue.number).recoveryBlocked?.at ?? "");
+      if (!retry && Number.isFinite(blockedAt) && Date.now() - blockedAt < RECOVERY_RECHECK_MS) continue;
       phase = r?.phase ?? (marker?.phase as Phase) ?? "build";
       // An explicit retry needs no resume state: it starts fresh (e.g. after a rolled-back retry or a pre-session pause)
       if (!retry && !r?.sessionId) {
@@ -340,6 +360,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
         if (!gatePr?.headRefOid) {
           log("session:recovery", { repo, issue: issue.number, action: "blocked", code: "missing_pr",
             reason: "Acceptance needs an open pull request with a known head." });
+          await recoveryBlocked(cfg, repo, issue, phase, "missing_pr");
           continue;
         }
         prUrl = gatePr.url;

@@ -53,6 +53,8 @@ export type IssueState = {
   lastSession?: string;
   scenarios?: { sessionId: string; revision: string };
   verification?: string;
+  /** #101: why the paused session cannot continue (one comment per code, checked again after 15 minutes) */
+  recoveryBlocked?: { code: string; at: string };
   lostRetries?: number; resume?: { fingerprint?: string; head?: string; sessionId?: string; revision?: string; at: string; phase: Phase; count: number; model?: string; effort?: string; attempt?: string; mode?: string };
   updatedFor?: string; ci?: CiState; platform?: boolean;
   rebased?: RebaseState; noRebaseFor?: string; ready?: { phase: Phase; mode: string; at: string };

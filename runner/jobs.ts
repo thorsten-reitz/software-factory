@@ -221,6 +221,15 @@ async function abandonLaunch(cfg: Config, repo: string, n: number, attempt: stri
   log("job:launch-abandoned", { repo, issue: n, sessionId: s.sessionId, attempt: ref.attempt, reason: redact(reason).slice(0, 300) });
 }
 
+/** First token of `claude --version` in an image, as the job entrypoint records it; "" when it cannot be read */
+async function imageCliVersion(image: string) {
+  try {
+    const out = await docker(["run", "--rm", "--network", "none", "--entrypoint", "claude", image, "--version"], undefined, 120_000);
+    const v = out.split("\n")[0]?.trim().split(/\s+/)[0] ?? "";
+    return /^[\w][\w.-]{0,99}$/.test(v) ? v : "";
+  } catch { return ""; }
+}
+
 async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string, files: Record<string, string> = {},
   opts: { head?: string } = {}) {
   const name = containerName(repo, issue.number);
@@ -243,9 +252,10 @@ async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode
       throw new Error("Unexpected phase input");
   }
   if (phase === "accept") scenarioSource(cfg, repo, issue.number, revision);
-  const decision = mode === "resume" || mode === "retry" ? recoveryDecision(store, before, {
-    action: mode, repo, issue: issue.number, phase, revision, imageDigest, head: opts.head,
-  }) : undefined;
+  const request = { action: mode as "resume" | "retry", repo, issue: issue.number, phase, revision, imageDigest, head: opts.head };
+  let decision = mode === "resume" || mode === "retry" ? recoveryDecision(store, before, request) : undefined;
+  if (decision?.action === "blocked" && decision.code === "image_changed")
+    decision = recoveryDecision(store, before, { ...request, imageCli: await imageCliVersion(imageDigest) });
   if (decision?.action === "blocked" || decision?.action === "wait") throw new RecoveryError(decision);
   const resume = decision?.action === "resume" ? decision : undefined;
   const tokenMode = resume?.session.originalMode ?? mode;
@@ -269,8 +279,15 @@ async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode
       }, "# " + issue.title + "\n\n" + (issue.body ?? ""));
     }
     const sessionId = session.sessionId;
-    setState(cfg, repo, issue.number, { ...before, ready: undefined, resume: paused, active: { sessionId, attempt, revision },
-      ...(phase === "check" ? { scenarios: undefined } : {}) });
+    setState(cfg, repo, issue.number, { ...before, ready: undefined, resume: paused, recoveryBlocked: undefined,
+      active: { sessionId, attempt, revision }, ...(phase === "check" ? { scenarios: undefined } : {}) });
+    // A fresh retry replaces a paused session for good: stop it, so merge cleanup and backup lifetimes apply to it.
+    // Its files stay inspectable.
+    if (decision?.action === "retry" && decision.parentSessionId) {
+      try {
+        if (store.load(decision.parentSessionId).status === "paused") store.update(decision.parentSessionId, { status: "stopped" });
+      } catch (e) { log("session:stop-error", { sessionId: decision.parentSessionId, error: String(e).slice(0, 300) }); }
+    }
     if (!resume) atomic(join(store.path(sessionId), "runtime.sha256"), binding);
     session = store.recordAttempt(sessionId, { sessionId, schemaVersion: 1, attempt, continues: paused?.attempt,
       imageDigest, cliVersion: resume?.cliVersion ?? "unknown", ...(resume ? { nativeId: resume.nativeId } : {}), outcome: "running", startedAt: new Date().toISOString() }, prompt);

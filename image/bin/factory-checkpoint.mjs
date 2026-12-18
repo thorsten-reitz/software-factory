@@ -18,14 +18,16 @@ function snapshot() {
     const digest = createHash("sha256").update(head).update(status)
       .update(git("ls-files", "--stage", "-z"))
       .update(git("diff", "--no-ext-diff", "--no-textconv", "--binary", "HEAD"));
-    let budget = 128 * 1024 * 1024;
+    // Content up to the budget; beyond it, name, mode, size and modification time (e.g. large build output)
+    let budget = Number(process.env.FACTORY_CHECKPOINT_BUDGET) || 128 * 1024 * 1024;
     const buf = Buffer.alloc(65536);
     for (const name of git("ls-files", "--others", "--exclude-standard", "-z").split("\0").filter(Boolean)) {
       const path = join(work, "repo", name);
       const st = lstatSync(path);
       digest.update(JSON.stringify([name, st.mode, st.size]));
       if (st.isSymbolicLink()) { digest.update(readlinkSync(path)); continue; }
-      if (!st.isFile() || (budget -= st.size) < 0) return null;
+      if (!st.isFile()) return null;
+      if ((budget -= st.size) < 0) { digest.update(JSON.stringify([st.mtimeMs])); continue; }
       const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
       try {
         for (let remaining = st.size; remaining > 0;) {

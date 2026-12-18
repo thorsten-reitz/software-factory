@@ -139,6 +139,9 @@ type ProjectText = {
   paused: (when: string, n: number, max: number) => string;
   failed: (problem: string, detail: string) => string;
   lost: string;
+  /** #101: eine unterbrochene Session kann nicht fortgesetzt werden; Grund aus recoveryReasons */
+  resumeBlocked: (reason: string) => string;
+  recoveryReasons: Record<string, string>;
   /** #108: Der reservierte Container ist verschwunden (z. B. Neustart des Servers) */
   reservationLost: string;
   /** #108: Eine Pause aus der Zeit vor den Sessions kann nicht fortgesetzt werden */
@@ -231,6 +234,25 @@ export const TEXT: Record<Lang, ProjectText> = {
       `### ⚠️ Der Lauf wurde ohne gültiges Ergebnis beendet\n\n**Grund:** ${problem}\n\n` +
       (detail ? "Letzte Ausgabe:\n```\n" + detail + "\n```\n\n" : "") +
       `_Schreib einen Kommentar mit einem Hinweis, dann versucht die Factory es erneut._`,
+    resumeBlocked: (reason) =>
+      `### ⏸️ Fortsetzung nicht möglich\n\n**Grund:** ${reason}\n\n` +
+      `Der Arbeitsstand der unterbrochenen Session bleibt auf dem Server erhalten. Die Factory prüft alle 15 Minuten erneut.\n\n` +
+      `_Um neu zu beginnen, schreib \`/factory retry\` als eigenen Kommentar: Die Factory startet dann mit den aktuellen Einstellungen und dem gepushten Stand._`,
+    recoveryReasons: {
+      task_changed: "Die Spec hat sich seit der Unterbrechung geändert.",
+      identity_mismatch: "Phase, Modell oder Aufwand passen nicht mehr zur unterbrochenen Session.",
+      invalid_budget: "Die erlaubten Fortsetzungen sind ausgeschöpft.",
+      head_changed: "Der Head des Pull Requests hat sich seit der unterbrochenen Abnahme geändert.",
+      invalid_attempt: "Es gibt keinen passenden unterbrochenen Versuch, oder die Session ist in Quarantäne.",
+      image_changed: "Das Job-Image hat sich geändert, und seine Claude-Code-Version ist nicht lesbar.",
+      runtime_incompatible: "Das Job-Image enthält eine andere Claude-Code-Version als der unterbrochene Lauf.",
+      runtime_changed: "Die Zugangsdaten haben sich geändert: Das Claude-Token wurde erneuert, oder Workflow bzw. GitHub-Rechte sind andere.",
+      workspace_missing: "Arbeitsstand, Branch oder die abschließende Beobachtung des Arbeitsstands fehlen.",
+      native_missing: "Die ursprüngliche Claude-Unterhaltung fehlt.",
+      unreadable: "Die Daten der Session sind unvollständig oder beschädigt.",
+      missing_pr: "Die Abnahme braucht einen offenen Pull Request.",
+      invalid_parent: "Die vorige Session läuft noch oder gehört zu einem anderen Issue.",
+    },
     lost: `### ⚠️ Der Lauf ist wiederholt verloren gegangen\n\nDie Factory startet ihn nicht noch einmal automatisch, damit keine Endlosschleife entsteht.\n\n_Schreib einen Kommentar, dann versucht sie es erneut._`,
     reservationLost: `### ⚠️ Der Lauf ist verloren gegangen\n\nSein Container existiert nicht mehr. Der Arbeitsstand bleibt auf dem Server erhalten, die Factory setzt ihn aber nicht automatisch fort.\n\n_Schreib einen Kommentar, dann startet sie einen neuen Versuch._`,
     legacyPaused: `### ⚠️ Fortsetzung nicht möglich\n\nDer unterbrochene Lauf stammt aus einer älteren Version der Factory. Sein Arbeitsstand liegt zur Prüfung auf dem Server und wird nicht fortgesetzt.\n\n_Schreib einen Kommentar, dann startet die Factory einen neuen Versuch._`,
@@ -352,6 +374,25 @@ export const TEXT: Record<Lang, ProjectText> = {
       `### ⚠️ The run ended without a valid result\n\n**Reason:** ${problem}\n\n` +
       (detail ? "Last output:\n```\n" + detail + "\n```\n\n" : "") +
       `_Write a comment with a hint and the factory will try again._`,
+    resumeBlocked: (reason) =>
+      `### ⏸️ Cannot resume\n\n**Reason:** ${reason}\n\n` +
+      `The interrupted session's working state stays on the server. The factory checks again every 15 minutes.\n\n` +
+      `_To start over, post \`/factory retry\` as a comment of its own: the factory then starts with the current settings and the pushed state._`,
+    recoveryReasons: {
+      task_changed: "The spec changed since the interruption.",
+      identity_mismatch: "Phase, model or effort no longer match the interrupted session.",
+      invalid_budget: "The allowed resumes are used up.",
+      head_changed: "The pull request's head changed since the interrupted acceptance.",
+      invalid_attempt: "There is no matching interrupted attempt, or the session is quarantined.",
+      image_changed: "The job image changed and its Claude Code version cannot be read.",
+      runtime_incompatible: "The job image contains another Claude Code version than the interrupted run.",
+      runtime_changed: "Credentials changed: the Claude token was renewed, or the workflow or GitHub permissions differ.",
+      workspace_missing: "The working state, the branch or the final observation of the working state is missing.",
+      native_missing: "The original Claude conversation is missing.",
+      unreadable: "The session's records are incomplete or damaged.",
+      missing_pr: "Acceptance needs an open pull request.",
+      invalid_parent: "The previous session is still running or belongs to another issue.",
+    },
     lost: `### ⚠️ The run was lost repeatedly\n\nThe factory will not restart it automatically again, to avoid an endless loop.\n\n_Write a comment and it will try again._`,
     reservationLost: `### ⚠️ The run was lost\n\nIts container no longer exists. The working state stays on the server, but the factory does not resume it automatically.\n\n_Write a comment and it will start a new attempt._`,
     legacyPaused: `### ⚠️ Cannot resume\n\nThe interrupted run comes from an older version of the factory. Its working state is kept on the server for inspection and will not be resumed.\n\n_Write a comment and the factory will start a new attempt._`,

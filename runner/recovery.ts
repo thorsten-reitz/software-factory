@@ -13,6 +13,8 @@ import { MAX_RESUMES } from "./limit.ts";
 type Request = {
   repo: string; issue: number; phase: Phase; revision: string; imageDigest: string;
   head?: string; now?: number; action: "resume" | "retry";
+  /** Claude Code version in the current job image; asked only when the image differs from the interrupted attempt's */
+  imageCli?: string;
 };
 type Decision =
   | { action: "wait" | "blocked"; code: string; reason: string }
@@ -95,8 +97,12 @@ export function recoveryDecision(store: SessionStore, state: IssueState, req: Re
     const last = store.attempts(s).at(-1);
     if (!last || last.attempt !== r.attempt || last.outcome !== "interrupted" || store.quarantine(s.sessionId))
       return blocked("invalid_attempt", "No matching interrupted attempt or session quarantined.");
-    if (last.imageDigest !== req.imageDigest || last.cliVersion === "unknown")
-      return blocked("runtime_incompatible", "Job image changed or original CLI version unavailable.");
+    if (last.cliVersion === "unknown") return blocked("runtime_incompatible", "Original CLI version unavailable.");
+    // A rebuilt image (rollout, project image) keeps the native conversation usable while the CLI version is the same
+    if (last.imageDigest !== req.imageDigest) {
+      if (req.imageCli === undefined) return blocked("image_changed", "The job image changed. Its CLI version must be checked.");
+      if (req.imageCli !== last.cliVersion) return blocked("runtime_incompatible", "The job image has another Claude Code CLI version.");
+    }
     const root = store.path(s.sessionId), workspace = join(root, "workspace");
     if (!directory(workspace) || !directory(join(workspace, ".git")) ||
         readJobFile(join(workspace, ".git", "HEAD"), 256)?.trim() !== "ref: refs/heads/factory/" + req.issue ||
