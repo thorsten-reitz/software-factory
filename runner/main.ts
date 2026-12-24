@@ -301,6 +301,8 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     else if (current === "paused") {
       const r = getState(cfg, repo, issue.number).resume;
       const retry = retryRequested(answers.at(-1)?.body);
+      if (!retry && (r?.cause === "uncertain_write" ||
+          (r?.cause === "credentials" && answers.at(-1)?.body.trim() !== "/factory resume"))) continue;
       if (r && !retry && Date.now() < Date.parse(r.at)) continue;
       const blockedAt = Date.parse(getState(cfg, repo, issue.number).recoveryBlocked?.at ?? "");
       if (!retry && Number.isFinite(blockedAt) && Date.now() - blockedAt < RECOVERY_RECHECK_MS) continue;
@@ -414,6 +416,17 @@ async function runTick(cfg: Config) {
   let containers = await listContainers();
   try { for (const f of sessions(cfg).sweepMerged()) log("retention:error", f); } catch (e) { log("retention:error", { error: String(e) }); }
   const stops = stopRequests(cfg);
+  // Persist stop intent before killing anything, including a container that
+  // vanished between the operator request and the first inventory.
+  if (stops.size) {
+    for (const s of sessions(cfg).list().sessions) {
+      const name = `sf-${s.repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}-${s.issue}`;
+      if (!stops.has(name)) continue;
+      const state = getState(cfg, s.repo, s.issue);
+      if (state.active?.sessionId === s.sessionId)
+        setState(cfg, s.repo, s.issue, { ...state, active: { ...state.active, stop: true } });
+    }
+  }
 
   // 1. Beendete Container auswerten, auf der Admin-Seite gestoppte und zu lange laufende beenden und als Fehlschlag erfassen
   for (const c of containers) {
@@ -427,11 +440,11 @@ async function runTick(cfg: Config) {
         } catch (e) { log("checkpoint:error", { container: c.name, error: String(e) }); }
       }
       const stop = stops.get(c.name);
-      if (stop) {
-        log("job:stopped", { repo: c.repo, issue: c.issue, reason: "Admin-Seite", login: stop.login });
+      if (stop || (c.sessionId && getState(cfg, c.repo, c.issue).active?.stop)) {
+        log("job:stopped", { repo: c.repo, issue: c.issue, reason: "Admin-Seite", login: stop?.login });
         await docker(["kill", c.name]);
         await finish(cfg, { ...c, running: false, exitCode: 137, finishedAt: new Date().toISOString() },
-          texts(await projectLanguage(c.repo)).stoppedBy(stop.login || "?"));
+          texts(await projectLanguage(c.repo)).stoppedBy(stop?.login || "?"));
         continue;
       }
       const minutes = (Date.now() - Date.parse(c.startedAt)) / 60000;

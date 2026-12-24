@@ -16,6 +16,16 @@ type Request = {
   /** Claude Code version in the current job image; asked only when the image differs from the interrupted attempt's */
   imageCli?: string;
 };
+export type InventoryDecision = { action: "reattach" | "complete" | "blocked" | "resume" | "wait"; code: string; reason: string };
+export function inventoryDecision(e: { live: boolean; published: boolean; uncertain: boolean; stopped: boolean; checkpoint: boolean }): InventoryDecision {
+  if (e.live) return { action: "reattach", code: "live", reason: "The reserved container is still present." };
+  if (e.stopped) return { action: "blocked", code: "stopped", reason: "The operator stopped this attempt." };
+  if (e.published) return { action: "complete", code: "published", reason: "The attempt's terminal report is on GitHub." };
+  if (e.uncertain) return { action: "blocked", code: "uncertain_write", reason: "Publication could not be confirmed." };
+  if (!e.checkpoint) return { action: "blocked", code: "no_checkpoint", reason: "No verifiable checkpoint survived." };
+  return { action: "resume", code: "interrupted", reason: "Recheck the checkpoint and GitHub before resuming." };
+}
+
 type Decision =
   | { action: "wait" | "blocked"; code: string; reason: string }
   | { action: "retry"; code: "fresh"; reason: string; parentSessionId?: string }

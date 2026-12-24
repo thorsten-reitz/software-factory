@@ -1,6 +1,6 @@
 // Software Factory – Runner: Job-Container starten (launch) und auswerten (finish)
 
-import { appendFileSync, mkdirSync, writeFileSync } from "node:fs";
+import { lstatSync, appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { type Config, type Issue, type Container, type Phase, type Mode, runModel } from "./config.ts";
@@ -11,8 +11,9 @@ import { log, gh, docker } from "./shell.ts";
 import { REFUSED_LOG, canPush, endRunToken, logRefusals, runGitHub } from "./run-tokens.ts";
 import { uploadScreenshots } from "./screenshots.ts";
 import { CONTAINER_UID, readJobFile, writeJobFile, readJobJson, redact } from "./jobfiles.ts";
-import { checkBinding, RecoveryError, recoveryDecision, roleFor, runtimeBinding } from "./recovery.ts";
-import { MAX_RESUMES, limitResumeAt, setLimitUntil } from "./limit.ts";
+import { baseline, checkRemote, deliver, published, readRemote, type Intent } from "./reconciliation.ts";
+import { inventoryDecision, checkBinding, RecoveryError, recoveryDecision, roleFor, runtimeBinding } from "./recovery.ts";
+import { providerFailure, retryAt, MAX_RESUMES, limitResumeAt, setLimitUntil } from "./limit.ts";
 import { texts, projectLanguage } from "./language.ts";
 import { MARK, getState, setState, setStage, comment, isFactoryComment, keptState, humanCommentsSinceFactory } from "./issues.ts";
 import { isPlatformSpec, startGate } from "./ci.ts";
@@ -168,24 +169,46 @@ export async function launch(...params: Parameters<typeof start>) {
 
 export async function reconcile(cfg: Config, repo: string, issue: Issue, inventory: Container[]) {
   const state = getState(cfg, repo, issue.number);
+  if (state.delivery) {
+    await deliver(cfg, repo, issue, state);
+    return true;
+  }
   const ref = state.active;
   if (!ref) return false;
   const name = containerName(repo, issue.number);
   if (launching.has(join(cfg.dataDir, name))) return true;
-  const c = inventory.find(c => c.name === name);
+  const owners = inventory.filter(c => c.name === name || (c.repo === repo && c.issue === issue.number));
+  if (owners.length > 1) throw Error("Multiple containers for reserved issue");
+  const c = owners[0];
   const store = sessions(cfg), s = store.load(ref.sessionId);
   if (s.repo !== repo || s.issue !== issue.number) throw new Error("Reservation mismatch");
   if (c) {
-    if (c.sessionId !== ref.sessionId || c.attempt !== ref.attempt) throw new Error("Container reservation mismatch");
+    if (c.name !== name || c.repo !== repo || c.issue !== issue.number || c.phase !== s.phase ||
+        c.sessionId !== ref.sessionId || c.attempt !== ref.attempt) throw new Error("Container reservation mismatch");
+    if (!c.running) return true; // finish failed earlier in this tick
+    const decision = inventoryDecision({ live: true, published: false, uncertain: false, checkpoint: false, stopped: false });
+    log("session:recovery", { repo, issue: issue.number, ...decision });
     return false;
   }
-  if (ref.launchFailed) {
+  const last = store.attempts(s).at(-1);
+  const lost: Container = { repo, issue: issue.number, phase: s.phase, name, sessionId: s.sessionId, attempt: ref.attempt,
+    mode: s.originalMode, model: s.model, effort: s.effort === "default" ? undefined : s.effort, head: ref.head,
+    running: false, exitCode: 137, startedAt: last?.startedAt ?? s.createdAt, finishedAt: new Date().toISOString() };
+  let work: string | undefined;
+  if (last?.attempt === ref.attempt && lstatSync(join(attemptDir(store, s, ref.attempt), "work"), { throwIfNoEntry: false }))
+    work = containerWork(cfg, lost);
+  const evidence = work && ["cli-version", "report-intent.json", "checkpoint.json", "status.json", "claude.jsonl"]
+    .some(file => lstatSync(join(work!, file), { throwIfNoEntry: false }));
+  if (ref.launchFailed && !evidence && !ref.stop) {
     // docker run failed and the inventory shows no container: the attempt never started, no work exists.
     await abandonLaunch(cfg, repo, issue.number, ref.attempt, "docker run failed");
     await endRunToken(cfg, name);
     return true;
   }
-  const last = store.attempts(s).at(-1);
+  if (work && evidence) {
+    await finish(cfg, lost, ref.stop ? "Stopped" : undefined, { lost: issue });
+    return true;
+  }
   if (last?.attempt === ref.attempt && last.outcome === "running") {
     // A launch can fail before its work mount exists.
     try { capture(store, s, true); } catch { log("checkpoint:unavailable", { sessionId: s.sessionId }); }
@@ -193,10 +216,8 @@ export async function reconcile(cfg: Config, repo: string, issue: Issue, invento
   }
   render(store, store.update(s.sessionId, { status: "failed" }));
   await endRunToken(cfg, name);
-  await setStage(cfg, repo, issue, "failed", { attempt: ref.attempt });
-  await syncBoard(cfg, issue.url, "failed");
-  await comment(repo, issue.number, `failed:${s.phase}`, texts(await projectLanguage(repo)).reservationLost);
-  setState(cfg, repo, issue.number, { ...state, active: undefined, resume: undefined, lastSession: s.sessionId });
+  await deliver(cfg, repo, issue, { ...state, active: undefined, resume: undefined, lastSession: s.sessionId,
+    delivery: { stage: "failed", marker: `failed:${s.phase}`, attempt: ref.attempt, text: texts(await projectLanguage(repo)).reservationLost } });
   return true;
 }
 
@@ -258,6 +279,8 @@ async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode
     decision = recoveryDecision(store, before, { ...request, imageCli: await imageCliVersion(imageDigest) });
   if (decision?.action === "blocked" || decision?.action === "wait") throw new RecoveryError(decision);
   const resume = decision?.action === "resume" ? decision : undefined;
+  const remote = await readRemote(repo, issue.number);
+  const initial = baseline(cfg, repo, remote);
   const tokenMode = resume?.session.originalMode ?? mode;
   const run = resume ? { model: resume.session.model, effort: resume.session.effort === "default" ? undefined : resume.session.effort }
     : runModel(cfg, phase, mode);
@@ -269,6 +292,7 @@ async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode
     const binding = runtimeBinding(cfg, repo, github);
     if (resume) {
       checkBinding(store.path(resume.session.sessionId), binding);
+      await checkRemote(cfg, repo, phase, paused!, remote);
       session = store.update(resume.session.sessionId, { status: "active" });
     } else {
       quarantine(cfg, repo, issue.number);
@@ -280,7 +304,7 @@ async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode
     }
     const sessionId = session.sessionId;
     setState(cfg, repo, issue.number, { ...before, ready: undefined, resume: paused, recoveryBlocked: undefined,
-      active: { sessionId, attempt, revision }, ...(phase === "check" ? { scenarios: undefined } : {}) });
+      active: { sessionId, attempt, revision, baseline: initial, head: opts.head }, ...(phase === "check" ? { scenarios: undefined } : {}) });
     // A fresh retry replaces a paused session for good: stop it, so merge cleanup and backup lifetimes apply to it.
     // Its files stay inspectable.
     if (decision?.action === "retry" && decision.parentSessionId) {
@@ -355,7 +379,7 @@ async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode
  * `stopped`: Der Runner hat den Lauf abgebrochen, weil er überholt ist (z. B. Abnahme bei rotem CI-Gate): nur
  * festhalten (runs/, metrics.jsonl mit Ergebnis "stopped"), Status und Kommentare setzt der Aufrufer.
  */
-export async function finish(cfg: Config, c: Container, reason?: string, opts: { stopped?: boolean } = {}) {
+export async function finish(cfg: Config, c: Container, reason?: string, opts: { stopped?: boolean; lost?: Issue } = {}) {
   const dir = containerWork(cfg, c);
   const reservation = getState(cfg, c.repo, c.issue).active;
   if (c.sessionId && (reservation?.sessionId !== c.sessionId || reservation.attempt !== c.attempt)) {
@@ -370,8 +394,24 @@ export async function finish(cfg: Config, c: Container, reason?: string, opts: {
   // Der Lauf ist vorbei: seine Tokens widerrufen (#76), abgelehnte Aufrufe einmal melden, Screenshots einer lesenden Phase hochladen
   await endRunToken(cfg, c.name).catch((e) => log("github:revoke-error", { container: c.name, error: String(e).slice(0, 200) }));
   logRefusals(dir, { repo: c.repo, issue: c.issue, phase: c.phase, mode: originalMode });
-  await uploadScreenshots(c.repo, c.issue, dir).catch((e) => log("screenshot:error", { repo: c.repo, issue: c.issue, error: redact(String(e)).slice(0, 300) }));
-  const status: { status?: string; step?: string; pr?: string; unresolved?: boolean; update?: boolean; at?: string } = readJobJson(join(dir, "status.json")) ?? {};
+  if (!opts.lost) await uploadScreenshots(c.repo, c.issue, dir).catch((e) => log("screenshot:error", { repo: c.repo, issue: c.issue, error: redact(String(e)).slice(0, 300) }));
+  let status: Partial<Intent> = readJobJson(join(dir, "status.json")) ?? {};
+  const view = async (): Promise<Issue> => opts.lost ?? JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo,
+    "--json", "number,title,body,url,labels,comments"]));
+  if (reservation?.stop && !reason) reason = "Stopped";
+  const intentFile = join(dir, "report-intent.json");
+  const intended = c.sessionId && lstatSync(intentFile, { throwIfNoEntry: false });
+  const crashed = !!opts.lost || c.exitCode === 137 || c.exitCode === 143;
+  let confirmed = false, uncertain = false;
+  if (c.sessionId && !reason && !opts.stopped && (intended || (crashed && status.status && !status.step))) {
+    const report = intended ? readJobJson(intentFile) : status;
+    const issue = await view();
+    const remote = await readRemote(c.repo, c.issue);
+    confirmed = !!report && reservation?.revision === await revisionOf(cfg, c.repo, issue) &&
+      published(cfg, c, issue, remote, report, readJobJson(join(dir, "verify.json"))?.sha);
+    if (confirmed) status = report;
+    else uncertain = true;
+  }
   let result: any = {};
   const tail = readJobFile(join(dir, "claude.jsonl"), 500_000) ?? "";
   try { result = JSON.parse(tail.trim().split("\n").pop() ?? ""); } catch {}
@@ -386,7 +426,8 @@ export async function finish(cfg: Config, c: Container, reason?: string, opts: {
   const t = texts(await projectLanguage(c.repo));
   let problem = reason ?? null;
   if (!problem && !(status.status && endStates[c.phase].includes(status.status))) problem = t.noResult;
-  if (!problem && (c.exitCode !== 0 || result.is_error)) problem = t.cliError(c.exitCode);
+  if (!problem && !confirmed && (c.exitCode !== 0 || result.is_error)) problem = t.cliError(c.exitCode);
+  if (uncertain) problem = t.recoveryReasons.uncertain_write;
   // Auch nach dem Update gilt: Checks grün auf genau dem gepushten Stand, keine Merge-Commits, Spec unverändert.
   // Haben andere seit der Prüfung auf den Branch gepusht: kein Fehlschlag, sondern ein kurzer Lauf, der erneut prüft.
   let reverify: BranchCommit[] | null = null;
@@ -402,10 +443,16 @@ export async function finish(cfg: Config, c: Container, reason?: string, opts: {
   const errTail = redact(readJobFile(join(dir, "claude.err"), 1500) ?? "");
   // Vom Nutzungslimit unterbrochen (nicht vom Runner beendet): später mit demselben Arbeitsstand fortsetzen
   const state = getState(cfg, c.repo, c.issue);
-  const resumeAt = !ended && !reason && !opts.stopped ? limitResumeAt(`${typeof result.result === "string" ? result.result : ""}\n${errTail}`) : null;
+  const message = (typeof result.result === "string" ? result.result : "") + "\n" + errTail;
+  const interrupted = !ended && !reason && !opts.stopped && !confirmed;
+  const limit = interrupted && !uncertain ? limitResumeAt(message) : null;
   const resumeCount = (state.resume?.count ?? 0) + 1;
-  const pause = resumeAt && resumeCount <= MAX_RESUMES;
-  if (resumeAt && !pause) problem = t.limitExhausted(MAX_RESUMES);
+  const cause = !interrupted ? undefined : uncertain ? "uncertain_write" : limit ? "limit" :
+    c.sessionId ? providerFailure(message) ?? (crashed ? "lost" : undefined) : undefined;
+  const manual = cause === "credentials" || cause === "uncertain_write";
+  const resumeAt = limit ?? (manual ? new Date() : cause ? retryAt(resumeCount) : null);
+  const pause = !!resumeAt && resumeCount <= MAX_RESUMES;
+  if (cause && !pause) problem = t.limitExhausted(limit ? MAX_RESUMES : 3);
   // Abnahme bestanden, aber erst noch ein Update des Branches (Status working): zählt als bestanden, nicht als Rückgabe
   const metricStatus = opts.stopped ? "stopped" : ended
     ? (reverify ? "reverify" : status.status === "review" && status.unresolved ? "unresolved" : c.phase === "accept" && status.update ? "review" : status.status)
@@ -421,7 +468,7 @@ export async function finish(cfg: Config, c: Container, reason?: string, opts: {
     turns: result.num_turns ?? null, costUsd: result.total_cost_usd ?? null,
   });
   // Bricht der Job vor Claude ab (Klonen, Checkout …), steht der Grund nur im Log des Containers
-  const containerLog = redact((await docker(["logs", "--tail", "40", c.name]).catch(() => "")).slice(-1500));
+  const containerLog = opts.lost ? "" : redact((await docker(["logs", "--tail", "40", c.name]).catch(() => "")).slice(-1500));
   // Zeit je Schritt eines Bau-Laufs (#59): bis zur Endmeldung, sonst bis zum Ende des Containers
   const steps = c.phase === "build"
     ? stepSeconds(readJobFile(join(dir, "steps.jsonl"), 100_000), Number.isFinite(Date.parse(status.at ?? "")) ? Date.parse(status.at!) : Date.parse(c.finishedAt))
@@ -465,17 +512,24 @@ export async function finish(cfg: Config, c: Container, reason?: string, opts: {
     const outcome = opts.stopped ? "stopped" : pause ? "interrupted" : ended && status.status !== "failed" ? "completed" : "failed";
     const last = store.attempts(s).at(-1)!;
     capture(store, s, true);
-    fingerprint = readJobJson(join(attemptDir(store, s, attempt), "workspace.json"))?.fingerprint;
+    const record = attemptDir(store, s, attempt);
+    fingerprint = readJobJson(join(record, "workspace.json"))?.fingerprint;
+    if (crashed && !fingerprint) fingerprint = readJobJson(join(record, "checkpoint.json"))?.fingerprint;
+    if (crashed || confirmed || uncertain) {
+      const decision = inventoryDecision({ live: false, stopped: !!opts.stopped || !!reason, published: confirmed && ended,
+        uncertain: uncertain || (confirmed && !ended), checkpoint: !!fingerprint });
+      log("session:recovery", { repo: c.repo, issue: c.issue, attempt, ...decision });
+    }
     const cli = readJobFile(join(dir, "cli-version"), 128)?.trim();
     const native = readJobFile(join(dir, "native-id"), 128)?.trim();
     if (last.outcome === "running") store.finishAttempt(s.sessionId, attempt, outcome, new Date().toISOString(), {
       ...(cli && /^[\w][\w.-]{0,99}$/.test(cli) ? { cliVersion: cli } : {}),
       ...(native && /^[\w-]{1,100}$/.test(native) ? { nativeId: native } : {}),
     });
-    const reason = pause ? "usage limit" : opts.stopped ? "stopped" : "exit " + c.exitCode;
+    const exitReason = pause ? cause : opts.stopped ? "stopped" : "exit " + c.exitCode;
     const pr = typeof status.pr === "string" && status.pr.startsWith("https://github.com/" + c.repo + "/pull/") &&
       /\/pull\/\d+$/.test(status.pr) ? status.pr : undefined;
-    atomic(join(attemptDir(store, s, attempt), "facts.json"), JSON.stringify({ reason, buildCheck, pr }));
+    atomic(join(attemptDir(store, s, attempt), "facts.json"), JSON.stringify({ reason: exitReason, buildCheck, pr }));
     const head = buildCheck?.sha ?? c.head;
     const done = store.update(s.sessionId, { status: outcome === "interrupted" ? "paused" : outcome,
       branch: "factory/" + c.issue, ...(head && /^[0-9a-f]{40}$/.test(head) ? { headSha: head } : {}) });
@@ -486,14 +540,22 @@ export async function finish(cfg: Config, c: Container, reason?: string, opts: {
     render(store, done);
     state.lastSession = s.sessionId;
     delete state.active;
-    setState(cfg, c.repo, c.issue, state);
   }
+  // Release the reservation together with the next durable state or publication intent.
+  const publish = async (stage: string, marker: string, text: string) => {
+    const issue = await view();
+    if (c.sessionId) return deliver(cfg, c.repo, issue, { ...state, delivery: { stage, marker, text, attempt } });
+    await setStage(cfg, c.repo, issue, stage, { attempt });
+    await syncBoard(cfg, issue.url, stage);
+    await comment(c.repo, c.issue, marker, text);
+  };
   if (opts.stopped) {
+    if (c.sessionId) setState(cfg, c.repo, c.issue, keptState(state));
     // Überholt: Status und Kommentar setzt der Aufrufer
   } else if (ended) {
     // Für welchen Stand des Standard-Branches der PR schon aktualisiert wurde, bleibt (sonst entstünde eine Schleife),
     // ebenso das CI-Gate des Head-Commits und die Art der Spec
-    setState(cfg, c.repo, c.issue, keptState(state));
+    if (!reverify) setState(cfg, c.repo, c.issue, keptState(state));
     // Gebaut und geprüft: ab jetzt wartet der Runner auf die Checks genau dieses Commits (#59)
     const verified = c.phase === "build" && !reverify && (status.status === "accepting" || status.status === "review")
       ? readJobJson(join(dir, "verify.json")) : null;
@@ -507,22 +569,18 @@ export async function finish(cfg: Config, c: Container, reason?: string, opts: {
     }
     if (reverify) {
       // Statt Abnahme: erst ein Lauf, der rebased und erneut prüft (Modus reverify, über den Marker beim nächsten Durchlauf)
-      const issue = JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo, "--json", "number,title,body,url,labels,comments"]));
-      await setStage(cfg, c.repo, issue, "working", { attempt });
-      await syncBoard(cfg, issue.url, "working");
-      await comment(c.repo, c.issue, "reverify:build", t.reverifying(reverify.map((x) => `\`${x.sha}\` ${x.subject} (${x.author})`)));
+      delete state.resume;
+      await publish("working", "reverify:build", t.reverifying(reverify.map((x) => `\`${x.sha}\` ${x.subject} (${x.author})`)));
       log("build:reverify", { repo: c.repo, issue: c.issue, commits: reverify.map((x) => x.sha) });
     }
   } else if (pause && resumeAt) {
-    setLimitUntil(cfg, resumeAt);
-    // Modell und Aufwand merken: Die Fortsetzung läuft mit denselben, auch wenn sich die Config inzwischen ändert
-    setState(cfg, c.repo, c.issue, { ...state, resume: { at: resumeAt.toISOString(), phase: c.phase, count: resumeCount,
-      model, ...(effort ? { effort } : {}), attempt, mode: originalMode, fingerprint, head: c.head, sessionId: c.sessionId, revision: reservation?.revision } });
-    const issue = JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo, "--json", "number,title,body,url,labels,comments"]));
-    await setStage(cfg, c.repo, issue, "paused", { attempt });
-    await syncBoard(cfg, issue.url, "paused");
+    if (limit) setLimitUntil(cfg, resumeAt);
+    state.resume = { at: resumeAt.toISOString(), phase: c.phase, count: resumeCount, cause, baseline: reservation?.baseline,
+      model, ...(effort ? { effort } : {}), attempt, mode: originalMode, fingerprint, head: c.head, sessionId: c.sessionId, revision: reservation?.revision };
+    if (!c.sessionId) setState(cfg, c.repo, c.issue, state);
     const when = resumeAt.toISOString().replace("T", " ").slice(0, 16) + " UTC";
-    await comment(c.repo, c.issue, `paused:${c.phase}`, t.paused(when, resumeCount, MAX_RESUMES));
+    await publish("paused", `paused:${c.phase}`, limit ? t.paused(when, resumeCount, MAX_RESUMES) :
+      manual ? t.recoveryReasons[cause!] : t.interrupted(when, resumeCount));
   } else {
     // The issue is visible to subsequent phases. Check and acceptance logs are private.
     let detail = typeof result.result === "string" ? result.result.slice(-1500) : "";
@@ -530,11 +588,9 @@ export async function finish(cfg: Config, c: Container, reason?: string, opts: {
     if (!detail) detail = containerLog.slice(-800);
     if (c.phase !== "build") detail = "";
     detail = redact(detail).replace(/```/g, "'''").trim();
-    if (state.resume) setState(cfg, c.repo, c.issue, { ...state, resume: undefined });
-    const issue = JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo, "--json", "number,title,body,url,labels,comments"]));
-    await setStage(cfg, c.repo, issue, "failed", { attempt });
-    await syncBoard(cfg, issue.url, "failed");
-    await comment(c.repo, c.issue, `failed:${c.phase}`, t.failed(problem ?? "", detail));
+    delete state.resume;
+    if (!c.sessionId) setState(cfg, c.repo, c.issue, state);
+    await publish("failed", `failed:${c.phase}`, t.failed(problem ?? "", detail));
   }
-  await docker(["rm", c.name]).catch(() => {});
+  if (!opts.lost) await docker(["rm", c.name]).catch(() => {});
 }

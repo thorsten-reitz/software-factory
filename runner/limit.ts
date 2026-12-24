@@ -79,3 +79,12 @@ export function setLimitUntil(cfg: Config, at: Date) {
   writeFileSync(limitFile(cfg), JSON.stringify({ until: at.toISOString() }));
   log("limit:paused", { until: at.toISOString() });
 }
+
+// Classify only failed CLI attempts. Infrastructure pauses are per issue.
+export function providerFailure(text: string) {
+  if (/invalid (?:api key|oauth token)|authentication_error|(?:API Error|HTTP)[: ]+401\b/i.test(text)) return "credentials";
+  if (/overloaded_error|(?:API Error|HTTP)[: ]+(?:429|500|502|503|504|529)\b|\b(?:ECONNRESET|ETIMEDOUT|EAI_AGAIN)\b/i.test(text)) return "outage";
+}
+export function retryAt(count: number, now = Date.now()) {
+  return Number.isInteger(count) && count >= 1 && count <= 3 ? new Date(now + [1, 5, 15][count - 1] * 60000) : null;
+}

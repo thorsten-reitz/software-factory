@@ -164,6 +164,45 @@ elif [ "$STATUS" = "review" ]; then
   esac
 fi
 
+ATTEMPT_KEY=""
+[[ "${ATTEMPT:-}" =~ ^[A-Za-z0-9._-]{1,200}$ ]] && ATTEMPT_KEY="$ATTEMPT"
+PUBLISH=""
+PR_COMMENT=false
+REPORT_FILE=$(mktemp "${FACTORY_WORK:-/work}/.report.XXXXXXXX")
+trap 'rm -f "$REPORT_FILE"' EXIT
+case "$STAGE" in
+  architecture|implementing|verifying|checking) ;;
+  *)
+    if [ -n "${FACTORY_SESSION:-}" ] && [ -n "$ATTEMPT_KEY" ]; then
+      PUBLISH="<!-- factory-attempt:$ATTEMPT_KEY -->"
+      case "$STAGE" in
+        accepted|review|unresolved) if [ -s "$BODY_FILE" ]; then PR_COMMENT=true; fi ;;
+      esac
+    fi ;;
+esac
+# JSON list of one-line texts (none: [])
+jlist() { if [ $# -eq 0 ]; then printf '[]'; else printf '%s\n' "$@" | jq -R . | jq -cs .; fi; }
+# The fields of #46 only when given: a report in the old form writes the same status.json as before
+jq -n --arg status "$STATUS" --arg step "$STEP" --arg phase "$PHASE" --arg summary "$SUMMARY" --arg question "$QUESTION" --arg pr "$PR_URL" --argjson unresolved "$UNRESOLVED" --arg needs "$NEEDS" --argjson behind "$BEHIND" \
+  --argjson options "$(jlist "${OPTIONS[@]}")" --arg recommend "$RECOMMEND" --arg assessment "$ASSESSMENT" --arg reason "$ASSESSMENT_REASON" \
+  --arg cpassed "$CRIT_PASSED" --arg ctotal "$CRIT_TOTAL" --argjson assumptions "$(jlist "${ASSUMPTIONS[@]}")" --argjson secrets "$(jlist "${SECRETS[@]}")" \
+  --arg attempt "$ATTEMPT_KEY" --argjson pc "$PR_COMMENT" \
+  '{status:$status, step:$step, phase:$phase, summary:$summary, question:$question, pr:$pr, unresolved:$unresolved, needs:($needs | split(" ") | map(select(. != "") | tonumber)), update:($behind > 0), at:(now|todate)}
+   + (if ($options | length) > 0 then {options:$options} + (if $recommend != "" then {recommend:($recommend | tonumber)} else {} end) else {} end)
+   + (if $assessment != "" then {assessment:$assessment, assessmentReason:$reason} else {} end)
+   + (if $cpassed != "" then {criteria:{passed:($cpassed | tonumber), total:($ctotal | tonumber)}} else {} end)
+   + (if ($assumptions | length) > 0 then {assumptions:$assumptions} else {} end)
+   + (if ($secrets | length) > 0 then {secrets:($secrets | unique)} else {} end)
+   + (if $pc then {prComment:true} else {} end)
+   + (if $attempt != "" then {attempt:$attempt} else {} end)' > "$REPORT_FILE"
+
+if [ -n "$PUBLISH" ]; then
+  # Only one terminal publication per attempt, even if gh loses its response.
+  ln -T "$REPORT_FILE" "${FACTORY_WORK:-/work}/report-intent.json" ||
+    { echo "Publication already attempted. Check GitHub." >&2; exit 1; }
+fi
+with_receipt() { cat; if [ -n "$PUBLISH" ]; then printf '\n%s\n' "$PUBLISH"; fi; }
+
 # Swap the status label
 CURRENT=$(gh issue view "$ISSUE" -R "$REPO" --json labels --jq '.labels[].name' | grep '^factory:' || true)
 ARGS=(--add-label "factory:$LABEL")
@@ -172,15 +211,13 @@ gh issue edit "$ISSUE" -R "$REPO" "${ARGS[@]}" >/dev/null
 
 # Time per build step: one line per step report, in order (#59, #86). The runner copies the sequence with its times into
 # metrics.jsonl and the run summary before the job folder is cleaned up; ATTEMPT (set by the runner) ties a line to its run.
-ATTEMPT_KEY=""
-[[ "${ATTEMPT:-}" =~ ^[A-Za-z0-9._-]{1,200}$ ]] && ATTEMPT_KEY="$ATTEMPT"
 if [ -n "$STEP" ]; then
   jq -cn --arg step "$STEP" --arg attempt "$ATTEMPT_KEY" '{step:$step, at:(now|todate)} + (if $attempt != "" then {attempt:$attempt} else {} end)' \
     >> "${FACTORY_WORK:-/work}/steps.jsonl" || true
 fi
-comment() { gh issue comment "$ISSUE" -R "$REPO" --body-file - >/dev/null; }
+comment() { with_receipt | gh issue comment "$ISSUE" -R "$REPO" --body-file - >/dev/null; }
 # Kommentar im PR über die Issue-API: Dafür reicht das Recht issues, das auch die Abnahme hat (#76, kein Schreibrecht am PR)
-pr_comment() { [[ "$1" =~ ^[0-9]+$ ]] || return 1; jq -Rs '{body: .}' | gh api -X POST "repos/$REPO/issues/$1/comments" --input - >/dev/null; }
+pr_comment() { [[ "$1" =~ ^[0-9]+$ ]] || return 1; with_receipt | jq -Rs '{body: .}' | gh api -X POST "repos/$REPO/issues/$1/comments" --input - >/dev/null; }
 
 # Fixed texts in the project language
 case "$(printf '%s' "${FACTORY_LANGUAGE:-de}" | cut -d- -f1 | tr '[:upper:]' '[:lower:]')" in
@@ -267,18 +304,5 @@ case "$STAGE" in
     { echo "$MARK"; echo "$T_FAILED"; echo; echo "$SUMMARY"; echo; echo "$T_FAILED_NOTE"; } | comment ;;
 esac
 
-# JSON list of one-line texts (none: [])
-jlist() { if [ $# -eq 0 ]; then printf '[]'; else printf '%s\n' "$@" | jq -R . | jq -cs .; fi; }
-# The fields of #46 only when given: a report in the old form writes the same status.json as before
-jq -n --arg status "$STATUS" --arg step "$STEP" --arg phase "$PHASE" --arg summary "$SUMMARY" --arg question "$QUESTION" --arg pr "$PR_URL" --argjson unresolved "$UNRESOLVED" --arg needs "$NEEDS" --argjson behind "$BEHIND" \
-  --argjson options "$(jlist "${OPTIONS[@]}")" --arg recommend "$RECOMMEND" --arg assessment "$ASSESSMENT" --arg reason "$ASSESSMENT_REASON" \
-  --arg cpassed "$CRIT_PASSED" --arg ctotal "$CRIT_TOTAL" --argjson assumptions "$(jlist "${ASSUMPTIONS[@]}")" --argjson secrets "$(jlist "${SECRETS[@]}")" \
-  --arg attempt "$ATTEMPT_KEY" \
-  '{status:$status, step:$step, phase:$phase, summary:$summary, question:$question, pr:$pr, unresolved:$unresolved, needs:($needs | split(" ") | map(select(. != "") | tonumber)), update:($behind > 0), at:(now|todate)}
-   + (if ($options | length) > 0 then {options:$options} + (if $recommend != "" then {recommend:($recommend | tonumber)} else {} end) else {} end)
-   + (if $assessment != "" then {assessment:$assessment, assessmentReason:$reason} else {} end)
-   + (if $cpassed != "" then {criteria:{passed:($cpassed | tonumber), total:($ctotal | tonumber)}} else {} end)
-   + (if ($assumptions | length) > 0 then {assumptions:$assumptions} else {} end)
-   + (if ($secrets | length) > 0 then {secrets:($secrets | unique)} else {} end)
-   + (if $attempt != "" then {attempt:$attempt} else {} end)' > "${FACTORY_WORK:-/work}/status.json"
+mv -f "$REPORT_FILE" "${FACTORY_WORK:-/work}/status.json"
 echo "Reported: $STAGE"

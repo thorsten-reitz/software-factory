@@ -71,6 +71,27 @@ try {
   const observe = mode === "--observe";
   if (rest.length || (observe ? file : mode !== "--file" || !file)) throw Error("Expected --file handover.md");
   const text = observe ? undefined : handover(file);
+  // A killed container never reaches the entrypoint's EXIT trap. Save the
+  // native ID with a live checkpoint too, using only the CLI init record.
+  if (!observe && process.env.FACTORY_SESSION) {
+    const fd = openSync(join(work, "claude.jsonl"), constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+    try {
+      if (!fstatSync(fd).isFile()) throw Error("Invalid CLI output");
+      const buf = Buffer.alloc(256 * 1024);
+      const rows = buf.subarray(0, readSync(fd, buf)).toString().split("\n");
+      for (const row of rows) {
+        let item;
+        try { item = JSON.parse(row); } catch { continue; }
+        if (item.type !== "system" || item.subtype !== "init" || !/^[a-zA-Z0-9-]{1,100}$/.test(item.session_id ?? "")) continue;
+        for (const path of ["native-id", "claude-sessions/.factory-current"]) {
+          const dest = join(work, path), tmp = dest + "." + randomUUID();
+          writeFileSync(tmp, item.session_id + "\n", { flag: "wx", mode: 0o600, flush: true });
+          renameSync(tmp, dest);
+        }
+        break;
+      }
+    } finally { closeSync(fd); }
+  }
   const record = { attempt, at: new Date().toISOString(), git: snapshot(), text };
   const tmp = join(work, "." + randomUUID());
   writeFileSync(tmp, JSON.stringify(record), { flag: "wx", mode: 0o600, flush: true });
