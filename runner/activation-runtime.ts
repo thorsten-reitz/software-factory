@@ -1,4 +1,4 @@
-// Host checks for explicit, offline activation. No scheduler, builds, job entrypoint or restored credentials.
+// Host checks for explicit, offline activation. No scheduler, job entrypoint or restored credentials.
 import { existsSync } from "node:fs";
 import { requireValid } from "./archive-envelope.ts";
 import { regular } from "./archive-files.ts";
@@ -7,6 +7,7 @@ import { modelConfigErrors, type Config, type Issue } from "./config.ts";
 import { runnerStateFile } from "./control.ts";
 import { appFor } from "./github-app.ts";
 import { getState } from "./issues.ts";
+import { checkedDir } from "./session-work.ts";
 import { imageCliVersion, imageFor } from "./jobs.ts";
 import { runtimeBinding } from "./recovery.ts";
 import { defaultDeps, runPermissions } from "./run-tokens.ts";
@@ -68,7 +69,8 @@ export async function activationRuntime(cfg: Config, s: Session, task: Issue, sc
   requireValid(!modelConfigErrors(cfg).length, "Invalid model configuration");
   requireValid((process.env.CLAUDE_CODE_OAUTH_TOKEN || process.env.ANTHROPIC_API_KEY)?.trim(), "Missing provider credentials");
   const binding = await currentBinding({ ...cfg, dataDir: scratch }, s, task);
-  const image = await imageFor(cfg, s.repo, false);
+  // A new host has no project image yet, and only a launch would build it. Same build as the runner's, from the default branch.
+  const image = await imageFor({ ...cfg, dataDir: scratch }, s.repo, true);
   const imageDigest = (await docker(["image", "inspect", image, "--format", "{{.Id}}"])).trim();
   requireValid(/^sha256:[a-f0-9]{64}$/.test(imageDigest), "Invalid job image ID");
   const user = (await docker(["run", "--rm", "--network", "none", "--entrypoint", "id", imageDigest, "-u"], undefined, 120_000)).trim();
@@ -76,4 +78,22 @@ export async function activationRuntime(cfg: Config, s: Session, task: Issue, sc
   const last = new SessionStore(scratch).attempts(s).at(-1);
   const imageCli = last?.imageDigest === imageDigest ? undefined : await imageCliVersion(imageDigest);
   return { binding, imageDigest, imageCli, uid: Number(user) };
+}
+
+/**
+ * Would the job container accept this checkout for a resume? Runs the image's own check with its own Git, read-only and
+ * without network or credentials. An archive leaves out excluded untracked files (.env, test reports), so a rebuilt
+ * checkout can differ from the one that was observed.
+ */
+export async function workspaceMatches(imageDigest: string, workspace: string, attempt: string, fingerprint: string) {
+  try {
+    await docker(["run", "--rm", "--network", "none", "--entrypoint", "node",
+      "--mount", `type=bind,source=${checkedDir(workspace)},target=/work/repo,readonly`,
+      "-e", "FACTORY_WORK=/work", "-e", "ATTEMPT=" + attempt, "-e", "RESUME_WORKSPACE=" + fingerprint,
+      imageDigest, "/usr/local/bin/factory-checkpoint.mjs", "--verify"], undefined, 180_000);
+    return true;
+  } catch (e) {
+    if (/Workspace changed or unverifiable/.test(String(e))) return false;
+    throw e;
+  }
 }

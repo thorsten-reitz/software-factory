@@ -77,7 +77,7 @@ async function fixture(t: TestContext, phase: Phase = "build", opts: { resume?: 
   rmSync(source, { recursive: true });
   const target = { repo, issue, sessionId };
   const deps = { stopped: async () => {}, remote: async () => remote, login: async () => "alex",
-    runtime: async () => ({ binding, imageDigest, imageCli: undefined, uid: process.getuid?.() ?? 1001 }) };
+    runtime: async () => ({ binding, imageDigest, imageCli: undefined, uid: process.getuid?.() ?? 1001 }), matches: async () => true };
   const request = { repo, issue, phase, revision, imageDigest, action: "resume" as const };
   function modify(change: (r: any) => void) {
     const { snapshot } = verifyArchive(file, readKeys, target, true);
@@ -124,15 +124,24 @@ test("#103 migration and missing runtime evidence never promote an old pause to 
   remote.comments.push({ ...remote.comments[0], body: "<!-- software-factory:paused:check -->\n" + receipt("one-blocked-native_missing") });
   const legacy = modify(r => { for (const key of ["version", "account", "cause", "baseline", "fingerprint", "proof"]) delete r[key]; });
   const original = readFileSync(legacy);
-  for (const reason of ["legacy", "policy", "rotated", "model_unavailable", "cli"]) {
+  const codes: Record<string, string> = { legacy: "legacy_pause", policy: "native_policy", rotated: "runtime_changed",
+    model_unavailable: "model_unavailable", cli: "runtime_incompatible", workspace: "workspace_incomplete" };
+  for (const reason of Object.keys(codes)) {
     const dataDir = join(root, reason);
     mkdirSync(dataDir);
     const copy = reason === "legacy" ? legacy : reason === "model_unavailable" ? modify(r => r.cause = reason) : file;
     const local = { ...cfg, dataDir, archives: { [repo]: { mode: "recoverable" as const, native: reason !== "policy" } } };
-    const result = await activateSession(local, copy, readKeys, target, { ...deps, runtime: async () => ({
+    const changed = { ...deps, matches: async () => reason !== "workspace", runtime: async () => ({
       ...await deps.runtime(), ...(reason === "rotated" ? { binding: "f".repeat(64) } : {}),
-      ...(reason === "cli" ? { imageDigest: "sha256:" + "f".repeat(64), imageCli: "2" } : {}) }) });
-    assert.equal(result.canResume, false, reason);
+      ...(reason === "cli" ? { imageDigest: "sha256:" + "f".repeat(64), imageCli: "2" } : {}) }) };
+    // Losing Resume is permanent, so it takes an explicit decision; the refusal and the dry run name the cause
+    await assert.rejects(activateSession(local, copy, readKeys, target, changed), /Only a fresh Retry .* Nothing was changed\. .*--retry-only/);
+    const dry = await activateSession(local, copy, readKeys, { ...target, dryRun: true }, changed);
+    assert.deepEqual([dry.activated, dry.canResume, dry.resumeBlocked?.code], [false, false, codes[reason]], reason);
+    assert.ok(dry.resumeBlocked!.reason.length > 20);
+    assert.deepEqual(readdirSync(dataDir), []);
+    const result = await activateSession(local, copy, readKeys, { ...target, retryOnly: true }, changed);
+    assert.deepEqual([result.canResume, result.resumeBlocked?.code], [false, codes[reason]], reason);
     const store = new SessionStore(dataDir), dir = store.path(sessionId), state = getState(local, repo, 7);
     assert.ok(!existsSync(join(dir, "runtime.sha256")));
     assert.equal(existsSync(join(dir, "native")), reason !== "policy");
@@ -178,7 +187,8 @@ test("#103 a pause without a verifiable workspace observation stays readable and
   const { cfg, root, file, deps, target } = await fixture(t, "build", { resume: { fingerprint: null } });
   const staging = join(root, "inspect");
   assert.equal(restoreSession(file, readKeys, target, cfg.dataDir, { staging }).action, "staged");
-  assert.equal((await activateSession(cfg, file, readKeys, target, deps)).canResume, false);
+  const result = await activateSession(cfg, file, readKeys, { ...target, retryOnly: true }, deps);
+  assert.deepEqual([result.canResume, result.resumeBlocked?.code], [false, "no_observation"]);
 });
 
 test("#103 a resume that was rolled back before its container started does not invalidate the published pause", async t => {
@@ -196,4 +206,18 @@ test("#103 a resume that was rolled back before its container started does not i
   // An attempt that ran must have published its own pause
   const ran = await fixture(t, "build", second("limit"));
   await assert.rejects(activateSession(ran.cfg, ran.file, readKeys, ran.target, ran.deps), /published pause changed/);
+});
+
+test("#103 a dry run checks everything next to a running factory and changes nothing", async t => {
+  const { cfg, file, deps, target } = await fixture(t);
+  const seen: string[] = [];
+  const busy = { ...deps, stopped: async () => { throw Error("Stop software-factory.service before activation"); },
+    runtime: async (_c: Config, _s: unknown, _t: unknown, scratch: string) => { seen.push(scratch); return deps.runtime(); } };
+  const dry = await activateSession(cfg, file, readKeys, { ...target, dryRun: true }, busy as any);
+  assert.deepEqual([dry.activated, dry.canResume, dry.resumeBlocked], [false, true, undefined]);
+  assert.match((dry as any).stopFirst, /Stop software-factory/);
+  assert.deepEqual(readdirSync(cfg.dataDir), []);
+  assert.ok(!seen[0].startsWith(cfg.dataDir) && !existsSync(seen[0]), "the decrypted copy is outside live data and gone");
+  await assert.rejects(activateSession(cfg, file, readKeys, target, busy as any), /Stop software-factory/);
+  assert.ok((await activateSession(cfg, file, readKeys, target, deps)).activated, "a dry run does not use up the activation");
 });

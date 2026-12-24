@@ -1,8 +1,9 @@
 // Host only. Start with the signed envelope every time. A previously extracted directory may have been edited.
-import { lchownSync, linkSync, lstatSync, mkdirSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync } from "node:fs";
+import { lchownSync, linkSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync } from "node:fs";
+import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
 import { readActionRequests } from "./actions.ts";
-import { activationRuntime, stoppedFactory } from "./activation-runtime.ts";
+import { activationRuntime, stoppedFactory, workspaceMatches } from "./activation-runtime.ts";
 import { policy } from "./archive-capture.ts";
 import { requireValid, type OpenKeys } from "./archive-envelope.ts";
 import { directory, regular } from "./archive-files.ts";
@@ -21,10 +22,16 @@ import { atomic, LAUNCH_FAILED, SessionStore, validateSession, type Session } fr
 import { configureGitHub, gh } from "./shell.ts";
 
 const host = {
-  stopped: stoppedFactory, remote: readRemote, runtime: activationRuntime,
+  stopped: stoppedFactory, remote: readRemote, runtime: activationRuntime, matches: workspaceMatches,
   login: async () => (await gh(["api", "user", "--jq", ".login"])).trim(),
 };
-type Target = { repo: string; sessionId: string; issue: number; baseRepo?: string };
+type Target = { repo: string; sessionId: string; issue: number; baseRepo?: string;
+  /** Check everything, publish nothing. Needs no stopped services. */
+  dryRun?: boolean;
+  /** Publish even if only a fresh Retry is possible. It cannot be activated a second time, so this is a decision. */
+  retryOnly?: boolean };
+/** Why the original conversation cannot continue */
+type Limit = { code: string; reason: string };
 const present = (path: string) => !!lstatSync(path, { throwIfNoEntry: false });
 
 function vacant(cfg: Config, s: Session) {
@@ -94,9 +101,15 @@ export async function activateSession(cfg: Config, file: string, keys: OpenKeys,
   const state: IssueState = { lastSession: sessionId, resume };
   // The configured data root can be a link to a data disk. Descendants must be real directories.
   cfg = { ...cfg, dataDir: realpathSync.native(cfg.dataDir) };
-  const scratch = join(directory(cfg.dataDir), ".activation");
-  await deps.stopped(cfg);
-  mkdirSync(scratch, { mode: 0o700 });
+  let running: string | undefined;
+  try { await deps.stopped(cfg); }
+  catch (e) {
+    if (!target.dryRun) throw e;
+    running = e instanceof Error ? e.message : String(e);
+  }
+  // .activation in the data directory pauses the runner, so a dry run works elsewhere
+  const scratch = target.dryRun ? mkdtempSync(join(realpathSync.native(tmpdir()), "sf-activate-")) : join(directory(cfg.dataDir), ".activation");
+  if (!target.dryRun) mkdirSync(scratch, { mode: 0o700 });
   try {
     vacant(cfg, s);
     const store = new SessionStore(scratch), root = join(scratch, "sessions", sessionId);
@@ -148,11 +161,30 @@ export async function activateSession(cfg: Config, file: string, keys: OpenKeys,
       imageDigest: runtime.imageDigest, imageCli: runtime.imageCli, revalidated: true,
       // Assess compatibility only. The original cooldown remains on the live pause.
       now: Math.max(Date.now(), Date.parse(resume.at)) };
-    const compatible = !!proof && proofFor(sessionId, runtime.binding) === proof && s.driver === "claude-code" && !!resume.fingerprint;
-    const decision = compatible ? recoveryDecision(store, state, { ...request, action: "resume" }) : undefined;
-    if (decision && decision.action !== "resume")
+    const continuation = (): Limit | undefined => {
+      if (legacy) return { code: "legacy_pause", reason: "The archive is from an older version and has no evidence of the original runtime." };
+      if (!proof || s.driver !== "claude-code") return { code: "no_runtime_proof", reason: "The archive has no evidence of the original runtime." };
+      if (proofFor(sessionId, runtime.binding) !== proof) return { code: "runtime_changed",
+        reason: "The Claude token, the workflow, or the GitHub account or its permissions differ from the original host. Check the token in this shell first." };
+      if (!resume.fingerprint) return { code: "no_observation", reason: "The original workspace was not observed after its last change." };
+      const decision = recoveryDecision(store, state, { ...request, action: "resume" });
+      if (decision.action === "resume") return undefined;
       requireValid(["native_missing", "model_unavailable", "runtime_incompatible"].includes(decision.code), decision.reason);
-    const canResume = decision?.action === "resume";
+      if (decision.code !== "native_missing") return { code: decision.code, reason: decision.reason };
+      return snapshot.entries.some(e => e.path.startsWith("native/")) && !local.native ?
+        { code: "native_policy", reason: `This host does not permit the Claude conversation. Set "native": true for ${repo} under archives.` } :
+        { code: "native_missing", reason: "The archive does not contain the matching Claude conversation. Its capture policy decides that." };
+    };
+    let limit = continuation();
+    for (const name of ["workspace", "native", "scenarios"]) {
+      const dir = join(root, name);
+      if (present(dir)) ownMount(directory(dir), runtime.uid);
+    }
+    // The container would refuse the resume later and the issue would fail. Ask it now.
+    if (!limit && !await deps.matches(runtime.imageDigest, workspace, resume.attempt!, resume.fingerprint!))
+      limit = { code: "workspace_incomplete", reason: "The rebuilt workspace differs from the original. " +
+        "Untracked files that archives leave out, such as .env or test reports, are the usual cause." };
+    const canResume = !limit;
     if (canResume) atomic(join(root, "runtime.sha256"), runtime.binding);
     else {
       const retry = recoveryDecision(store, state, { ...request, action: "retry" });
@@ -160,14 +192,14 @@ export async function activateSession(cfg: Config, file: string, keys: OpenKeys,
     }
     atomic(join(root, "session.json"), JSON.stringify(validateSession({ ...s,
       pendingBackup: cfg.backup?.enabled === true, localDays: cfg.sessionLocalDays?.[repo] ?? null }, sessionId), null, 2) + "\n");
-    for (const name of ["workspace", "native", "scenarios"]) {
-      const dir = join(root, name);
-      if (present(dir)) ownMount(directory(dir), runtime.uid);
-    }
+    const result = { repo, issue, sessionId, canResume, ...(limit ? { resumeBlocked: limit } : {}) };
+    if (target.dryRun) return { ...result, activated: false, dryRun: true, ...(running ? { stopFirst: running } : {}) };
+    requireValid(canResume || target.retryOnly, "Only a fresh Retry would be possible: " + limit?.reason +
+      " Nothing was changed. Fix the cause, or accept this with --retry-only.");
     requireValid((await inspect()).token === token, "GitHub changed during activation");
     await deps.stopped(cfg);
     resume.restored = canResume ? "manual" : "retry";
     publish(cfg, s, scratch, root, state);
-    return { repo, issue, sessionId, activated: true, status: "paused", canResume, requiresAdminRequest: true };
+    return { ...result, activated: true, status: "paused", requiresAdminRequest: true };
   } finally { rmSync(scratch, { recursive: true, force: true }); }
 }

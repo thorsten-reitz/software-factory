@@ -19,7 +19,7 @@ function readKeys() {
 const usage = "Usage: factory-sessions archive ID [metadata|history|recoverable] | archive-factory | archives | " +
   "verify FILE [--base-repo CLONE] | inspect-archive FILE | " +
   "(restore|extract-history) FILE --repo OWNER/REPO --session ID (--dry-run | --staging NEW_DIR) [--base-repo CLONE] | " +
-  "activate FILE --repo OWNER/REPO --session ID --issue N [--base-repo CLONE]";
+  "activate FILE --repo OWNER/REPO --session ID --issue N [--dry-run] [--retry-only] [--base-repo CLONE]";
 /** Optional trailing --base-repo CLONE: a local clone that holds the pushed history (factory branch and default branch) */
 function baseRepo(args: string[]) {
   const at = args.indexOf("--base-repo");
@@ -56,11 +56,13 @@ export async function archiveCommand([command, file, ...all]: string[]) {
     }
     return;
   }
-  if (command === "activate" && args.length === 6 && args[0] === "--repo" && args[2] === "--session" &&
-      args[4] === "--issue" && /^[1-9]\d*$/.test(args[5])) {
+  const flags = args.slice(6);
+  if (command === "activate" && args[0] === "--repo" && args[2] === "--session" && args[4] === "--issue" &&
+      /^[1-9]\d*$/.test(args[5] ?? "") && new Set(flags).size === flags.length && flags.every(f => f === "--dry-run" || f === "--retry-only")) {
     const { activateSession } = await import("./archive-activation.ts");
     console.log(JSON.stringify(await activateSession(loadConfig(), file, readKeys(),
-      { repo: args[1], sessionId: args[3], issue: Number(args[5]), baseRepo: base })));
+      { repo: args[1], sessionId: args[3], issue: Number(args[5]), baseRepo: base,
+        dryRun: flags.includes("--dry-run"), retryOnly: flags.includes("--retry-only") }), null, 2));
     return;
   }
   if (["restore", "extract-history"].includes(command) && args[0] === "--repo" && args[2] === "--session") {

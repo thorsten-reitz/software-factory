@@ -57,18 +57,18 @@ export async function listContainers(): Promise<Container[]> {
   return result;
 }
 
-/** Job-Image für ein Repo: Standard-Image oder, falls das Repo .factory/Dockerfile hat, ein darauf aufbauendes eigenes. */
-export async function imageFor(cfg: Config, repo: string, build = true): Promise<string> {
+/** Job-Image für ein Repo: Standard-Image oder, falls das Repo .factory/Dockerfile hat, ein darauf aufbauendes eigenes.
+ *  `strict`: nur ein bestätigtes 404 heißt "kein eigenes Image"; jeder andere Fehler bricht ab (Aktivierung, #103). */
+export async function imageFor(cfg: Config, repo: string, strict = false): Promise<string> {
   let file: { sha: string; content: string };
   try { file = JSON.parse(await gh(["api", `repos/${repo}/contents/.factory/Dockerfile`])); }
   catch (e) {
-    if (!build && !/HTTP 404\b/.test(String(e))) throw e;
+    if (strict && !/HTTP 404\b/.test(String(e))) throw e;
     return cfg.image;
   }
-  if (!build && !/^[a-f0-9]{40}$/.test(file?.sha)) throw new Error("Unverified project image");
+  if (strict && !/^[a-f0-9]{40}$/.test(file?.sha)) throw new Error("Unverified project image");
   const base = (await docker(["image", "inspect", cfg.image, "--format", "{{.Id}}"])).trim().replace("sha256:", "").slice(0, 12);
   const tag = `sf-job-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}:${file.sha.slice(0, 12)}-${base}`;
-  if (!build) return tag;
   const exists = await docker(["image", "inspect", tag]).then(() => true).catch(() => false);
   if (!exists) {
     const dir = join(cfg.dataDir, "images", repo.replace("/", "__"));

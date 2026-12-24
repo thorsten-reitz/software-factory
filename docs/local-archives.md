@@ -144,8 +144,24 @@ GitHub and checks the local runtime. It starts no job. Keep the extracted
 copy for inspection only.
 
 ```sh
-factory-sessions activate FILE --repo OWNER/REPO --session ID --issue N [--base-repo CLONE]
+factory-sessions activate FILE --repo OWNER/REPO --session ID --issue N [--dry-run] [--retry-only] [--base-repo CLONE]
 ```
+
+Start with `--dry-run`. It makes every check, publishes nothing and works next
+to a running factory (`stopFirst` then names what to stop later). `canResume`
+tells whether the original conversation can continue, and `resumeBlocked` why
+not. An activation cannot be repeated, so the real command refuses a session
+that could only be retried until the cause is fixed or you accept it with
+`--retry-only`.
+
+| `resumeBlocked` code | What to check |
+|---|---|
+| runtime_changed | Same Claude token as on the original host in this shell, workflow, GitHub account and its permissions |
+| native_policy | `"native": true` for this repository in the local archive policy |
+| native_missing | Nothing: the archive was captured without the Claude conversation |
+| workspace_incomplete | Untracked files that archives leave out (`.env`, test reports) belonged to the workspace |
+| runtime_incompatible | Job image with the original Claude Code version |
+| model_unavailable, no_observation, no_runtime_proof, legacy_pause | Nothing: only a fresh retry is possible |
 
 1. Fence the old host, including its containers and any automatic restart.
    On the replacement host, drain unrelated work and prevent new launches.
@@ -164,9 +180,10 @@ factory-sessions activate FILE --repo OWNER/REPO --session ID --issue N [--base-
    The repository must allow `recoverable` archives locally. The session ID
    and the repository's issue slot must both be free. Never clear live state
    to make room. Provision the normal GitHub access, provider credentials
-   (`CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY`) and job image, including
-   any project image, separately. Use a private root shell with the runner's
-   environment. The command probes the installed image without building it.
+   (`CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY`) and the job image
+   separately. Use a private root shell with the runner's environment. If the
+   repository has a `.factory/Dockerfile` and its image is missing, the command
+   builds it like the runner does, also in a dry run. That can take a while.
 3. Select the latest matching recoverable file from [R2](remote-backups.md#clean-host-discovery-drill)
    or local storage. Verify the repo, issue, session and last attempt against
    the incident. Make the trusted archive key files available temporarily
@@ -208,7 +225,8 @@ The new pause record can carry the GitHub baseline and a session-specific
 proof of the original [runtime binding](sessions.md#resume-or-retry-an-interrupted-phase).
 Continuation needs the same workflow, provider credential, GitHub identity
 and permissions, compatible Claude Code, a matching workspace observation
-and the native conversation. Set `"native": true` in the repository's archive
+and the native conversation. The job image itself compares the rebuilt
+workspace with that observation, read-only and without network. Set `"native": true` in the repository's archive
 policy on both hosts only if permitted. Changing policy after capture cannot
 recover missing bytes.
 
