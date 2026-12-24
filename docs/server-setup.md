@@ -4,6 +4,8 @@ This guide takes you from a fresh server to the first pull request the Factory b
 
 You need Ubuntu 24.04 with at least 2 vCPUs and 8 GB RAM, a Claude subscription or Anthropic API key, and a GitHub account. Install Git, the GitHub CLI (`gh`) and [Claude Code](https://code.claude.com) on your workstation.
 
+Recovering an existing installation or changing domains? Follow [Recover or move a factory](#6e-recover-or-move-a-factory) before starting any services.
+
 ## 1. Prepare the server
 
 Use a VPS or your own Ubuntu server. The job image provides Claude Code for agents. For HTTPS previews and the admin page, give the server a public IP address and use a domain whose DNS records you can edit.
@@ -252,7 +254,7 @@ Set `url` to `https://app.infisical.com` (US), `https://eu.infisical.com` (EU) o
 
 - **App signing key.** Generate a second key and replace the value at the existing Infisical secret name, or replace the root-owned PEM atomically at the same path. Run the host CLI check to mint a fresh token, then delete the old key from the GitHub App. The host renews cached tokens within five minutes of expiration and reads the current key when it mints them. Running jobs keep working: the runner renews their tokens before they expire (see below).
 - **Universal Auth client secret.** Create a new secret for the same identity. Replace its root-protected JSON file, restart services that use `LoadCredential`, verify access, and revoke the previous secret. Rotate the backup identity independently.
-- **Replacement host.** Restore the host configuration and services. Provision a new Universal Auth client secret or local app key, then verify repository access owner by owner. Keep bootstrap files, PEMs and API tokens outside the Factory data directory and backup archives. Audit the date, owner, reference name and outcome.
+- **Replacement host.** Follow the [recovery procedure](#6e-recover-or-move-a-factory) and verify access owner by owner. Keep bootstrap files, PEMs and API tokens outside the Factory data directory and archives. Audit the date, owner, reference name and outcome.
 
 #### Tokens per run
 
@@ -387,6 +389,131 @@ Select **Triage** or **Triage all** to queue an assessment of up to ten PRs per 
 The **Repos** view lists readable repositories from configured apps, known owners and `admin.repoOwners`. The **Attach** and **Repair** actions run the same steps as `scripts/add-repo.sh`. The checklist tracks labels, deployment environments and reviewers, boards, Factory config and conventions, workflow files, CODEOWNERS, project Infisical variables, monitoring assignments and host deployment setup. Use a human administrator for environment setup in App mode.
 
 **Pause** lets current work finish and suppresses new jobs, triage, CI follow-ups, rebases and previews for the repository. **Resume** picks up waiting work. **Detach** requires the repository to have no active runs. It removes it from the Factory configuration and stops its previews on the next cycle. The repository's GitHub labels, issues, board entries and environments remain available. On the server, use `./scripts/repo-control.sh pause OWNER/REPO`, `resume` or `detach`. Create projects and configure project deployment infrastructure from the CLI.
+
+## 6e. Recover or move a factory
+
+Use this procedure after host loss or to move the Factory and previews to a new domain while deployments stay on the old host. The restore CLI runs only on the host. **Keep the replacement runner, admin service and backup timer off until the final checks pass.** Different domain names still allow two runners to act on the same issue.
+
+### Rehearse and protect the keys
+
+Run the isolated drill before a move and after changing the backup format or recovery procedure. Use a private directory outside the Factory data directory.
+
+```bash
+umask 077
+install -d -m 700 /root/factory-recovery
+cd /root/factory-recovery
+factory-backup drill last-success.json
+```
+
+The drill uses disposable fixtures with no production write credentials. Retain the report off-host with the date of the last successful drill, checkpoint age and elapsed recovery time. Measure the actual move separately, including provisioning, DNS and the time to verify admin access. Use [R2 discovery](remote-backups.md#clean-host-discovery-drill) to check real objects with read-only access.
+
+Keep the private RSA recovery key and independently trusted Ed25519 verification key offline with a record of their fingerprints, the bucket, endpoint and applicable dates. Never accept a verifier from the bucket. Of the archive keys, only the public recipient and private signing key belong on the backup service. For [rotation](local-archives.md#keys), install new capture keys, verify a new backup with the new recovery pair and retain each previous recovery pair for as long as its objects exist, including preserved sessions. Keep private keys root-only, outside job mounts. Follow [credential rotation](#rotate-credentials-and-recover-a-host) separately.
+
+### Prepare the destination
+
+1. On a clean host follow [steps 1–3](#1-prepare-the-server) with the template configuration before adding credentials. Use a version with the restore commands on both hosts for a planned move. Setup enables the runner, so run `systemctl disable --now software-factory.service software-factory-backup.timer` immediately after installation. Keep the admin service disabled too. Avoid setup, rollouts and service restarts during preparation. The configured `dataDir` must be empty apart from the new installation's `release.json` and empty `jobs/`. Never empty a working factory to meet this condition.
+2. Provision a new Infisical machine identity for this host and a separate [backup identity](remote-backups.md#provision-the-destination). Install fresh bootstrap credentials. Add the new IP to applicable Infisical trusted IPs and GitHub IP allow lists. Configure the destination and backup credential references from your trusted records. Prefer list and read access during recovery. Supply the archive key files temporarily from protected storage.
+3. Rebuild `/etc/software-factory/config.json` under current policy. Use the staged configuration below as a reference. Set `repos` to the archived repositories or an approved subset. Check every [owner mapping](#configure-owner-mappings), App installation, key reference, repository permission, allowed login and admin user against the intended access list. Review repo pauses, workflow, model settings, backup retention and native conversation policy. Provision [provider access](#4-configure-claude-authentication) separately.
+4. Set all six host-specific settings in the table. Follow [6b](#6b-enable-https-previews), [6c](#6c-set-up-monitoring-and-alerts) and [6d](#6d-set-up-the-admin-page), deferring service startup. `factory-admin configure` starts the service, so prepare its settings and secrets directly for the move.
+
+| Setting | Decision on the new host |
+| --- | --- |
+| `preview` | Set the new host, domain and a new password. Open the preview slot ports you use. |
+| `admin` | Register a second GitHub OAuth App with callback `https://<admin.domain>/oauth2/callback`. The admin page checks the exact origin. Set the new domain, client ID and users. Put a fresh `ADMIN_OAUTH_CLIENT_SECRET` and `ADMIN_COOKIE_SECRET` (generate with `openssl rand -hex 16`) in the root-only `secrets.env`. Keep the old App available until cutover. |
+| `observability` | Set the new Grafana domain if moving it. Run `factory-obs install`, recreate each ingest user with `factory-obs ingest-user NAME` and update each project's `OBS_*` environment secrets. The previous 30 days of logs and metrics stay in the old stack. If Grafana stays there, use `"observability": {}` and the remote HTTPS URL below. |
+| `incidents` | Set `incidents.enabled` explicitly and review project mappings and read credentials. For remote Grafana set `incidents.grafana.url` to its reachable HTTPS address instead of `http://127.0.0.1:3300`. |
+| `heartbeatUrl` | Move the `factory-runner` healthchecks.io check to the new runner at cutover. Retire the old alert. Use an empty string to disable the heartbeat. |
+| `improve` | Set `everyDays` explicitly. Use `0` to keep automatic improvement runs off. |
+
+Before activation, point preview, admin and any moving Grafana records at the new server. Check A and AAAA, use DNS-only records on Cloudflare and allow TCP 80 and 443. Verify TLS on the new names using a temporary Caddy configuration with the `sf-caddy-data` volume if necessary. Release the ports before starting the runner. Caddy requests certificates on first use. Avoid repeated production issuance during rehearsals to stay within Let's Encrypt limits.
+
+**If deployments stay on the previous host**, first give their sites a Caddy service independent of the runner. The runner manages the `sf-caddy` container and imports `/etc/software-factory/sites.d/*.caddy`. Preserve the site blocks needed there, reuse the `sf-caddy-data` volume for certificates and verify both staging and production routes independently. Keep `DEPLOY_HOST` unchanged. Skip `scripts/enable-operations.sh` on the new server for those projects.
+
+### Select and stage a recovery point
+
+Use a private root shell outside `dataDir` and the same configuration as the service (`FACTORY_CONFIG` defaults to `/etc/software-factory/config.json`). Keep the plan, inventory and history private.
+
+```bash
+umask 077
+cd /root/factory-recovery
+export FACTORY_ARCHIVE_IDENTITY=/mnt/recovery/recovery.pem
+export FACTORY_ARCHIVE_VERIFY_KEY=/mnt/recovery/verifier.pem
+factory-backup inventory > inventory.jsonl
+```
+
+Select a verified factory object and the session objects to recover. A factory object includes available run history and up to 30 days of Factory events and metrics. Session archives travel separately. Use one object per session and check its repository, issue, UUID and timestamp. For pushed history, prepare a trusted [mirror clone](local-archives.md#inspect-and-stage-on-an-isolated-host). Replace the illustrative object keys and session ID in this example `plan.json`.
+
+```json
+{
+  "version": 1,
+  "previousHost": "old.example.com",
+  "factory": "factory/v1/regular/01234567-89ab-4cde-8123-456789abcdef.sfa",
+  "sessions": [
+    {
+      "key": "factory/v1/regular/13572468-9abc-4def-8234-56789abcdef0.sfa",
+      "repo": "one/example",
+      "issue": 7,
+      "sessionId": "11223344-5566-4788-99aa-bbccddeeff00",
+      "baseRepo": "/root/factory-recovery/base.git"
+    }
+  ]
+}
+```
+
+```bash
+factory-backup restore plan.json --dry-run
+factory-backup restore plan.json --staging "$PWD/rehearsal"
+```
+
+Dry-run makes no GitHub writes or provider calls. Staging uses a new private directory outside live storage. Inspect `config.review.json`, `report.json` and the recovered records and sessions. Check the age of each checkpoint against the expected work. Compare the allowlisted settings with the new configuration. Fix missing setup, resolve every trust change and stage again in a new directory after any change. The review digest binds the plan, sealed inputs and destination configuration. Never copy the staged tree into live storage. Keep checker scenarios private and out of builder workspaces.
+
+### Fence the old runner and activate
+
+**Stop here until the previous host is fenced.** For planned moves, drain running jobs, stop and disable the old admin service, runner and backup timer, and wait for any backup pass to finish. On the previous host, check the units and containers before taking the final checkpoint.
+
+```bash
+systemctl disable --now software-factory-admin.service software-factory.service software-factory-backup.timer
+systemctl show software-factory-admin.service software-factory.service software-factory-backup.timer \
+  --property=Id,ActiveState,UnitFileState
+systemctl show software-factory-backup.service --property=ActiveState
+docker ps -a --filter label=software-factory=1
+factory-backup run --checkpoint
+factory-backup status
+```
+
+Confirm inactive and disabled units, no remaining job containers, no other automatic restart path and successful readback of the final checkpoint. Keep the host up for its deployments. Repeat inventory and staging on the destination with the final objects and refreshed clones. After total loss, isolate the former server at the infrastructure level and revoke its access, including any independent App signing key and bootstrap credentials. Ensure it cannot restart or reconnect.
+
+On the destination, supply the new provider credential and both admin secrets in the private activation environment. Avoid exposing secrets in shell history. Confirm the OAuth callback, DNS, certificates and firewall. Substitute the final reviewed digest in the command. The two flags record the operator's checks. They cannot stop another machine or verify your network for you.
+
+```bash
+factory-backup restore plan.json --activate REVIEW --fenced old.example.com --network-ready
+```
+
+Activation verifies the sealed inputs again and checks current GitHub issues, branches, PRs, CI and publication evidence. It starts no job and imports no credentials, locks, container identities or queued commands. Merged work stays complete. Imported pauses wait for an explicit [Admin UI decision](sessions.md#recover-a-session-from-the-admin-page). If only a fresh retry is eligible, fix the [resume blocker](local-archives.md#activate-one-paused-session), select history for inspection, or add `"retryOnly": true` to that session in the plan and repeat review. This accepts the restriction without requesting a run.
+
+Inspect every `restoreHold` before releasing it. With the runner stopped, reconcile the issue, branch, PR, CI and last published attempt manually. Keep unresolved work on hold. Remove only the `restoreHold` field from a reviewed issue's state record after confirming that scheduling it is safe. Do not replay pending comments, queued requests or old reservations.
+
+### Verify or roll back
+
+Before starting services, inspect the result and run `factory-sessions list`. On any failed check, keep services stopped and preserve the sealed inputs. After a crash, protect the private `<dataDir>/.activation` directory and inspect it together with `factory-restore.json` and the live data. A leftover `.activation` blocks the runner and backup worker. Never clear it to force a start when the import is incomplete or ambiguous.
+
+To undo a successful import before either service starts, move the imported data and receipt to a new sibling of `dataDir`. This example uses the default directory and the original review digest.
+
+```bash
+factory-backup rollback REVIEW /var/lib/software-factory-rejected
+```
+
+Preserve the rejected copy privately. Repeat on a clean destination or, after fencing the replacement, return control to the original host if it is still trusted. After either service starts, treat a reversal as a new migration. Stop all writers, reconcile new activity and take a fresh recovery point before transferring control.
+
+When satisfied, remove access to the recovery keys and exit the recovery shell. Then, from a fresh root shell on the replacement, start the services.
+
+```bash
+systemctl enable --now software-factory.service
+factory-admin install
+factory-admin status
+```
+
+Check sign-in, the runner heartbeat and repository access. Previews for eligible open PRs restart on the new domain. Old links in PR comments can stop working. Share the new URLs and distribute the replacement password privately. Restore the [backup service](remote-backups.md#install-and-smoke-test) with its own write credentials and new capture keys, then verify the first readback and backup heartbeat. Retire old access after confirming the move.
 
 ## 7. Prepare your workstation
 

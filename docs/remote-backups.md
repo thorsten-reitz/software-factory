@@ -111,6 +111,10 @@ journalctl -u software-factory-backup.service -n 30
   longer than intervalMinutes, and the admin page counts them. A pause that
   ends between scans can be superseded. Already sealed snapshots remain
   queued. Factory snapshots run on config or release changes and daily.
+  For a [planned move](server-setup.md#fence-the-old-runner-and-activate),
+  run `factory-backup run --checkpoint` on the fenced source host to request
+  a fresh factory snapshot. Verify the new object and all required session
+  copies separately. The latest successful upload may be for another object.
 - Set `backup.heartbeatUrl` to a private healthchecks.io ping URL. After
   each pass without alerts the worker pings it; after alerts or an error it
   pings `URL/fail`. Give the check a one-minute period and a grace period
@@ -171,11 +175,23 @@ journalctl -u software-factory-backup.service -n 30
 
 ## Clean-host discovery drill
 
+For a planned move or recovery after total loss, follow [Recover or move a
+factory](server-setup.md#6e-recover-or-move-a-factory). The isolated
+`factory-backup drill REPORT.json` uses fixtures. The procedure below reads
+real objects and checks which recovery materials still work.
+
 On a separate trusted host install the CLI and configure just the destination
 and Infisical access (prefer read-only for discovery). Keep scheduling off.
 No local queue or signing key is required. Object names expose only the
 retention class and a UUID. The signed, encrypted manifest travels inside
 each object. Listing reveals sizes and timestamps to bucket readers.
+
+If this host may hold recovery keys temporarily, set
+`FACTORY_ARCHIVE_IDENTITY` and `FACTORY_ARCHIVE_VERIFY_KEY` to trusted
+file paths. Run `factory-backup inventory` for a private JSON Lines listing
+of authenticated metadata. Select the recovery point by creation time and
+identity. To keep the keys entirely offline, download the sealed objects
+and verify them on the isolated machine instead.
 
 ```sh
 umask 077
@@ -195,8 +211,8 @@ requires pushed history. Follow [offline staging](local-archives.md).
 For an actual host loss, keep the original downloaded recovery file.
 Follow [Activate one paused session](local-archives.md#activate-one-paused-session)
 on the replacement host. The operator must provision its configuration,
-credentials and images separately. A history or factory snapshot cannot
-activate a session. Full factory import is separate (#114).
+credentials and images separately. A paused session needs its own
+recoverable snapshot. The factory archive contains no job workspace.
 
 The in-memory S3 fixture in `runner/backup.test.ts` generates fresh
 encrypted factory and history objects and discards the live directory

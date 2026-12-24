@@ -225,6 +225,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     try {
       // Imported pauses require a new admin request. Never replay an old comment or automatic reset.
       const state = getState(cfg, repo, issue.number);
+      if (state.restoreHold) continue;
       if (state.resume?.restored && !state.active && !state.delivery && !pendingRecovery(cfg, repo, issue.number)) continue;
       if (await reconcile(cfg, repo, issue, containers)) continue;
     }

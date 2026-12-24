@@ -24,6 +24,8 @@ export const DEFAULT_DAYS = { localRecovery: 7, remoteRecovery: 30, localHistory
 /** Record of an operator releasing a session's backup hold, kept in the session folder */
 const RELEASED = "backup-released.json";
 export type WorkerOptions = {
+  /** Explicit cutover checkpoint even if the normal daily factory snapshot is current. */
+  checkpoint?: boolean;
   now?: number; freeMiB?: number; release: string; keys: SealKeys;
   connect: () => Promise<Storage>;
 };
@@ -117,7 +119,7 @@ export async function backupPass(cfg: Config, opts: WorkerOptions) {
     // A session is captured once per change; an unchanged paused workspace gives an identical copy.
     // The factory is captured again daily.
     const latest = state.tasks.findLast(t => t.source === source && t.kind === kind);
-    if (latest && latest.revision === rev && (kind !== "factory" || !verified(latest, state) || now - latest.created < day)) return;
+    if (!(opts.checkpoint && kind === "factory") && latest && latest.revision === rev && (kind !== "factory" || !verified(latest, state) || now - latest.created < day)) return;
     const p = s && policy(cfg, s.repo), keep = s?.preserve ?? false;
     state.tasks.push({ source, revision: rev, repo: s?.repo, kind, created: now, key: objectName(keep), keep,
       scope: s ? undefined : scope, native: kind === "recoverable" && p?.native,

@@ -38,8 +38,8 @@ function pick(value: any, names: string) {
 function mapValues<T>(source: Record<string, T> = {}, fn: (v: T) => unknown) {
   return Object.fromEntries(Object.entries(source).map(([k, v]) => [k, fn(v)]));
 }
-const issueFields = "active lastSession scenarios verification lostRetries resume updatedFor ci platform rebased noRebaseFor ready";
-const runFields = "repo issue phase mode model effort exitCode status attempt sessionId origin originMode continues startedAt endedAt reportedAt answerAt readyAt slotWait stepLog buildCheck acceptance pr turns costUsd";
+const issueFields = "restoreHold active lastSession scenarios verification lostRetries resume updatedFor ci platform rebased noRebaseFor ready";
+const runFields = "repo issue phase mode model effort exitCode status attempt sessionId origin originMode continues startedAt endedAt reportedAt answerAt readyAt slotWait stepLog buildCheck acceptance pr prs turns costUsd";
 /** Metrics and timeline events in a factory archive: the last 30 days, one file per UTC day */
 export const FACTORY_HISTORY_DAYS = 30;
 function factoryFiles(cfg: Config, release: string, now: number) {
@@ -70,7 +70,11 @@ function factoryFiles(cfg: Config, release: string, now: number) {
       if (!file.endsWith(".json")) continue;
       if (name === "state" && !stateOf(file)) continue;
       const record = jsonFile(join(root, file));
-      if (name === "state") f.json("factory/state/" + file, pick(record, issueFields));
+      if (name === "state") f.json("factory/state/" + file, {
+        ...pick(record, issueFields),
+        // Reconcile a possible publication by its receipt. The body must never be sent again on import.
+        delivery: record.delivery && pick(record.delivery, "attempt stage marker"),
+      });
       else if (include(record)) f.json("factory/runs/" + file, {
         ...pick(record, runFields), reported: record.reported && pick(record.reported, "status pr at attempt step assessment criteria unresolved update"),
       });

@@ -63,6 +63,17 @@ function fixture(t: TestContext, mode = "history") {
   return { cfg, store, workspace, run, id, queue, objects, fault, connect, root, start };
 }
 
+test("#114 a final checkpoint captures the factory again without waiting for the daily interval", async t => {
+  const { cfg, run, queue, start, connect } = fixture(t);
+  await run();
+  await run(minute);
+  const factory = () => queue().filter((task: any) => task.kind === "factory");
+  assert.equal(factory().length, 1);
+  await backupPass(cfg, { checkpoint: true, now: start + 2 * minute, freeMiB: 4096, release: "v1", keys: writeKeys, connect });
+  assert.equal(factory().length, 2);
+  assert.ok(factory().every((task: any) => task.receipt?.verified));
+});
+
 test("lost PUT response, merge before first scan, restart, duplicate pass and independent discovery", async t => {
   const { cfg, store, workspace, run, id, objects, fault, connect, root } = fixture(t);
   store.update(id, { status: "completed" });
