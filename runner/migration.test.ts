@@ -9,7 +9,7 @@ import { drillFixture } from "../scripts/factory-drill.ts";
 import { archiveFactory, archiveSession } from "./archive-capture.ts";
 import { seal } from "./archive-envelope.ts";
 import { objectName } from "./backup-storage.ts";
-import { backupPass } from "./backup-worker.ts";
+import { backupPass, migrationObjects } from "./backup-worker.ts";
 import { getState } from "./issues.ts";
 import { activate, destinationHost, prepare, rollback } from "./migration.ts";
 import { discover, finalSelection, getHandover, handoverKey, mirror, sendHandover } from "./migration-transfer.ts";
@@ -129,8 +129,9 @@ test("#126 cannot publish without a fresh checkpoint and readback, and discovery
   await assert.rejects(send(), /No verified final/);
   source.checkpoint = async () => {
     await backupPass(old, { keys: writeKeys, release: "v2", connect: async () => storage, checkpoint: true, freeMiB: 4096 });
-    const last = [...objects.values()].at(-1)!;
-    last[100] ^= 1;
+    // Session directory order varies. A completed session's last upload may be its unused recovery tier.
+    const selected = migrationObjects(old, 0).factory;
+    objects.get(selected.key)![100] ^= 1;
   };
   await assert.rejects(send(), /changed migration object/);
   assert.ok(!objects.has(handoverKey(ticket)));
