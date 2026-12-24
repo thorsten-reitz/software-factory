@@ -53,16 +53,18 @@ warn_not_reversible() { # VON NACH
 restart_all() {
   say "Units aktualisieren, Runner und Admin-Seite neu starten"
   sed "s#/opt/software-factory#$FACTORY_DIR#g" "$FACTORY_DIR/deploy/software-factory.service" > /etc/systemd/system/software-factory.service
-  if [ -f "$FACTORY_DIR/ops/install-backup.sh" ]; then
-    bash "$FACTORY_DIR/ops/install-backup.sh" || echo "Check backup installation" >&2
-  else
-    systemctl disable --now software-factory-backup.timer 2>/dev/null || true
+  # Weg zurück auf eine Version vor ops/install-commands.sh: Deren refresh kennt den Backup-Dienst nicht
+  if [ ! -f "$FACTORY_DIR/ops/install-commands.sh" ]; then
+    if [ -f "$FACTORY_DIR/ops/install-backup.sh" ]; then
+      bash "$FACTORY_DIR/ops/install-backup.sh" || echo "Check backup installation" >&2
+    else
+      systemctl disable --now software-factory-backup.timer 2>/dev/null || true
+    fi
   fi
   systemctl daemon-reload
   systemctl restart software-factory
-  # Admin-Seite (nur wenn eingerichtet): Dienst, oauth2-proxy und Caddy-Site aktualisieren
+  # Befehle factory-* und Backup-Dienst, dazu die Admin-Seite (nur wenn eingerichtet): Dienst, oauth2-proxy und Caddy-Site
   "$FACTORY_DIR/ops/admin/admin.sh" refresh || echo "Admin-Seite nicht aktualisiert, Details oben (factory-admin install)"
-  install_rollout_command
 }
 
 show_status() {

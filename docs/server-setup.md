@@ -525,7 +525,7 @@ A new registry package may start private. Change visibility under **Packages →
 | `factory-rollout --main` | Updates from `main` and builds locally |
 | `factory-rollout --status` | Shows installed, previous and latest versions and local images |
 
-The admin page also offers **Rollout** and **Roll back** when jobs are idle. Custom project job images rebuild against the new base on the next run. The previous version's image stays on the server until the next rollout. The installed state is recorded in `/var/lib/software-factory/release.json`. Commit or remove local edits from the Factory checkout before rolling out.
+The admin page also offers **Rollout** and **Roll back** when jobs are idle. Custom project job images rebuild against the new base on the next run. The previous version's image stays on the server until the next rollout. The installed state is recorded in `/var/lib/software-factory/release.json`. Setup and every rollout also reinstall the `factory-*` commands in `/usr/local/bin`, so new ones arrive with the version that adds them. Commit or remove local edits from the Factory checkout before rolling out.
 
 If the image pull fails, the rollout leaves the current version in place. If an error occurs later, check `factory-rollout --status`, then use `--previous` or target a specific version. Rollback restores code, service units and the job image. Any incompatible data formats remain as written by the newer release. If the admin page is unavailable, run the commands over SSH.
 

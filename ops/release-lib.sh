@@ -113,9 +113,3 @@ write_state() { # MODE VERSION PREVIOUS
       previous: (if $previous == "" then null else $previous end), commit: $commit, at: $at}' > "$tmp"
   chmod 644 "$tmp" && mv "$tmp" "$file"
 }
-
-# Befehl factory-rollout (zeigt immer auf das Skript des ausgecheckten Stands)
-install_rollout_command() {
-  printf '#!/bin/sh\nexec %s/ops/rollout.sh "$@"\n' "$FACTORY_DIR" > /usr/local/bin/factory-rollout
-  chmod +x /usr/local/bin/factory-rollout
-}

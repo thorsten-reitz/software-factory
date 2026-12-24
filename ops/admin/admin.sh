@@ -6,8 +6,8 @@
 #                                Auch als: sudo factory-admin configure. Nichts muss von Hand abgetippt werden.
 #   ops/admin/admin.sh install   Alles einrichten bzw. aktualisieren: Dienst software-factory-admin,
 #                                oauth2-proxy (GitHub-Login), Caddy-Site. Auch als: factory-admin install
-#   ops/admin/admin.sh refresh   Nur wenn schon eingerichtet: Dienst, Proxy und Site auf den aktuellen Stand
-#                                bringen und neu starten (ruft factory-rollout auf)
+#   ops/admin/admin.sh refresh   Befehle factory-* erneuern. Nur wenn die Seite schon eingerichtet ist: Dienst, Proxy
+#                                und Site auf den aktuellen Stand bringen und neu starten (ruft factory-rollout auf)
 #   ops/admin/admin.sh status    Zustand von Dienst, Proxy und Site
 #
 # Aufbau: Browser → Caddy (sf-caddy, HTTPS, admin.domain) → oauth2-proxy (127.0.0.1:4180, GitHub-Login,
@@ -201,6 +201,8 @@ case "${1:-}" in
     ;;
   install) install_all ;;
   refresh)
+    # Hier und nicht in ops/rollout.sh: Nur refresh läuft bei jedem Rollout schon in der Fassung der neuen Version
+    bash "$FACTORY_DIR/ops/install-commands.sh" || echo "  ! Befehle factory-* nicht erneuert (ops/install-commands.sh)" >&2
     if [ ! -f "$UNIT" ]; then echo "  Admin-Seite nicht eingerichtet (factory-admin install), übersprungen"; exit 0; fi
     check_config
     write_proxy
