@@ -488,11 +488,22 @@ function releaseNode(r) {
     el("summary", {}, el("code", {}, r.tag), r.publishedAt ? " · " + time(r.publishedAt) : "",
       r.notReversible !== null ? el("span", { class: "bad" }, " · " + T.notReversible) : null),
     r.url ? el("div", {}, el("a", { href: r.url }, T.releaseOnGithub)) : null,
-    el("div", { class: "notes" }, r.body || T.noNotes));
+    el("div", { class: "notes" }, r.body || (r.notesMissing ? T.notesMissing : T.noNotes)));
 }
 /** Warnung vor dem Weg zurück: Versionen, deren Änderungen er nicht zurücknimmt */
 function backWarnings(back) {
-  return back && back.notReversible.length ? back.notReversible.map((n) => notReversibleNode(n.tag, n.text)) : null;
+  if (!back) return null;
+  return [back.notReversible.map((n) => notReversibleNode(n.tag, n.text)),
+    back.unknown.length ? el("div", { class: "banner warn" }, fmt("backUnknown", { versions: back.unknown.join(", ") })) : null];
+}
+/** Warum die Liste von GitHub fehlt. Fehlt nur der App der Zugriff, steht da, was zu tun ist. */
+function releasesProblem(v) {
+  if (!v.releasesError) return null;
+  const a = v.releasesAccess;
+  return el("div", { class: "warn" }, a ? [fmt("releasesNoAccess", a), " ",
+    el("a", { href: "https://github.com/apps/" + encodeURIComponent(a.app) + "/installations/new" }, T.releasesGrant)]
+    : fmt("releasesError", { error: v.releasesError }),
+    v.latest?.notesMissing ? el("div", { class: "muted" }, T.releasesFromTags) : null);
 }
 function renderVersion(s) {
   const v = s.version;
@@ -503,8 +514,8 @@ function renderVersion(s) {
     el("div", {}, T.versionRunning + ": ", el("code", {}, current ?? v.running ?? "–"),
       current && v.running ? el("span", { class: "muted" }, " · " + fmt("versionCommit", { commit: v.running })) : null),
     pending ? el("div", {}, T.versionOnDisk + ": ", el("code", {}, v.onDisk), el("span", { class: "warn" }, " – " + T.restartPending)) : null,
-    el("div", {}, T.versionLatest + ": ", latest ? (latest.url ? el("a", { href: latest.url }, latest.tag) : el("code", {}, latest.tag)) : T.versionNoRelease),
-    v.releasesError ? el("div", { class: "warn" }, fmt("releasesError", { error: v.releasesError })) : null,
+    el("div", {}, T.versionLatest + ": ", latest ? (latest.url ? el("a", { href: latest.url }, latest.tag) : el("code", {}, latest.tag)) : v.releasesError ? T.versionUnknown : T.versionNoRelease),
+    releasesProblem(v),
     v.mode === "main" ? el("div", { class: "muted" }, T.versionMainHint) : null,
     v.mode === "main" || (!v.current && !latest)
       ? el("div", { class: v.behind ? "warn" : "muted" }, v.behind === null ? T.behindUnknown : v.behind > 0 ? fmt("behind", { n: v.behind }) : T.upToDate)
@@ -1276,7 +1287,8 @@ function renderBar(s, counts) {
     const b = last?.version?.back ?? v.back;
     if (!b) return T.noPrevious;
     const warn = b.notReversible.map((n) => fmt("notReversibleIn", { version: n.tag }) + (n.text ? "\\n" + n.text : "")).join("\\n\\n");
-    return (warn ? T.backWarning + "\\n\\n" + warn + "\\n\\n" : "") + fmt("confirmBack", { from: v.current ?? v.running ?? "?", to: b.target });
+    const unknown = b.unknown.length ? fmt("backUnknown", { versions: b.unknown.join(", ") }) + "\\n\\n" : "";
+    return (warn ? T.backWarning + "\\n\\n" + warn + "\\n\\n" : "") + unknown + fmt("confirmBack", { from: v.current ?? v.running ?? "?", to: b.target });
   };
   const ops = el("div", { class: "cell ops", role: "group", "aria-label": T.sb_actions },
     action("rollout", v.latest ? fmt("rolloutTo", { version: v.latest.tag }) : T.rollout,

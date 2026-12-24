@@ -34,6 +34,7 @@ let repoLists: Record<string, any[]> = {};
 /** Factory-Repo (#69): URL von origin, Tags auf dem laufenden Commit, Antwort von GET repos/…/releases */
 let originUrl = "";
 let tagsAtCommit = "";
+let allTags = "";
 let releaseList: any[] | null = null;
 /**
  * Aufgezeichnete Geschichte des Standard-Branches je Repo (#87): Commits älteste zuerst, je Commit INDEX.md (oder null), ob die
@@ -109,6 +110,7 @@ const streamOf = (s: string) => new Blob([s]).stream();
     else if (bin === "git" && cmd.includes("rev-parse")) out = "9fdfc2b\n";
     else if (bin === "git" && cmd.includes("get-url")) out = originUrl + "\n";
     else if (bin === "git" && cmd.includes("--points-at")) out = tagsAtCommit;
+    else if (bin === "git" && cmd.includes("tag") && cmd.includes("--list")) out = allTags;
     else if (bin === "git" && cmd.includes("rev-list")) out = "2\n";
     else if (bin === "gh" && a1 === "repo" && a2 === "list") {
       if (repoLists[cmd[3]]) out = JSON.stringify(repoLists[cmd[3]]); else { code = 1; out = `HTTP 404: owner ${cmd[3]} not found`; }
@@ -161,7 +163,7 @@ const {
 } = await import("./repos.ts");
 const {
   highestTag, notReversible, parseReleases, readReleaseState, releasesBetween, repoFromRemote, resetReleasesCache, rollbackTarget,
-  sortReleases, versionView, fetchReleases,
+  sortReleases, versionView, fetchReleases, releaseFailure, withTags,
 } = await import("./release.ts");
 const { heldUntil, holdFile, stopDir } = await import("../runner/control.ts");
 
@@ -175,7 +177,7 @@ const cfg = (extra: Partial<Config> = {}): Config => ({
 const reset = () => {
   calls.length = 0; containers = {}; improveRunning = false; triageRunning = null; dockerDown = false;
   graphs = {}; specAnswers = {}; waitingRuns = {}; pendingDeployments = {}; ghFails = {}; issueAnswers = {}; histories = {}; deliveryAnswers = {}; releases = {}; resetBoardCache(); resetReleaseCache();
-  originUrl = ""; tagsAtCommit = ""; releaseList = null; resetReleasesCache(); repoLists = {}; resetRepoCaches();
+  originUrl = ""; tagsAtCommit = ""; allTags = ""; releaseList = null; resetReleasesCache(); repoLists = {}; resetRepoCaches();
 };
 const req = (path: string, init: RequestInit & { user?: string } = {}) => {
   const headers = new Headers(init.headers);
@@ -1530,6 +1532,69 @@ test("Status: laufende, neueste und vorige Version; Weg zurück gesperrt, solang
   containers = {};
   writeState(c, { mode: "release", version: "v1.2.0", previous: null });
   assert.equal((await status(c, "thorsten-reitz")).can.back, false);
+});
+
+test("Ohne Zugriff auf die Releases kommt die neueste Version aus den Git-Tags; fehlende Notizen sind kenntlich", async () => {
+  reset();
+  originUrl = "https://github.com/me/software-factory.git";
+  releaseList = null;
+  allTags = "v0.3.1\nv0.10.0\nv0.9.0\nvorlage\nv1.0.0-rc1\n";
+  const c = cfg();
+  writeFileSync(join(c.dataDir, "runner.json"), JSON.stringify({ version: "9fdfc2b" }));
+  writeState(c, { mode: "release", version: "v0.9.0", previous: "v0.3.1" });
+  const v = (await status(c, "thorsten-reitz")).version;
+  assert.match(String(v.releasesError), /404/);
+  assert.equal(v.releasesAccess, null, "ein beliebiger Fehler ist kein fehlender Zugriff der App");
+  assert.deepEqual([v.latest?.tag, v.latest?.notesMissing, v.latest?.url], ["v0.10.0", true, "https://github.com/me/software-factory/releases/tag/v0.10.0"]);
+  assert.deepEqual(v.between.map((r) => r.tag), ["v0.10.0"]);
+  assert.deepEqual(v.back?.unknown, ["v0.9.0"], "ob der Weg zurück alles zurücknimmt, ist ohne Notizen unbekannt");
+  // Die Aktion hält dasselbe Ziel fest, das factory-rollout aus den Tags wählt
+  const out = await captureLog(() => createHandler(() => c)(req("/api/action/rollout", { method: "POST", user: "thorsten-reitz",
+    headers: { origin: `https://${DOMAIN}`, "x-csrf-token": csrfToken(adminSecret(c), "thorsten-reitz") } })));
+  assert.equal(out.lines.find((l) => l.result === "started")?.to, "v0.10.0");
+
+  // Bekannte Notizen bleiben, nur Neueres kommt aus den Tags; ohne Fehler zählt allein GitHub
+  const known = parseReleases([rel("v0.9.0", "alt")]);
+  assert.deepEqual(withTags(known, ["v0.9.0", "v0.10.0", "v0.10.0"], null).map((r) => [r.tag, r.body, !!r.notesMissing, r.url === ""]),
+    [["v0.9.0", "alt", false, known[0].url === ""], ["v0.10.0", "", true, true]]);
+  reset();
+  originUrl = "https://github.com/me/software-factory.git";
+  releaseList = [rel("v0.9.0")];
+  allTags = "v0.9.0\nv0.10.0\n";
+  assert.equal((await status(c, "thorsten-reitz")).version.latest?.tag, "v0.9.0");
+});
+
+test("Fehlender Zugriff der GitHub App wird mit App und Repo benannt, andere Fehler bleiben Fehlertext", async () => {
+  const { AppAccessError } = await import("../runner/github-app.ts");
+  assert.deepEqual(releaseFailure(new AppAccessError("factory-tr", "me/sf")).access, { app: "factory-tr", repo: "me/sf" });
+  assert.deepEqual(releaseFailure(new Error("gh api: HTTP 502")), { error: "Error: gh api: HTTP 502", access: null });
+  // Darstellung mit den echten Funktionen der Seite
+  class Node { tag: string; children: any[] = []; attrs: Record<string, string> = {}; constructor(tag: string) { this.tag = tag; }
+    text(): string { return this.children.flat(9).filter((x) => x != null).map((x) => (x instanceof Node ? x.text() : String(x))).join(""); }
+    find(tag: string): Node[] { return this.children.flat(9).flatMap((x) => (x instanceof Node ? [...(x.tag === tag ? [x] : []), ...x.find(tag)] : [])); } }
+  const el = (tag: string, attrs: Record<string, string>, ...children: any[]) => Object.assign(new Node(tag), { attrs, children });
+  const part = (from: string, to: string) => PAGE_JS.slice(PAGE_JS.indexOf(from), PAGE_JS.indexOf(to, PAGE_JS.indexOf(from)));
+  for (const lang of ["de", "en"] as const) {
+    let shown = new Node("none");
+    const render = new Function("T", "el", "fill", "time", "releaseNode", part("const fmt =", "\n") + "\n" + part("function notReversibleNode", "function releaseNode") +
+      part("function backWarnings", "function renderRepoOptions") + "return renderVersion;")(
+      ADMIN_TEXT[lang], el, (_id: string, ...children: any[]) => { shown = el("section", {}, ...children); }, String, () => null);
+    const show = (tags: string[], access: any, error: string | null) => {
+      render({ version: { running: "9fdfc2b", onDisk: "9fdfc2b", behind: null, imageCreated: null, ...versionView({}, null, withTags([], tags, "me/sf"), error, access) } });
+      return shown;
+    };
+    const denied = show(["v0.3.1"], { app: "factory-tr", repo: "me/sf" }, "Error: GitHub App: HTTP 404");
+    assert.match(denied.text(), /v0\.3\.1/);
+    assert.match(denied.text(), /factory-tr.*me\/sf/);
+    assert.ok(!denied.text().includes(ADMIN_TEXT[lang].versionNoRelease));
+    assert.ok(denied.text().includes(ADMIN_TEXT[lang].releasesFromTags));
+    assert.deepEqual(denied.find("a").map((a) => a.attrs.href),
+      ["https://github.com/me/sf/releases/tag/v0.3.1", "https://github.com/apps/factory-tr/installations/new"]);
+    const unknown = show([], null, "Error: HTTP 502").text();
+    assert.ok(unknown.includes(ADMIN_TEXT[lang].versionUnknown) && unknown.includes("HTTP 502"));
+    assert.ok(!unknown.includes(ADMIN_TEXT[lang].versionNoRelease), "ein Fehler heißt nicht: keine Veröffentlichung");
+    assert.ok(show([], null, null).text().includes(ADMIN_TEXT[lang].versionNoRelease));
+  }
 });
 
 test("Weg zurück: ohne vorige Version und bei aktivem Lauf abgelehnt, sonst fester Befehl mit den Versionen im Log", async () => {

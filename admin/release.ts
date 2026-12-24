@@ -9,6 +9,7 @@
 import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { gh } from "../runner/shell.ts";
+import { AppAccessError } from "../runner/github-app.ts";
 import { redact } from "../runner/jobfiles.ts";
 import { type Config } from "../runner/config.ts";
 import { compareVersions } from "./health.ts";
@@ -17,7 +18,11 @@ export const RELEASE_TAG = /^v\d+\.\d+\.\d+$/;
 /** Längere Notizen werden gekürzt: Die Seite zeigt sie als Text, der Rest steht auf GitHub */
 export const NOTES_MAX = 6000;
 
-export type Release = { tag: string; name: string; url: string; publishedAt: string; body: string; notReversible: string | null };
+export type Release = { tag: string; name: string; url: string; publishedAt: string; body: string; notReversible: string | null;
+  /** Nur als Git-Tag bekannt: Notizen und damit "Not reversible" sind nicht abrufbar */
+  notesMissing?: true };
+/** Die GitHub App `app` hat keinen Zugriff auf `repo` */
+export type ReleaseAccess = { app: string; repo: string };
 /** Inhalt von release.json, geschrieben von factory-rollout */
 export type ReleaseState = { mode?: "release" | "main"; version?: string | null; previous?: string | null; commit?: string; at?: string };
 
@@ -68,6 +73,17 @@ export function repoFromRemote(url: string): string | null {
   return m ? m[1] : null;
 }
 
+/**
+ * Veröffentlichungen, ergänzt um Tags, die nur Git kennt. Für den Fall, dass die GitHub-API nicht antwortet:
+ * factory-rollout wählt seine Version ebenfalls aus den Tags von origin, die Seite zeigt also dasselbe Ziel.
+ */
+export function withTags(releases: Release[], tags: string[], repo: string | null): Release[] {
+  const known = new Set(releases.map((r) => r.tag));
+  return sortReleases([...releases, ...[...new Set(tags)].filter((tag) => !known.has(tag)).map((tag): Release => ({
+    tag, name: tag, url: repo ? `https://github.com/${repo}/releases/tag/${tag}` : "", publishedAt: "", body: "", notReversible: null, notesMissing: true,
+  }))]);
+}
+
 /** Antwort von GET repos/{repo}/releases: veröffentlichte Versionen ohne Entwürfe und Vorabversionen */
 export function parseReleases(list: unknown): Release[] {
   if (!Array.isArray(list)) return [];
@@ -115,12 +131,18 @@ export type VersionView = {
   latest: Release | null;
   /** Notizen von der laufenden bis zur neuesten Version (das bringt ein Rollout) */
   between: Release[];
-  back: { target: string; notReversible: { tag: string; url: string; text: string }[] } | null;
+  back: {
+    target: string; notReversible: { tag: string; url: string; text: string }[];
+    /** Versionen, die der Weg zurück zurücknimmt, deren Notizen aber fehlen: ob das ganz umkehrbar ist, ist unbekannt */
+    unknown: string[];
+  } | null;
   releasesError: string | null;
+  releasesAccess: ReleaseAccess | null;
 };
 
 /** Alles für den Abschnitt Version, ohne Ein- und Ausgabe (getestet) */
-export function versionView(state: ReleaseState, runningTag: string | null, releases: Release[], releasesError: string | null = null): VersionView {
+export function versionView(state: ReleaseState, runningTag: string | null, releases: Release[], releasesError: string | null = null,
+  releasesAccess: ReleaseAccess | null = null): VersionView {
   const sorted = sortReleases(releases);
   const current = (state.mode === "release" ? state.version : null) ?? runningTag;
   const latest = sorted.at(-1) ?? null;
@@ -133,27 +155,34 @@ export function versionView(state: ReleaseState, runningTag: string | null, rele
     back: target ? {
       target,
       notReversible: undone.filter((r) => r.notReversible !== null).map((r) => ({ tag: r.tag, url: r.url, text: r.notReversible ?? "" })),
+      unknown: undone.filter((r) => r.notesMissing).map((r) => r.tag),
     } : null,
-    releasesError,
+    releasesError, releasesAccess,
   };
 }
 
 // ---------- GitHub (zwischengespeichert) ----------
 
 export const RELEASES_TTL_MS = 10 * 60_000;
-let cache: { repo: string; at: number; releases: Release[]; error: string | null } | null = null;
+export type FetchedReleases = { releases: Release[]; error: string | null; access: ReleaseAccess | null };
+let cache: ({ repo: string; at: number } & FetchedReleases) | null = null;
 export const resetReleasesCache = () => { cache = null; };
 
+/** Fehler für die Seite: ohne Zugangsdaten, und ob nur der App der Zugriff auf das Repo fehlt */
+export function releaseFailure(e: unknown): { error: string; access: ReleaseAccess | null } {
+  return { error: redact(String(e)).replace(/\s+/g, " ").slice(0, 300), access: e instanceof AppAccessError ? { app: e.app, repo: e.repo } : null };
+}
+
 /** Veröffentlichungen des Factory-Repos, höchstens alle 10 Minuten von GitHub. Fehler: die letzte gute Liste und der Fehler. */
-export async function fetchReleases(repo: string, now = Date.now()): Promise<{ releases: Release[]; error: string | null }> {
+export async function fetchReleases(repo: string, now = Date.now()): Promise<FetchedReleases> {
   if (cache && cache.repo === repo && now - cache.at < RELEASES_TTL_MS) return cache;
   let releases = cache?.repo === repo ? cache.releases : [];
-  let error: string | null = null;
+  let error: string | null = null, access: ReleaseAccess | null = null;
   try {
     releases = parseReleases(JSON.parse(await gh(["api", `repos/${repo}/releases?per_page=50`])));
   } catch (e) {
-    error = redact(String(e)).replace(/\s+/g, " ").slice(0, 300);
+    ({ error, access } = releaseFailure(e));
   }
-  cache = { repo, at: now, releases, error };
+  cache = { repo, at: now, releases, error, access };
   return cache;
 }
