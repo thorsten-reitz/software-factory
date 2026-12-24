@@ -46,7 +46,8 @@ async function bounded(response: Response, limit: number) {
 export function storage(cfg: Destination, access: string, secret: string, send: typeof fetch = fetch): Storage {
   const base = target(cfg), region = cfg.region ?? "auto";
   async function request(method: string, key: string, body?: Buffer, query = "") {
-    if (key) checkObject(key);
+    // A sealed handover is looked up by the destination's one-time ticket. Never list it as an archive.
+    if (key && !/^factory\/v1\/handover\/[a-f0-9-]{36}\.sfa$/.test(key)) checkObject(key);
     const url = new URL(base + (key ? "/" + key : "") + query);
     const time = new Date().toISOString().replace(/[-:]|\.\d{3}/g, ""), date = time.slice(0, 8);
     const payload = hash(body ?? "");

@@ -11,7 +11,7 @@ const allowed = ["runs", "sessions", "state", "events.jsonl", "metrics.jsonl"];
 const present = (path: string) => !!lstatSync(path, { throwIfNoEntry: false });
 const lock = (cfg: Config) => join(directory(cfg.dataDir), ".activation");
 
-function clean(cfg: Config, imported: string[] = []) {
+export function clean(cfg: Config, imported: string[] = []) {
   for (const name of readdirSync(cfg.dataDir)) {
     if (name === ".activation" || imported.includes(name)) continue;
     // setup.sh creates both. Neither belongs to the old factory.

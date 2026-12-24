@@ -390,9 +390,37 @@ The **Repos** view lists readable repositories from configured apps, known owner
 
 **Pause** lets current work finish and suppresses new jobs, triage, CI follow-ups, rebases and previews for the repository. **Resume** picks up waiting work. **Detach** requires the repository to have no active runs. It removes it from the Factory configuration and stops its previews on the next cycle. The repository's GitHub labels, issues, board entries and environments remain available. On the server, use `./scripts/repo-control.sh pause OWNER/REPO`, `resume` or `detach`. Create projects and configure project deployment infrastructure from the CLI.
 
+## Planned migration with both hosts available
+
+Use this path to move the runner, admin page and previews while keeping existing deployments and Grafana on the source. For a lost host, an older recovery point or a custom selection, use [manual recovery](#6e-recover-or-move-a-factory).
+
+**Before the maintenance window**
+
+- [Roll out](#11b-publish-deploy-and-roll-back-releases) a version with `factory-migrate` and runner drain support on the source. Check `factory-backup status`, resolve alerts and verify a current checkpoint in the [R2 bucket](remote-backups.md#planned-migration).
+- On a clean destination follow [steps 1–3](#1-prepare-the-server), substituting **`./setup.sh --recovery`** for ordinary setup. Use a checkout and release with recovery support on both hosts. For an unreleased version on main use `./setup.sh --main --recovery`. Older scripts can ignore the flag and start services. Recovery setup leaves runner, admin and backup timer disabled, even with credentials present. Avoid rollouts and ordinary setup until the move is complete.
+- Follow the [host checklist](#prepare-the-destination) for DNS, firewall, preview ports, a second OAuth App and fresh credentials. Prepare separate Infisical identities and IP allow lists. Install the destination's [backup capture keys](remote-backups.md#provision-the-destination) before preparation. Give the old sites independent Caddy routing, verify them and keep `DEPLOY_HOST` unchanged. Enter the old Grafana HTTPS URL during preparation. If moving monitoring too, install it separately with `factory-obs install`.
+
+**1. Prepare on the destination.** Use a private interactive root shell with temporary access to the source's [recovery keys](#rehearse-and-protect-the-keys). Set file paths only.
+
+```bash
+export FACTORY_ARCHIVE_IDENTITY=/mnt/recovery/recovery.pem
+export FACTORY_ARCHIVE_VERIFY_KEY=/mnt/recovery/verifier.pem
+factory-migrate prepare
+```
+
+Enter the trusted endpoints, host settings and missing credentials. Review repository access, GitHub App mappings, backup policies and users before saving. Check the trial restore, unreadable objects and excluded sessions while the source still runs. Correct problems and repeat preparation as needed. Only the latest printed command applies.
+
+**2. Hand over on the source.** Run the exact `factory-migrate handover <uuid>` command from step 1 as root. It blocks new jobs, disables admin and the timer, waits for jobs and backups to finish, disables the runner and verifies the final checkpoint. Keep the source fenced. If interrupted, inspect jobs and backup status before retrying an unpublished handover.
+
+**3. Activate on the destination.** Within 24 hours run `factory-migrate activate` in the recovery shell. Review the final GitHub reconciliation, held issues, exclusions and pauses restricted to a fresh retry. Confirm the import only after checking source isolation, DNS, TLS and OAuth. The command starts and checks admin, runner and the backup timer. Use `factory-migrate activate --no-start` instead to inspect the import with services disabled. When ready, follow the [manual startup steps](#verify-or-roll-back) and enable the [backup timer](remote-backups.md#install-and-smoke-test).
+
+Remove temporary recovery key access. Verify sign-in, heartbeat, repository access, preview links, the old sites, Grafana and the first successful backup readback. Share the new preview password privately. Inspect [restore holds](#fence-the-old-runner-and-activate) and paused sessions before releasing work.
+
+**Retry or cancel before startup.** If you declined activation, retry it while the ticket remains valid. For an interrupted import, check [the journal](remote-backups.md#planned-migration) and [activation state](#verify-or-roll-back) first. To cancel, keep the destination fenced. Run `factory-migrate rollback` there to retire the ticket and move any completed `--no-start` import aside. Only after confirming the destination never started and cannot activate, move `<dataDir>/.migration-drain` on the source to a private directory outside `dataDir` and restore its previous service states. **If startup may have begun, even after a failed health check, keep the source fenced.** Reconcile new activity and plan a fresh move back.
+
 ## 6e. Recover or move a factory
 
-Use this procedure after host loss or to move the Factory and previews to a new domain while deployments stay on the old host. The restore CLI runs only on the host. **Keep the replacement runner, admin service and backup timer off until the final checks pass.** Different domain names still allow two runners to act on the same issue.
+Use this manual procedure after host loss or when the [planned migration](#planned-migration-with-both-hosts-available) cannot select the recovery point you need. The restore CLI runs only on the host. **Keep the replacement runner, admin service and backup timer off until the final checks pass.** Different domain names still allow two runners to act on the same issue.
 
 ### Rehearse and protect the keys
 
@@ -411,7 +439,7 @@ Keep the private RSA recovery key and independently trusted Ed25519 verification
 
 ### Prepare the destination
 
-1. On a clean host follow [steps 1–3](#1-prepare-the-server) with the template configuration before adding credentials. Use a version with the restore commands on both hosts for a planned move. Setup enables the runner, so run `systemctl disable --now software-factory.service software-factory-backup.timer` immediately after installation. Keep the admin service disabled too. Avoid setup, rollouts and service restarts during preparation. The configured `dataDir` must be empty apart from the new installation's `release.json` and empty `jobs/`. Never empty a working factory to meet this condition.
+1. On a clean host follow [steps 1–3](#1-prepare-the-server) using a version that supports `./setup.sh --recovery`. Run that command in place of ordinary setup. Check that runner, admin and backup timer are inactive and disabled. Avoid further setup, rollouts and service restarts during preparation. The configured `dataDir` must be empty apart from the new installation's `release.json` and empty `jobs/`. Never empty a working factory to meet this condition.
 2. Provision a new Infisical machine identity for this host and a separate [backup identity](remote-backups.md#provision-the-destination). Install fresh bootstrap credentials. Add the new IP to applicable Infisical trusted IPs and GitHub IP allow lists. Configure the destination and backup credential references from your trusted records. Prefer list and read access during recovery. Supply the archive key files temporarily from protected storage.
 3. Rebuild `/etc/software-factory/config.json` under current policy. Use the staged configuration below as a reference. Set `repos` to the archived repositories or an approved subset. Check every [owner mapping](#configure-owner-mappings), App installation, key reference, repository permission, allowed login and admin user against the intended access list. Review repo pauses, workflow, model settings, backup retention and native conversation policy. Provision [provider access](#4-configure-claude-authentication) separately.
 4. Set all six host-specific settings in the table. Follow [6b](#6b-enable-https-previews), [6c](#6c-set-up-monitoring-and-alerts) and [6d](#6d-set-up-the-admin-page), deferring service startup. `factory-admin configure` starts the service, so prepare its settings and secrets directly for the move.

@@ -36,6 +36,7 @@ import type { RebaseState } from "./issues.ts";
 import { previewLink, pruneDetachedPreviews, syncPreviews } from "./previews.ts";
 import { improveRunning, maybeImprove } from "./improve.ts";
 import { maintainRunTokens } from "./run-tokens.ts";
+import { draining } from "./migration-host.ts";
 import { maybeTriage, syncTriage } from "./triage.ts";
 import { answerLine, chosenOption } from "./report.ts";
 import { boardActions } from "./actions.ts";
@@ -154,6 +155,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
   // Ineligibility affects only this issue. It does not consume a slot or
   // change the paused session into a failure or an implicit fresh run.
   async function launch(recovery: RecoveryRequest | undefined, ...args: Parameters<typeof startJob>) {
+    if (draining(cfg, false)) return; // a handover may have arrived during this tick
     let result = "launch_failed";
     const state = getState(cfg, repo, args[2].number);
     const owner = (s: typeof state) => JSON.stringify([s.active, s.resume, s.retry]);
@@ -531,6 +533,8 @@ async function runTick(cfg: Config) {
   await maintainRunTokens(cfg).catch((e) => log("github:token-error", { error: String(e).slice(0, 500) }));
   // Triage-Läufe (#79): beendete auswerten; laufende belegen Plätze wie jeder andere Lauf
   const triage = await syncTriage(cfg).catch((e) => { log("triage:error", { error: String(e).slice(0, 500) }); return null; });
+  // Let existing runs finish and their tokens renew. Do not start jobs or process queued actions during a handover.
+  if (draining(cfg, !containers.length && !improving && triage?.running === 0)) return;
   // Nutzungslimit oder Haltesignal der Admin-Seite: keine neuen Läufe und keine Fortsetzungen.
   // Laufende Jobs, Labels und Board werden weiter gepflegt.
   const limited = Date.now() < limitUntil(cfg);
@@ -547,6 +551,7 @@ async function runTick(cfg: Config) {
   const githubHealth: Record<string, "ok" | "error"> = {};
   notePaused(cfg);
   for (const repo of cfg.repos) {
+    if (draining(cfg, false)) return;
     // Pausiert (#49): nichts Neues für dieses Repo (Läufe, Folgen des CI-Gates, Rebase und Aktualisierung im Review,
     // Vorschauen). Laufende Läufe werden oben ausgewertet wie alle anderen.
     if (isPaused(cfg, repo)) continue;
@@ -560,12 +565,14 @@ async function runTick(cfg: Config) {
     }
   }
 
+  if (draining(cfg, false)) return;
   // Bump-PRs für neue Veröffentlichungen von factory-pipelines (#68): höchstens einmal pro Stunde, ohne Lauf und ohne Platz
   await pipelinesPass(cfg).catch((e) => log("pipelines:error", { error: String(e).slice(0, 500) }));
 
   // Vorschauen abgehängter Repos beenden (#49): Ihr Repo bekommt keinen Durchlauf mehr, der sie aufräumt
   await pruneDetachedPreviews(cfg).catch((e) => log("preview:error", { error: String(e).slice(0, 500) }));
 
+  if (draining(cfg, false)) return;
   if (await maybeImprove(cfg, slots.free).catch((e) => { log("improve:error", { error: String(e) }); return false; })) slots.free--;
   // Triage bekommt freie Plätze in Repos, deren Issue-Abgleich in diesem Durchlauf gelang.
   if (triage) await maybeTriage(cfg, slots, triage.repos, available).catch((e) => log("triage:error", { error: String(e).slice(0, 500) }));
