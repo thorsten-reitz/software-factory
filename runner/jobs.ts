@@ -153,6 +153,8 @@ export function stepSeconds(text: string | null, end: number): Record<string, nu
 /** Startet einen Lauf. `files`: zusätzliche Dateien für /work (z. B. ci-failed.log), geschrieben nach dem Aufräumen.
  *  `opts.head`: Head-Commit des PRs beim Start einer Abnahme (#86: für diesen Commit gilt ihre Entscheidung). */
 const launching = new Set<string>();
+/** Attempts already reported as reattached: one log line per attempt and runner process, not one per tick */
+const reattached = new Set<string>();
 
 // A lost docker run response is ambiguous. Only the next successful Docker
 // inventory can prove absence. Never replace a container by name.
@@ -188,8 +190,11 @@ export async function reconcile(cfg: Config, repo: string, issue: Issue, invento
     if (c.name !== name || c.repo !== repo || c.issue !== issue.number || c.phase !== s.phase ||
         c.sessionId !== ref.sessionId || c.attempt !== ref.attempt) throw new Error("Container reservation mismatch");
     if (!c.running) return true; // finish failed earlier in this tick
-    const decision = inventoryDecision({ live: true, published: false, uncertain: false, checkpoint: false, stopped: false });
-    log("session:recovery", { repo, issue: issue.number, ...decision });
+    if (!reattached.has(ref.attempt)) {
+      reattached.add(ref.attempt);
+      log("session:recovery", { repo, issue: issue.number,
+        ...inventoryDecision({ live: true, published: false, uncertain: false, checkpoint: false, stopped: false }) });
+    }
     return false;
   }
   const last = store.attempts(s).at(-1);
@@ -209,7 +214,7 @@ export async function reconcile(cfg: Config, repo: string, issue: Issue, invento
     return true;
   }
   if (work && evidence) {
-    await finish(cfg, lost, ref.stop ? "Stopped" : undefined, { lost: issue });
+    await finish(cfg, lost, undefined, { lost: issue }); // a recorded stop is read from the reservation
     return true;
   }
   if (last?.attempt === ref.attempt && last.outcome === "running") {
@@ -402,7 +407,7 @@ export async function finish(cfg: Config, c: Container, reason?: string, opts: {
   let status: Partial<Intent> = readJobJson(join(dir, "status.json")) ?? {};
   const view = async (): Promise<Issue> => opts.lost ?? JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo,
     "--json", "number,title,body,url,labels,comments"]));
-  if (reservation?.stop && !reason) reason = "Stopped";
+  if (reservation?.stop && !reason) reason = texts(await projectLanguage(c.repo)).stoppedBy("?");
   const intentFile = join(dir, "report-intent.json");
   const intended = c.sessionId && lstatSync(intentFile, { throwIfNoEntry: false });
   const crashed = !!opts.lost || c.exitCode === 137 || c.exitCode === 143;
@@ -450,7 +455,8 @@ export async function finish(cfg: Config, c: Container, reason?: string, opts: {
   const limit = interrupted && !uncertain ? limitResumeAt(message) : null;
   const resumeCount = (state.resume?.count ?? 0) + 1;
   const cause = !interrupted ? undefined : uncertain ? "uncertain_write" : limit ? "limit" :
-    c.sessionId ? providerFailure(message) ?? (crashed ? "lost" : undefined) : undefined;
+    // Only a failed CLI run counts: a normal answer may mention "HTTP 500" of the project's own code
+    c.sessionId ? (c.exitCode !== 0 || result.is_error ? providerFailure(message) : undefined) ?? (crashed ? "lost" : undefined) : undefined;
   const manual = cause === "credentials" || cause === "uncertain_write";
   const resumeAt = limit ?? (manual ? new Date() : cause ? retryAt(resumeCount) : null);
   const pause = !!resumeAt && resumeCount <= MAX_RESUMES;

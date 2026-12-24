@@ -3904,3 +3904,52 @@ test("#101 acceptance requires issue and PR receipts bound to the original head"
   remote.pull!.comments.nodes = [];
   assert.ok(!published(config, job, i, remote, report));
 });
+
+test("#101 a finished run that only mentions an HTTP error is not a provider outage", async () => {
+  for (const text of ["The endpoint still returns HTTP 500", "Login answers HTTP 401 for valid users"]) {
+    const config = cfg(), i = issue([]) as any;
+    await launch(config, "a/b", i, "build", "new");
+    const { sessionId, attempt } = getState(config, "a/b", 7).active!;
+    const end = (exitCode: number) => finish(config, { name: "sf-a-b-7", repo: "a/b", issue: 7, phase: "build", mode: "new", model: "opus",
+      running: false, sessionId, attempt, startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(), exitCode });
+    writeFileSync(join(workOf(config.dataDir), "claude.jsonl"), result({ result: text }));
+    await end(0);
+    assert.equal(getState(config, "a/b", 7).resume, undefined, text);
+    assert.equal(new SessionStore(config.dataDir).load(sessionId).status, "failed");
+  }
+});
+
+test("#101 a stop request survives an unreadable state of another issue", async () => {
+  const config = cfg({ repos: ["a/b"] }), i = issue([]) as any;
+  await launch(config, "a/b", i, "build", "new");
+  const { sessionId, attempt } = getState(config, "a/b", 7).active!;
+  const store = new SessionStore(config.dataDir);
+  store.create({ repo: "a/b", issue: 8, phase: "build", role: "builder", driver: "claude-code", model: "opus", effort: "default", originalMode: "new" }, "x");
+  writeFileSync(join(config.dataDir, "state", "a__b__8.json"), "{");
+  mkdirSync(join(config.dataDir, "stop"), { recursive: true });
+  for (const n of [7, 8]) writeFileSync(join(config.dataDir, "stop", `sf-a-b-${n}.json`), JSON.stringify({ login: "alex", at: new Date().toISOString() }));
+  runningContainers = { "sf-a-b-7": ["a/b", 7, "build"] };
+  containerExtra["sf-a-b-7"] = { labels: { "sf.session": sessionId, "sf.attempt": attempt } };
+  try { await tick(config); }
+  finally { runningContainers = {}; delete containerExtra["sf-a-b-7"]; }
+  assert.equal(store.load(sessionId).status, "stopped");
+});
+
+test("#101 a stop completed after a restart is reported in the project language; a live container is logged once", async () => {
+  const { reconcile } = await import("./jobs.ts");
+  const config = cfg(), i = issue([]) as any;
+  await launch(config, "a/b", i, "build", "new");
+  const state = getState(config, "a/b", 7), active = state.active!;
+  const live = { name: "sf-a-b-7", ...active, repo: "a/b", issue: 7, phase: "build", running: true } as any;
+  const lines: any[] = [], real = console.log;
+  console.log = (l: unknown) => { try { lines.push(JSON.parse(String(l))); } catch {} };
+  try { for (let n = 0; n < 3; n++) assert.equal(await reconcile(config, "a/b", i, [live]), false); }
+  finally { console.log = real; }
+  assert.equal(lines.filter(l => l.code === "live").length, 1);
+  setState(config, "a/b", 7, { ...state, active: { ...active, stop: true } });
+  calls.length = 0;
+  await finish(config, { ...live, mode: "new", model: "opus", running: false, startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(), exitCode: 137 });
+  const posted = calls.find(x => x.cmd[1] === "issue" && x.cmd[2] === "comment")?.stdin ?? "";
+  assert.ok(!/\*\*Grund:\*\* Stopped/.test(posted), posted);
+  assert.equal(new SessionStore(config.dataDir).load(active.sessionId).status, "stopped");
+});

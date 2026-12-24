@@ -428,9 +428,12 @@ async function runTick(cfg: Config) {
     for (const s of sessions(cfg).list().sessions) {
       const name = containerName(s.repo, s.issue);
       if (!stops.has(name)) continue;
-      const state = getState(cfg, s.repo, s.issue);
-      if (state.active?.sessionId === s.sessionId)
-        setState(cfg, s.repo, s.issue, { ...state, active: { ...state.active, stop: true } });
+      // An unreadable state concerns only its own issue; it must not end the tick for the whole factory
+      try {
+        const state = getState(cfg, s.repo, s.issue);
+        if (state.active?.sessionId === s.sessionId)
+          setState(cfg, s.repo, s.issue, { ...state, active: { ...state.active, stop: true } });
+      } catch (e) { log("job:stop-error", { repo: s.repo, issue: s.issue, error: String(e).slice(0, 300) }); }
     }
   }
 
