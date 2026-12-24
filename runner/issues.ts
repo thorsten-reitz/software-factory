@@ -59,7 +59,7 @@ export type IssueState = {
   verification?: string;
   /** #101: why the paused session cannot continue (one comment per code, checked again after 15 minutes) */
   recoveryBlocked?: { code: string; at: string };
-  lostRetries?: number; resume?: { baseline?: import("./reconciliation.ts").Baseline; own?: string[]; cause?: string; fingerprint?: string; head?: string; sessionId?: string; revision?: string; at: string; phase: Phase; count: number; model?: string; effort?: string; attempt?: string; mode?: string };
+  lostRetries?: number; resume?: { restored?: "manual" | "retry"; baseline?: import("./reconciliation.ts").Baseline; own?: string[]; cause?: string; fingerprint?: string; head?: string; sessionId?: string; revision?: string; at: string; phase: Phase; count: number; model?: string; effort?: string; attempt?: string; mode?: string };
   updatedFor?: string; ci?: CiState; platform?: boolean;
   rebased?: RebaseState; noRebaseFor?: string; ready?: { phase: Phase; mode: string; at: string };
 };

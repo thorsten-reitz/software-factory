@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { REPO_NAME, type Config } from "./config.ts";
 import { SessionStore, type Session } from "./sessions.ts";
 import { directory, eachLine, Files, regular, safe, UnsafeSnapshot, walk, type Entry } from "./archive-files.ts";
+import { capturePause } from "./archive-pause.ts";
 import { BUNDLE, captureGit } from "./archive-git.ts";
 import { requireValid, seal, type SealKeys } from "./archive-envelope.ts";
 
@@ -117,8 +118,10 @@ function sessionFiles(cfg: Config, root: string, s: Session, kind: Kind, p: Poli
   if (existsSync(state) && existsSync(join(directory(state), file))) {
     const current = jsonFile(join(state, file));
     requireValid(!current.active, "Capture deferred: issue has an active reservation");
-    if (current.resume?.sessionId === s.sessionId) files.json("recovery/resume.json",
-      pick(current.resume, "sessionId revision at phase count model effort attempt mode"));
+    if (current.resume?.sessionId === s.sessionId) {
+      requireValid(!current.delivery, "Capture deferred: publication pending");
+      files.json("recovery/resume.json", capturePause(cfg, root, s, current.resume));
+    }
     if (current.scenarios?.sessionId === s.sessionId && s.phase === "check")
       files.json("restricted/binding.json", pick(current.scenarios, "sessionId revision"));
   }

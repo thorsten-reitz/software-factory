@@ -4,7 +4,7 @@ import { appFor } from "./github-app.ts";
 // startet pro Issue einen Docker-Container mit Claude Code und hält Labels und Board aktuell.
 // Er schreibt selbst nie Code. Das macht der Agent im Container.
 
-import { rmSync } from "node:fs";
+import { lstatSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { type Config, type Issue, type Container, type Phase, type Mode, CONFIG_PATH, EFFORTS, FACTORY_DIR, isPaused, loadConfig, modelConfigErrors } from "./config.ts";
 import { configureGitHub, log, run, gh, docker } from "./shell.ts";
@@ -222,7 +222,12 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
   for (const issue of issues) {
     if (merged.includes(issue)) continue;
     // A reservation that does not match its session or container concerns only this issue, not the whole repo
-    try { if (await reconcile(cfg, repo, issue, containers)) continue; }
+    try {
+      // Imported pauses require a new admin request. Never replay an old comment or automatic reset.
+      const state = getState(cfg, repo, issue.number);
+      if (state.resume?.restored && !state.active && !state.delivery && !pendingRecovery(cfg, repo, issue.number)) continue;
+      if (await reconcile(cfg, repo, issue, containers)) continue;
+    }
     catch (e) { log("session:reconcile-error", { repo, issue: issue.number, error: String(e).slice(0, 300) }); continue; }
     const status = stageOf(issue);
     const running = containers.find((c) => c.repo === repo && c.issue === issue.number && openNumbers.has(c.issue));
@@ -446,7 +451,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
 
 const ticking = new Set<string>();
 async function tick(cfg: Config) {
-  if (ticking.has(cfg.dataDir)) return;
+  if (ticking.has(cfg.dataDir) || lstatSync(join(cfg.dataDir, ".activation"), { throwIfNoEntry: false })) return;
   ticking.add(cfg.dataDir);
   try { await runTick(cfg); } finally { ticking.delete(cfg.dataDir); }
 }

@@ -66,6 +66,12 @@ the example endpoint, bucket and repo. Start with the timer disabled.
 }
 ```
 
+The example excludes native provider state. For same-session continuation
+after host loss, both capture and recovery hosts must permit `"native": true`
+for that repository. Enable this only where the conversation may be stored.
+A paused recovery copy without native state can support a fresh linked retry
+if the pause can be verified.
+
 ## Install and smoke test
 
 Run from the installed repository as root. Setup and subsequent rollouts
@@ -186,7 +192,11 @@ file paths. Run `factory-sessions inspect-archive FILE` on each file.
 Select by authenticated kind, session, repo and creation time. Run
 `factory-sessions verify FILE` with `--base-repo CLONE` when a Git delta
 requires pushed history. Follow [offline staging](local-archives.md).
-Full factory import is separate (#114).
+For an actual host loss, keep the original downloaded recovery file.
+Follow [Activate one paused session](local-archives.md#activate-one-paused-session)
+on the replacement host. The operator must provision its configuration,
+credentials and images separately. A history or factory snapshot cannot
+activate a session. Full factory import is separate (#114).
 
 The in-memory S3 fixture in `runner/backup.test.ts` generates fresh
 encrypted factory and history objects and discards the live directory

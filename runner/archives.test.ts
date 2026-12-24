@@ -11,6 +11,8 @@ import { SessionStore } from "./sessions.ts";
 import type { Config } from "./config.ts";
 import { archiveFactory, archiveRoot, archiveSession } from "./archive-capture.ts";
 import { restoreSession, verifyArchive } from "./archive-restore.ts";
+import { Files } from "./archive-files.ts";
+import { captureGit, configureOrigin, GIT_INFO, readGitInfo } from "./archive-git.ts";
 import { seal } from "./archive-envelope.ts";
 
 const rsa = generateKeyPairSync("rsa", { modulusLength: 3072 }), ed = generateKeyPairSync("ed25519");
@@ -227,6 +229,13 @@ test("recover staged and unstaged edits, untracked work and local commits after 
   assert.ok(!existsSync(join(stage, "restricted")));
   const s = JSON.parse(readFileSync(join(stage, "session.json"), "utf8"));
   assert.deepEqual([s.sessionId, s.role, s.originalMode, s.attempts], [sessionId, "builder", "update", ["one", "two"]]);
+  // A backup immediately after activation must still exclude the pushed test password, before any network fetch.
+  const info = readGitInfo(Buffer.from(snapshot.entries.find(e => e.path === GIT_INFO)!.data, "base64"));
+  configureOrigin(restored, repo, info.prerequisites);
+  const again = new Files();
+  captureGit(stage, again);
+  const saved = readGitInfo(Buffer.from(again.entries.find(e => e.path === GIT_INFO)!.data, "base64"));
+  assert.deepEqual(saved.prerequisites, info.prerequisites);
   assert.ok(!existsSync(cfg.dataDir));
 });
 

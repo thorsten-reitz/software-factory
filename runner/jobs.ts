@@ -58,11 +58,17 @@ export async function listContainers(): Promise<Container[]> {
 }
 
 /** Job-Image für ein Repo: Standard-Image oder, falls das Repo .factory/Dockerfile hat, ein darauf aufbauendes eigenes. */
-export async function imageFor(cfg: Config, repo: string): Promise<string> {
+export async function imageFor(cfg: Config, repo: string, build = true): Promise<string> {
   let file: { sha: string; content: string };
-  try { file = JSON.parse(await gh(["api", `repos/${repo}/contents/.factory/Dockerfile`])); } catch { return cfg.image; }
+  try { file = JSON.parse(await gh(["api", `repos/${repo}/contents/.factory/Dockerfile`])); }
+  catch (e) {
+    if (!build && !/HTTP 404\b/.test(String(e))) throw e;
+    return cfg.image;
+  }
+  if (!build && !/^[a-f0-9]{40}$/.test(file?.sha)) throw new Error("Unverified project image");
   const base = (await docker(["image", "inspect", cfg.image, "--format", "{{.Id}}"])).trim().replace("sha256:", "").slice(0, 12);
   const tag = `sf-job-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}:${file.sha.slice(0, 12)}-${base}`;
+  if (!build) return tag;
   const exists = await docker(["image", "inspect", tag]).then(() => true).catch(() => false);
   if (!exists) {
     const dir = join(cfg.dataDir, "images", repo.replace("/", "__"));
@@ -268,7 +274,7 @@ async function abandonLaunch(cfg: Config, repo: string, n: number, attempt: stri
 }
 
 /** First token of `claude --version` in an image, as the job entrypoint records it; "" when it cannot be read */
-async function imageCliVersion(image: string) {
+export async function imageCliVersion(image: string) {
   try {
     const out = await docker(["run", "--rm", "--network", "none", "--entrypoint", "claude", image, "--version"], undefined, 120_000);
     const v = out.split("\n")[0]?.trim().split(/\s+/)[0] ?? "";
@@ -285,6 +291,7 @@ async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode
   const language = await projectLanguage(repo);
   const before = getState(cfg, repo, issue.number);
   if (before.active) throw new Error("Attempt already reserved");
+  if (before.resume?.restored && !opts.recovery) throw new Error("Restored session requires an admin request");
   const paused = mode === "resume" ? before.resume : undefined;
   const store = sessions(cfg);
   const revision = await revisionOf(cfg, repo, issue);

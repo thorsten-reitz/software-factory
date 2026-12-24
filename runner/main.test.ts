@@ -4050,6 +4050,47 @@ async function recoveryPage() {
   return { ...session, config, get, views, post, first, run };
 }
 
+test("#103 a restored pause ignores automatic recovery and replayed commands until an admin resumes it", async () => {
+  const { config, views, post, run, sessionId, store } = await recoveryPage();
+  const state = getState(config, "a/b", 7);
+  state.resume!.restored = "manual";
+  setState(config, "a/b", 7, state);
+  const replay = await tickGate({ dataDir: config.dataDir, labels: ["factory", "factory:paused"], extra: config,
+    comments: [c("alex", "<!-- software-factory:paused:build -->"), c("operator", "/factory retry")] });
+  assert.equal(replay.run, undefined);
+  assert.deepEqual(replay.labels, []);
+  assert.deepEqual(replay.posted, []);
+  assert.equal((await run()).run, undefined);
+  assert.equal(store.load(sessionId).attempts.length, 1);
+  const [view] = await views();
+  assert.ok(view.canResume);
+  assert.equal((await post({ token: view.token })).status, 200);
+  const resumed = await run();
+  assert.equal(resumed.state.active.sessionId, sessionId);
+  assert.ok(resumed.run?.cmd.includes("MODEL=opus") && resumed.run.cmd.includes("RESUME_NATIVE=original"));
+  assert.equal(store.load(sessionId).attempts.length, 2);
+});
+
+test("#103 retry-only restoration refuses even compatible native history and links a fresh admin retry", async () => {
+  const { config, views, post, run, sessionId, store, first } = await recoveryPage();
+  assert.ok(first.canResume);
+  const state = getState(config, "a/b", 7);
+  state.resume!.restored = "retry";
+  setState(config, "a/b", 7, state);
+  const [view] = await views();
+  assert.ok(!view.canResume && view.canRetry);
+  assert.equal((await post({ token: view.token })).status, 409);
+  assert.equal((await run()).run, undefined);
+  assert.equal((await post({ action: "retry", token: view.token, model: "sonnet" })).status, 200);
+  const fresh = await run();
+  assert.ok(fresh.run?.cmd.includes("MODEL=sonnet") && !fresh.run.cmd.some(arg => arg.startsWith("RESUME")));
+  const child = store.load(fresh.state.active.sessionId);
+  assert.notEqual(child.sessionId, sessionId);
+  assert.equal(child.parentSessionId, sessionId);
+  assert.equal(child.model, "sonnet");
+  assert.equal(store.load(sessionId).attempts.length, 1);
+});
+
 test("#110 session history requires both permissions, origin and CSRF. A resume cannot select a model", async () => {
   const { get, post, first, config } = await recoveryPage();
   assert.equal((await get("unknown")).status, 403);

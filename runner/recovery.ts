@@ -91,6 +91,7 @@ export function recoveryDecision(store: SessionStore, state: IssueState, req: Re
         return blocked("invalid_parent", "The previous session is unrelated or still running.");
       return { action: "retry", code: "fresh", reason: "Start a clean checkout with current settings.", parentSessionId };
     }
+    if (r?.restored === "retry") return blocked("restore_retry_only", "This restored session permits only a fresh linked retry.");
     if (r?.cause === "model_unavailable") return blocked("model_unavailable", "The provider refused the original model.");
     if (r?.cause === "uncertain_write")
       return blocked("uncertain_write", "Inspect the publication before an explicit retry.");
