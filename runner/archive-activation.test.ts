@@ -27,7 +27,7 @@ const binding = "a".repeat(64), imageDigest = "sha256:" + "b".repeat(64);
 const git = (cwd: string, ...args: string[]) => execFileSync("git", ["-c", "user.name=Test", "-c",
   "user.email=t@example.org", ...args], { cwd, encoding: "utf8", stdio: "pipe" }).trim();
 
-async function fixture(t: TestContext, phase: Phase = "build") {
+async function fixture(t: TestContext, phase: Phase = "build", opts: { resume?: object; prepare?: (store: SessionStore, id: string, dir: string) => void } = {}) {
   const root = mkdtempSync(join(tmpdir(), "sf-import-")), dataDir = join(root, "live"), source = join(root, "lost");
   t.after(() => rmSync(root, { recursive: true, force: true }));
   mkdirSync(dataDir);
@@ -60,6 +60,7 @@ async function fixture(t: TestContext, phase: Phase = "build") {
     startedAt: createdAt, outcome: "running", nativeId }, "prompt");
   store.finishAttempt(sessionId, attempt, "interrupted", createdAt);
   store.update(sessionId, { status: "paused" });
+  opts.prepare?.(store, sessionId, dir);
   setFactoryLogin("alex");
   const comments = [{ author: { login: "alex" }, body: "<!-- software-factory:paused:" + phase + " -->\n" + receipt(attempt),
     createdAt, updatedAt: createdAt }];
@@ -69,7 +70,7 @@ async function fixture(t: TestContext, phase: Phase = "build") {
   const revision = await revisionOf(cfg, repo, task);
   const original = { ...cfg, dataDir: source };
   setState(original, repo, issue, { lastSession: sessionId, resume: { sessionId, attempt, phase, model: "opus", effort: "high",
-    mode: "new", revision, count: 1, cause: "lost", at: createdAt, baseline: baseline(cfg, repo, remote), fingerprint: "d".repeat(64) } });
+    mode: "new", revision, count: 1, cause: "lost", at: createdAt, baseline: baseline(cfg, repo, remote), fingerprint: "d".repeat(64), ...opts.resume } });
   const file = join(root, "backup.sfa"), history = join(root, "history.sfa");
   copyFileSync(archiveSession(original, sessionId, writeKeys), file);
   copyFileSync(archiveSession(original, sessionId, writeKeys, "history"), history);
@@ -170,4 +171,29 @@ test("#103 unsafe, stale and conflicting activation never publishes a live sessi
   mkdirSync(marker);
   await assert.rejects(activate(), /EEXIST/);
   assert.ok(existsSync(marker));
+});
+
+test("#103 a pause without a verifiable workspace observation stays readable and allows a retry", async t => {
+  // The last checkpoint of a lost container can carry no fingerprint (null), e.g. after a Git timeout
+  const { cfg, root, file, deps, target } = await fixture(t, "build", { resume: { fingerprint: null } });
+  const staging = join(root, "inspect");
+  assert.equal(restoreSession(file, readKeys, target, cfg.dataDir, { staging }).action, "staged");
+  assert.equal((await activateSession(cfg, file, readKeys, target, deps)).canResume, false);
+});
+
+test("#103 a resume that was rolled back before its container started does not invalidate the published pause", async t => {
+  const second = (reason: string) => ({ resume: { attempt: "two" }, prepare: (store: SessionStore, id: string, dir: string) => {
+    const at = new Date().toISOString();
+    store.update(id, { status: "active" });
+    store.recordAttempt(id, { schemaVersion: 1, sessionId: id, attempt: "two", continues: "one", cliVersion: "1", imageDigest,
+      startedAt: at, outcome: "running", nativeId: "native-one" }, "prompt");
+    store.finishAttempt(id, "two", "interrupted", at);
+    writeFileSync(join(dir, "attempts/two/facts.json"), JSON.stringify({ reason }));
+    store.update(id, { status: "paused" });
+  } });
+  const rolledBack = await fixture(t, "build", second("launch failed: HTTP 502"));
+  assert.ok((await activateSession(rolledBack.cfg, rolledBack.file, readKeys, rolledBack.target, rolledBack.deps)).canResume);
+  // An attempt that ran must have published its own pause
+  const ran = await fixture(t, "build", second("limit"));
+  await assert.rejects(activateSession(ran.cfg, ran.file, readKeys, ran.target, ran.deps), /published pause changed/);
 });

@@ -220,9 +220,10 @@ the signed original head and a current CI decision. Archives without a
 verifiable pause remain available for inspection and staging only.
 
 On failure keep the services stopped. Preserve the sealed file and check the
-reported reason before retrying. After a crash, inspect the private scratch
-area `<dataDir>/.activation`, the session directory and the issue record
-together. Keep any partial data private. Never copy a staged tree into live
+reported reason before retrying. After a crash or an aborted command, inspect
+the private scratch area `<dataDir>/.activation`, the session directory and the
+issue record together. While that folder exists, the runner starts nothing and
+logs `activation:pending` once, and backups stop. Keep any partial data private. Never copy a staged tree into live
 storage or overwrite an existing session. If publication is incomplete or
 ambiguous, preserve the affected directory for investigation and repeat
 activation on a clean destination before starting a runner.

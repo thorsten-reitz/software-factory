@@ -4377,3 +4377,15 @@ test("#110 after repeated losses the last session stays linked and can be retrie
     assert.equal(store.load(next.state.active.sessionId).parentSessionId, sessionId);
   } finally { recoveryLabel = "factory:paused"; }
 });
+
+test("#103 an unfinished activation stops scheduling and says so once", async () => {
+  const config = cfg({ repos: ["a/b"] });
+  mkdirSync(join(config.dataDir, ".activation"));
+  calls.length = 0;
+  const lines: any[] = [], real = console.log;
+  console.log = (l: unknown) => { try { lines.push(JSON.parse(String(l))); } catch {} };
+  try { await tick(config); await tick(config); }
+  finally { console.log = real; }
+  assert.equal(calls.length, 0);
+  assert.equal(lines.filter(l => l.event === "activation:pending").length, 1);
+});

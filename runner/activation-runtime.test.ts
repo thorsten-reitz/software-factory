@@ -50,6 +50,11 @@ function fixture(t: TestContext) {
 test("activation requires inactive services, no job containers and no live runner PID", async t => {
   const { cfg, replies } = fixture(t);
   await stoppedFactory(cfg);
+  // A unit that ended with an error is stopped too, e.g. a backup pass that reported alerts
+  replies["systemctl show"] = "failed";
+  replies["systemctl list-units"] = "software-factory-backup.service loaded failed failed Backup pass";
+  await stoppedFactory(cfg);
+  replies["systemctl list-units"] = "";
   replies["systemctl show"] = "deactivating";
   await assert.rejects(stoppedFactory(cfg), /Stop software-factory/);
   replies["systemctl show"] = "inactive";

@@ -13,14 +13,17 @@ import { defaultDeps, runPermissions } from "./run-tokens.ts";
 import { SessionStore, type Session } from "./sessions.ts";
 import { docker, run } from "./shell.ts";
 
+// "failed" is stopped as well: a runner that ended with an error, or a backup pass that reported alerts.
+const stopped = (state: string | undefined) => state === "inactive" || state === "failed";
+
 export async function stoppedFactory(cfg: Config) {
   const state = await run(["systemctl", "show", "software-factory.service", "--property=ActiveState", "--value"]);
-  requireValid(state.trim() === "inactive", "Stop software-factory.service before activation");
+  requireValid(stopped(state.trim()), "Stop software-factory.service before activation");
   // Optional units may be absent. Any transition (including stopping) is unsafe.
   const others = await run(["systemctl", "list-units", "--all", "--plain", "--no-legend", "--no-pager",
     "software-factory-admin.service", "software-factory-backup.service"]);
   for (const line of others.trim().split("\n").filter(Boolean)) {
-    requireValid(line.trim().split(/\s+/)[2] === "inactive", "Stop the admin and backup services before activation");
+    requireValid(stopped(line.trim().split(/\s+/)[2]), "Stop the admin and backup services before activation");
   }
   const file = runnerStateFile(cfg);
   if (existsSync(file)) {

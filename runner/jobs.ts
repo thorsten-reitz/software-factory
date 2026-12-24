@@ -6,7 +6,7 @@ import { randomBytes } from "node:crypto";
 import { containerName } from "./control.ts";
 import { checkRequest, pendingRecovery, recoveryHold, stopRequested, type RecoveryRequest } from "./session-actions.ts";
 import { type Config, type Issue, type Container, type Phase, type Mode, runModel } from "./config.ts";
-import { atomic, type Session } from "./sessions.ts";
+import { atomic, LAUNCH_FAILED, type Session } from "./sessions.ts";
 import { capture, render, saveVerification } from "./session-history.ts";
 import { attemptDir, containerWork, evidence, legacyDir, mounts, quarantine, revisionOf, scenarioSource, sessions } from "./session-work.ts";
 import { log, gh, docker } from "./shell.ts";
@@ -264,7 +264,7 @@ async function abandonLaunch(cfg: Config, repo: string, n: number, attempt: stri
   const last = store.attempts(s).at(-1), recorded = last?.attempt === ref.attempt;
   if (recorded && last.outcome === "running") {
     store.finishAttempt(s.sessionId, ref.attempt, resumed ? "interrupted" : "failed", new Date().toISOString());
-    atomic(join(attemptDir(store, s, ref.attempt), "facts.json"), JSON.stringify({ reason: "launch failed: " + redact(reason).slice(0, 300) }));
+    atomic(join(attemptDir(store, s, ref.attempt), "facts.json"), JSON.stringify({ reason: LAUNCH_FAILED + redact(reason).slice(0, 300) }));
   }
   render(store, store.update(s.sessionId, { status: resumed ? "paused" : "failed" }));
   setState(cfg, repo, n, { ...state, active: undefined,

@@ -449,9 +449,17 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
   await syncPreviews(cfg, repo, issues).catch((e) => log("preview:error", { repo, error: String(e) }));
 }
 
-const ticking = new Set<string>();
+const ticking = new Set<string>(), activating = new Set<string>();
 async function tick(cfg: Config) {
-  if (ticking.has(cfg.dataDir) || lstatSync(join(cfg.dataDir, ".activation"), { throwIfNoEntry: false })) return;
+  if (ticking.has(cfg.dataDir)) return;
+  // A session is being activated, or an activation was cut off (#103): schedule nothing until its folder is gone
+  const scratch = join(cfg.dataDir, ".activation");
+  if (lstatSync(scratch, { throwIfNoEntry: false })) {
+    if (!activating.has(scratch)) log("activation:pending", { path: scratch, note: "Nothing starts while this folder exists. See docs/local-archives.md." });
+    activating.add(scratch);
+    return;
+  }
+  activating.delete(scratch);
   ticking.add(cfg.dataDir);
   try { await runTick(cfg); } finally { ticking.delete(cfg.dataDir); }
 }

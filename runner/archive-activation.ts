@@ -5,7 +5,7 @@ import { readActionRequests } from "./actions.ts";
 import { activationRuntime, stoppedFactory } from "./activation-runtime.ts";
 import { policy } from "./archive-capture.ts";
 import { requireValid, type OpenKeys } from "./archive-envelope.ts";
-import { directory } from "./archive-files.ts";
+import { directory, regular } from "./archive-files.ts";
 import { configureOrigin } from "./archive-git.ts";
 import { accountFor, proofFor } from "./archive-pause.ts";
 import { rebuildSession, verifyArchive } from "./archive-restore.ts";
@@ -17,7 +17,7 @@ import { checkRemote, readRemote, receipt } from "./reconciliation.ts";
 import { recoveryDecision, roleFor } from "./recovery.ts";
 import { recoveryToken } from "./session-actions.ts";
 import { revisionOf } from "./session-work.ts";
-import { atomic, SessionStore, validateSession, type Session } from "./sessions.ts";
+import { atomic, LAUNCH_FAILED, SessionStore, validateSession, type Session } from "./sessions.ts";
 import { configureGitHub, gh } from "./shell.ts";
 
 const host = {
@@ -43,6 +43,19 @@ function vacant(cfg: Config, s: Session) {
   requireValid(!present(join(dataDir, "recovery", basename(state))) &&
     !present(join(dataDir, "stop", containerName(repo, issue) + ".json")) &&
     !readActionRequests(cfg).some(({ request: r }) => r?.repo === repo && r.issue === issue), "Pending operator command");
+}
+
+// The published pause belongs to the last attempt that ran. A later resume that was rolled back before its container
+// started has published nothing, so the pause before it still counts.
+function publishedAttempts(root: string, s: Session) {
+  const ids: string[] = [];
+  for (const id of [...s.attempts].reverse()) {
+    ids.push(id);
+    const facts = join(root, "attempts", id, "facts.json");
+    const reason = present(facts) ? JSON.parse(regular(facts, 65536).data.toString())?.reason : undefined;
+    if (typeof reason !== "string" || !reason.startsWith(LAUNCH_FAILED)) break;
+  }
+  return ids;
 }
 
 // Only the writable mounts change owner. Never follow a checkout symlink, including during ownership changes.
@@ -106,6 +119,7 @@ export async function activateSession(cfg: Config, file: string, keys: OpenKeys,
     if (!appFor(cfg, repo)) setFactoryLogin(await deps.login());
     const login = factoryLoginFor(cfg, repo);
     requireValid(login && (!account || accountFor(cfg, repo, login) === account), "Factory account mismatch");
+    const attempts = publishedAttempts(root, s);
     const inspect = async () => {
       const remote = await deps.remote(repo, issue, true);
       const task = remote.issue;
@@ -116,11 +130,11 @@ export async function activateSession(cfg: Config, file: string, keys: OpenKeys,
       // #101 can append a blocked explanation after the original pause. It must refer to that same attempt.
       const reports = task.comments.filter(c => isFactoryComment(c, cfg, repo) && !isIntakeComment(c));
       const marker = "<!-- software-factory:paused:" + s.phase + " -->";
-      const index = reports.findIndex(c => c.body.trimEnd().endsWith(receipt(resume.attempt!)));
+      const index = reports.findIndex(c => attempts.some(id => c.body.trimEnd().endsWith(receipt(id))));
       const matches = index >= 0 && reports.slice(index).every((c, i) => {
         if (!sameLogin(loginOf(c), login) || !c.body.startsWith(marker)) return false;
         const blocked = c.body.trimEnd().match(/<!-- factory-attempt:([\w.-]+)-blocked-[a-z_]+ -->$/);
-        return i === 0 || blocked?.[1] === resume.attempt;
+        return i === 0 || !!blocked && attempts.includes(blocked[1]);
       });
       requireValid(token && revision === resume.revision && matches, "Issue, specification or published pause changed");
       // Old snapshots cannot prove branch ownership or acceptance CI. Only an untouched, PR-free issue can retry.

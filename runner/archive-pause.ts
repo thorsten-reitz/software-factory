@@ -36,7 +36,9 @@ export function capturePause(cfg: Config, root: string, s: Session, r: Pause) {
   const proof = r.restored !== "retry" && existsSync(binding)
     ? proofFor(s.sessionId, regular(binding, 65).data.toString()) : undefined;
   const base = r.baseline;
-  return { ...selected(r, fields), version: 2, account: accountFor(cfg, s.repo, readRunnerState(cfg).login), proof,
+  // A checkpoint without a Git observation leaves fingerprint null. Omit it: absent evidence permits a retry only.
+  const known = Object.fromEntries(Object.entries(selected(r, fields)).filter(([, value]) => value !== null));
+  return { ...known, version: 2, account: accountFor(cfg, s.repo, readRunnerState(cfg).login), proof,
     baseline: base && { branch: base.branch, reports: base.reports,
       latest: base.latest && selected(base.latest, "number state"), pull: base.pull && selected(base.pull, "url base") } };
 }
