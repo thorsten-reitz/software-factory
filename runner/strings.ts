@@ -243,6 +243,7 @@ export const TEXT: Record<Lang, ProjectText> = {
     recoveryReasons: {
       publication_changed: "Branch, Pull Request oder veröffentlichte Meldungen haben sich geändert oder sind unvollständig.",
       ci_changed: "Die CI-Prüfungen der Abnahme sind nicht mehr grün.",
+      model_unavailable: "Das ursprüngliche Modell ist nicht verfügbar. Für einen neuen Versuch ein anderes konfiguriertes Modell wählen.",
       credentials: "Anmeldung fehlgeschlagen. Nach Prüfung desselben Kontos mit /factory resume fortsetzen oder mit /factory retry neu starten.",
       uncertain_write: "Die Veröffentlichung ist unklar. Bitte Issue und Pull Request prüfen. Nur mit /factory retry neu starten.",
       task_changed: "Die Spec hat sich seit der Unterbrechung geändert.",
@@ -388,6 +389,7 @@ export const TEXT: Record<Lang, ProjectText> = {
     recoveryReasons: {
       publication_changed: "Branch, pull request or published reports changed or cannot be verified.",
       ci_changed: "The acceptance checks are no longer green.",
+      model_unavailable: "The original model is unavailable. Choose another configured model for a fresh retry.",
       credentials: "Authentication failed. Verify the same account, then post /factory resume or use /factory retry to start fresh.",
       uncertain_write: "Publication is uncertain. Inspect the issue and pull request before explicitly starting over with /factory retry.",
       task_changed: "The spec changed since the interruption.",

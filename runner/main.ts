@@ -10,6 +10,7 @@ import { type Config, type Issue, type Container, type Phase, type Mode, CONFIG_
 import { configureGitHub, log, run, gh, docker } from "./shell.ts";
 import { CONTAINER_UID, setContainerUid, readJobJson } from "./jobfiles.ts";
 import { deliver } from "./reconciliation.ts";
+import { finishRequest, pendingRecovery, requestCurrent, type RecoveryRequest } from "./session-actions.ts";
 import { RecoveryError, retryRequested } from "./recovery.ts";
 import { limitUntil } from "./limit.ts";
 import { heldUntil, stopDir, stopRequests, updateRunnerState } from "./control.ts";
@@ -145,18 +146,23 @@ async function recoveryBlocked(cfg: Config, repo: string, issue: Issue, phase: P
   setState(cfg, repo, issue.number, { ...state, recoveryBlocked });
 }
 
-async function tickRepo(cfg: Config, repo: string, containers: Container[], slots: { free: number }) {
+async function tickRepo(cfg: Config, repo: string, containers: Container[], slots: { free: number; held: boolean; stopped: ReadonlySet<string> }) {
   // Ineligibility affects only this issue. It does not consume a slot or
   // change the paused session into a failure or an implicit fresh run.
-  async function launch(...args: Parameters<typeof startJob>) {
+  async function launch(recovery: RecoveryRequest | undefined, ...args: Parameters<typeof startJob>) {
+    let result = "refused";
     try {
+      if (recovery) args[8] = { ...args[8], recovery };
       await startJob(...args);
       slots.free--;
+      result = "started";
     } catch (e) {
       if (!(e instanceof RecoveryError)) throw e;
       const { action, code, reason } = e.decision;
       log("session:recovery", { repo, issue: args[2].number, action, code, reason });
       if (action === "blocked") await recoveryBlocked(cfg, repo, args[2], args[3], code);
+    } finally {
+      if (recovery) finishRequest(cfg, repo, args[2].number, recovery, result);
     }
   }
   // Auch Issues mit "incident" oder "deploy-failed": Setzt der Mensch das Label "factory", übernimmt die Factory sie
@@ -172,7 +178,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     if (c.running) await docker(["kill", c.name]);
     if (c.sessionId) await finish(cfg, { ...c, running: false, finishedAt: new Date().toISOString(), exitCode: 137 }, "Issue closed or detached", { stopped: true });
     else await docker(["rm", c.name]);
-    slots.free++;
+    if (!slots.held) slots.free++;
   }
 
   // Alte Labels aus der ersten Version umstellen
@@ -210,6 +216,12 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     // Wechsel durch andere (factory-report im Lauf, ein Mensch) seit dem letzten Durchlauf; im Lauf mit dessen Versuch (#86)
     if (status) recordStatus(cfg, repo, issue.number, status, {
       ...(status === "waiting" ? { needs: waitingFor(issue, cfg, repo) } : {}), ...(running?.attempt ? { attempt: running.attempt } : {}) });
+    const recovery = pendingRecovery(cfg, repo, issue.number);
+    if (recovery && (running || !["paused", "failed"].includes(status ?? "") ||
+        !requestCurrent(cfg, repo, issue.number, recovery))) {
+      finishRequest(cfg, repo, issue.number, recovery, "stale");
+      if (!running) continue;
+    }
     if (running) {
       // Genauen Schritt aus dem laufenden Job aufs Board bringen
       const step = readJobJson(join(containerWork(cfg, running), "status.json"), 10_000)?.step || undefined;
@@ -220,7 +232,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
         const gate = pr ? await ciGate(cfg, repo, issue.number, pr) : null;
         if (gate?.result === "red") {
           await stopRun(cfg, running, "CI red");
-          slots.free++;
+          if (!slots.held) slots.free++;
           await gateRed(cfg, repo, issue, gate.ci);
         }
       }
@@ -269,7 +281,11 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     let lost = false;
     let released: number[] | null = null;                                                       // Abhängigkeiten gemergt
     let reviewUpdate: { why: "conflict" | "behind"; base: string; sha: string } | null = null;  // PR im Review veraltet
-    if (current === "new") phase = "check";
+    if (recovery) {
+      phase = recovery.phase;
+      mode = recovery.action;
+      if (phase !== "check") prUrl = (await findPr(repo, issue.number, "open"))?.url;
+    } else if (current === "new") phase = "check";
     else if (current === "checking") { phase = "check"; mode = "retry"; lost = true; }          // Prüf-Job verloren
     else if (current === "approved") phase = "build";
     else if (current === "working") {
@@ -307,7 +323,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     else if (current === "paused") {
       const r = getState(cfg, repo, issue.number).resume;
       const retry = retryRequested(answers.at(-1)?.body);
-      if (!retry && (r?.cause === "uncertain_write" ||
+      if (!retry && (r?.cause === "model_unavailable" || r?.cause === "uncertain_write" ||
           (r?.cause === "credentials" && answers.at(-1)?.body.trim() !== "/factory resume"))) continue;
       if (r && !retry && Date.now() < Date.parse(r.at)) continue;
       const blockedAt = Date.parse(getState(cfg, repo, issue.number).recoveryBlocked?.at ?? "");
@@ -359,6 +375,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     }
     if (!phase) continue;
     // Ein gemeinsamer Platz-Pool für alle Phasen. Ohne freien Platz bleibt das Issue in seinem Status und kommt beim nächsten Durchlauf dran.
+    if (slots.stopped.has(containerName(repo, issue.number))) continue;
     if (slots.free <= 0) { markReady(cfg, repo, issue.number, phase, mode); continue; }          // nur ein Fakt (#86), kein Einfluss auf den Ablauf
     if (lost && !(await lostJob(cfg, repo, issue))) continue;
 
@@ -368,7 +385,8 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
         if (!gatePr?.headRefOid) {
           log("session:recovery", { repo, issue: issue.number, action: "blocked", code: "missing_pr",
             reason: "Acceptance needs an open pull request with a known head." });
-          await recoveryBlocked(cfg, repo, issue, phase, "missing_pr");
+          if (recovery) finishRequest(cfg, repo, issue.number, recovery, "missing_pr");
+          else await recoveryBlocked(cfg, repo, issue, phase, "missing_pr");
           continue;
         }
         prUrl = gatePr.url;
@@ -378,7 +396,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       const last = reworks >= cfg.maxReworks;
       // Hat der Bau genau den Head des PRs geprüft, übernimmt die Abnahme dieses Ergebnis (#60)
       const reuse = reusableVerify(cfg, repo, issue.number, gatePr?.headRefOid);
-      await launch(cfg, repo, issue, "accept", mode, prUrl,
+      await launch(recovery, cfg, repo, issue, "accept", mode, prUrl,
         `Acceptance round: ${reworks + 1}${last ? " (last round: no more returns. Passed → accepted, otherwise unresolved)" : ""}` +
         (reuse ? `\n- Verification: factory-verify was green on exactly this commit (${gatePr!.headRefOid.slice(0, 7)}) in the build run. ` +
           `Its result is in /work/verify.json and /work/verify.md. Do not run factory-verify again; say in your report that you reused it.` : ""),
@@ -387,21 +405,21 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       setState(cfg, repo, issue.number, { ...getState(cfg, repo, issue.number), updatedFor: reviewUpdate.sha });
       await comment(repo, issue.number, "update:review", texts(await projectLanguage(repo)).updating(reviewUpdate.why, reviewUpdate.base));
       log("review:update", { repo, issue: issue.number, why: reviewUpdate.why, base: reviewUpdate.sha.slice(0, 7) });
-      await launch(cfg, repo, issue, phase, mode, prUrl, reviewUpdate.why === "conflict"
+      await launch(recovery, cfg, repo, issue, phase, mode, prUrl, reviewUpdate.why === "conflict"
         ? "Reason: the PR conflicts with the default branch."
         : "Reason: the default branch has new commits, and the required checks need an up-to-date branch.");
     } else if (mode === "ci-failed" || (mode === "resume" && getState(cfg, repo, issue.number).resume?.mode === "ci-failed")) {
       // Der Lauf bekommt die roten Checks mit dem Ende ihrer Logs (/work/ci-failed.log)
       const failing = (getState(cfg, repo, issue.number).ci?.failing ?? []) as CiCheck[];
-      await launch(cfg, repo, issue, phase, mode, prUrl, undefined, { "ci-failed.log": await failingLog(repo, failing) });
+      await launch(recovery, cfg, repo, issue, phase, mode, prUrl, undefined, { "ci-failed.log": await failingLog(repo, failing) });
     } else if (released) {
       await comment(repo, issue.number, "released:check", texts(await projectLanguage(repo)).released(released));
       log("waiting:released", { repo, issue: issue.number, needs: released });
-      await launch(cfg, repo, issue, phase, mode, prUrl, `Merged dependencies: ${released.map((n) => `#${n}`).join(", ")}`);
+      await launch(recovery, cfg, repo, issue, phase, mode, prUrl, `Merged dependencies: ${released.map((n) => `#${n}`).join(", ")}`);
     } else {
       // Antwort auf eine Rückfrage mit Optionen nur mit dem Buchstaben (#46): der Auftrag nennt den Text der Option
       const choice = mode === "answer" && marker?.status === "question" ? chosenOption(cfg, repo, issue) : null;
-      await launch(cfg, repo, issue, phase, mode, prUrl, choice ? answerLine(choice) : undefined);
+      await launch(recovery, cfg, repo, issue, phase, mode, prUrl, choice ? answerLine(choice) : undefined);
     }
   }
 
@@ -422,6 +440,7 @@ async function runTick(cfg: Config) {
   let containers = await listContainers();
   try { for (const f of sessions(cfg).sweepMerged()) log("retention:error", f); } catch (e) { log("retention:error", { error: String(e) }); }
   const stops = stopRequests(cfg);
+  const unrecorded = new Set<string>();
   // Persist stop intent before killing anything, including a container that
   // vanished between the operator request and the first inventory.
   if (stops.size) {
@@ -430,10 +449,15 @@ async function runTick(cfg: Config) {
       if (!stops.has(name)) continue;
       // An unreadable state concerns only its own issue; it must not end the tick for the whole factory
       try {
+        const request = pendingRecovery(cfg, s.repo, s.issue);
+        if (request) finishRequest(cfg, s.repo, s.issue, request, "stopped");
         const state = getState(cfg, s.repo, s.issue);
         if (state.active?.sessionId === s.sessionId)
           setState(cfg, s.repo, s.issue, { ...state, active: { ...state.active, stop: true } });
-      } catch (e) { log("job:stop-error", { repo: s.repo, issue: s.issue, error: String(e).slice(0, 300) }); }
+      } catch (e) {
+        unrecorded.add(name);
+        log("job:stop-error", { repo: s.repo, issue: s.issue, error: String(e).slice(0, 300) });
+      }
     }
   }
 
@@ -468,7 +492,7 @@ async function runTick(cfg: Config) {
     }
   }
   // Erledigte und veraltete Stopp-Anfragen entfernen (der Lauf ist beendet oder existiert nicht mehr)
-  for (const name of stops.keys()) rmSync(join(stopDir(cfg), `${name}.json`), { force: true });
+  for (const name of stops.keys()) if (!unrecorded.has(name)) rmSync(join(stopDir(cfg), `${name}.json`), { force: true });
   containers = await listContainers();
   const improving = await improveRunning(cfg);
   // Tokens der Läufe (#76): laufende vor dem Ablauf erneuern, die beendeter Container widerrufen
@@ -479,7 +503,8 @@ async function runTick(cfg: Config) {
   // Laufende Jobs, Labels und Board werden weiter gepflegt.
   const limited = Date.now() < limitUntil(cfg);
   const held = heldUntil(cfg) > 0;
-  const slots = { free: limited || held ? 0 : cfg.maxParallel - containers.length - (improving ? 1 : 0) - (triage?.running ?? 0) };
+  const slots = { held: limited || held, stopped: new Set(stops.keys()),
+    free: limited || held ? 0 : cfg.maxParallel - containers.length - (improving ? 1 : 0) - (triage?.running ?? 0) };
 
   // Aktionen vom Board der Admin-Seite (#48): vor den Issues, damit z. B. eine Antwort im selben Durchlauf weiterführt.
   // Auch bei Nutzungslimit oder Haltesignal: Sie schreiben nur Kommentare und Labels, sie starten keinen Lauf.

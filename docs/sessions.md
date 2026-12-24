@@ -197,6 +197,46 @@ Resume skips repository installation scripts to protect in-progress files.
 Missing or inconsistent evidence stops startup. A stale Markdown handover
 alone neither authorises nor prevents recovery. Restored-session activation remains separate.
 
+## Recover a session from the admin page
+
+Select an issue in the timeline and open **Sessions** in its history.
+You need an admin login trusted to answer for that repository, just as for
+a board action. The history shows each retained session and its original
+phase, role, mode, driver, model and effort. **Inspect session** expands
+a plain-text summary built from host records. It includes attempts, their
+continuation links, the last observed commit and any runner build check.
+The admin API excludes the private Markdown notes, native conversations,
+prompts, logs, credentials and hidden scenarios.
+
+Checkpoint age describes the last handover. A checkpoint is current when
+its fingerprint matches the final observation of the latest attempt.
+An older attempt or changed workspace makes it stale. Without both
+observations, freshness is unknown. The runner checks the actual workspace
+separately.
+
+- **Resume** continues the interrupted attempt in the original session.
+  The runner keeps the original model and effort even after a configuration
+  change. It checks the image, CLI, account, permissions and Git state again.
+  Wait for a cooldown to expire. For an authentication pause, verify the
+  account and post `/factory resume` on the issue.
+- **Retry** starts a linked session in a clean checkout of the current
+  committed branch. The original session keeps its local changes and native
+  history. Choose a model from the factory configuration. The retry uses
+  the current phase effort. An explicit provider rejection of the original
+  model blocks continuation and removes that choice from this retry list.
+  If no alternative is configured, configure one first.
+- Completed and stopped sessions are read-only. For an uncertain publication,
+  inspect the issue and pull request before deciding to retry.
+
+Confirm the action once. The page queues one private request per issue in
+`<dataDir>/recovery/`. The runner checks the operator, current attempt,
+specification, GitHub issue, branch and PR again before launch. A changed
+target or a merged PR invalidates the request. A request expires after
+15 minutes. Holds, stops and provider limits prevent launches. Refresh the
+history for the current decision and check `session:request` in the runner
+log if a request was refused. Deploy the admin service and runner together.
+The admin service needs no provider credentials.
+
 ## After a crash or provider outage
 
 - Restart with the original data directory. A matching container keeps running.

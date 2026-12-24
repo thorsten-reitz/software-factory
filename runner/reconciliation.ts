@@ -10,13 +10,19 @@ import { RecoveryError } from "./recovery.ts";
 type Pull = { url: string; state: string; headRefOid: string; baseRefName: string; author?: { login: string } | null;
   isCrossRepository: boolean; comments: { totalCount: number; nodes: Comment[] } };
 type Latest = { number: number; state: string };
-export type Remote = { branch: string | null; latest?: Latest; pull?: Pull; comments: Comment[]; truncated: boolean };
-export async function readRemote(repo: string, issue: number): Promise<Remote> {
+export type Remote = {
+  /** Only requested for interactive recovery. Never sent to the browser. */
+  issue?: Issue & { state: string; updatedAt: string };
+  branch: string | null; latest?: Latest; pull?: Pull; comments: Comment[]; truncated: boolean; ambiguous?: boolean;
+};
+export async function readRemote(repo: string, issue: number, includeIssue = false): Promise<Remote> {
   const [owner, name] = repo.split("/");
   const query = `query Recovery($owner:String!,$name:String!,$number:Int!,$branch:String!,$ref:String!) {
     repository(owner:$owner,name:$name) {
       ref(qualifiedName:$ref) { target { oid } }
-      issue(number:$number) { comments(last:100) { totalCount nodes { id body createdAt updatedAt author { login } } } }
+      issue(number:$number) {
+        ${includeIssue ? "number title body url state updatedAt labels(first:100) { totalCount nodes { name } }" : ""}
+        comments(last:100) { totalCount nodes { id body createdAt updatedAt author { login } } } }
       latest: pullRequests(headRefName:$branch,last:1,orderBy:{field:CREATED_AT,direction:ASC}) {
         nodes { number state }
       }
@@ -32,7 +38,12 @@ export async function readRemote(repo: string, issue: number): Promise<Remote> {
   if (result.errors?.length || !Array.isArray(comments?.nodes) || !Array.isArray(pulls) ||
       !Object.hasOwn(r, "ref") || (r.ref && !/^[a-f0-9]{40}$/.test(r.ref.target?.oid))) throw Error("Incomplete recovery inventory");
   const pull = pulls[0];
-  return { branch: r.ref?.target.oid ?? null, latest: r.latest?.nodes?.[0], pull, comments: comments.nodes,
+  const task = r.issue;
+  if (includeIssue && (task.number !== issue || !task.updatedAt || !Array.isArray(task.labels?.nodes) ||
+      task.labels.totalCount !== task.labels.nodes.length || !Array.isArray(r.latest?.nodes))) throw Error("Incomplete issue state");
+  return { ...(includeIssue ? { issue: { ...task, labels: task.labels.nodes, comments: comments.nodes } } : {}),
+    branch: r.ref?.target.oid ?? null, latest: r.latest?.nodes?.[0], pull, comments: comments.nodes,
+    ambiguous: pulls.length > 1,
     truncated: pulls.length > 1 || comments.totalCount !== comments.nodes.length ||
       (!!pull && (pull.isCrossRepository || pull.comments.totalCount !== pull.comments.nodes.length)) };
 }

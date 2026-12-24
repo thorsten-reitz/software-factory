@@ -377,6 +377,7 @@ const indexFiles: Record<string, string> = {};
 const ALL_STATUS_LABELS =["new", "checking", "question", "rejected", "waiting", "approved", "working", "accepting", "review", "done", "failed", "paused"]
   .map((s) => `factory:${s}`);
 let recoveryComments: any[] = [];
+let recoveryMerged = false, mergeAfterRead = false;
 (globalThis as any).Bun = {
   spawn(cmd: string[], opts: any) {
     const call: Call = { cmd, stdin: "", env: opts?.env };
@@ -424,7 +425,11 @@ let recoveryComments: any[] = [];
     if (cmd[0] === "docker" && cmd[1] === "logs") out = containerLog;
     if (cmd[2] === "graphql" && cmd.some(x => x.includes("query Recovery("))) {
       out = JSON.stringify({ data: { repository: { ref: null, pullRequests: { nodes: [] },
-        issue: { comments: { totalCount: recoveryComments.length, nodes: recoveryComments } } } } });
+        latest: { nodes: recoveryMerged ? [{ number: 8, state: "MERGED" }] : [] },
+        issue: { ...issue([]), state: "OPEN", updatedAt: "2026-12-12T09:10:00Z",
+          labels: { totalCount: 2, nodes: [{ name: "factory" }, { name: "factory:paused" }] },
+          comments: { totalCount: recoveryComments.length, nodes: recoveryComments } } } } });
+      if (mergeAfterRead) recoveryMerged = true;
     } else if (cmd[0] === "gh" && cmd[1] === "api" && cmd[2] === "graphql" && cmd.some((x) => String(x).includes("updatePullRequestBranch"))) {
       out = rebaseReplyHead + "\n";
     } else if (cmd[0] === "gh" && cmd[1] === "api") {
@@ -3727,6 +3732,8 @@ test("#101 a repeated interruption retains the original task and settings", asyn
       assert.equal(paused.resume!.count, 2);
       assert.equal(JSON.parse(readFileSync(join(config.dataDir, "metrics.jsonl"), "utf8")).mode, mode);
       paused.resume!.at = new Date(0).toISOString();
+      // The launcher also checks the global provider cooldown before reserving a slot.
+      rmSync(join(config.dataDir, "limit.json"));
       setState(config, "a/b", 7, paused);
     }
     const attempts = store.attempts(store.load(sessionId));
@@ -4011,4 +4018,158 @@ test("#101 a report that never reached the comment is not an uncertain publicati
   await finish(config, { name: "sf-a-b-7", repo: "a/b", issue: 7, phase: "build", mode: "new", model: "opus", running: false,
     sessionId, attempt, startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(), exitCode: 1 });
   assert.equal(getState(config, "a/b", 7).resume?.cause, "limit");
+});
+
+
+// Session recovery through the real admin handler and a scheduler tick, with fake Docker and GitHub.
+import { adminSecret, createHandler, csrfToken } from "../admin/main.ts";
+import { pendingRecovery } from "./session-actions.ts";
+import { updateRunnerState } from "./control.ts";
+
+async function recoveryPage() {
+  const config = cfg({ repos: ["a/b"], allowedUsers: ["operator"], model: "haiku", models: { check: { model: "sonnet" } },
+    admin: { users: ["operator", "viewer"], domain: "admin.test", oauthClientId: "client" } });
+  updateRunnerState(config, { login: "alex" });
+  const session = await pausedSession(config, "rework", "opus", "high");
+  const handler = createHandler(() => config);
+  const get = (login = "operator", repo = "a/b") => handler(new Request("https://admin.test/api/sessions?issue=7&lang=en&repo=" + repo,
+    { headers: { "x-forwarded-user": login } }));
+  const views = async () => (await (await get()).json()).sessions;
+  const post = (changes = {}, login = "operator", csrf = true) => handler(new Request("https://admin.test/api/recovery", {
+    method: "POST", headers: { "x-forwarded-user": login, origin: "https://admin.test",
+      "x-csrf-token": csrf ? csrfToken(adminSecret(config), login) : "bad" },
+    body: JSON.stringify({ repo: "a/b", issue: 7, sessionId: session.sessionId, action: "resume", token: first.token, ...changes }),
+  }));
+  const first = (await views())[0];
+  const run = () => tickGate({ dataDir: config.dataDir, labels: ["factory", "factory:paused"], extra: config });
+  return { ...session, config, get, views, post, first, run };
+}
+
+test("#110 session history requires both permissions, origin and CSRF. A resume cannot select a model", async () => {
+  const { get, post, first, config } = await recoveryPage();
+  assert.equal((await get("unknown")).status, 403);
+  assert.equal((await get("viewer")).status, 403);
+  assert.equal((await get("operator", "other/repo")).status, 400);
+  assert.equal((await post({}, "viewer")).status, 403);
+  assert.equal((await post({}, "operator", false)).status, 403);
+  assert.equal((await post({ model: "haiku" })).status, 409);
+  assert.equal((await post({ action: "retry", model: "arbitrary" })).status, 409);
+  assert.equal((await post({ token: "stale" })).status, 409);
+  assert.equal(first.eligibility, "resumable");
+  assert.equal(first.model, "opus");
+  assert.deepEqual(first.models, ["haiku", "sonnet"]);
+  assert.doesNotMatch(JSON.stringify(first), /nativeId|original\.jsonl|mock-token|fingerprint|imageDigest/);
+  assert.equal(pendingRecovery(config, "a/b", 7), undefined);
+});
+
+test("#110 concurrent resume clicks create one reservation with the original model, effort and conversation", async () => {
+  const { post, views, run, config, sessionId, store } = await recoveryPage();
+  assert.deepEqual((await Promise.all([post(), post()])).map(r => r.status).sort(), [200, 409]);
+  assert.equal((await views())[0].eligibility, "queued");
+  const launched = await run();
+  assert.ok(launched.run, JSON.stringify(launched.logged));
+  assert.ok(launched.run.cmd.includes("MODEL=opus") && launched.run.cmd.includes("EFFORT=high") && launched.run.cmd.includes("RESUME_NATIVE=original"));
+  assert.equal(launched.state.active.sessionId, sessionId);
+  assert.equal(store.load(sessionId).attempts.length, 2);
+  assert.equal(pendingRecovery(config, "a/b", 7), undefined);
+  assert.equal((await post()).status, 409);
+  assert.equal((await views())[0].eligibility, "active");
+});
+
+test("#110 unavailable model blocks resume. Retry uses only the selected configured model and retains history", async () => {
+  const { config, views, post, run, sessionId, store } = await recoveryPage();
+  assert.equal(providerFailure('API Error: 404 {"type":"not_found_error","message":"model: opus"}'), "model_unavailable");
+  const state = getState(config, "a/b", 7);
+  state.resume!.cause = "model_unavailable";
+  setState(config, "a/b", 7, state);
+  const [s] = await views();
+  assert.equal(s.eligibility, "blocked");
+  assert.match(s.explanation, /unavailable/);
+  assert.equal(s.canResume, false);
+  assert.equal((await post({ token: s.token })).status, 409);
+  assert.equal((await run()).run, undefined);
+  assert.equal((await post({ action: "retry", model: "sonnet", token: s.token })).status, 200);
+  const fresh = await run();
+  assert.ok(fresh.run?.cmd.includes("MODEL=sonnet") && !fresh.run.cmd.includes("RESUME=1"), JSON.stringify(fresh.logged));
+  assert.equal(store.load(fresh.state.active.sessionId).parentSessionId, sessionId);
+  const old = (await views()).find((v: any) => v.sessionId === sessionId);
+  assert.ok(old.summary.includes(sessionId) && !old.canResume && !old.canRetry);
+  assert.equal(old.eligibility, "stopped");
+});
+
+test("#110 no stale admin launch after a merge, revoked trust, a hold or a scheduler reservation", async () => {
+  for (const change of ["merged", "mid-launch", "revoked", "held", "reserved"]) {
+    const { config, post, run, sessionId } = await recoveryPage();
+    if (change === "reserved") {
+      setState(config, "a/b", 7, { active: { sessionId, attempt: "another", revision: "changed" } });
+      assert.equal((await post()).status, 409);
+      continue;
+    }
+    if (change === "merged") {
+      recoveryMerged = true;
+      try { assert.equal((await post()).status, 409); } finally { recoveryMerged = false; }
+    }
+    assert.equal((await post()).status, 200);
+    if (change === "merged") recoveryMerged = true;
+    if (change === "mid-launch") mergeAfterRead = true;
+    if (change === "revoked") config.allowedUsers = [];
+    if (change === "held") writeFileSync(join(config.dataDir, "hold.json"), JSON.stringify({ until: "2099-01-01T00:00:00Z" }));
+    try {
+      const result = await run();
+      assert.equal(result.run, undefined, change);
+      assert.equal(result.state.resume.sessionId, sessionId);
+      assert.equal(pendingRecovery(config, "a/b", 7), undefined);
+      assert.deepEqual(result.posted, []);
+    } finally { recoveryMerged = mergeAfterRead = false; }
+  }
+});
+
+test("#110 cooldown, missing native history, stop and completion have distinct controls", async () => {
+  const { config, views, root, sessionId, store, post } = await recoveryPage();
+  const state = getState(config, "a/b", 7);
+  state.resume!.at = "2099-01-01T00:00:00Z";
+  setState(config, "a/b", 7, state);
+  const [waiting] = await views();
+  assert.ok(waiting.eligibility === "waiting" && !waiting.canResume && waiting.canRetry);
+  state.resume!.at = new Date(0).toISOString();
+  setState(config, "a/b", 7, state);
+  rmSync(join(root, "native/.factory-current"));
+  const [blocked] = await views();
+  assert.ok(blocked.eligibility === "blocked" && !blocked.canResume && blocked.canRetry);
+  assert.match(blocked.explanation, /conversation/);
+  mkdirSync(stopDir(config));
+  writeFileSync(join(stopDir(config), "sf-a-b-7.json"), "{}");
+  assert.equal((await views())[0].canRetry, false);
+  assert.equal((await post({ token: blocked.token, action: "retry", model: "haiku" })).status, 409);
+  for (const status of ["stopped", "completed"] as const) {
+    store.update(sessionId, { status });
+    const [ended] = await views();
+    assert.ok(ended.eligibility === status && !ended.canResume && !ended.canRetry);
+  }
+});
+
+test("#110 an abandoned resume restores the pause instead of silently retrying with today's defaults", async () => {
+  const { config, sessionId, store, post, run } = await recoveryPage();
+  assert.equal((await post()).status, 200);
+  failWith = cmd => cmd[0] === "docker" && cmd[1] === "run" && cmd.includes("-d") ? "daemon unavailable" : null;
+  try { assert.equal((await run()).state.active.launchFailed, true); }
+  finally { failWith = () => null; }
+  const orphan = () => tickGate({ dataDir: config.dataDir, labels: ["factory", "factory:working"], extra: config });
+  assert.equal((await orphan()).state.resume.sessionId, sessionId); // empty inventory
+  const restored = await orphan();
+  assert.equal(restored.run, undefined);
+  assert.ok(restored.labels.some(l => l.includes("--add-label factory:paused")));
+  const resumed = await run();
+  assert.ok(resumed.run?.cmd.includes("RESUME=1") && resumed.run.cmd.includes("MODEL=opus"));
+  assert.equal(resumed.state.active.sessionId, sessionId);
+  assert.equal(store.list().sessions.length, 1);
+});
+
+test("#110 a stop supersedes a queued retry before scheduling", async () => {
+  const { config, post, run } = await recoveryPage();
+  assert.equal((await post({ action: "retry", model: "haiku" })).status, 200);
+  mkdirSync(stopDir(config));
+  writeFileSync(join(stopDir(config), "sf-a-b-7.json"), JSON.stringify({ login: "operator" }));
+  assert.equal((await run()).run, undefined);
+  assert.equal(pendingRecovery(config, "a/b", 7), undefined);
 });
