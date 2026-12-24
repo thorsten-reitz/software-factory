@@ -291,6 +291,7 @@ async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode
   const language = await projectLanguage(repo);
   const before = getState(cfg, repo, issue.number);
   if (before.active) throw new Error("Attempt already reserved");
+  if (before.restoreHold) throw new Error("Factory restore requires offline review");
   if (before.resume?.restored && !opts.recovery) throw new Error("Restored session requires an admin request");
   const paused = mode === "resume" ? before.resume : undefined;
   const store = sessions(cfg);

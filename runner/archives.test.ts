@@ -45,6 +45,23 @@ function fixture(t: TestContext) {
   return { cfg, root, store, dir, sessionId, expected, stage };
 }
 
+test("#114 the host drill CLI works without installed configuration, keys, or write access", t => {
+  const root = mkdtempSync(join(tmpdir(), "sf-drill-cli-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const report = join(root, "latest.json"), cli = join(import.meta.dirname, "../scripts/factory-backup.ts");
+  const run = () => execFileSync(process.env.SF_ARCHIVE_TEST_RUNTIME || process.execPath, [cli, "drill", report], {
+    env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: root, TMP: root, TEMP: root, TMPDIR: root, FACTORY_CONFIG: join(root, "missing") },
+    encoding: "utf8", stdio: "pipe",
+  });
+  const first = JSON.parse(run());
+  assert.equal(first.kind, "factory-drill");
+  assert.ok(first.checkpointAgeMs >= 0 && first.elapsedMs > 0 && Number.isFinite(Date.parse(first.lastSuccessfulDrill)));
+  assert.deepEqual(JSON.parse(readFileSync(report, "utf8")), first);
+  writeFileSync(report, '{"unrelated":true}');
+  assert.throws(run);
+  assert.equal(readFileSync(report, "utf8"), '{"unrelated":true}');
+});
+
 test("offline history, metadata-only, opt-out, immutable inputs and retention protections", t => {
   const { cfg, store, dir, sessionId, stage, expected } = fixture(t);
   store.update(sessionId, { pendingBackup: true, preserve: true });

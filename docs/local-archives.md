@@ -2,10 +2,11 @@
 
 Use `factory-sessions` on the host. Capture, inspection and staging work
 offline. [Activation](#activate-one-paused-session) is a separate operator
-step for a single paused session and requires GitHub access. Full factory
-import is separate (#114). Local files alone do not protect against host
-loss. See [remote backups](remote-backups.md) for scheduling, R2 receipts
-and expiry.
+step for a single paused session and requires GitHub access. To move the
+whole installation or recover after host loss, follow [Recover or move a
+factory](server-setup.md#6e-recover-or-move-a-factory). Local files alone
+cannot protect against host loss. See [remote backups](remote-backups.md)
+for scheduling, R2 receipts and expiry.
 
 ## Keys
 

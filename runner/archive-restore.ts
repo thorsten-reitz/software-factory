@@ -10,7 +10,7 @@ import { BUNDLE, GIT_INFO, readGitInfo, rebuildGit, restoreWorkingTree } from ".
 import { maxArchive, openEnvelope, requireValid, type OpenKeys } from "./archive-envelope.ts";
 
 type Expected = { repo: string; sessionId: string };
-function historyPath(path: string, s: Session, metadata: boolean) {
+export function historyPath(path: string, s: Session, metadata: boolean) {
   if (path === "session.json") return true;
   const parts = path.split("/");
   if (parts[0] === "attempts") return parts.length === 3 && s.attempts.includes(parts[1]) &&

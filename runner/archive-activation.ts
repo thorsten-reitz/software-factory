@@ -21,7 +21,7 @@ import { revisionOf } from "./session-work.ts";
 import { atomic, LAUNCH_FAILED, SessionStore, validateSession, type Session } from "./sessions.ts";
 import { configureGitHub, gh } from "./shell.ts";
 
-const host = {
+export const activationHost = {
   stopped: stoppedFactory, remote: readRemote, runtime: activationRuntime, matches: workspaceMatches,
   login: async () => (await gh(["api", "user", "--jq", ".login"])).trim(),
 };
@@ -88,7 +88,7 @@ function publish(cfg: Config, s: Session, scratch: string, root: string, state: 
   catch (e) { renameSync(dest, root); throw e; }
 }
 
-export async function activateSession(cfg: Config, file: string, keys: OpenKeys, target: Target, deps = host) {
+export async function activateSession(cfg: Config, file: string, keys: OpenKeys, target: Target, deps = activationHost) {
   const { repo, issue, sessionId, baseRepo } = target;
   const local = policy(cfg, repo);
   requireValid(REPO_NAME.test(repo) && cfg.repos.includes(repo) && local.mode === "recoverable", "Repository or recovery policy mismatch");

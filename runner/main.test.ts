@@ -4050,6 +4050,20 @@ async function recoveryPage() {
   return { ...session, config, get, views, post, first, run };
 }
 
+test("#114 after cutover, a stale running label or queued answer cannot relaunch merged or uncertain work", async () => {
+  for (const [reason, label] of [["merged", "factory:paused"], ["publication_unconfirmed", "factory:working"]]) {
+    const { config, store, sessionId } = await recoveryPage();
+    setState(config, "a/b", 7, { restoreHold: reason });
+    const next = await tickGate({ dataDir: config.dataDir, labels: ["factory", label], extra: config,
+      comments: [c("alex", "<!-- software-factory:paused:build -->"), c("operator", "/factory retry")] });
+    assert.equal(next.run, undefined);
+    assert.deepEqual(next.labels, []);
+    assert.deepEqual(next.posted, []);
+    assert.equal(store.load(sessionId).attempts.length, 1);
+    assert.deepEqual(getState(config, "a/b", 7), { restoreHold: reason });
+  }
+});
+
 test("#103 a restored pause ignores automatic recovery and replayed commands until an admin resumes it", async () => {
   const { config, views, post, run, sessionId, store } = await recoveryPage();
   const state = getState(config, "a/b", 7);

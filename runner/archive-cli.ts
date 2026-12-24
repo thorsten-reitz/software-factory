@@ -13,7 +13,7 @@ function key(name: string, secret = false) {
 export function writeKeys() {
   return { signing: key("SIGNING_KEY", true), recipient: key("RECIPIENT") };
 }
-function readKeys() {
+export function readKeys() {
   return { identity: key("IDENTITY", true), verifier: key("VERIFY_KEY") };
 }
 const usage = "Usage: factory-sessions archive ID [metadata|history|recoverable] | archive-factory | archives | " +

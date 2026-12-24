@@ -50,6 +50,8 @@ export type RebaseState = { from: string; base: string; at: string; sha?: string
 /** launchFailed: docker run returned an error. Whether a container exists is unknown until the next inventory (#108). */
 export type Reservation = { sessionId: string; attempt: string; revision: string; launchFailed?: boolean; retryModel?: string; baseline?: import("./reconciliation.ts").Baseline; head?: string; stop?: boolean };
 export type IssueState = {
+  /** #114: never infer new work from ambiguous/restored GitHub state. Cleared only after offline review. */
+  restoreHold?: string;
   active?: Reservation;
   delivery?: import("./reconciliation.ts").Delivery;
   /** #110: a retry from the admin page whose start was rolled back. Its one further start keeps the chosen model. */
