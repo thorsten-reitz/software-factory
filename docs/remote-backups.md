@@ -111,10 +111,11 @@ journalctl -u software-factory-backup.service -n 30
   longer than intervalMinutes, and the admin page counts them. A pause that
   ends between scans can be superseded. Already sealed snapshots remain
   queued. Factory snapshots run on config or release changes and daily.
-  For a [planned move](server-setup.md#fence-the-old-runner-and-activate),
-  run `factory-backup run --checkpoint` on the fenced source host to request
-  a fresh factory snapshot. Verify the new object and all required session
-  copies separately. The latest successful upload may be for another object.
+  [Planned migration](#planned-migration) requests the final checkpoint
+  automatically. For a [manual move](server-setup.md#fence-the-old-runner-and-activate),
+  run `factory-backup run --checkpoint` on the fenced source. Verify the new
+  object and all required session copies separately. The latest successful
+  upload may be for another object.
 - Set `backup.heartbeatUrl` to a private healthchecks.io ping URL. After
   each pass without alerts the worker pings it; after alerts or an error it
   pings `URL/fail`. Give the check a one-minute period and a grace period
@@ -173,9 +174,32 @@ journalctl -u software-factory-backup.service -n 30
   probe deletion. Without a lock a compromised write credential could
   delete backups. Neither a lock nor preservation recovers expired bytes.
 
+## Planned migration
+
+For a move between two available hosts, follow [planned migration](server-setup.md#planned-migration-with-both-hosts-available).
+Both hosts use the same backup endpoint, bucket and region. Keep backups
+enabled on the source. The destination needs list and read access during
+preparation and its own working write credentials and capture keys before
+startup. The source never needs the private recovery key.
+
+The source drains and stops its Factory services, takes a fresh checkpoint
+and reads back the selected session and factory objects. It writes a signed,
+encrypted manifest under `factory/v1/handover/<uuid>.sfa`. The destination
+checks the ticket, bucket, object identities and hashes before activation.
+A manifest expires **24 hours after publication**. Expiry prevents activation
+and leaves the object in R2. Ordinary backup listings and retention exclude
+these manifests. For an expired handover, prepare a new ticket and repeat
+handover with the source still fenced.
+
+The destination records progress in the root-only
+`/var/lib/software-factory-migration/journal.json`. A `starting` or `running`
+phase means work may have begun. Keep the source fenced. Trial imports and
+Git mirrors are temporary. The final handover determines what moves. A repository excluded by archive policy, an expired history or
+missing native state cannot be recovered by the migration command.
+
 ## Clean-host discovery drill
 
-For a planned move or recovery after total loss, follow [Recover or move a
+For recovery after total loss, follow [Recover or move a
 factory](server-setup.md#6e-recover-or-move-a-factory). The isolated
 `factory-backup drill REPORT.json` uses fixtures. The procedure below reads
 real objects and checks which recovery materials still work.

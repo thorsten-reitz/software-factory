@@ -25,6 +25,15 @@ wrapper() { # NAME MODUS BEFEHL
 wrapper factory-stats 755 "$BUN $FACTORY_DIR/scripts/factory-stats.ts"
 # Private Sitzungsdaten: nur root
 wrapper factory-sessions 700 "$BUN $FACTORY_DIR/scripts/factory-sessions.ts"
+# Umzug auf beiden Servern, auch nach einem Rollout. Der abschließende Backup-Lauf sperrt sich zusätzlich selbst.
+install_command factory-migrate 700 "$(cat <<EOT
+#!/bin/sh
+umask 077
+export FACTORY_ARCHIVE_RECIPIENT=/etc/software-factory/credentials/recipient.pem
+export FACTORY_ARCHIVE_SIGNING_KEY=/etc/software-factory/credentials/signing.pem
+exec flock -n /run/software-factory-migrate.lock $BUN "$FACTORY_DIR/scripts/factory-migrate.ts" "\$@"
+EOT
+)"
 wrapper factory-obs 755 "$FACTORY_DIR/ops/observability/obs.sh"
 wrapper factory-admin 755 "$FACTORY_DIR/ops/admin/admin.sh"
 # Version wechseln: neueste Veröffentlichung, eine bestimmte, die vorige oder main. Immer das Skript des ausgecheckten Stands
@@ -38,4 +47,8 @@ EOT
 echo "  ✓ Befehle factory-* in $BIN"
 
 # factory-backup samt Dienst und Timer
-bash "$FACTORY_DIR/ops/install-backup.sh" || echo "Check backup installation" >&2
+if [ "${1:-}" = --recovery ]; then
+  bash "$FACTORY_DIR/ops/install-backup.sh" --recovery
+else
+  bash "$FACTORY_DIR/ops/install-backup.sh" || echo "Check backup installation" >&2
+fi

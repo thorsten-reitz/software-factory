@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Richtet die Software Factory auf einem frischen Ubuntu-Server ein (getestet: Ubuntu 24.04).
 # Aufruf als root im Repo-Ordner:  ./setup.sh
+# --recovery (optional mit --main): Umzugsziel einrichten, ohne die Factory-Dienste zu starten.
 # Mehrfach ausführen ist ok: bereits installierte Teile werden übersprungen.
 # Auf einem neuen Server installiert es die neueste Veröffentlichung (Tag vX.Y.Z, Job-Image aus der Registry),
 # gibt es noch keine, den Stand von main. ./setup.sh --main installiert immer main und baut das Job-Image selbst.
@@ -14,18 +15,59 @@ CONFIG=$CONF_DIR/config.json
 
 say() { printf "\n\033[1m▶ %s\033[0m\n" "$*"; }
 [ "$(id -u)" -eq 0 ] || { echo "Bitte als root ausführen (sudo ./setup.sh)"; exit 1; }
+MAIN=false
+RECOVERY=false
+for arg in "$@"; do
+  case "$arg" in
+    --main) MAIN=true ;;
+    --recovery) RECOVERY=true ;;
+    *) echo "Aufruf: ./setup.sh [--main] [--recovery]" >&2; exit 2 ;;
+  esac
+done
+
+# Ein Umzugsziel darf weder einen laufenden Dienst noch Arbeit der bisherigen Factory übernehmen.
+# Insbesondere niemals einen laufenden Quellserver durch das Setup stilllegen.
+check_inactive() {
+  local units
+  units=$(systemctl list-units --all --plain --no-legend --no-pager software-factory.service software-factory-admin.service \
+    software-factory-backup.service software-factory-backup.timer)
+  if ! awk 'NF && $3 != "inactive" && $3 != "failed" { exit 1 }' <<< "$units"; then
+    echo "Auf diesem Server läuft bereits eine Factory. --recovery nur auf dem neuen Server verwenden." >&2
+    exit 1
+  fi
+}
+if "$RECOVERY"; then check_inactive; fi
 export DEBIAN_FRONTEND=noninteractive
 
 say "Systempakete"
 apt-get update -qq
 apt-get install -y -qq ca-certificates curl gnupg jq unzip git >/dev/null
 
+if "$RECOVERY"; then
+  data=/var/lib/software-factory
+  if [ -f "$CONFIG" ]; then data=$(jq -er '.dataDir // "/var/lib/software-factory"' "$CONFIG"); fi
+  [[ "$data" = /* ]] || { echo "Absoluten dataDir angeben." >&2; exit 1; }
+  if [ -d "$data" ]; then
+    existing=$(find -H "$data" -mindepth 1 -maxdepth 1 ! \( -name jobs -type d -empty \) ! \( -name release.json -type f \) -print -quit)
+    [ -z "$existing" ] || { echo "Für die Wiederherstellung wird ein leerer dataDir benötigt." >&2; exit 1; }
+  fi
+  if command -v docker >/dev/null; then
+    jobs=$(docker ps -aq --filter label=software-factory=1)
+    [ -z "$jobs" ] || { echo "Auf dem Zielserver gibt es noch Factory-Jobs." >&2; exit 1; }
+  fi
+fi
+
 # Neuer Server: die neueste Veröffentlichung auschecken und setup.sh in deren Fassung neu starten.
 # Auf einem eingerichteten Server (Unit vorhanden) bleibt der Stand, wie er ist; Versionen wechselt factory-rollout.
-if [ ! -f /etc/systemd/system/software-factory.service ] && [ -z "${SF_SETUP_RELEASE:-}" ] && [ "${1:-}" != "--main" ]; then
+if [ ! -f /etc/systemd/system/software-factory.service ] && [ -z "${SF_SETUP_RELEASE:-}" ] && ! "$MAIN"; then
   fetch_releases || true
   TAG=$(newest_release)
   if [ -n "$TAG" ]; then
+    # Frühere Versionen ignorieren --recovery und könnten die Factory sofort starten.
+    if "$RECOVERY" && ! git -C "$FACTORY_DIR" cat-file -e "refs/tags/$TAG:scripts/factory-migrate.ts" 2>/dev/null; then
+      echo "$TAG unterstützt --recovery noch nicht. Für main: ./setup.sh --main --recovery" >&2
+      exit 1
+    fi
     say "Neueste Veröffentlichung: $TAG"
     checkout_release "$TAG"
     SF_SETUP_RELEASE=$TAG exec ./setup.sh "$@"
@@ -64,7 +106,7 @@ install -d -m 700 "$CONF_DIR"
 [ -f "$CONF_DIR/secrets.env" ] || { touch "$CONF_DIR/secrets.env"; chmod 600 "$CONF_DIR/secrets.env"; }
 install -d /var/lib/software-factory/jobs
 # Vorschau: Server-IP und zufälliges Passwort eintragen, falls noch "AUTO"
-if jq -e '.preview.host == "AUTO" or .preview.password == "AUTO"' "$CONF_DIR/config.json" >/dev/null 2>&1; then
+if ! "$RECOVERY" && jq -e '.preview.host == "AUTO" or .preview.password == "AUTO"' "$CONF_DIR/config.json" >/dev/null 2>&1; then
   IP=$(curl -fsS4 https://ifconfig.me || hostname -I | awk '{print $1}')
   PW=$(openssl rand -base64 18 | tr -d '/+=' | cut -c1-16)
   . scripts/lib/config.sh
@@ -77,7 +119,7 @@ docker pull -q caddy:2-alpine >/dev/null
 
 # Job-Image: zu einer Veröffentlichung aus der Registry, sonst auf dem Server gebaut. Ein vorhandenes bleibt.
 VERSION=""
-[ "${1:-}" = "--main" ] || VERSION=$(release_at_head)
+"$MAIN" || VERSION=$(release_at_head)
 if docker image inspect "$(local_image)" >/dev/null 2>&1 && [ -f /etc/systemd/system/software-factory.service ]; then
   say "Job-Image $(local_image) vorhanden (neue Version: factory-rollout)"
 elif [ -n "$VERSION" ] && say "Job-Image $VERSION laden" && fetch_image "$VERSION"; then
@@ -99,22 +141,38 @@ done
 
 # factory-rollout, factory-sessions, factory-backup und die übrigen; jeder Rollout erneuert sie ebenfalls
 say "Befehle factory-* einrichten"
-bash ops/install-commands.sh
+if "$RECOVERY"; then
+  bash ops/install-commands.sh --recovery
+else
+  bash ops/install-commands.sh
+fi
 
 # Admin-Seite (optional): nur wenn admin.domain in der Config steht
-if jq -e '(.admin.domain // "") | length > 0' "$CONF_DIR/config.json" >/dev/null 2>&1; then
+if ! "$RECOVERY" && jq -e '(.admin.domain // "") | length > 0' "$CONF_DIR/config.json" >/dev/null 2>&1; then
   say "Admin-Seite"
   ops/admin/admin.sh install || echo "  ! Admin-Seite nicht vollständig eingerichtet, Details oben. Erneut: factory-admin install"
 fi
 
 # Observability-Stack (optional): nur wenn observability.domain in der Config steht
-if jq -e '(.observability.domain // "") | length > 0' "$CONF_DIR/config.json" >/dev/null 2>&1; then
+if ! "$RECOVERY" && jq -e '(.observability.domain // "") | length > 0' "$CONF_DIR/config.json" >/dev/null 2>&1; then
   say "Observability-Stack (Grafana, Loki, Prometheus)"
   ops/observability/obs.sh install || echo "  ! Observability-Stack nicht vollständig eingerichtet, Details oben. Erneut: factory-obs install"
 fi
 
 say "Runner als Dienst einrichten"
 sed "s#/opt/software-factory#$FACTORY_DIR#g" deploy/software-factory.service > /etc/systemd/system/software-factory.service
+if "$RECOVERY"; then
+  sed "s#/opt/software-factory#$FACTORY_DIR#g" deploy/software-factory-admin.service > /etc/systemd/system/software-factory-admin.service
+  systemctl daemon-reload
+  systemctl disable software-factory.service software-factory-admin.service
+  check_inactive
+  for unit in software-factory.service software-factory-admin.service software-factory-backup.timer; do
+    [ "$(systemctl show "$unit" --property=UnitFileState --value)" = disabled ] || { echo "$unit ist nicht deaktiviert." >&2; exit 1; }
+  done
+  say "Umzugsziel eingerichtet. Runner, Admin-Seite und Backup-Timer bleiben deaktiviert."
+  echo "  Nächster Schritt: factory-migrate prepare"
+  exit 0
+fi
 systemctl daemon-reload
 systemctl enable software-factory >/dev/null 2>&1
 

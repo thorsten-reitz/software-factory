@@ -30,6 +30,7 @@ import { MARK, isTrusted } from "./issues.ts";
 import { texts, projectLanguage } from "./language.ts";
 import { languageName } from "./strings.ts";
 import { agentLimits } from "./jobs.ts";
+import { draining } from "./migration-host.ts";
 import { type CiCheck, failingLog, headChecks } from "./ci.ts";
 
 // ---------- Namen, Pfade, Formate ----------
@@ -278,7 +279,7 @@ export async function maybeTriage(cfg: Config, slots: { free: number }, running:
     byRepo.delete(repo);
   }
   for (const [repo, reqs] of byRepo) {
-    if (slots.free <= 0) break;
+    if (slots.free <= 0 || draining(cfg, false)) break;
     if (available && !available.has(repo)) continue;
     if (running.has(repo)) continue;                                   // wartet auf das Ende des laufenden
     if (isPaused(cfg, repo)) continue;                                 // pausiertes Repo (#49): wartet bis zur Fortsetzung

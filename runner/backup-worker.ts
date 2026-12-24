@@ -93,6 +93,34 @@ export function backupStatus(cfg: Config, now = Date.now()) {
     deferred: state.deferred ?? [], alerts: [...new Set(alerts)] };
 }
 
+/** Pin the final checkpoint and exactly one surviving tier per in-scope session. No archive keys on the source. */
+export function migrationObjects(cfg: Config, since: number) {
+  requireValid(cfg.backup?.enabled, "Enable backups before handover");
+  const state = stateOf(cfg, cfg.backup), store = new SessionStore(cfg.dataDir);
+  const { sessions, invalid } = store.list();
+  const current = (t: Task) => !t.remoteDeleted && !t.error && verified(t, state);
+  const factory = state.tasks.findLast(t => t.kind === "factory");
+  requireValid(!invalid.length && !state.alerts.length && state.checked >= since && factory &&
+    factory.created >= since && current(factory), "No verified final factory checkpoint");
+  const items = [];
+  for (const s of sessions) {
+    requireValid(s.status !== "active", "A session is still active");
+    if (!enabled(cfg, s.repo)) continue;
+    const rev = revision(s, cfg);
+    const copies = state.tasks.filter(t => t.source === s.sessionId && t.repo === s.repo && t.revision === rev);
+    const mode = policy(cfg, s.repo).mode;
+    const interrupted = s.status === "paused" && mode === "recoverable" && releasedRevision(store, s.sessionId) !== rev;
+    const kind = interrupted ? "recoverable" : mode === "metadata" ? "metadata" : "history";
+    const task = copies.findLast(t => t.kind === kind);
+    // Retention can deliberately remove a finished session's last remote copy.
+    if (task?.remoteDeleted && s.status !== "paused" && !s.preserve && !s.pendingBackup) continue;
+    requireValid(task && current(task) && !s.pendingBackup, "Session has no current backup receipt: " + s.sessionId);
+    items.push({ repo: s.repo, issue: s.issue, sessionId: s.sessionId, key: task.key, sha: task.sha! });
+  }
+  requireValid(items.length <= 1000, "Too many sessions for a single factory restore");
+  return { destination: state.destination, factory: { key: factory.key, sha: factory.sha! }, sessions: items };
+}
+
 export async function backupPass(cfg: Config, opts: WorkerOptions) {
   requireValid(!lstatSync(join(cfg.dataDir, ".activation"), { throwIfNoEntry: false }), "Session activation in progress");
   const dest = cfg.backup, now = opts.now ?? Date.now();

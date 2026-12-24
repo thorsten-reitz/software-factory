@@ -21,7 +21,9 @@ for ext in service timer; do
   sed "s#/opt/software-factory#$root#g" "deploy/software-factory-backup.$ext" > "/etc/systemd/system/software-factory-backup.$ext"
 done
 systemctl daemon-reload
-if jq -e '.backup.enabled == true' /etc/software-factory/config.json >/dev/null; then
+if [ "${1:-}" = --recovery ]; then
+  systemctl disable software-factory-backup.timer
+elif jq -e '.backup.enabled == true' /etc/software-factory/config.json >/dev/null; then
   systemctl enable --now software-factory-backup.timer
 else
   systemctl disable --now software-factory-backup.timer

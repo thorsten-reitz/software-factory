@@ -35,7 +35,7 @@ function host(dataDir: string, name: string): Config {
     heartbeatUrl: "https://ping.example.com/" + name };
 }
 
-export async function drillFixture(root: string) {
+export async function drillFixture(root: string, preserveSource = false) {
   const previousHost = "old.example.com";
   const old = host(mkdtempSync(join(root, "old-")), previousHost), cfg = host(join(root, "live"), "new.example.com");
   mkdirSync(cfg.dataDir);
@@ -131,7 +131,7 @@ export async function drillFixture(root: string) {
   writeFileSync(join(old.dataDir, "actions/requests/retry.json"), JSON.stringify({ repo, issue: 7, action: "retry" }));
   const plan: RestorePlan = { version: 1, previousHost, factory: await upload(archiveFactory(old, "v1", writeKeys)),
     sessions: [paused, checked, stale] };
-  rmSync(old.dataDir, { recursive: true });
+  if (!preserveSource) rmSync(old.dataDir, { recursive: true });
   Object.assign(remotes.get(8)!, { branch: null, pull: undefined, latest: { number: 18, state: "MERGED" } });
   const deps: FactoryHost = {
     stopped: async () => {}, authorize: async () => {}, login: async () => { throw Error("Unexpected legacy login"); },
@@ -140,7 +140,7 @@ export async function drillFixture(root: string) {
     runtime: async () => ({ binding, imageDigest, imageCli: undefined, uid: process.getuid?.() ?? 1001 }),
     matches: async (_, workspace, attempt, expected) => { checkpoint(workspace, attempt, expected); return true; },
   };
-  return { cfg, plan, keys, storage, deps, objects, remotes, repo, builder: paused.sessionId,
+  return { cfg, old, plan, keys, writeKeys, storage, deps, objects, remotes, repo, builder: paused.sessionId,
     checker: checked.sessionId, merged: stale.sessionId };
 }
 

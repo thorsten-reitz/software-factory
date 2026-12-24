@@ -9,7 +9,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 const ROOT = join(import.meta.dirname, "..");
-const COMMANDS = ["factory-admin", "factory-improve", "factory-obs", "factory-rollout", "factory-sessions", "factory-stats"];
+const COMMANDS = ["factory-admin", "factory-improve", "factory-migrate", "factory-obs", "factory-rollout", "factory-sessions", "factory-stats"];
 /** Pfad für bash, auch unter Windows */
 const sh = (p: string) => p.replace(/\\/g, "/").replace(/^([A-Za-z]):/, (_, d) => `/${d.toLowerCase()}`);
 
@@ -42,12 +42,12 @@ test("Rollout erneuert alle Befehle, auch ohne Admin-Seite", () => {
   assert.match(f.log(), /^install-backup$/m);
   // Jeder Befehl zeigt auf ein Skript, das es im Repo gibt
   for (const c of COMMANDS.filter((c) => c !== "factory-improve")) {
-    const target = f.command(c).match(/(?:scripts|ops)\/\S+/)?.[0];
+    const target = f.command(c).match(/(?:scripts|ops)\/[^"\s]+/)?.[0];
     assert.ok(target && existsSync(join(ROOT, target)), `${c}: ${target}`);
   }
   if (process.platform !== "win32") {
-    // Sitzungen nur für root, der Rest für alle ausführbar
-    for (const c of COMMANDS) assert.equal(statSync(f.at("bin", c)).mode & 0o777, c === "factory-sessions" ? 0o700 : 0o755, c);
+    // Sitzungen und Umzug nur für root, der Rest für alle ausführbar
+    for (const c of COMMANDS) assert.equal(statSync(f.at("bin", c)).mode & 0o777, ["factory-sessions", "factory-migrate"].includes(c) ? 0o700 : 0o755, c);
   }
 });
 

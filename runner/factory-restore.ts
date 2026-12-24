@@ -22,6 +22,9 @@ type Source = Pick<Storage, "get">;
 type Item = { key: string; repo: string; issue: number; sessionId: string; baseRepo?: string; retryOnly?: boolean };
 export type RestorePlan = { version: 1; previousHost: string; factory: string; sessions: Item[] };
 type Mode = { dryRun: true } | { staging: string } | { activate: string; fenced: string; networkReady: boolean };
+export type CutoverReview = { issues: Awaited<ReturnType<typeof reconcileFactory>>["results"];
+  pauses: Awaited<ReturnType<typeof activateSession>>[] };
+type Approval = (cutover: CutoverReview) => Promise<void>;
 type Selection = { item: Item; file: string; session: Session; eligible: boolean; kind: string };
 
 function validate(plan: RestorePlan) {
@@ -90,7 +93,7 @@ function restoreHistory(cfg: Config, selection: Selection, keys: OpenKeys) {
 }
 
 async function install(cfg: Config, dataDir: string, issues: ReturnType<typeof restoreRecords>["issues"],
-  selected: Selection[], keys: OpenKeys, deps: FactoryHost) {
+  selected: Selection[], keys: OpenKeys, deps: FactoryHost, approve?: Approval) {
   const dest = { ...cfg, dataDir };
   // Even listing sessions creates this directory. Include it in the rollback receipt for history-only plans too.
   mkdirSync(join(dataDir, "sessions"), { mode: 0o700 });
@@ -98,7 +101,7 @@ async function install(cfg: Config, dataDir: string, issues: ReturnType<typeof r
   await deps.authorize(cfg);
   const before = await reconcileFactory(cfg, issues, selected, deps);
   const paused = new Set(before.results.map(r => r.pause).filter(Boolean));
-  const pauses = [];
+  const pauses: CutoverReview["pauses"] = [];
   for (const { item, file } of selected.filter(x => paused.has(x.session.sessionId))) {
     const result = await activateSession(dest, file, keys, item, { ...deps, stopped: () => deps.stopped(cfg) });
     pauses.push(result);
@@ -107,13 +110,15 @@ async function install(cfg: Config, dataDir: string, issues: ReturnType<typeof r
   for (const { repo, issue, hold, pause, lastSession } of before.results) {
     if (!pause && (hold || lastSession)) setState(dest, repo, issue, { restoreHold: hold, lastSession });
   }
+  // Show the actual #103 decisions before any publication. Check GitHub again after the operator responds.
+  if (approve) await approve({ issues: before.results, pauses });
   const after = await reconcileFactory(cfg, issues, selected, deps);
   requireValid(before.digest === after.digest, "GitHub changed during factory recovery");
   return { issues: before.results, pauses };
 }
 
 export async function restoreFactory(cfg: Config, plan: RestorePlan, keys: OpenKeys, source: Source, mode: Mode,
-  deps: FactoryHost = factoryHost) {
+  deps: FactoryHost = factoryHost, approve?: Approval) {
   const start = Date.now();
   validate(plan);
   requireValid(typeof cfg.dataDir === "string" && isAbsolute(cfg.dataDir), "Expected an absolute data directory");
@@ -166,7 +171,7 @@ export async function restoreFactory(cfg: Config, plan: RestorePlan, keys: OpenK
       requireValid(report.review && mode.activate === report.review, "Missing host setup or stale trust review. Stage and review again");
       const result = await publishFactory(cfg, report.review, deps.stopped, async dir => {
         restoreRecords(snapshot, saved.repos, dir, active);
-        return install(cfg, dir, records.issues, selected, keys, deps);
+        return install(cfg, dir, records.issues, selected, keys, deps, approve);
       });
       return { ...report, ...result, activated: true, elapsedMs: Date.now() - start };
     }
