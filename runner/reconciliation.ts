@@ -62,6 +62,14 @@ export async function checkRemote(cfg: Config, repo: string, phase: Phase, pause
 export const receipt = (attempt: string) => "<!-- factory-attempt:" + attempt + " -->";
 export type Intent = { attempt: string; phase: Phase; status: string; step?: string; pr?: string;
   unresolved?: boolean; update?: boolean; at?: string; prComment?: boolean };
+// The same label can be progress for one phase and terminal for another.
+export function terminal(phase: Phase, mode: string, status?: string) {
+  if (!status) return false;
+  if (phase === "check") return ["approved", "waiting", "question", "rejected", "failed"].includes(status);
+  if (phase === "build") return ["accepting", "question", "failed"].includes(status) || (mode === "update" && status === "review");
+  return phase === "accept" && ["review", "working", "question", "failed"].includes(status);
+}
+
 export function published(cfg: Config, c: Container, issue: Issue, remote: Remote, report: Intent, verifiedSha?: string) {
   if (!c.attempt || report.attempt !== c.attempt || report.phase !== c.phase || remote.truncated || report.step) return false;
   const review = report.status === "review";

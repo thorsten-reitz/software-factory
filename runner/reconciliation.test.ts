@@ -4,7 +4,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { receipt } from "./reconciliation.ts";
+import { receipt, terminal } from "./reconciliation.ts";
 
 test("terminal report contains an intent before the first write and cannot be posted twice", {
   skip: process.platform === "win32",
@@ -54,4 +54,14 @@ test("manual holds cannot be bypassed through the shared recovery decision", asy
     assert.equal(recoveryDecision(store, { resume: { ...resume, cause: "credentials" } }, request).action, "wait");
     assert.equal(recoveryDecision(store, { resume: { ...resume, cause: "uncertain_write" } }, { ...request, revalidated: true }).action, "blocked");
   } finally { rmSync(dir, { recursive: true, force: true }); }
+});
+
+test("a progress label after a crash is not evidence of terminal publication", () => {
+  assert.ok(!terminal("check", "new", "checking"));
+  assert.ok(!terminal("build", "reverify", "working"));
+  assert.ok(!terminal("accept", "new", "accepting"));
+  assert.ok(terminal("build", "new", "accepting"));
+  assert.ok(terminal("accept", "new", "working"));
+  assert.ok(terminal("build", "update", "review"));
+  assert.ok(!terminal("build", "reverify", "review"));
 });

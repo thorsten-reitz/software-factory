@@ -11,7 +11,7 @@ import { log, gh, docker } from "./shell.ts";
 import { REFUSED_LOG, canPush, endRunToken, logRefusals, runGitHub } from "./run-tokens.ts";
 import { uploadScreenshots } from "./screenshots.ts";
 import { CONTAINER_UID, readJobFile, writeJobFile, readJobJson, redact } from "./jobfiles.ts";
-import { baseline, checkRemote, deliver, published, readRemote, type Intent } from "./reconciliation.ts";
+import { baseline, checkRemote, deliver, published, readRemote, terminal, type Intent } from "./reconciliation.ts";
 import { inventoryDecision, checkBinding, RecoveryError, recoveryDecision, roleFor, runtimeBinding } from "./recovery.ts";
 import { providerFailure, retryAt, MAX_RESUMES, limitResumeAt, setLimitUntil } from "./limit.ts";
 import { texts, projectLanguage } from "./language.ts";
@@ -412,7 +412,7 @@ export async function finish(cfg: Config, c: Container, reason?: string, opts: {
   const intent = intended ? readJobJson(intentFile) : undefined;
   const incomplete = intended && (!intent || status.attempt !== c.attempt || !status.status ||
     status.status !== intent.status || status.at !== intent.at || c.exitCode !== 0);
-  if (c.sessionId && !reason && !opts.stopped && (incomplete || (crashed && status.status && !status.step))) {
+  if (c.sessionId && !reason && !opts.stopped && (incomplete || (crashed && terminal(c.phase, originalMode, status.status)))) {
     const report = intended ? intent : status;
     const issue = await view();
     const remote = await readRemote(c.repo, c.issue);
@@ -425,16 +425,9 @@ export async function finish(cfg: Config, c: Container, reason?: string, opts: {
   const tail = readJobFile(join(dir, "claude.jsonl"), 500_000) ?? "";
   try { result = JSON.parse(tail.trim().split("\n").pop() ?? ""); } catch {}
 
-  const endStates: Record<Phase, string[]> = {
-    check: ["approved", "waiting", "question", "rejected", "failed"],
-    build: ["accepting", "question", "failed"],
-    accept: ["review", "working", "question", "failed"], // working = Rückgabe an die Entwicklung
-  };
-  // Ein Update-Lauf vor dem Review (Rebase auf den neuen Stand) endet mit review, wenn sich am Feature nichts ändern musste
-  if (originalMode === "update") endStates.build = [...endStates.build, "review"];
   const t = texts(await projectLanguage(c.repo));
   let problem = reason ?? null;
-  if (!problem && !(status.status && endStates[c.phase].includes(status.status))) problem = t.noResult;
+  if (!problem && !terminal(c.phase, originalMode, status.status)) problem = t.noResult;
   if (!problem && !confirmed && (c.exitCode !== 0 || result.is_error)) problem = t.cliError(c.exitCode);
   if (uncertain) problem = t.recoveryReasons.uncertain_write;
   // Auch nach dem Update gilt: Checks grün auf genau dem gepushten Stand, keine Merge-Commits, Spec unverändert.
