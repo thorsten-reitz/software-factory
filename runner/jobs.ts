@@ -3,6 +3,8 @@
 import { lstatSync, appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
+import { containerName } from "./control.ts";
+import { checkRequest, pendingRecovery, recoveryHold, stopRequested, type RecoveryRequest } from "./session-actions.ts";
 import { type Config, type Issue, type Container, type Phase, type Mode, runModel } from "./config.ts";
 import { atomic, type Session } from "./sessions.ts";
 import { capture, render, saveVerification } from "./session-history.ts";
@@ -15,7 +17,7 @@ import { baseline, checkRemote, deliver, published, readRemote, terminal, type I
 import { inventoryDecision, checkBinding, RecoveryError, recoveryDecision, roleFor, runtimeBinding } from "./recovery.ts";
 import { providerFailure, retryAt, MAX_RESUMES, limitResumeAt, setLimitUntil } from "./limit.ts";
 import { texts, projectLanguage } from "./language.ts";
-import { MARK, getState, setState, setStage, comment, isFactoryComment, keptState, humanCommentsSinceFactory } from "./issues.ts";
+import { MARK, getState, setState, setStage, stageOf, comment, isFactoryComment, keptState, humanCommentsSinceFactory } from "./issues.ts";
 import { isPlatformSpec, startGate } from "./ci.ts";
 import { syncBoard } from "./board.ts";
 import { type BranchCommit, checkBuild } from "./build-check.ts";
@@ -24,7 +26,7 @@ import { redactDeep, reportData } from "./report.ts";
 
 // ---------- Jobs ----------
 
-export const containerName = (repo: string, n: number) => `sf-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}-${n}`;
+export { containerName } from "./control.ts";
 export const jobDir = legacyDir;
 /** Dateien, die ein Lauf im Job-Ordner hinterlässt und die der Runner auswertet. Der Klon (repo/) bleibt. */
 export const JOB_OUTPUTS = ["status.json", "verify.json", "verify.md", "claude.jsonl", "claude.err", "setup.log", "steps.jsonl", "ci-failed.log", REFUSED_LOG];
@@ -171,6 +173,8 @@ export async function launch(...params: Parameters<typeof start>) {
   } finally { launching.delete(key); }
 }
 
+export const runningStage = (phase: Phase) => phase === "check" ? "checking" : phase === "build" ? "working" : "accepting";
+
 export async function reconcile(cfg: Config, repo: string, issue: Issue, inventory: Container[]) {
   const state = getState(cfg, repo, issue.number);
   if (state.delivery) {
@@ -178,8 +182,20 @@ export async function reconcile(cfg: Config, repo: string, issue: Issue, invento
     return true;
   }
   const ref = state.active;
-  if (!ref) return false;
   const name = containerName(repo, issue.number);
+  if (!ref) {
+    // A failed resume can leave its active label behind. Never let lostJob turn
+    // the durable pause into a fresh retry with today's defaults.
+    const r = state.resume;
+    if (!r?.sessionId || stageOf(issue) !== runningStage(r.phase)) return false;
+    const s = sessions(cfg).load(r.sessionId);
+    if (s.status === "paused" && s.repo === repo && s.issue === issue.number && s.phase === r.phase &&
+        !inventory.some(c => c.name === name || (c.repo === repo && c.issue === issue.number))) {
+      await setStage(cfg, repo, issue, "paused", { attempt: r.attempt });
+      await syncBoard(cfg, issue.url, "paused");
+    }
+    return true;
+  }
   if (launching.has(join(cfg.dataDir, name))) return true;
   const owners = inventory.filter(c => c.name === name || (c.repo === repo && c.issue === issue.number));
   if (owners.length > 1) throw Error("Multiple containers for reserved issue");
@@ -231,8 +247,8 @@ export async function reconcile(cfg: Config, repo: string, issue: Issue, invento
 
 /**
  * A start that provably produced no container (#108): nothing ran, so nothing is lost. A fresh session is closed as
- * failed, a continuation goes back to paused and stays resumable. The issue then continues as before: the next tick
- * starts again, and a stage that was already set counts as a lost run (lostJob: one automatic restart).
+ * failed. A continuation goes back to paused and stays resumable. Reconciliation restores the label if needed.
+ * A retry with a model the operator chose keeps that choice for its one automatic restart (IssueState.retry).
  */
 async function abandonLaunch(cfg: Config, repo: string, n: number, attempt: string, reason: string) {
   const state = getState(cfg, repo, n), ref = state.active;
@@ -246,6 +262,7 @@ async function abandonLaunch(cfg: Config, repo: string, n: number, attempt: stri
   }
   render(store, store.update(s.sessionId, { status: resumed ? "paused" : "failed" }));
   setState(cfg, repo, n, { ...state, active: undefined,
+    ...(!resumed && ref.retryModel ? { retry: { model: ref.retryModel, phase: s.phase } } : {}),
     ...(resumed && recorded ? { resume: { ...state.resume!, attempt: ref.attempt } } : {}) });
   log("job:launch-abandoned", { repo, issue: n, sessionId: s.sessionId, attempt: ref.attempt, reason: redact(reason).slice(0, 300) });
 }
@@ -260,7 +277,7 @@ async function imageCliVersion(image: string) {
 }
 
 async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string, files: Record<string, string> = {},
-  opts: { head?: string } = {}) {
+  opts: { head?: string; recovery?: RecoveryRequest; model?: string } = {}) {
   const name = containerName(repo, issue.number);
   // Token nur für dieses Repo und diese Phase (#76). Fortsetzung nach dem Limit: Rechte des unterbrochenen Modus.
   // Plattform-Spec entscheidet der Runner aus der Spec auf dem Standard-Branch, nicht der Agent.
@@ -281,18 +298,35 @@ async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode
       throw new Error("Unexpected phase input");
   }
   if (phase === "accept") scenarioSource(cfg, repo, issue.number, revision);
-  const request = { revalidated: humanCommentsSinceFactory(cfg, issue, repo).at(-1)?.body.trim() === "/factory resume",
+  const manual = opts.recovery;
+  const remote = await readRemote(repo, issue.number, !!manual);
+  const guard = (current = remote, spec = revision) => {
+    if (manual && (mode !== manual.action || phase !== manual.phase || spec !== revision ||
+        (phase === "accept" && (current.pull?.headRefOid !== opts.head || current.pull?.url !== prUrl)) ||
+        !checkRequest(cfg, repo, issue.number, manual, current, spec)))
+      throw new RecoveryError({ action: "wait", code: "stale", reason: "The recovery request is no longer current." });
+    const queued = pendingRecovery(cfg, repo, issue.number);
+    if (manual && (queued?.sessionId !== manual.sessionId || queued.at !== manual.at))
+      throw new RecoveryError({ action: "wait", code: "cancelled", reason: "The operator withdrew the request." });
+    if (stopRequested(cfg, repo, issue.number) || recoveryHold(cfg, repo) || (!manual && queued))
+      throw new RecoveryError({ action: "wait", code: "held", reason: "A hold, stop or operator request is pending." });
+  };
+  guard();
+  if (manual && phase === "build") prUrl = remote.pull?.url;
+  // Resume on the admin page confirms the account like "/factory resume" on the issue. checkBinding still compares it.
+  const request = { revalidated: manual?.action === "resume" || humanCommentsSinceFactory(cfg, issue, repo).at(-1)?.body.trim() === "/factory resume",
     action: mode as "resume" | "retry", repo, issue: issue.number, phase, revision, imageDigest, head: opts.head };
   let decision = mode === "resume" || mode === "retry" ? recoveryDecision(store, before, request) : undefined;
   if (decision?.action === "blocked" && decision.code === "image_changed")
     decision = recoveryDecision(store, before, { ...request, imageCli: await imageCliVersion(imageDigest) });
   if (decision?.action === "blocked" || decision?.action === "wait") throw new RecoveryError(decision);
   const resume = decision?.action === "resume" ? decision : undefined;
-  const remote = await readRemote(repo, issue.number);
   const initial = baseline(cfg, repo, remote);
   const tokenMode = resume?.session.originalMode ?? mode;
   const run = resume ? { model: resume.session.model, effort: resume.session.effort === "default" ? undefined : resume.session.effort }
     : runModel(cfg, phase, mode);
+  const chosen = mode === "retry" ? manual?.model ?? opts.model : undefined;
+  if (chosen) run.model = chosen;
   const prompt = buildPrompt(cfg, repo, issue, phase, tokenMode, prUrl, extra, language, !!resume);
   let session: Session;
   const github = await runGitHub(cfg, name, repo, { kind: "job", phase, mode: tokenMode, platform });
@@ -302,6 +336,13 @@ async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode
     if (resume) {
       checkBinding(store.path(resume.session.sessionId), binding);
       await checkRemote(cfg, repo, phase, paused!, remote);
+    }
+    // A merge or new spec during CLI, authentication or CI checks invalidates the click.
+    if (manual) {
+      const fresh = await readRemote(repo, issue.number, true);
+      guard(fresh, await revisionOf(cfg, repo, fresh.issue!));
+    } else guard();
+    if (resume) {
       session = store.update(resume.session.sessionId, { status: "active" });
     } else {
       quarantine(cfg, repo, issue.number);
@@ -312,8 +353,8 @@ async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode
       }, "# " + issue.title + "\n\n" + (issue.body ?? ""));
     }
     const sessionId = session.sessionId;
-    setState(cfg, repo, issue.number, { ...before, ready: undefined, resume: paused, recoveryBlocked: undefined,
-      active: { sessionId, attempt, revision, baseline: initial, head: opts.head }, ...(phase === "check" ? { scenarios: undefined } : {}) });
+    setState(cfg, repo, issue.number, { ...before, ready: undefined, resume: paused, recoveryBlocked: undefined, retry: undefined,
+      active: { sessionId, attempt, revision, baseline: initial, head: opts.head, ...(chosen ? { retryModel: chosen } : {}) }, ...(phase === "check" ? { scenarios: undefined } : {}) });
     // A fresh retry replaces a paused session for good: stop it, so merge cleanup and backup lifetimes apply to it.
     // Its files stay inspectable.
     if (decision?.action === "retry" && decision.parentSessionId) {
@@ -331,7 +372,7 @@ async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode
     if (phase === "check" && !issue.comments.some((c) => isFactoryComment(c, cfg, repo) && c.body.includes(`${MARK}claimed`))) {
       await comment(repo, issue.number, "claimed", texts(language).claimed);
     }
-    const status = phase === "check" ? "checking" : phase === "build" ? "working" : "accepting";
+    const status = runningStage(phase);
     const readyAt = before.ready?.phase === phase && before.ready.mode === mode ? sourceTime(before.ready.at) : null;
 
     const answers = ["answer", "change-request", "retry", "resume"].includes(mode) ? humanCommentsSinceFactory(cfg, issue, repo) : [];
@@ -459,7 +500,7 @@ export async function finish(cfg: Config, c: Container, reason?: string, opts: {
   const cause = !interrupted ? undefined : uncertain ? "uncertain_write" : limit ? "limit" :
     // Only a failed CLI run counts: a normal answer may mention "HTTP 500" of the project's own code
     c.sessionId ? (c.exitCode !== 0 || result.is_error ? providerFailure(message) : undefined) ?? (crashed ? "lost" : undefined) : undefined;
-  const manual = cause === "credentials" || cause === "uncertain_write";
+  const manual = cause === "model_unavailable" || cause === "credentials" || cause === "uncertain_write";
   const resumeAt = limit ?? (manual ? new Date() : cause ? retryAt(resumeCount) : null);
   const pause = !!resumeAt && resumeCount <= MAX_RESUMES;
   if (cause && !pause) problem = t.limitExhausted(limit ? MAX_RESUMES : 3);

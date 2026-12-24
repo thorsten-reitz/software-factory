@@ -83,6 +83,7 @@ export function setLimitUntil(cfg: Config, at: Date) {
 // Classify only failed CLI attempts. Infrastructure pauses are per issue.
 export function providerFailure(text: string) {
   if (/invalid (?:api key|oauth token)|authentication_error|(?:API Error|HTTP)[: ]+401\b/i.test(text)) return "credentials";
+  if (/\bmodel_not_found\b|(?:not_found_error|API Error: 404)[^\n]{0,200}\bmodel\b|there.s an issue with the selected model/i.test(text)) return "model_unavailable";
   if (/overloaded_error|(?:API Error|HTTP)[: ]+(?:429|500|502|503|504|529)\b|\b(?:ECONNRESET|ETIMEDOUT|EAI_AGAIN)\b/i.test(text)) return "outage";
 }
 export function retryAt(count: number, now = Date.now()) {

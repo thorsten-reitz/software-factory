@@ -48,10 +48,12 @@ export type RebaseState = { from: string; base: string; at: string; sha?: string
 /** ready: seit wann der nächste Lauf (Phase, Modus) starten könnte und nur auf einen freien Platz wartet (#86); gelöscht beim Start */
 /** resume.own: commits the interrupted build recorded as its own HEAD and pushed branch (#101) */
 /** launchFailed: docker run returned an error. Whether a container exists is unknown until the next inventory (#108). */
-export type Reservation = { sessionId: string; attempt: string; revision: string; launchFailed?: boolean; baseline?: import("./reconciliation.ts").Baseline; head?: string; stop?: boolean };
+export type Reservation = { sessionId: string; attempt: string; revision: string; launchFailed?: boolean; retryModel?: string; baseline?: import("./reconciliation.ts").Baseline; head?: string; stop?: boolean };
 export type IssueState = {
   active?: Reservation;
   delivery?: import("./reconciliation.ts").Delivery;
+  /** #110: a retry from the admin page whose start was rolled back. Its one further start keeps the chosen model. */
+  retry?: { model: string; phase: Phase };
   lastSession?: string;
   scenarios?: { sessionId: string; revision: string };
   verification?: string;

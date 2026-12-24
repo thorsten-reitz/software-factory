@@ -14,6 +14,8 @@ import { fileURLToPath } from "node:url";
 import { CONTAINER_NAME, heldUntil, holdFile, readRunnerState, stopDir, stopRequests } from "../runner/control.ts";
 import { limitUntil } from "../runner/limit.ts";
 import { listContainers } from "../runner/jobs.ts";
+import { setFactoryLogin } from "../runner/issues.ts";
+import { requestRecovery, sessionViews } from "./session-recovery.ts";
 import { listPreviews, previewLink } from "../runner/previews.ts";
 import { REPO_NAME, isPaused, loadConfig, type Config } from "../runner/config.ts";
 import { redact } from "../runner/jobfiles.ts";
@@ -786,6 +788,13 @@ export function createHandler(getConfig: () => Config) {
     const asked = url.searchParams.get("lang");
     const lang = asked === "de" || asked === "en" ? asked : textLang(cfg.language);
     const t = ADMIN_TEXT[lang];
+    // Reading private history and requesting a recovery both require repository trust.
+    const sessionAccess = (repo: string, issue: number) => {
+      if (typeof repo !== "string" || !cfg.repos.includes(repo) || !Number.isSafeInteger(issue) || issue <= 0)
+        return json(400, { error: "bad-target" });
+      if (!actionsAllowed(cfg, login, repo)) return json(403, { error: "not-trusted" });
+      setFactoryLogin(readRunnerState(cfg).login ?? "");
+    };
     if (req.method === "GET") {
       switch (url.pathname) {
         case "/": return text(200, pageHtml(t, login, csrfToken(secret, login), lang), "text/html");
@@ -797,6 +806,13 @@ export function createHandler(getConfig: () => Config) {
           if (repo && !cfg.repos.includes(repo)) return json(400, { error: "bad-repo" });
           return sse(["journalctl", "-u", RUNNER_UNIT, "-o", "cat", "-n", "200", "-f", "--no-pager"],
             logFilter({ errors: url.searchParams.get("errors") === "1", repo }));
+        }
+        case "/api/sessions": {
+          const repo = url.searchParams.get("repo") ?? "", issue = Number(url.searchParams.get("issue"));
+          const denied = sessionAccess(repo, issue);
+          if (denied) return denied;
+          try { return json(200, { sessions: await sessionViews(cfg, repo, issue, lang) }); }
+          catch { return json(503, { error: "unavailable" }); }
         }
         case "/api/timeline": {
           const repo = url.searchParams.get("repo") ?? "";
@@ -854,6 +870,14 @@ export function createHandler(getConfig: () => Config) {
         try { body = await req.json(); } catch {}
         out = await requestTriage(cfg, login, body);
         break;
+      }
+      case "/api/recovery": {
+        const body = await req.json().catch(() => null);
+        const denied = sessionAccess(body?.repo, body?.issue);
+        if (denied) return denied;
+        const queued = await requestRecovery(cfg, login, body).catch(() => false);
+        log("admin:action", { login, action: "recovery", repo: body.repo, issue: body.issue, result: queued ? "requested" : "refused" });
+        return queued ? json(200, { queued }) : json(409, { error: "stale" });
       }
       case "/api/board": {
         let body: any = {};

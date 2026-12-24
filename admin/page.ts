@@ -300,6 +300,13 @@ dl.facts dt { color: var(--muted); } dl.facts dd { margin: 0; overflow-wrap: any
 .hist .when, .hist .q { font-size: 12px; color: var(--muted); font-variant-numeric: tabular-nums; }
 .hist .ph { font-size: 12px; }
 .hist .txt { overflow-wrap: anywhere; }
+.sessions { min-width: 0; overflow-wrap: anywhere; }
+.session { display: grid; grid-template-columns: minmax(0, 1fr); gap: 6px; padding: 10px; border: 1px solid var(--selLine); background: var(--tile); font-size: 12px; }
+.session + .session { margin-top: 8px; }
+.session label, .session select { max-width: 100%; }
+.session details { border-top: 1px solid var(--line); padding-top: 6px; }
+.session summary { color: var(--accent); }
+.session pre { margin: 8px 0 0; padding: 8px; background: var(--soft); white-space: pre-wrap; overflow-wrap: anywhere; }
 .hdot { width: 10px; height: 10px; border-radius: 50%; border: 2px solid var(--c, var(--muted)); background: var(--c, var(--muted)); }
 .hdot.hollow { background: transparent; }
 .act-form { display: grid; gap: 4px; padding: 8px; border: 1px solid var(--selLine); background: var(--tile); }
@@ -649,6 +656,135 @@ function timelineOf(repo, number) {
   if (!t || (t.at < statusAt && !t.loading)) fetchTimeline(repo, number);
   return openTimelines.get(repo + "#" + number);
 }
+// ---------- Sessions (#110). Private summaries live only with the selected issue. ----------
+let sessionPanel = null;
+// Checking eligibility asks GitHub, so read it once a minute like the board, not with every 5 s status poll.
+// A queued request is read from the server's own files: follow it closely.
+const SESSION_REFRESH_MS = 60000;
+const sessionsDue = (panel) => panel.at + (panel.sessions.some((s) => s.eligibility === "queued") ? 0 : SESSION_REFRESH_MS) < statusAt;
+const recovering = new Set();
+async function fetchSessions(panel) {
+  const request = ++panel.request;
+  panel.loading = true;
+  const query = new URLSearchParams({ repo: panel.repo, issue: String(panel.issue), lang: LANG });
+  try {
+    const res = await fetch("/api/sessions?" + query, { credentials: "same-origin", cache: "no-store" });
+    if (!res.ok && res.status !== 403) throw new Error();
+    const sessions = res.status === 403 ? [] : (await res.json()).sessions;
+    if (panel !== sessionPanel || request !== panel.request) return;
+    panel.sessions = sessions;
+    if (!sessions.some(s => panel.submitted === s.token)) panel.submitted = null;
+    panel.error = false;
+  } catch {
+    if (panel !== sessionPanel || request !== panel.request) return;
+    panel.sessions = [];
+    panel.error = true;
+  }
+  panel.at = Date.now();
+  panel.loading = false;
+  if (last && sel === panel.key) renderDetail(last);
+}
+async function requestRecovery(panel, s, action, model) {
+  if (panel !== sessionPanel || recovering.has(panel.key) || panel.submitted === s.token) return;
+  const retry = action === "retry";
+  if (retry ? !s.canRetry || !s.models.includes(model) : !s.canResume) return;
+  const impact = fmt(retry ? "sessionRetryImpact" : "sessionResumeImpact", { model: retry ? model : s.model }) +
+    (!retry && s.cause === "credentials" ? "\\n\\n" + T.sessionConfirmAccount : "");
+  if (!confirm(fmt(retry ? "sessionConfirmRetry" : "sessionConfirmResume", { issue: panel.key }) + "\\n\\n" + impact)) return;
+  recovering.add(panel.key);
+  panel.request++; // Ignore any read started before the operator acted.
+  renderDetail(last);
+  try {
+    const result = await post("/api/recovery", { repo: panel.repo, issue: panel.issue, sessionId: s.sessionId,
+      token: s.token, action, ...(retry ? { model } : {}) });
+    if (result && sessionPanel?.key === panel.key) sessionPanel.submitted = s.token;
+  } catch { alert(T.sessionSubmitError); }
+  finally {
+    if (sessionPanel?.key === panel.key) await fetchSessions(sessionPanel);
+    recovering.delete(panel.key);
+    if (sel === panel.key && last) renderDetail(last);
+    load();
+  }
+}
+async function cancelRequest(panel, s) {
+  if (panel !== sessionPanel || recovering.has(panel.key)) return;
+  recovering.add(panel.key);
+  panel.request++;
+  renderDetail(last);
+  try { await post("/api/recovery", { repo: panel.repo, issue: panel.issue, sessionId: s.sessionId, action: "cancel" }); }
+  catch { alert(T.sessionSubmitError); }
+  finally {
+    if (sessionPanel?.key === panel.key) await fetchSessions(sessionPanel);
+    recovering.delete(panel.key);
+    if (sel === panel.key && last) renderDetail(last);
+  }
+}
+function sessionActions(panel, s) {
+  if (s.queued) return el("div", { class: "row", role: "status" },
+    el("span", {}, fmt("sessionQueuedAs", { action: s.queued.action === "retry" ? T.sessionRetry : T.sessionResume,
+      model: s.queued.model ?? s.model, age: since(s.queued.at) })),
+    el("button", { type: "button", "data-k": "session:" + s.sessionId + ":cancel", disabled: recovering.has(panel.key),
+      onclick: () => cancelRequest(panel, s) }, T.sessionCancel));
+  if (panel.submitted === s.token) return el("div", { role: "status" }, T.session_queued);
+  const busy = recovering.has(panel.key);
+  const key = "session:" + s.sessionId;
+  const model = panel.choices.get(s.sessionId) ?? s.models[0];
+  const available = s.models.includes(model);
+  return [
+    s.canResume ? el("div", { class: "row" },
+      el("button", { type: "button", class: "primary", "data-k": key + ":resume", disabled: busy,
+        onclick: () => requestRecovery(panel, s, "resume") }, T.sessionResume),
+      el("span", {}, fmt("sessionResumeImpact", { model: s.model }))) : null,
+    s.canRetry ? el("div", {},
+      el("div", { class: "row" },
+        el("label", {}, T.sessionRetryModel, " ",
+          el("select", { "data-k": key + ":model", disabled: busy || !s.models.length, onchange: ev => {
+            panel.choices.set(s.sessionId, ev.target.value);
+            renderDetail(last, true);
+          } }, available ? null : el("option", { selected: true, disabled: true }, T.session_model_unavailable),
+            s.models.map((m) => el("option", { value: m, selected: m === model }, m === s.defaultModel ? fmt("sessionDefault", { model: m }) : m)))),
+        el("button", { type: "button", "data-k": key + ":retry", disabled: busy || !available,
+          onclick: () => requestRecovery(panel, s, "retry", model) }, T.sessionRetry)),
+      available ? fmt("sessionRetryImpact", { model }) : null) : null,
+  ];
+}
+function sessionNode(panel, s) {
+  const id = s.sessionId, cp = s.checkpoint;
+  const outcome = value => T["session_" + value] ?? value;
+  const state = s.status === s.eligibility ? outcome(s.status) : outcome(s.status) + " · " + outcome(s.eligibility);
+  return el("article", { class: "session" },
+    el("div", { class: "d-head" },
+      el("b", {}, (T["phase_" + s.phase] ?? s.phase) + " · " + (T["mode_" + s.originalMode] ?? s.originalMode)),
+      el("span", { class: s.eligibility === "resumable" ? "ok" : s.eligibility === "blocked" ? "warn" : "" }, state),
+      el("span", { class: "muted" }, time(s.updatedAt))),
+    el("div", {}, fmt("sessionConfig", s)),
+    s.cause || s.status === "paused" ? el("div", {}, fmt("sessionCause", { reason: T["session_" + s.cause] ?? T.session_unknown })) : null,
+    el("div", { class: "muted" }, cp ? fmt("sessionCheckpoint", { age: since(cp.at), freshness: outcome(cp.freshness) }) : T.sessionNoCheckpoint),
+    el("div", {}, s.explanation),
+    s.refused ? el("div", { class: "warn" }, fmt("sessionRefused", { reason: s.refused.reason, age: since(s.refused.at),
+      action: s.refused.action === "retry" ? T.sessionRetry : T.sessionResume })) : null,
+    sessionActions(panel, s),
+    el("details", { open: panel.inspect.has(id), ontoggle: ev => {
+      if (ev.target.open) panel.inspect.add(id); else panel.inspect.delete(id);
+    } }, el("summary", { "data-k": "inspect:" + id }, T.sessionInspect + " · " + fmt("sessionAttempts", { n: s.attempts.length })),
+      el("div", { class: "mono" }, id),
+      s.parentSessionId ? el("div", {}, fmt("sessionParent", { id: s.parentSessionId })) : null,
+      el("ul", {}, s.attempts.map(a => el("li", {},
+        el("code", {}, a.attempt), a.continues ? " " + fmt("sessionContinues", { id: a.continues }) : "",
+        el("div", {}, time(a.startedAt), a.endedAt ? " – " + time(a.endedAt) : "", " · ", outcome(a.outcome))))),
+      el("pre", { tabindex: "0", "data-k": "summary:" + id }, s.summary)));
+}
+function sessionsNode(repo, issue) {
+  const key = repo + "#" + issue;
+  if (sessionPanel?.key !== key) sessionPanel = { key, repo, issue, request: 0, at: 0,
+    sessions: [], inspect: new Set(), choices: new Map() };
+  const panel = sessionPanel;
+  if (!panel.loading && sessionsDue(panel) && !recovering.has(key)) fetchSessions(panel);
+  if (panel.error) return el("div", { class: "warn", role: "status" }, T.sessionLoadError);
+  if (!panel.sessions.length) return null;
+  return el("section", { class: "sessions" }, el("h3", {}, T.sessions), panel.sessions.map(s => sessionNode(panel, s)));
+}
+
 function gapText(e) {
   if (e.category === "you") return T["kind_" + e.status] ?? (e.status === "waiting" ? T.prog_waitingNone : e.status ?? "");
   if (e.category === "queued") return e.reason === "slot" ? T.gapNoSlot : "";
@@ -1558,7 +1694,8 @@ function detailNodes(c, l) {
     d && d.source === "github" ? el("p", { class: "muted s" }, T.timelineGithub) : null,
     d && d.error ? el("p", { class: "warn s" }, fmt("timelinePartial", { error: d.error })) : null,
     d ? incompleteNode(d) : null,
-    history, full && d ? fullHistoryNode(d) : null);
+    history, full && d ? fullHistoryNode(d) : null,
+    l.kind === "issue" ? sessionsNode(c.repo, l.number) : null);
   return [left, right];
 }
 const openFull = new Set();
@@ -1566,12 +1703,15 @@ function findLane(s, key) {
   for (const c of s.board.repos) for (const l of c.lanes ?? []) if (l.key === key) return { c, l };
   return null;
 }
-function renderDetail(s) {
+function renderDetail(s, chosen = false) {
   const box = document.getElementById("detail");
   // Während jemand im Formular schreibt, nicht neu aufbauen (Fokus und Cursor blieben sonst nicht)
   const f = document.activeElement;
   if (f && f.closest && f.closest("#board .act-form") && (f.tagName === "TEXTAREA" || f.tagName === "INPUT")) return;
+  // Ebenso, solange die Modellauswahl einer Sitzung offen sein kann: ein Neuaufbau schlösse sie (nach der Wahl: chosen)
+  if (!chosen && f && f.tagName === "SELECT" && f.closest(".session")) return;
   const found = sel ? findLane(s, sel) : null;
+  if (!found || !visibleLanes.has(sel) || found.l.kind !== "issue") sessionPanel = null;
   if (!found || !visibleLanes.has(sel)) { box.hidden = true; box.replaceChildren(); return; }
   box.hidden = false;
   keepFocus(() => box.replaceChildren(...detailNodes(found.c, found.l)));
