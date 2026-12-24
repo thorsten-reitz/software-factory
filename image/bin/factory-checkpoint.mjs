@@ -11,6 +11,14 @@ function snapshot() {
   });
   try {
     const head = git("rev-parse", "HEAD").trim();
+    // The remote branch as this checkout last pushed or fetched it, only when it is part of the session's own history.
+    // Not part of the fingerprint: a fetch does not change the work.
+    let pushed;
+    try {
+      const ref = "refs/remotes/origin/" + process.env.BRANCH;
+      git("merge-base", "--is-ancestor", ref, "HEAD");
+      pushed = git("rev-parse", "--verify", ref).trim();
+    } catch { /* Nothing pushed, or rebased since. */ }
     const status = git("status", "--porcelain=v1", "--untracked-files=all");
     // Include the index independently of the worktree, plus the actual
     // contents of untracked files. Never follow an untracked symlink.
@@ -39,7 +47,7 @@ function snapshot() {
       } finally { closeSync(fd); }
     }
     const fingerprint = digest.digest("hex");
-    return { head, dirty: !!status, fingerprint };
+    return { head, pushed, dirty: !!status, fingerprint };
   } catch { return null; }
 }
 

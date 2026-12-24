@@ -1,15 +1,16 @@
 import { createHash } from "node:crypto";
 import type { Config, Comment, Container, Issue, Phase } from "./config.ts";
-import { comment, getState, isFactoryComment, setStage, setState, stageOf, type IssueState } from "./issues.ts";
+import { comment, isFactoryComment, MARK, setStage, setState, stageOf, type IssueState } from "./issues.ts";
 import { gh, log } from "./shell.ts";
 import { syncBoard } from "./board.ts";
 import { evaluateGate, headChecks, requiredChecks } from "./ci.ts";
 import { RecoveryError } from "./recovery.ts";
 
-// Keep only a digest in issue state. Never trust a container's account of remote writes.
-type Pull = { url: string; state: string; headRefOid: string; baseRefName: string;
+// Never trust a container's account of remote writes.
+type Pull = { url: string; state: string; headRefOid: string; baseRefName: string; author?: { login: string } | null;
   isCrossRepository: boolean; comments: { totalCount: number; nodes: Comment[] } };
-export type Remote = { branch: string | null; latestPR?: string; pull?: Pull; comments: Comment[]; truncated: boolean };
+type Latest = { number: number; state: string };
+export type Remote = { branch: string | null; latest?: Latest; pull?: Pull; comments: Comment[]; truncated: boolean };
 export async function readRemote(repo: string, issue: number): Promise<Remote> {
   const [owner, name] = repo.split("/");
   const query = `query Recovery($owner:String!,$name:String!,$number:Int!,$branch:String!,$ref:String!) {
@@ -17,10 +18,10 @@ export async function readRemote(repo: string, issue: number): Promise<Remote> {
       ref(qualifiedName:$ref) { target { oid } }
       issue(number:$number) { comments(last:100) { totalCount nodes { id body createdAt updatedAt author { login } } } }
       latest: pullRequests(headRefName:$branch,last:1,orderBy:{field:CREATED_AT,direction:ASC}) {
-        nodes { number state headRefOid }
+        nodes { number state }
       }
       pullRequests(headRefName:$branch,last:2,states:[OPEN],orderBy:{field:CREATED_AT,direction:ASC}) {
-        nodes { url headRefOid baseRefName state isCrossRepository
+        nodes { url headRefOid baseRefName state isCrossRepository author { login }
           comments(last:100) { totalCount nodes { id body createdAt updatedAt author { login } } } }
       }
     }
@@ -31,22 +32,42 @@ export async function readRemote(repo: string, issue: number): Promise<Remote> {
   if (result.errors?.length || !Array.isArray(comments?.nodes) || !Array.isArray(pulls) ||
       !Object.hasOwn(r, "ref") || (r.ref && !/^[a-f0-9]{40}$/.test(r.ref.target?.oid))) throw Error("Incomplete recovery inventory");
   const pull = pulls[0];
-  return { branch: r.ref?.target.oid ?? null, latestPR: JSON.stringify(r.latest?.nodes?.[0]), pull, comments: comments.nodes,
+  return { branch: r.ref?.target.oid ?? null, latest: r.latest?.nodes?.[0], pull, comments: comments.nodes,
     truncated: pulls.length > 1 || comments.totalCount !== comments.nodes.length ||
       (!!pull && (pull.isCrossRepository || pull.comments.totalCount !== pull.comments.nodes.length)) };
 }
 
-export function baseline(cfg: Config, repo: string, remote: Remote) {
+/** GitHub as it was at launch. `reports`: digest over the factory's issue reports and all comments of the open PR */
+export type Baseline = { branch: string | null; latest?: Latest; pull?: { url: string; base: string }; reports: string };
+export function baseline(cfg: Config, repo: string, remote: Remote): Baseline | undefined {
   if (remote.truncated) return undefined;
   // Ignore controller bookkeeping and human clarifications. A new factory report,
-  // PR comment, push or PR replacement requires reconciliation before continuation.
+  // PR comment, foreign push or PR replacement requires reconciliation before continuation.
   const reports = remote.comments.filter(c => isFactoryComment(c, cfg, repo) &&
     !/^<!-- software-factory:(claimed|paused(?::\w+)?) -->/.test(c.body));
-  return createHash("sha256").update(JSON.stringify([remote.branch, remote.latestPR, remote.pull, reports])).digest("hex");
+  const { latest, pull } = remote;
+  return { branch: remote.branch, ...(latest ? { latest: { number: latest.number, state: latest.state } } : {}),
+    ...(pull ? { pull: { url: pull.url, base: pull.baseRefName } } : {}),
+    reports: createHash("sha256").update(JSON.stringify([reports, pull?.comments.nodes ?? []])).digest("hex") };
+}
+
+/**
+ * Is GitHub unchanged since launch, apart from what the interrupted build did itself? `own`: commits the session last
+ * recorded as its HEAD and as its pushed branch. Only a build can push. Its first PR counts when the factory's own
+ * account opened it. Everything else, including a commit someone else pushed, is a foreign change.
+ */
+function onlyOwnChanges(cfg: Config, repo: string, phase: Phase, base: Baseline, remote: Remote, own: string[]) {
+  const now = baseline(cfg, repo, remote);
+  if (!now || now.reports !== base.reports) return false;
+  if (now.branch !== base.branch && !(phase === "build" && now.branch && own.includes(now.branch))) return false;
+  const pr = remote.pull;
+  if (!base.pull && pr) return phase === "build" && (now.latest?.number ?? 0) > (base.latest?.number ?? 0) &&
+    pr.url.endsWith("/pull/" + now.latest!.number) && isFactoryComment({ author: pr.author, body: MARK } as Comment, cfg, repo);
+  return JSON.stringify([now.pull, now.latest]) === JSON.stringify([base.pull, base.latest]);
 }
 
 export async function checkRemote(cfg: Config, repo: string, phase: Phase, paused: NonNullable<IssueState["resume"]>, remote: Remote) {
-  if (!paused.baseline || paused.baseline !== baseline(cfg, repo, remote))
+  if (!paused.baseline || !onlyOwnChanges(cfg, repo, phase, paused.baseline, remote, paused.own ?? []))
     throw new RecoveryError({ action: "blocked", code: "publication_changed", reason: "Remote branch, PR or published report changed or cannot be verified." });
   const pr = remote.pull;
   if ((pr && (pr.headRefOid !== remote.branch || pr.state !== "OPEN")) ||
@@ -93,25 +114,33 @@ export function published(cfg: Config, c: Container, issue: Issue, remote: Remot
   return true;
 }
 
-// Commit intent before labels or comments. Once a POST may have left the host,
-// an absent receipt is ambiguous. Never replay the POST on that evidence alone.
-export type Delivery = { attempt: string; stage: string; marker: string; text: string; sending?: boolean };
-export async function deliver(cfg: Config, repo: string, issue: Issue, state: IssueState) {
+// Commit intent before labels or comments. Once a POST may have left the host, an absent receipt is ambiguous for a
+// while: wait, read the complete comment list, and send again only when the receipt is really missing. The waits grow
+// (3, 6, 12 … 60 minutes), so a comment GitHub keeps refusing neither blocks the issue for good nor floods the API.
+export type Delivery = { attempt: string; stage: string; marker: string; text: string; sent?: string; tries?: number };
+const RESEND_MS = 3 * 60_000;
+export async function deliver(cfg: Config, repo: string, issue: Issue, state: IssueState, now = Date.now()) {
   const d = state.delivery!;
   const save = () => setState(cfg, repo, issue.number, state);
   save();
   const key = receipt(d.attempt);
-  const seen = issue.comments.some(x => isFactoryComment(x, cfg, repo) &&
+  const received = (comments: Comment[]) => comments.some(x => isFactoryComment(x, cfg, repo) &&
     x.body.startsWith("<!-- software-factory:" + d.marker + " -->") && x.body.trimEnd().endsWith(key));
-  if (!seen && d.sending) {
-    log("session:recovery", { repo, issue: issue.number, action: "blocked", code: "uncertain_write",
-      reason: "Check the pending GitHub comment before releasing the issue.", attempt: d.attempt });
-    return false;
+  let seen = received(issue.comments);
+  if (!seen && d.sent) {
+    if (now - Date.parse(d.sent) < Math.min(RESEND_MS * 2 ** ((d.tries ?? 1) - 1), 60 * 60_000)) return false;
+    // `gh issue list` returns only part of a long history; `gh issue view` reads all comments
+    const full = JSON.parse(await gh(["issue", "view", String(issue.number), "-R", repo, "--json", "comments"]));
+    if (!Array.isArray(full?.comments)) throw Error("Incomplete comment list");
+    seen = received(full.comments);
+    log("session:recovery", { repo, issue: issue.number, action: seen ? "complete" : "retry", code: "uncertain_write",
+      reason: seen ? "The pending comment is on GitHub." : "The pending comment is missing on GitHub. Sending it again.", attempt: d.attempt });
   }
   if (!seen) {
     if (stageOf(issue) !== d.stage) await setStage(cfg, repo, issue, d.stage, { attempt: d.attempt });
     await syncBoard(cfg, issue.url, d.stage);
-    d.sending = true;
+    d.sent = new Date(now).toISOString();
+    d.tries = (d.tries ?? 0) + 1;
     save();
     await comment(repo, issue.number, d.marker, d.text + "\n\n" + key);
   }

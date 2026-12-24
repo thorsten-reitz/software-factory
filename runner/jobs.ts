@@ -399,7 +399,7 @@ export async function finish(cfg: Config, c: Container, reason?: string, opts: {
     throw new Error("Unexpected session completion");
   }
   const originalMode = c.sessionId ? sessions(cfg).load(c.sessionId).originalMode : c.originMode ?? c.mode;
-  let fingerprint: string | undefined;
+  let fingerprint: string | undefined, own: string[] = [];
   // Der Lauf ist vorbei: seine Tokens widerrufen (#76), abgelehnte Aufrufe einmal melden, Screenshots einer lesenden Phase hochladen
   await endRunToken(cfg, c.name).catch((e) => log("github:revoke-error", { container: c.name, error: String(e).slice(0, 200) }));
   logRefusals(dir, { repo: c.repo, issue: c.issue, phase: c.phase, mode: originalMode });
@@ -409,7 +409,9 @@ export async function finish(cfg: Config, c: Container, reason?: string, opts: {
     "--json", "number,title,body,url,labels,comments"]));
   if (reservation?.stop && !reason) reason = texts(await projectLanguage(c.repo)).stoppedBy("?");
   const intentFile = join(dir, "report-intent.json");
-  const intended = c.sessionId && lstatSync(intentFile, { throwIfNoEntry: false });
+  // Before report-sending exists no comment has left the container: only the label may have changed, nothing is published
+  const intended = c.sessionId && lstatSync(intentFile, { throwIfNoEntry: false }) &&
+    lstatSync(join(dir, "report-sending"), { throwIfNoEntry: false });
   const crashed = !!opts.lost || c.exitCode === 137 || c.exitCode === 143;
   let confirmed = false, uncertain = false;
   // An ordinary successful terminal report follows the existing validation
@@ -521,8 +523,10 @@ export async function finish(cfg: Config, c: Container, reason?: string, opts: {
     const last = store.attempts(s).at(-1)!;
     capture(store, s, true);
     const record = attemptDir(store, s, attempt);
-    fingerprint = readJobJson(join(record, "workspace.json"))?.fingerprint;
-    if (crashed && !fingerprint) fingerprint = readJobJson(join(record, "checkpoint.json"))?.fingerprint;
+    let observed = readJobJson(join(record, "workspace.json"));
+    if (crashed && !observed?.fingerprint) observed = readJobJson(join(record, "checkpoint.json"));
+    fingerprint = observed?.fingerprint;
+    own = [observed?.head, observed?.pushed].filter(x => typeof x === "string");
     if (crashed || confirmed || uncertain) {
       const decision = inventoryDecision({ live: false, stopped: !!opts.stopped || !!reason, published: confirmed && ended,
         uncertain: uncertain || (confirmed && !ended), checkpoint: !!fingerprint });
@@ -583,7 +587,7 @@ export async function finish(cfg: Config, c: Container, reason?: string, opts: {
     }
   } else if (pause && resumeAt) {
     if (limit) setLimitUntil(cfg, resumeAt);
-    state.resume = { at: resumeAt.toISOString(), phase: c.phase, count: resumeCount, cause, baseline: reservation?.baseline,
+    state.resume = { at: resumeAt.toISOString(), phase: c.phase, count: resumeCount, cause, baseline: reservation?.baseline, own,
       model, ...(effort ? { effort } : {}), attempt, mode: originalMode, fingerprint, head: c.head, sessionId: c.sessionId, revision: reservation?.revision };
     if (!c.sessionId) setState(cfg, c.repo, c.issue, state);
     const when = resumeAt.toISOString().replace("T", " ").slice(0, 16) + " UTC";

@@ -46,8 +46,9 @@ export type CiState = {
 export type RebaseState = { from: string; base: string; at: string; sha?: string; verified?: boolean };
 /** resume.attempt, resume.mode: Versuch und Modus des unterbrochenen Laufs (#86, die Fortsetzung nennt ihn als `continues`) */
 /** ready: seit wann der nächste Lauf (Phase, Modus) starten könnte und nur auf einen freien Platz wartet (#86); gelöscht beim Start */
+/** resume.own: commits the interrupted build recorded as its own HEAD and pushed branch (#101) */
 /** launchFailed: docker run returned an error. Whether a container exists is unknown until the next inventory (#108). */
-export type Reservation = { sessionId: string; attempt: string; revision: string; launchFailed?: boolean; baseline?: string; head?: string; stop?: boolean };
+export type Reservation = { sessionId: string; attempt: string; revision: string; launchFailed?: boolean; baseline?: import("./reconciliation.ts").Baseline; head?: string; stop?: boolean };
 export type IssueState = {
   active?: Reservation;
   delivery?: import("./reconciliation.ts").Delivery;
@@ -56,7 +57,7 @@ export type IssueState = {
   verification?: string;
   /** #101: why the paused session cannot continue (one comment per code, checked again after 15 minutes) */
   recoveryBlocked?: { code: string; at: string };
-  lostRetries?: number; resume?: { baseline?: string; cause?: string; fingerprint?: string; head?: string; sessionId?: string; revision?: string; at: string; phase: Phase; count: number; model?: string; effort?: string; attempt?: string; mode?: string };
+  lostRetries?: number; resume?: { baseline?: import("./reconciliation.ts").Baseline; own?: string[]; cause?: string; fingerprint?: string; head?: string; sessionId?: string; revision?: string; at: string; phase: Phase; count: number; model?: string; effort?: string; attempt?: string; mode?: string };
   updatedFor?: string; ci?: CiState; platform?: boolean;
   rebased?: RebaseState; noRebaseFor?: string; ready?: { phase: Phase; mode: string; at: string };
 };

@@ -196,18 +196,27 @@ jq -n --arg status "$STATUS" --arg step "$STEP" --arg phase "$PHASE" --arg summa
    + (if $pc then {prComment:true} else {} end)
    + (if $attempt != "" then {attempt:$attempt} else {} end)' > "$REPORT_FILE"
 
+# Only one terminal comment per attempt, even if gh loses its response. Until the comment is being sent
+# (report-sending), the report may be repeated: changing the label twice is harmless.
+SENDING="${FACTORY_WORK:-/work}/report-sending"
 if [ -n "$PUBLISH" ]; then
-  # Only one terminal publication per attempt, even if gh loses its response.
-  ln -T "$REPORT_FILE" "${FACTORY_WORK:-/work}/report-intent.json" ||
-    { echo "Publication already attempted. Check GitHub." >&2; exit 1; }
+  [ ! -e "$SENDING" ] || { echo "Publication already attempted. Check GitHub." >&2; exit 1; }
+  INTENT_FILE=$(mktemp "${FACTORY_WORK:-/work}/.intent.XXXXXXXX")
+  cp "$REPORT_FILE" "$INTENT_FILE"
+  mv -fT "$INTENT_FILE" "${FACTORY_WORK:-/work}/report-intent.json"
 fi
+sending() {
+  [ -n "$PUBLISH" ] || return 0
+  (set -C; : > "$SENDING") 2>/dev/null || { echo "Publication already attempted. Check GitHub." >&2; return 1; }
+}
 with_receipt() { cat; if [ -n "$PUBLISH" ]; then printf '\n%s\n' "$PUBLISH"; fi; }
 
 # Swap the status label
 CURRENT=$(gh issue view "$ISSUE" -R "$REPO" --json labels --jq '.labels[].name' | grep '^factory:' || true)
 ARGS=(--add-label "factory:$LABEL")
 for L in $CURRENT; do [ "$L" != "factory:$LABEL" ] && ARGS+=(--remove-label "$L"); done
-gh issue edit "$ISSUE" -R "$REPO" "${ARGS[@]}" >/dev/null
+gh issue edit "$ISSUE" -R "$REPO" "${ARGS[@]}" >/dev/null ||
+  { echo "The status label could not be set and nothing was published. Run the same factory-report command again." >&2; exit 1; }
 
 # Time per build step: one line per step report, in order (#59, #86). The runner copies the sequence with its times into
 # metrics.jsonl and the run summary before the job folder is cleaned up; ATTEMPT (set by the runner) ties a line to its run.
@@ -215,7 +224,7 @@ if [ -n "$STEP" ]; then
   jq -cn --arg step "$STEP" --arg attempt "$ATTEMPT_KEY" '{step:$step, at:(now|todate)} + (if $attempt != "" then {attempt:$attempt} else {} end)' \
     >> "${FACTORY_WORK:-/work}/steps.jsonl" || true
 fi
-comment() { with_receipt | gh issue comment "$ISSUE" -R "$REPO" --body-file - >/dev/null; }
+comment() { sending || return 1; with_receipt | gh issue comment "$ISSUE" -R "$REPO" --body-file - >/dev/null; }
 # Kommentar im PR über die Issue-API: Dafür reicht das Recht issues, das auch die Abnahme hat (#76, kein Schreibrecht am PR)
 pr_comment() { [[ "$1" =~ ^[0-9]+$ ]] || return 1; with_receipt | jq -Rs '{body: .}' | gh api -X POST "repos/$REPO/issues/$1/comments" --input - >/dev/null; }
 

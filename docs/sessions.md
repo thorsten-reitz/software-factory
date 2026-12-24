@@ -213,24 +213,28 @@ alone neither authorises nor prevents recovery. Restored-session activation rema
   authorised `/factory resume` after checking credentials. A different token
   requires a fresh retry under the existing identity policy.
 - Before resuming, the runner compares the current specification, remote
-  branch, open PR and comments with the saved launch state. Acceptance
-  also checks CI and the original head. A changed remote state, an older
+  branch, open PR and comments with the saved launch state. A build may
+  resume after its own work: a branch head that equals the HEAD or the pushed
+  branch recorded with its last observation, and a first PR opened by the
+  factory's account. Acceptance also checks CI and the original head. A foreign
+  push, any comment on the PR, another remote change, an older
   pause without a baseline, multiple matching PRs or incomplete comment
   history (more than 100 comments) can prevent automatic recovery.
-- Each session attempt can publish one terminal report. The image writes
-  `report-intent.json` before changing labels and appends a hidden attempt
-  identifier to the issue and any acceptance comment. The runner recognises
+- Each session attempt can publish one terminal comment. The image writes
+  `report-intent.json` before changing labels and `report-sending` right
+  before the comment. Until then the agent can repeat the report, for example
+  after a failed label change, and the runner treats nothing as published. The
+  image appends a hidden attempt identifier to the issue and any acceptance comment. The runner recognises
   an already published result by the factory account, marker, attempt,
   transition and applicable PR and verification evidence. Normal build and
   CI checks still apply. Inspect the issue, PR and actual branch before
   using `/factory retry` when publication is uncertain.
 - Runner status changes use a durable `delivery` record in issue state.
-  A POST with an unknown result is never repeated automatically. If
-  `uncertain_write` persists, hold the runner, compare the saved attempt
-  and marker with GitHub and check the service credentials. A matching
-  factory receipt clears the record on the next poll. If the comment is
-  confirmed absent, back up the state and remove only the delivery's
-  `sending` flag with the runner stopped to allow a deliberate resend.
+  After a POST with an unknown result the runner waits three minutes and
+  reads the complete comment list. A matching factory receipt clears the
+  record; if it is missing, the comment is sent again. The wait doubles with
+  each try, up to an hour. The log shows `session:recovery` with
+  `uncertain_write`. In rare cases a comment can appear twice.
 
 ## Report progress privately
 

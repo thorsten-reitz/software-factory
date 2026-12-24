@@ -3848,7 +3848,9 @@ test("#101 a lost container uses the checkpoint and rechecks GitHub before the n
   assert.ok(!calls.some(x => x.cmd.includes("software-factory=1")));
   const remote: Remote = { branch: null, truncated: false, comments: [] };
   await checkRemote(config, "a/b", "build", state.resume!, remote);
-  for (const change of [{ branch: FULL_SHA }, { truncated: true },
+  // The checkpoint's own commit on the branch is this session's push; any other commit is foreign
+  await checkRemote(config, "a/b", "build", state.resume!, { ...remote, branch: FULL_SHA });
+  for (const change of [{ branch: "e".repeat(40) }, { truncated: true },
     { comments: [c("alex", "<!-- software-factory:accepting:build -->")] }])
     await assert.rejects(checkRemote(config, "a/b", "build", state.resume!, { ...remote, ...change }), /Remote branch/);
   state.resume!.at = new Date(0).toISOString();
@@ -3863,6 +3865,7 @@ test("#101 crash between issue publication and local status does not replay an a
   await launch(config, "a/b", i, "check", "new");
   const { sessionId, attempt } = getState(config, "a/b", 7).active!;
   writeFileSync(join(workOf(config.dataDir), "report-intent.json"), JSON.stringify({ attempt, phase: "check", status: "approved" }));
+  writeFileSync(join(workOf(config.dataDir), "report-sending"), "");
   i.labels = [{ name: "factory:approved" }];
   recoveryComments = i.comments = [c("alex", "<!-- software-factory:approved:check -->\nOK\n" + receipt(attempt))];
   calls.length = 0;
@@ -3876,8 +3879,8 @@ test("#101 crash between issue publication and local status does not replay an a
   } finally { recoveryComments = []; }
 });
 
-test("#101 uncertain delivery is never reposted, even with an untrusted imitation", async () => {
-  const config = cfg(), i = issue([]) as any;
+test("#101 an uncertain delivery is settled from the complete comment list and sent again only when it is missing", async () => {
+  const config = cfg(), i = issue([]) as any, start = Date.now(), minute = 60_000;
   const delivery = { stage: "paused", marker: "paused:build", attempt: "a1", text: "paused" };
   failWith = cmd => cmd[2] === "comment" ? "lost response" : null;
   try { await assert.rejects(deliver(config, "a/b", i, { delivery }), /lost response/); }
@@ -3885,11 +3888,33 @@ test("#101 uncertain delivery is never reposted, even with an untrusted imitatio
   const body = "<!-- software-factory:paused:build -->\npaused\n\n" + receipt("a1");
   calls.length = 0;
   i.comments = [c("stranger", body)];
-  assert.equal(await deliver(config, "a/b", i, getState(config, "a/b", 7)), false);
+  const pending = getState(config, "a/b", 7);
+  const again = (at: number) => { setState(config, "a/b", 7, structuredClone(pending)); return deliver(config, "a/b", i, getState(config, "a/b", 7), start + at); };
+  assert.equal(await again(minute), false, "too early to decide");
   i.comments = [c("alex", body)];
-  assert.equal(await deliver(config, "a/b", i, getState(config, "a/b", 7)), true);
+  assert.equal(await again(minute), true);
   assert.equal(getState(config, "a/b", 7).delivery, undefined);
   assert.equal(calls.length, 0);
+  // Only the complete list has the receipt: done without a second comment
+  const posts = () => calls.filter(x => x.cmd[2] === "comment").length;
+  i.comments = [];
+  try {
+    issueViews[7] = { comments: [c("alex", body)] };
+    assert.equal(await again(5 * minute), true);
+    assert.equal(posts(), 0);
+    // Missing there too, an imitation does not count: sent again once, then the wait doubles
+    issueViews[7] = { comments: [c("stranger", body)] };
+    failWith = cmd => cmd[2] === "comment" ? "HTTP 403" : null;
+    await assert.rejects(again(5 * minute), /403/);
+    assert.equal(posts(), 1);
+    const twice = getState(config, "a/b", 7);
+    assert.equal(twice.delivery!.tries, 2);
+    failWith = () => null;
+    assert.equal(await deliver(config, "a/b", i, twice, start + 10 * minute), false);
+    assert.equal(await deliver(config, "a/b", i, twice, start + 12 * minute), true);
+    assert.equal(posts(), 2);
+    assert.equal(getState(config, "a/b", 7).delivery, undefined);
+  } finally { failWith = () => null; delete issueViews[7]; }
 });
 
 test("#101 acceptance requires issue and PR receipts bound to the original head", () => {
@@ -3952,4 +3977,38 @@ test("#101 a stop completed after a restart is reported in the project language;
   const posted = calls.find(x => x.cmd[1] === "issue" && x.cmd[2] === "comment")?.stdin ?? "";
   assert.ok(!/\*\*Grund:\*\* Stopped/.test(posted), posted);
   assert.equal(new SessionStore(config.dataDir).load(active.sessionId).status, "stopped");
+});
+
+test("#101 a build resumes after its own push and its own new PR, never after someone else's", async () => {
+  const config = cfg(), own = [FULL_SHA, "c".repeat(40)], url = "https://github.com/a/b/pull/8";
+  const before: Remote = { branch: "a".repeat(40), truncated: false, comments: [], latest: { number: 5, state: "CLOSED" } };
+  const pull = (patch = {}) => ({ url, state: "OPEN", headRefOid: FULL_SHA, baseRefName: "main", isCrossRepository: false,
+    author: { login: "alex" }, comments: { totalCount: 0, nodes: [] as any[] }, ...patch });
+  const latest = { number: 8, state: "OPEN" };
+  const check = (base: Remote, now: Partial<Remote>, phase: "build" | "check" = "build") =>
+    checkRemote(config, "a/b", phase, JSON.parse(JSON.stringify({ at: "", phase, count: 1, own, baseline: baseline(config, "a/b", base) })), { ...base, ...now });
+  await check(before, { branch: FULL_SHA });
+  await check(before, { branch: FULL_SHA, latest, pull: pull() });
+  await check(before, { branch: "c".repeat(40) }); // pushed earlier, later commits only local
+  await assert.rejects(check(before, { branch: "e".repeat(40) }), /changed/);
+  await assert.rejects(check(before, { branch: null }), /changed/);
+  await assert.rejects(check(before, { branch: FULL_SHA }, "check"), /changed/);
+  await assert.rejects(check(before, { branch: FULL_SHA, latest, pull: pull({ author: { login: "stranger" } }) }), /changed/);
+  await assert.rejects(check(before, { branch: FULL_SHA, latest: { number: 8, state: "MERGED" } }), /changed/);
+  // An existing PR moves with the push; a comment on it or its replacement still blocks
+  const open: Remote = { ...before, latest, pull: pull({ headRefOid: before.branch }) };
+  await check(open, { branch: FULL_SHA, pull: pull() });
+  await assert.rejects(check(open, { branch: FULL_SHA, pull: pull({ comments: { totalCount: 1, nodes: [c("x", "hi")] } }) }), /changed/);
+  await assert.rejects(check(open, { branch: FULL_SHA, latest: { number: 9, state: "OPEN" }, pull: pull({ url: url.replace("8", "9") }) }), /changed/);
+});
+
+test("#101 a report that never reached the comment is not an uncertain publication", async () => {
+  const config = cfg(), i = issue([]) as any;
+  await launch(config, "a/b", i, "build", "new");
+  const { sessionId, attempt } = getState(config, "a/b", 7).active!, dir = workOf(config.dataDir);
+  writeFileSync(join(dir, "report-intent.json"), JSON.stringify({ attempt, phase: "build", status: "accepting" }));
+  writeFileSync(join(dir, "claude.jsonl"), result({ result: LIMIT }));
+  await finish(config, { name: "sf-a-b-7", repo: "a/b", issue: 7, phase: "build", mode: "new", model: "opus", running: false,
+    sessionId, attempt, startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(), exitCode: 1 });
+  assert.equal(getState(config, "a/b", 7).resume?.cause, "limit");
 });
