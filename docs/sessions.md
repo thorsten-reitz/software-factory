@@ -129,9 +129,8 @@ directory. Never mount the entire session into a container.
   continuation returns to paused and stays resumable. The issue then continues
   as before (next tick, or one automatic restart of a lost run). A failed
   `docker run` is ambiguous: the reservation stays until the next successful
-  Docker inventory shows no container, then the start is rolled back the same
-  way. A reserved container that disappears after starting is recorded as
-  failed with a comment; inspect the session and request an explicit retry.
+  Docker inventory confirms absence. A failed launch without job evidence
+  rolls back. If there is evidence of execution the recovery rules below apply.
   Never manually start a second writer. A reservation that does not match its
   session or container blocks only its own issue (`session:reconcile-error`).
 - Legacy jobs without session labels finish through the old reader. Before
@@ -196,9 +195,46 @@ index, tracked changes and non-ignored untracked content. Untracked content
 beyond 128 MiB counts by name, mode, size and modification time instead.
 Resume skips repository installation scripts to protect in-progress files.
 Missing or inconsistent evidence stops startup. A stale Markdown handover
-alone neither authorises nor prevents recovery. This path covers ordinary
-usage-limit pauses. Crash reconciliation and restored-session activation
-are separate steps.
+alone neither authorises nor prevents recovery. Restored-session activation remains separate.
+
+## After a crash or provider outage
+
+- Restart with the original data directory. A matching container keeps running.
+  Conflicting reservations block scheduling. Operator stops are recorded before
+  killing a job. Holds and repository pauses still prevent launches.
+- The runner checks the active reservation against a fresh Docker inventory.
+  If a container disappeared, it uses an exit observation or the latest
+  attempt checkpoint. The container must reproduce its Git fingerprint before
+  resuming. With no trustworthy evidence, inspect the files and explicitly
+  retry. No Git commands run against the job checkout on the host.
+- Lost work and transient provider errors use per-issue delays of 1, 5 and
+  15 minutes, within the existing total continuation budget. Usage limits
+  still pause the whole provider. Authentication failures wait for an
+  authorised `/factory resume` after checking credentials. A different token
+  requires a fresh retry under the existing identity policy.
+- Before resuming, the runner compares the current specification, remote
+  branch, open PR and comments with the saved launch state. A build may
+  resume after its own work: a branch head that equals the HEAD or the pushed
+  branch recorded with its last observation, and a first PR opened by the
+  factory's account. Acceptance also checks CI and the original head. A foreign
+  push, any comment on the PR, another remote change, an older
+  pause without a baseline, multiple matching PRs or incomplete comment
+  history (more than 100 comments) can prevent automatic recovery.
+- Each session attempt can publish one terminal comment. The image writes
+  `report-intent.json` before changing labels and `report-sending` right
+  before the comment. Until then the agent can repeat the report, for example
+  after a failed label change, and the runner treats nothing as published. The
+  image appends a hidden attempt identifier to the issue and any acceptance comment. The runner recognises
+  an already published result by the factory account, marker, attempt,
+  transition and applicable PR and verification evidence. Normal build and
+  CI checks still apply. Inspect the issue, PR and actual branch before
+  using `/factory retry` when publication is uncertain.
+- Runner status changes use a durable `delivery` record in issue state.
+  After a POST with an unknown result the runner waits three minutes and
+  reads the complete comment list. A matching factory receipt clears the
+  record; if it is missing, the comment is sent again. The wait doubles with
+  each try, up to an hour. The log shows `session:recovery` with
+  `uncertain_write`. In rare cases a comment can appear twice.
 
 ## Report progress privately
 

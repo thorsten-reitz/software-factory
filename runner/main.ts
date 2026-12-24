@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { type Config, type Issue, type Container, type Phase, type Mode, CONFIG_PATH, EFFORTS, FACTORY_DIR, isPaused, loadConfig, modelConfigErrors } from "./config.ts";
 import { configureGitHub, log, run, gh, docker } from "./shell.ts";
 import { CONTAINER_UID, setContainerUid, readJobJson } from "./jobfiles.ts";
+import { deliver } from "./reconciliation.ts";
 import { RecoveryError, retryRequested } from "./recovery.ts";
 import { limitUntil } from "./limit.ts";
 import { heldUntil, stopDir, stopRequests, updateRunnerState } from "./control.ts";
@@ -26,7 +27,7 @@ import { pipelinesPass } from "./pipelines.ts";
 import { branchRules, isOwnRebase, reviewUpdateReason } from "./build-check.ts";
 import { capture } from "./session-history.ts";
 import { containerWork, quarantine, sessions } from "./session-work.ts";
-import { reconcile, listContainers, launch as startJob, finish, reusableVerify, markReady } from "./jobs.ts";
+import { containerName, reconcile, listContainers, launch as startJob, finish, reusableVerify, markReady } from "./jobs.ts";
 import {
   type CiCheck, REBASE_WAIT_MS, ciGate, failingLog, gateRed, gateTimeout, gateToReview, isPlatformSpec, requestRebase, requiredChecks, startGate,
 } from "./ci.ts";
@@ -131,12 +132,17 @@ const RECOVERY_RECHECK_MS = 15 * 60_000;
  */
 async function recoveryBlocked(cfg: Config, repo: string, issue: Issue, phase: Phase, code: string) {
   const state = getState(cfg, repo, issue.number);
+  const recoveryBlocked = { code, at: new Date().toISOString() };
   if (code !== "reserved" && state.recoveryBlocked?.code !== code) {
     const t = texts(await projectLanguage(repo));
     const status = stageOf(issue) === "failed" ? "failed" : "paused";
-    await comment(repo, issue.number, `${status}:${phase}`, t.resumeBlocked(t.recoveryReasons[code] ?? code));
+    const attempt = (state.resume?.attempt ?? state.lastSession ?? "legacy") + "-blocked-" + code;
+    await deliver(cfg, repo, issue, { ...state, recoveryBlocked, delivery: {
+      attempt, stage: status, marker: `${status}:${phase}`, text: t.resumeBlocked(t.recoveryReasons[code] ?? code),
+    } });
+    return;
   }
-  setState(cfg, repo, issue.number, { ...getState(cfg, repo, issue.number), recoveryBlocked: { code, at: new Date().toISOString() } });
+  setState(cfg, repo, issue.number, { ...state, recoveryBlocked });
 }
 
 async function tickRepo(cfg: Config, repo: string, containers: Container[], slots: { free: number }) {
@@ -301,6 +307,8 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     else if (current === "paused") {
       const r = getState(cfg, repo, issue.number).resume;
       const retry = retryRequested(answers.at(-1)?.body);
+      if (!retry && (r?.cause === "uncertain_write" ||
+          (r?.cause === "credentials" && answers.at(-1)?.body.trim() !== "/factory resume"))) continue;
       if (r && !retry && Date.now() < Date.parse(r.at)) continue;
       const blockedAt = Date.parse(getState(cfg, repo, issue.number).recoveryBlocked?.at ?? "");
       if (!retry && Number.isFinite(blockedAt) && Date.now() - blockedAt < RECOVERY_RECHECK_MS) continue;
@@ -414,6 +422,20 @@ async function runTick(cfg: Config) {
   let containers = await listContainers();
   try { for (const f of sessions(cfg).sweepMerged()) log("retention:error", f); } catch (e) { log("retention:error", { error: String(e) }); }
   const stops = stopRequests(cfg);
+  // Persist stop intent before killing anything, including a container that
+  // vanished between the operator request and the first inventory.
+  if (stops.size) {
+    for (const s of sessions(cfg).list().sessions) {
+      const name = containerName(s.repo, s.issue);
+      if (!stops.has(name)) continue;
+      // An unreadable state concerns only its own issue; it must not end the tick for the whole factory
+      try {
+        const state = getState(cfg, s.repo, s.issue);
+        if (state.active?.sessionId === s.sessionId)
+          setState(cfg, s.repo, s.issue, { ...state, active: { ...state.active, stop: true } });
+      } catch (e) { log("job:stop-error", { repo: s.repo, issue: s.issue, error: String(e).slice(0, 300) }); }
+    }
+  }
 
   // 1. Beendete Container auswerten, auf der Admin-Seite gestoppte und zu lange laufende beenden und als Fehlschlag erfassen
   for (const c of containers) {
@@ -427,11 +449,11 @@ async function runTick(cfg: Config) {
         } catch (e) { log("checkpoint:error", { container: c.name, error: String(e) }); }
       }
       const stop = stops.get(c.name);
-      if (stop) {
-        log("job:stopped", { repo: c.repo, issue: c.issue, reason: "Admin-Seite", login: stop.login });
+      if (stop || (c.sessionId && getState(cfg, c.repo, c.issue).active?.stop)) {
+        log("job:stopped", { repo: c.repo, issue: c.issue, reason: "Admin-Seite", login: stop?.login });
         await docker(["kill", c.name]);
         await finish(cfg, { ...c, running: false, exitCode: 137, finishedAt: new Date().toISOString() },
-          texts(await projectLanguage(c.repo)).stoppedBy(stop.login || "?"));
+          texts(await projectLanguage(c.repo)).stoppedBy(stop?.login || "?"));
         continue;
       }
       const minutes = (Date.now() - Date.parse(c.startedAt)) / 60000;

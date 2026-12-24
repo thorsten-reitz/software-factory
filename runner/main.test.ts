@@ -2,6 +2,8 @@
 // Ausführen: node --test runner/main.test.ts   (Node 22.6+; braucht kein GitHub, kein Docker, keine Tokens)
 
 import { recoveryDecision, RecoveryError, runtimeBinding, retryRequested } from "./recovery.ts";
+import { baseline, deliver, published, receipt, checkRemote, type Remote } from "./reconciliation.ts";
+import { retryAt, providerFailure } from "./limit.ts";
 import { SessionStore } from "./sessions.ts";
 import { getState, setState } from "./issues.ts";
 import { mounts, revisionOf } from "./session-work.ts";
@@ -54,7 +56,7 @@ async function pausedSession(config: Config, mode: "rework" | "update" | "reveri
   store.finishAttempt(sessionId, attempt, "interrupted", new Date().toISOString(), { nativeId: "original" });
   store.update(sessionId, { status: "paused" });
   setState(config, "a/b", 7, { resume: { sessionId, revision, at: new Date().toISOString(), phase: "build", count: 1,
-    model, effort, attempt, mode, fingerprint: "b".repeat(64) } });
+    model, effort, attempt, mode, baseline: baseline(config, "a/b", { branch: null, comments: [], truncated: false }), fingerprint: "b".repeat(64) } });
   return { store, sessionId, root, revision };
 }
 
@@ -374,6 +376,7 @@ const doneIssues: Record<string, any[]> = {};
 const indexFiles: Record<string, string> = {};
 const ALL_STATUS_LABELS =["new", "checking", "question", "rejected", "waiting", "approved", "working", "accepting", "review", "done", "failed", "paused"]
   .map((s) => `factory:${s}`);
+let recoveryComments: any[] = [];
 (globalThis as any).Bun = {
   spawn(cmd: string[], opts: any) {
     const call: Call = { cmd, stdin: "", env: opts?.env };
@@ -419,7 +422,10 @@ const ALL_STATUS_LABELS =["new", "checking", "question", "rejected", "waiting", 
       out = (String(cmd[2]) === "repos/a/b/compare/main...factory/7" ? mergeShas : sinceCompare) + "\n";
     }
     if (cmd[0] === "docker" && cmd[1] === "logs") out = containerLog;
-    if (cmd[0] === "gh" && cmd[1] === "api" && cmd[2] === "graphql" && cmd.some((x) => String(x).includes("updatePullRequestBranch"))) {
+    if (cmd[2] === "graphql" && cmd.some(x => x.includes("query Recovery("))) {
+      out = JSON.stringify({ data: { repository: { ref: null, pullRequests: { nodes: [] },
+        issue: { comments: { totalCount: recoveryComments.length, nodes: recoveryComments } } } } });
+    } else if (cmd[0] === "gh" && cmd[1] === "api" && cmd[2] === "graphql" && cmd.some((x) => String(x).includes("updatePullRequestBranch"))) {
       out = rebaseReplyHead + "\n";
     } else if (cmd[0] === "gh" && cmd[1] === "api") {
       const path = String(cmd.find((x) => x.startsWith("repos/")) ?? "");
@@ -3814,4 +3820,195 @@ test("#101 a rebuilt job image with the same Claude Code version resumes", async
     await launch(config, "a/b", issue([]) as any, "build", "resume");
     assert.ok(lastRun().includes("RESUME=1") && lastRun().includes("RESUME_CLI=1"));
   } finally { claudeVersion = saved; }
+});
+
+test("#101 backoff is bounded and authentication waits for the operator", () => {
+  assert.deepEqual([1, 2, 3, 4].map(n => retryAt(n, 0)?.getTime()), [60000, 300000, 900000, undefined]);
+  assert.equal(providerFailure("API Error: 529 overloaded_error"), "outage");
+  assert.equal(providerFailure("HTTP 401 authentication_error"), "credentials");
+  assert.equal(providerFailure("tests failed"), undefined);
+});
+
+test("#101 a lost container uses the checkpoint and rechecks GitHub before the next attempt", async () => {
+  const { reconcile } = await import("./jobs.ts");
+  const config = cfg(), i = issue([]) as any;
+  const { store, sessionId } = await pausedSession(config);
+  await launch(config, "a/b", i, "build", "resume");
+  const active = getState(config, "a/b", 7).active!;
+  const dir = workOf(config.dataDir);
+  writeFileSync(join(dir, "checkpoint.json"), JSON.stringify({ attempt: active.attempt, at: new Date().toISOString(),
+    text: "Work in progress", git: { head: FULL_SHA, fingerprint: "d".repeat(64) } }));
+  calls.length = 0;
+  assert.ok(await reconcile(config, "a/b", i, []));
+  const state = getState(config, "a/b", 7);
+  assert.equal(state.resume?.cause, "lost");
+  assert.equal(state.resume?.fingerprint, "d".repeat(64));
+  assert.equal(store.load(sessionId).status, "paused");
+  assert.equal(limitUntil(config), 0);
+  assert.ok(!calls.some(x => x.cmd.includes("software-factory=1")));
+  const remote: Remote = { branch: null, truncated: false, comments: [] };
+  await checkRemote(config, "a/b", "build", state.resume!, remote);
+  // The checkpoint's own commit on the branch is this session's push; any other commit is foreign
+  await checkRemote(config, "a/b", "build", state.resume!, { ...remote, branch: FULL_SHA });
+  for (const change of [{ branch: "e".repeat(40) }, { truncated: true },
+    { comments: [c("alex", "<!-- software-factory:accepting:build -->")] }])
+    await assert.rejects(checkRemote(config, "a/b", "build", state.resume!, { ...remote, ...change }), /Remote branch/);
+  state.resume!.at = new Date(0).toISOString();
+  setState(config, "a/b", 7, state);
+  await launch(config, "a/b", i, "build", "resume");
+  assert.equal(labelOf(lastRun(), "sf.continues"), active.attempt);
+});
+
+test("#101 crash between issue publication and local status does not replay an approval", async () => {
+  const { reconcile } = await import("./jobs.ts");
+  const config = cfg(), i = issue([]) as any;
+  await launch(config, "a/b", i, "check", "new");
+  const { sessionId, attempt } = getState(config, "a/b", 7).active!;
+  writeFileSync(join(workOf(config.dataDir), "report-intent.json"), JSON.stringify({ attempt, phase: "check", status: "approved" }));
+  writeFileSync(join(workOf(config.dataDir), "report-sending"), "");
+  i.labels = [{ name: "factory:approved" }];
+  recoveryComments = i.comments = [c("alex", "<!-- software-factory:approved:check -->\nOK\n" + receipt(attempt))];
+  calls.length = 0;
+  try {
+    assert.ok(await reconcile(config, "a/b", i, []));
+    assert.equal(await reconcile(config, "a/b", i, []), false);
+    const state = getState(config, "a/b", 7);
+    assert.equal(state.scenarios?.sessionId, sessionId);
+    assert.equal(new SessionStore(config.dataDir).load(sessionId).status, "completed");
+    assert.ok(!calls.some(x => ["edit", "comment", "run"].includes(x.cmd[2])));
+  } finally { recoveryComments = []; }
+});
+
+test("#101 an uncertain delivery is settled from the complete comment list and sent again only when it is missing", async () => {
+  const config = cfg(), i = issue([]) as any, start = Date.now(), minute = 60_000;
+  const delivery = { stage: "paused", marker: "paused:build", attempt: "a1", text: "paused" };
+  failWith = cmd => cmd[2] === "comment" ? "lost response" : null;
+  try { await assert.rejects(deliver(config, "a/b", i, { delivery }), /lost response/); }
+  finally { failWith = () => null; }
+  const body = "<!-- software-factory:paused:build -->\npaused\n\n" + receipt("a1");
+  calls.length = 0;
+  i.comments = [c("stranger", body)];
+  const pending = getState(config, "a/b", 7);
+  const again = (at: number) => { setState(config, "a/b", 7, structuredClone(pending)); return deliver(config, "a/b", i, getState(config, "a/b", 7), start + at); };
+  assert.equal(await again(minute), false, "too early to decide");
+  i.comments = [c("alex", body)];
+  assert.equal(await again(minute), true);
+  assert.equal(getState(config, "a/b", 7).delivery, undefined);
+  assert.equal(calls.length, 0);
+  // Only the complete list has the receipt: done without a second comment
+  const posts = () => calls.filter(x => x.cmd[2] === "comment").length;
+  i.comments = [];
+  try {
+    issueViews[7] = { comments: [c("alex", body)] };
+    assert.equal(await again(5 * minute), true);
+    assert.equal(posts(), 0);
+    // Missing there too, an imitation does not count: sent again once, then the wait doubles
+    issueViews[7] = { comments: [c("stranger", body)] };
+    failWith = cmd => cmd[2] === "comment" ? "HTTP 403" : null;
+    await assert.rejects(again(5 * minute), /403/);
+    assert.equal(posts(), 1);
+    const twice = getState(config, "a/b", 7);
+    assert.equal(twice.delivery!.tries, 2);
+    failWith = () => null;
+    assert.equal(await deliver(config, "a/b", i, twice, start + 10 * minute), false);
+    assert.equal(await deliver(config, "a/b", i, twice, start + 12 * minute), true);
+    assert.equal(posts(), 2);
+    assert.equal(getState(config, "a/b", 7).delivery, undefined);
+  } finally { failWith = () => null; delete issueViews[7]; }
+});
+
+test("#101 acceptance requires issue and PR receipts bound to the original head", () => {
+  const config = cfg(), i = { ...issue([]), labels: [{ name: "factory:accepting" }] };
+  const job = { attempt: "a1", phase: "accept", repo: "a/b", head: FULL_SHA } as any;
+  const report = { attempt: "a1", phase: "accept", status: "review", pr: "https://github.com/a/b/pull/8", prComment: true } as const;
+  const remote: Remote = { branch: FULL_SHA, truncated: false, comments: [c("alex", "<!-- software-factory:passed:accept -->\n" + receipt("a1"))],
+    pull: { headRefOid: FULL_SHA, state: "OPEN", url: report.pr, baseRefName: "main", isCrossRepository: false,
+      comments: { totalCount: 1, nodes: [c("alex", "<!-- software-factory:acceptance -->\n" + receipt("a1"))] } } };
+  assert.ok(published(config, job, i, remote, report));
+  assert.ok(!published(config, { ...job, head: "b".repeat(40) }, i, remote, report));
+  remote.pull!.comments.nodes = [];
+  assert.ok(!published(config, job, i, remote, report));
+});
+
+test("#101 a finished run that only mentions an HTTP error is not a provider outage", async () => {
+  for (const text of ["The endpoint still returns HTTP 500", "Login answers HTTP 401 for valid users"]) {
+    const config = cfg(), i = issue([]) as any;
+    await launch(config, "a/b", i, "build", "new");
+    const { sessionId, attempt } = getState(config, "a/b", 7).active!;
+    const end = (exitCode: number) => finish(config, { name: "sf-a-b-7", repo: "a/b", issue: 7, phase: "build", mode: "new", model: "opus",
+      running: false, sessionId, attempt, startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(), exitCode });
+    writeFileSync(join(workOf(config.dataDir), "claude.jsonl"), result({ result: text }));
+    await end(0);
+    assert.equal(getState(config, "a/b", 7).resume, undefined, text);
+    assert.equal(new SessionStore(config.dataDir).load(sessionId).status, "failed");
+  }
+});
+
+test("#101 a stop request survives an unreadable state of another issue", async () => {
+  const config = cfg({ repos: ["a/b"] }), i = issue([]) as any;
+  await launch(config, "a/b", i, "build", "new");
+  const { sessionId, attempt } = getState(config, "a/b", 7).active!;
+  const store = new SessionStore(config.dataDir);
+  store.create({ repo: "a/b", issue: 8, phase: "build", role: "builder", driver: "claude-code", model: "opus", effort: "default", originalMode: "new" }, "x");
+  writeFileSync(join(config.dataDir, "state", "a__b__8.json"), "{");
+  mkdirSync(join(config.dataDir, "stop"), { recursive: true });
+  for (const n of [7, 8]) writeFileSync(join(config.dataDir, "stop", `sf-a-b-${n}.json`), JSON.stringify({ login: "alex", at: new Date().toISOString() }));
+  runningContainers = { "sf-a-b-7": ["a/b", 7, "build"] };
+  containerExtra["sf-a-b-7"] = { labels: { "sf.session": sessionId, "sf.attempt": attempt } };
+  try { await tick(config); }
+  finally { runningContainers = {}; delete containerExtra["sf-a-b-7"]; }
+  assert.equal(store.load(sessionId).status, "stopped");
+});
+
+test("#101 a stop completed after a restart is reported in the project language; a live container is logged once", async () => {
+  const { reconcile } = await import("./jobs.ts");
+  const config = cfg(), i = issue([]) as any;
+  await launch(config, "a/b", i, "build", "new");
+  const state = getState(config, "a/b", 7), active = state.active!;
+  const live = { name: "sf-a-b-7", ...active, repo: "a/b", issue: 7, phase: "build", running: true } as any;
+  const lines: any[] = [], real = console.log;
+  console.log = (l: unknown) => { try { lines.push(JSON.parse(String(l))); } catch {} };
+  try { for (let n = 0; n < 3; n++) assert.equal(await reconcile(config, "a/b", i, [live]), false); }
+  finally { console.log = real; }
+  assert.equal(lines.filter(l => l.code === "live").length, 1);
+  setState(config, "a/b", 7, { ...state, active: { ...active, stop: true } });
+  calls.length = 0;
+  await finish(config, { ...live, mode: "new", model: "opus", running: false, startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(), exitCode: 137 });
+  const posted = calls.find(x => x.cmd[1] === "issue" && x.cmd[2] === "comment")?.stdin ?? "";
+  assert.ok(!/\*\*Grund:\*\* Stopped/.test(posted), posted);
+  assert.equal(new SessionStore(config.dataDir).load(active.sessionId).status, "stopped");
+});
+
+test("#101 a build resumes after its own push and its own new PR, never after someone else's", async () => {
+  const config = cfg(), own = [FULL_SHA, "c".repeat(40)], url = "https://github.com/a/b/pull/8";
+  const before: Remote = { branch: "a".repeat(40), truncated: false, comments: [], latest: { number: 5, state: "CLOSED" } };
+  const pull = (patch = {}) => ({ url, state: "OPEN", headRefOid: FULL_SHA, baseRefName: "main", isCrossRepository: false,
+    author: { login: "alex" }, comments: { totalCount: 0, nodes: [] as any[] }, ...patch });
+  const latest = { number: 8, state: "OPEN" };
+  const check = (base: Remote, now: Partial<Remote>, phase: "build" | "check" = "build") =>
+    checkRemote(config, "a/b", phase, JSON.parse(JSON.stringify({ at: "", phase, count: 1, own, baseline: baseline(config, "a/b", base) })), { ...base, ...now });
+  await check(before, { branch: FULL_SHA });
+  await check(before, { branch: FULL_SHA, latest, pull: pull() });
+  await check(before, { branch: "c".repeat(40) }); // pushed earlier, later commits only local
+  await assert.rejects(check(before, { branch: "e".repeat(40) }), /changed/);
+  await assert.rejects(check(before, { branch: null }), /changed/);
+  await assert.rejects(check(before, { branch: FULL_SHA }, "check"), /changed/);
+  await assert.rejects(check(before, { branch: FULL_SHA, latest, pull: pull({ author: { login: "stranger" } }) }), /changed/);
+  await assert.rejects(check(before, { branch: FULL_SHA, latest: { number: 8, state: "MERGED" } }), /changed/);
+  // An existing PR moves with the push; a comment on it or its replacement still blocks
+  const open: Remote = { ...before, latest, pull: pull({ headRefOid: before.branch }) };
+  await check(open, { branch: FULL_SHA, pull: pull() });
+  await assert.rejects(check(open, { branch: FULL_SHA, pull: pull({ comments: { totalCount: 1, nodes: [c("x", "hi")] } }) }), /changed/);
+  await assert.rejects(check(open, { branch: FULL_SHA, latest: { number: 9, state: "OPEN" }, pull: pull({ url: url.replace("8", "9") }) }), /changed/);
+});
+
+test("#101 a report that never reached the comment is not an uncertain publication", async () => {
+  const config = cfg(), i = issue([]) as any;
+  await launch(config, "a/b", i, "build", "new");
+  const { sessionId, attempt } = getState(config, "a/b", 7).active!, dir = workOf(config.dataDir);
+  writeFileSync(join(dir, "report-intent.json"), JSON.stringify({ attempt, phase: "build", status: "accepting" }));
+  writeFileSync(join(dir, "claude.jsonl"), result({ result: LIMIT }));
+  await finish(config, { name: "sf-a-b-7", repo: "a/b", issue: 7, phase: "build", mode: "new", model: "opus", running: false,
+    sessionId, attempt, startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(), exitCode: 1 });
+  assert.equal(getState(config, "a/b", 7).resume?.cause, "limit");
 });

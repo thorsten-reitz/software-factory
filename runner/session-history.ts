@@ -31,13 +31,14 @@ export function capture(store: SessionStore, s: Session, final = false) {
     atomic(join(dir, "handover.md"), clean(note.text));
     atomic(join(dir, "checkpoint.json"), JSON.stringify({
       at: note.at, fingerprint: /^[a-f0-9]{64}$/.test(note.git?.fingerprint) ? note.git.fingerprint : null,
+      ...(sha(note.git?.head) ? { head: note.git.head } : {}), ...(sha(note.git?.pushed) ? { pushed: note.git.pushed } : {}),
     }));
     if (!final) render(store, s);
   }
   if (!final) return;
   const observed = record(work, "workspace.json", id)?.git;
   if (sha(observed?.head)) atomic(join(dir, "workspace.json"), JSON.stringify({
-    head: observed.head, dirty: observed.dirty === true,
+    head: observed.head, dirty: observed.dirty === true, ...(sha(observed.pushed) ? { pushed: observed.pushed } : {}),
     fingerprint: /^[a-f0-9]{64}$/.test(observed.fingerprint) ? observed.fingerprint : null,
   }));
   for (const [from, to] of [["status.json", "report.json"], ["steps.jsonl", "steps.jsonl"]]) {

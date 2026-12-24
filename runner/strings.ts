@@ -136,6 +136,7 @@ type ProjectText = {
   incidentResolvedOpen: (source: IncidentInfo["source"]) => string;
   incidentDuplicate: (keep: number) => string;
   claimed: string;
+  interrupted: (when: string, n: number) => string;
   paused: (when: string, n: number, max: number) => string;
   failed: (problem: string, detail: string) => string;
   lost: string;
@@ -238,7 +239,12 @@ export const TEXT: Record<Lang, ProjectText> = {
       `### ⏸️ Fortsetzung nicht möglich\n\n**Grund:** ${reason}\n\n` +
       `Der Arbeitsstand der unterbrochenen Session bleibt auf dem Server erhalten. Die Factory prüft alle 15 Minuten erneut.\n\n` +
       `_Um neu zu beginnen, schreib \`/factory retry\` als eigenen Kommentar: Die Factory startet dann mit den aktuellen Einstellungen und dem gepushten Stand._`,
+    interrupted: (when, n) => `Lauf unterbrochen. Die Factory prüft ab ${when} den gespeicherten Arbeitsstand (Versuch ${n} von 3).`,
     recoveryReasons: {
+      publication_changed: "Branch, Pull Request oder veröffentlichte Meldungen haben sich geändert oder sind unvollständig.",
+      ci_changed: "Die CI-Prüfungen der Abnahme sind nicht mehr grün.",
+      credentials: "Anmeldung fehlgeschlagen. Nach Prüfung desselben Kontos mit /factory resume fortsetzen oder mit /factory retry neu starten.",
+      uncertain_write: "Die Veröffentlichung ist unklar. Bitte Issue und Pull Request prüfen. Nur mit /factory retry neu starten.",
       task_changed: "Die Spec hat sich seit der Unterbrechung geändert.",
       identity_mismatch: "Phase, Modell oder Aufwand passen nicht mehr zur unterbrochenen Session.",
       invalid_budget: "Die erlaubten Fortsetzungen sind ausgeschöpft.",
@@ -378,7 +384,12 @@ export const TEXT: Record<Lang, ProjectText> = {
       `### ⏸️ Cannot resume\n\n**Reason:** ${reason}\n\n` +
       `The interrupted session's working state stays on the server. The factory checks again every 15 minutes.\n\n` +
       `_To start over, post \`/factory retry\` as a comment of its own: the factory then starts with the current settings and the pushed state._`,
+    interrupted: (when, n) => `Run interrupted. The factory will check the saved workspace from ${when} (attempt ${n} of 3).`,
     recoveryReasons: {
+      publication_changed: "Branch, pull request or published reports changed or cannot be verified.",
+      ci_changed: "The acceptance checks are no longer green.",
+      credentials: "Authentication failed. Verify the same account, then post /factory resume or use /factory retry to start fresh.",
+      uncertain_write: "Publication is uncertain. Inspect the issue and pull request before explicitly starting over with /factory retry.",
       task_changed: "The spec changed since the interruption.",
       identity_mismatch: "Phase, model or effort no longer match the interrupted session.",
       invalid_budget: "The allowed resumes are used up.",
