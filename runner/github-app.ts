@@ -18,6 +18,20 @@ type AuthConfig = Pick<Config, "githubApps" | "infisical">;
 export type TokenPermissions = Partial<Record<"contents" | "pull_requests" | "issues" | "workflows" | "actions" | "checks" | "statuses", "read" | "write">>;
 export type GitHubAuth = { token: string; expires: number; login: string; email?: string; permissions?: TokenPermissions };
 
+/**
+ * GitHub answers 404 for the installation of a repository: the app has no access to it ("Only select repositories"), or
+ * it does not exist. The text keeps "HTTP 404", which callers read as "not found".
+ */
+export class AppAccessError extends Error {
+  readonly app: string;
+  readonly repo: string;
+  constructor(app: string, repo: string) {
+    super(`GitHub App: HTTP 404, app ${app} has no access to ${repo}`);
+    this.app = app;
+    this.repo = repo;
+  }
+}
+
 const OWNER = /^[a-z0-9][a-z0-9_-]{0,38}$/i;
 const REPOSITORY = /^(?!\.\.?$)[a-z0-9._-]{1,100}$/i;
 const KEY_DIR = "/etc/software-factory";
@@ -75,7 +89,9 @@ export function appTokenIssuer(fetcher = fetch, now = Date.now, readKey = localK
     const key = keyRef ? await resolve(cfg.infisical, "github", fetcher)(keyRef) : readKey(keyFile!);
     const jwt = jwtFor(appId, key, now());
     const installation = repo
-      ? await request(`/repos/${owner}/${repo}/installation`, jwt)
+      ? await request(`/repos/${owner}/${repo}/installation`, jwt).catch((e) => {
+          throw e instanceof Error && e.message === "GitHub App: HTTP 404" ? new AppAccessError(slug, `${owner}/${repo}`) : e;
+        })
       : await request(`/app/installations/${installationId}`, jwt);
     if (installation?.id !== installationId || installation.app_id !== appId ||
         installation.app_slug !== slug || installation.account?.login?.toLowerCase() !== owner ||

@@ -3,7 +3,7 @@ import { generateKeyPairSync, verify } from "node:crypto";
 import { test } from "node:test";
 import type { Config, Comment, Issue } from "./config.ts";
 import { credentialResolver } from "./credentials.ts";
-import { appTokenIssuer } from "./github-app.ts";
+import { AppAccessError, appTokenIssuer } from "./github-app.ts";
 import { humanCommentsSinceFactory, lastFactoryMarker, sameLogin, setFactoryLogin } from "./issues.ts";
 import { buildPrompt } from "./prompt.ts";
 import { githubTarget, jobGitIdentity } from "./shell.ts";
@@ -147,6 +147,10 @@ test("wrong installation, removed grant and missing key fail closed without expo
       return true;
     });
   }
+  // A repository missing from the installation is named, with the app that needs access; other failures are not relabelled
+  await assert.rejects(issuer(cfg, "thorsten-reitz/sample"), (e: unknown) => e instanceof AppAccessError &&
+    e.app === "factory-tr" && e.repo === "thorsten-reitz/sample" && e.message === "GitHub App: HTTP 404, app factory-tr has no access to thorsten-reitz/sample");
+  await assert.rejects(issuer(cfg, "wetransform/sample"), (e: unknown) => !(e instanceof AppAccessError));
   assert.ok(paths.every((p) => !p.endsWith("/access_tokens")));
   wrongInstallation.delete("wetransform");
   assert.equal((await issuer(cfg, "wetransform/sample"))?.login, "factory-wt[bot]");

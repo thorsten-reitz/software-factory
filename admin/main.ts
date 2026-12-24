@@ -34,7 +34,7 @@ import { comparePeriods, computeStats, statRows, statsCommand, type Lang } from 
 import { ciWaiting, currentStep, eventsAll, issueTimeline, knownGates, metricsOf, needsOf, refreshRepoGates } from "./timeline.ts";
 import { backupView, checksView, grafanaLinks, serverCapacity } from "./health.ts";
 import { indexByIssue, repoLanes } from "./overview.ts";
-import { fetchReleases, highestTag, readReleaseState, repoFromRemote, rollbackTarget, versionView } from "./release.ts";
+import { fetchReleases, highestTag, readReleaseState, repoFromRemote, rollbackTarget, versionView, withTags } from "./release.ts";
 import { REPO_ACTIONS, attachableRepos, repoCommand, resetRepoCaches, type RepoActionKind } from "./repos.ts";
 
 export { ATTENTION };
@@ -143,10 +143,18 @@ async function releaseRepo(cfg: Config): Promise<string | null> {
   return cfg.factoryRepo && /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(cfg.factoryRepo) ? cfg.factoryRepo : null;
 }
 
-/** Neueste Veröffentlichung (aus dem Zwischenspeicher, höchstens alle 10 Minuten von GitHub) */
-async function latestVersion(cfg: Config): Promise<string | null> {
+/** Veröffentlichungen von GitHub (höchstens alle 10 Minuten). Bei einem Fehler ergänzt um die Tags, die Git schon geholt hat. */
+async function knownReleases(cfg: Config) {
   const repo = await releaseRepo(cfg);
-  return repo ? (await fetchReleases(repo)).releases.at(-1)?.tag ?? null : null;
+  const found = repo ? await fetchReleases(repo) : { releases: [], error: "no-repo", access: null };
+  if (!found.error) return { repo, ...found };
+  const tags = (await git("tag", "--list", "v*").catch(() => "")).split("\n").map((t) => t.trim()).filter(Boolean);
+  return { repo, ...found, releases: withTags(found.releases, tags, repo) };
+}
+
+/** Neueste Veröffentlichung, für das Log einer Aktion */
+async function latestVersion(cfg: Config): Promise<string | null> {
+  return (await knownReleases(cfg)).releases.at(-1)?.tag ?? null;
 }
 
 async function versionInfo(cfg: Config) {
@@ -162,11 +170,10 @@ async function versionInfo(cfg: Config) {
   const runningTag = running && /^[0-9a-f]{4,40}$/.test(running)
     ? highestTag((await git("tag", "--points-at", running, "--list", "v*").catch(() => "")).split("\n").map((t) => t.trim()))
     : null;
-  const repo = await releaseRepo(cfg);
-  const { releases, error } = repo ? await fetchReleases(repo) : { releases: [], error: "no-repo" };
+  const { repo, releases, error, access } = await knownReleases(cfg);
   return {
     running, runningTag, onDisk, behind: Number.isInteger(behind) ? behind : null, imageCreated, repo,
-    ...versionView(readReleaseState(cfg), runningTag, releases, error),
+    ...versionView(readReleaseState(cfg), runningTag, releases, error, access),
   };
 }
 

@@ -611,7 +611,7 @@ Use `factory-stats --seit DATE --bis DATE --modell build=opus` or `--aufwand bui
 | Preview link is missing | It appears after a successful HTTP probe. Check `preview.max`, the preview command in `.factory/setup.json`, DNS, ports and logs for `preview:crashed` |
 | Claude usage limit was reached | The Factory resumes after the reset. If it happens repeatedly, lower `maxParallel` or use an API key |
 | New image is unavailable or rollout fails | Confirm the release workflow finished. Check registry access. Use `factory-rollout --status` to see the installed version |
-| Admin page cannot fetch release notes | Check the configured authentication for the Factory release repository. Rollout and rollback are available over SSH |
+| Admin page cannot fetch release notes | In App mode, add the Factory repository to the app's installation (**Repository access**), even if it is public. The page names the app and the repository. Otherwise check the configured authentication. Until then the page takes the latest version from the Git tags, like `factory-rollout`, and cannot show notes or **Not reversible** sections. It asks GitHub again after ten minutes |
 | Grafana is unreachable | Check DNS, `preview.domain`, `factory-obs compose ps` and Caddy validation. Use `factory-obs site` to regenerate the Caddy site |
 | No issue appeared for an alert | Check `incident:unmapped` or `incident:source-error` in the logs. Verify the project mapping and source access. Restart after changing `secrets.env` |
 | A closed incident did not reopen | The runner opens another issue when the alert recovers and fires again |
