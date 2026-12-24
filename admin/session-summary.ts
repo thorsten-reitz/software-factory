@@ -5,6 +5,8 @@ import { join } from "node:path";
 import { readJobJson } from "../runner/jobfiles.ts";
 import { attemptDir } from "../runner/session-work.ts";
 import { type Session, type SessionStore, validateSession } from "../runner/sessions.ts";
+import type { Lang } from "../runner/strings.ts";
+import { ADMIN_TEXT } from "./strings.ts";
 
 type Checkpoint = { at: string; freshness: "current" | "stale" | "unknown" };
 const sha = (v: unknown): v is string => typeof v === "string" && /^[a-f0-9]{40}$/.test(v);
@@ -22,7 +24,10 @@ export function interruption(value: unknown) {
     ? value : undefined;
 }
 
-export function sessionSummary(store: SessionStore, s: Session) {
+export function sessionSummary(store: SessionStore, s: Session, lang: Lang = "en") {
+  const T: Record<string, string> = ADMIN_TEXT[lang];
+  const word = (prefix: string, key: string) => T[prefix + key] ?? key;
+  const line = (key: string, vars: Record<string, string | undefined>) => T[key].replace(/\{(\w+)\}/g, (_, n) => vars[n] ?? "");
   validateSession(s, s.sessionId);
   const { sessionId, phase, role, originalMode, driver, model, effort, status, updatedAt, parentSessionId } = s;
   const attempts = store.attempts(s).map(({ attempt, startedAt, endedAt, outcome, continues }) =>
@@ -37,7 +42,7 @@ export function sessionSummary(store: SessionStore, s: Session) {
     cause = interruption(facts?.reason);
     const check = facts?.buildCheck;
     if (["passed", "failed", "reverify"].includes(check?.result))
-      verification = `Runner build check ${check.result}` + (sha(check.sha) ? ` for ${check.sha}` : "");
+      verification = line("summaryCheck", { result: word("summaryCheck_", check.result) }) + (sha(check.sha) ? ` · ${check.sha}` : "");
     const at = note?.at;
     if (typeof at !== "string" || !Number.isFinite(Date.parse(at)) || new Date(at).toISOString() !== at) continue;
     const freshness = a.attempt !== s.attempts.at(-1) ? "stale" :
@@ -47,17 +52,17 @@ export function sessionSummary(store: SessionStore, s: Session) {
   }
 
   const summary = [
-    `${s.repo}#${s.issue} · Session ${sessionId}`,
-    parentSessionId && `Retry of ${parentSessionId}`,
-    `${phase} / ${role} / ${originalMode} · ${driver} / ${model} / ${effort}`,
-    `${status} · Updated ${updatedAt}`,
-    checkpoint ? `Checkpoint ${checkpoint.at} · ${checkpoint.freshness}` : "No checkpoint recorded",
-    cause && `Interruption ${cause}`,
+    `${s.repo}#${s.issue} · ${line("summarySession", { id: sessionId })}`,
+    parentSessionId && line("summaryRetryOf", { id: parentSessionId }),
+    `${word("phase_", phase)} / ${role} / ${word("mode_", originalMode)} · ${driver} / ${model} / ${effort}`,
+    `${word("session_", status)} · ${line("summaryUpdated", { at: updatedAt })}`,
+    checkpoint ? line("summaryCheckpoint", { at: checkpoint.at, freshness: word("session_", checkpoint.freshness) }) : T.sessionNoCheckpoint,
+    cause && line("sessionCause", { reason: word("session_", cause) }),
     head && `Head ${head}`,
     verification,
-    "Attempts",
-    ...attempts.map(a => `${a.attempt} · ${a.startedAt} → ${a.endedAt ?? "running"} · ${a.outcome}` +
-      (a.continues ? ` · continues ${a.continues}` : "")),
+    line("sessionAttempts", { n: String(attempts.length) }),
+    ...attempts.map(a => `${a.attempt} · ${a.startedAt} → ${a.endedAt ?? T.session_running} · ${word("session_", a.outcome)}` +
+      (a.continues ? " " + line("sessionContinues", { id: a.continues }) : "")),
   ].filter(Boolean).join("\n");
   return { sessionId, phase, role, originalMode, driver, model, effort, status, updatedAt, parentSessionId, summary, attempts, checkpoint, cause };
 }

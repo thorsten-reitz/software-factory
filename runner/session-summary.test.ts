@@ -66,6 +66,11 @@ test("#110 freshness follows the last observation and a new attempt makes the ea
   assert.deepEqual(view().checkpoint, { at, freshness: "stale" });
   assert.equal(view().attempts[1].continues, "first");
   assert.match(view().summary, /continues first/);
+  const german = sessionSummary(store, store.load(sessionId), "de").summary;
+  assert.match(german, /Neuer Versuch nach /);
+  assert.match(german, /Bau \/ builder \/ erneut · claude-code \/ opus \/ high/);
+  assert.match(german, /Prüfpunkt .* · veraltet[\s\S]*Versuche \(2\)[\s\S]*Läuft \(setzt first fort\)/);
+  assert.doesNotMatch(german, /Checkpoint|Attempts|running|interrupted|Updated/);
 });
 
 test("#110 malformed or linked metadata cannot introduce text or fabricate a checkpoint", t => {

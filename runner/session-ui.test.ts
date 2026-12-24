@@ -23,6 +23,8 @@ const session = {
   effort: "high", status: "paused", eligibility: "resumable", updatedAt: "2026-12-01T00:00:00Z",
   attempts: [], summary: "<img src=x> [link](https://example.org)", cause: "outage",
   token: "version", canResume: true, canRetry: true, models: ["new-default", "other"], defaultModel: "new-default",
+  queued: undefined as undefined | { action: string; model?: string; at: string },
+  refused: undefined as undefined | { action: string; at: string; reason: string },
 };
 
 function page() {
@@ -124,4 +126,23 @@ test("only the configured default is labelled as such", async () => {
   await ui.refresh();
   const labels = ui.draw().all("option").map(o => o.children.join(""));
   assert.deepEqual(labels, ["new-default", "other"]);
+});
+
+test("a waiting request names the choice and can be withdrawn; a refused one is explained", async () => {
+  const ui = page(), at = "2026-12-01T00:00:00Z";
+  Object.assign(ui.settings.sessions[0], { eligibility: "queued", token: "", canResume: false, canRetry: false,
+    queued: { action: "retry", model: "other", at } });
+  await ui.refresh();
+  const text = (e: Element): string => e.children.map(c => typeof c === "string" ? c : text(c)).join(" ");
+  assert.match(text(ui.draw()), /Requested .* ago: Retry with other/);
+  const buttons = ui.draw().all("button");
+  assert.equal(buttons.length, 1);
+  await buttons[0].events.click();
+  assert.deepEqual(ui.posts, [{ repo: "a/b", issue: 7, sessionId: "id", action: "cancel" }]);
+  Object.assign(ui.settings.sessions[0], { eligibility: "resumable", token: "next", canResume: true, queued: undefined, cause: "credentials",
+    refused: { action: "retry", at, reason: "The branch changed." } });
+  await ui.refresh();
+  assert.match(text(ui.draw()), /Last request \(Retry, .* ago\) did not run: The branch changed\./);
+  await ui.draw().all("button")[0].events.click();
+  assert.match(ui.prompts.at(-1)!, /same account is signed in again/);
 });

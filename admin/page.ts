@@ -688,7 +688,8 @@ async function requestRecovery(panel, s, action, model) {
   if (panel !== sessionPanel || recovering.has(panel.key) || panel.submitted === s.token) return;
   const retry = action === "retry";
   if (retry ? !s.canRetry || !s.models.includes(model) : !s.canResume) return;
-  const impact = fmt(retry ? "sessionRetryImpact" : "sessionResumeImpact", { model: retry ? model : s.model });
+  const impact = fmt(retry ? "sessionRetryImpact" : "sessionResumeImpact", { model: retry ? model : s.model }) +
+    (!retry && s.cause === "credentials" ? "\\n\\n" + T.sessionConfirmAccount : "");
   if (!confirm(fmt(retry ? "sessionConfirmRetry" : "sessionConfirmResume", { issue: panel.key }) + "\\n\\n" + impact)) return;
   recovering.add(panel.key);
   panel.request++; // Ignore any read started before the operator acted.
@@ -705,7 +706,25 @@ async function requestRecovery(panel, s, action, model) {
     load();
   }
 }
+async function cancelRequest(panel, s) {
+  if (panel !== sessionPanel || recovering.has(panel.key)) return;
+  recovering.add(panel.key);
+  panel.request++;
+  renderDetail(last);
+  try { await post("/api/recovery", { repo: panel.repo, issue: panel.issue, sessionId: s.sessionId, action: "cancel" }); }
+  catch { alert(T.sessionSubmitError); }
+  finally {
+    if (sessionPanel?.key === panel.key) await fetchSessions(sessionPanel);
+    recovering.delete(panel.key);
+    if (sel === panel.key && last) renderDetail(last);
+  }
+}
 function sessionActions(panel, s) {
+  if (s.queued) return el("div", { class: "row", role: "status" },
+    el("span", {}, fmt("sessionQueuedAs", { action: s.queued.action === "retry" ? T.sessionRetry : T.sessionResume,
+      model: s.queued.model ?? s.model, age: since(s.queued.at) })),
+    el("button", { type: "button", "data-k": "session:" + s.sessionId + ":cancel", disabled: recovering.has(panel.key),
+      onclick: () => cancelRequest(panel, s) }, T.sessionCancel));
   if (panel.submitted === s.token) return el("div", { role: "status" }, T.session_queued);
   const busy = recovering.has(panel.key);
   const key = "session:" + s.sessionId;
@@ -742,6 +761,8 @@ function sessionNode(panel, s) {
     s.cause || s.status === "paused" ? el("div", {}, fmt("sessionCause", { reason: T["session_" + s.cause] ?? T.session_unknown })) : null,
     el("div", { class: "muted" }, cp ? fmt("sessionCheckpoint", { age: since(cp.at), freshness: outcome(cp.freshness) }) : T.sessionNoCheckpoint),
     el("div", {}, s.explanation),
+    s.refused ? el("div", { class: "warn" }, fmt("sessionRefused", { reason: s.refused.reason, age: since(s.refused.at),
+      action: s.refused.action === "retry" ? T.sessionRetry : T.sessionResume })) : null,
     sessionActions(panel, s),
     el("details", { open: panel.inspect.has(id), ontoggle: ev => {
       if (ev.target.open) panel.inspect.add(id); else panel.inspect.delete(id);

@@ -377,7 +377,7 @@ const indexFiles: Record<string, string> = {};
 const ALL_STATUS_LABELS =["new", "checking", "question", "rejected", "waiting", "approved", "working", "accepting", "review", "done", "failed", "paused"]
   .map((s) => `factory:${s}`);
 let recoveryComments: any[] = [];
-let recoveryMerged = false, mergeAfterRead = false;
+let recoveryMerged = false, mergeAfterRead = false, recoveryLabel = "factory:paused";
 (globalThis as any).Bun = {
   spawn(cmd: string[], opts: any) {
     const call: Call = { cmd, stdin: "", env: opts?.env };
@@ -427,7 +427,7 @@ let recoveryMerged = false, mergeAfterRead = false;
       out = JSON.stringify({ data: { repository: { ref: null, pullRequests: { nodes: [] },
         latest: { nodes: recoveryMerged ? [{ number: 8, state: "MERGED" }] : [] },
         issue: { ...issue([]), state: "OPEN", updatedAt: "2026-12-12T09:10:00Z",
-          labels: { totalCount: 2, nodes: [{ name: "factory" }, { name: "factory:paused" }] },
+          labels: { totalCount: 2, nodes: [{ name: "factory" }, { name: recoveryLabel }] },
           comments: { totalCount: recoveryComments.length, nodes: recoveryComments } } } } });
       if (mergeAfterRead) recoveryMerged = true;
     } else if (cmd[0] === "gh" && cmd[1] === "api" && cmd[2] === "graphql" && cmd.some((x) => String(x).includes("updatePullRequestBranch"))) {
@@ -4102,8 +4102,8 @@ test("#110 unavailable model blocks resume. Retry uses only the selected configu
   assert.equal(old.eligibility, "stopped");
 });
 
-test("#110 no stale admin launch after a merge, revoked trust, a hold or a scheduler reservation", async () => {
-  for (const change of ["merged", "mid-launch", "revoked", "held", "reserved"]) {
+test("#110 no stale admin launch after a merge, revoked trust or a scheduler reservation", async () => {
+  for (const change of ["merged", "mid-launch", "revoked", "reserved"]) {
     const { config, post, run, sessionId } = await recoveryPage();
     if (change === "reserved") {
       setState(config, "a/b", 7, { active: { sessionId, attempt: "another", revision: "changed" } });
@@ -4118,7 +4118,6 @@ test("#110 no stale admin launch after a merge, revoked trust, a hold or a sched
     if (change === "merged") recoveryMerged = true;
     if (change === "mid-launch") mergeAfterRead = true;
     if (change === "revoked") config.allowedUsers = [];
-    if (change === "held") writeFileSync(join(config.dataDir, "hold.json"), JSON.stringify({ until: "2099-01-01T00:00:00Z" }));
     try {
       const result = await run();
       assert.equal(result.run, undefined, change);
@@ -4236,4 +4235,104 @@ test("#110 the configured default is named even when the provider refuses it", a
   setState(config, "a/b", 7, state);
   const [s] = await views();
   assert.deepEqual([s.defaultModel, s.models], ["opus", ["sonnet"]]);
+});
+
+test("#110 a request waits for a slot, a limit or a hold, however long, and then runs as chosen", async () => {
+  const until = JSON.stringify({ until: "2099-01-01T00:00:00Z" });
+  const holds: Record<string, [(c: Config) => void, (c: Config) => void, RegExp?]> = {
+    slot: [c => { c.maxParallel = 0; }, c => { c.maxParallel = 1; }],
+    limit: [c => writeFileSync(join(c.dataDir, "limit.json"), until), c => rmSync(join(c.dataDir, "limit.json")), /^Usage limit reached.* 2099-01-01T00:00:00.000Z$/],
+    hold: [c => writeFileSync(join(c.dataDir, "hold.json"), until), c => rmSync(join(c.dataDir, "hold.json")), /on hold/],
+    paused: [c => { c.paused = { "a/b": { by: "operator", at: "2026-12-01T00:00:00Z" } }; }, c => { delete c.paused; }, /on hold/],
+  };
+  for (const [name, [start, end, text]] of Object.entries(holds)) {
+    const { config, post, views, run } = await recoveryPage();
+    start(config);
+    const [s] = await views();
+    if (text) assert.match(s.explanation, text, name);
+    assert.equal(s.eligibility, text ? "waiting" : "resumable", name);
+    assert.equal((await post({ action: "retry", model: "sonnet", token: s.token })).status, 200, name);
+    const file = join(config.dataDir, "recovery", "a__b__7.json");
+    writeFileSync(file, JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), at: Date.now() - 5 * 3600_000 }));
+    for (let n = 0; n < 2; n++) assert.equal((await run()).run, undefined, name);
+    const [queued] = await views();
+    assert.deepEqual([queued.eligibility, queued.queued.action, queued.queued.model], ["queued", "retry", "sonnet"], name);
+    end(config);
+    const next = await run();
+    assert.ok(next.run?.cmd.includes("MODEL=sonnet") && !next.run.cmd.includes("RESUME=1"), name);
+    assert.ok((await views()).every((v: any) => !v.refused), name);
+  }
+});
+
+test("#110 a bot's comment does not cancel a waiting request, a trusted person's does, and the page says why", async () => {
+  try {
+    for (const [login, runs] of [["ci-bot", true], ["operator", false]] as const) {
+      recoveryComments = [];
+      const { config, post, views, run, sessionId, get } = await recoveryPage();
+      assert.equal((await post({ action: "retry", model: "sonnet" })).status, 200);
+      recoveryComments = [c(login, "Build finished")];
+      const r = await run();
+      assert.equal(!!r.run, runs, login);
+      assert.equal(pendingRecovery(config, "a/b", 7), undefined);
+      const s = (await views()).find((v: any) => v.sessionId === sessionId);
+      if (runs) { assert.equal(s.refused, undefined); continue; }
+      assert.equal(s.refused.action, "retry");
+      assert.match(s.refused.reason, /changed after the request/);
+      assert.ok(s.canRetry, "the operator can ask again");
+      const handler = createHandler(() => config);
+      const german = await (await handler(new Request("https://admin.test/api/sessions?issue=7&lang=de&repo=a/b", { headers: { "x-forwarded-user": "operator" } }))).json();
+      assert.match(german.sessions[0].refused.reason, /seit der Anfrage geändert/);
+      assert.match(german.sessions[0].summary, /Pausiert · Stand .*\nKein Prüfpunkt vorhanden[\s\S]*Versuche \(1\)/);
+      assert.equal((await get()).status, 200);
+    }
+  } finally { recoveryComments = []; }
+});
+
+test("#110 a waiting request can be withdrawn by a trusted operator only, and never starts afterwards", async () => {
+  const { config, post, views, run, sessionId } = await recoveryPage();
+  config.maxParallel = 0;
+  assert.equal((await post({ action: "retry", model: "sonnet" })).status, 200);
+  const cancel = (login = "operator", id = sessionId) => post({ action: "cancel", sessionId: id, token: undefined }, login);
+  assert.equal((await cancel("viewer")).status, 403);
+  assert.equal((await cancel("operator", "00000000-0000-4000-8000-000000000000")).status, 409);
+  assert.equal((await cancel()).status, 200);
+  assert.equal((await cancel()).status, 409);
+  const [s] = await views();
+  assert.match(s.refused.reason, /Withdrawn/);
+  assert.ok(s.canResume && s.canRetry);
+  config.maxParallel = 1;
+  assert.ok((await run()).run?.cmd.includes("RESUME=1"), "the pause continues as if nothing had been asked");
+});
+
+test("#110 Resume confirms the account after a failed login; the scheduler still waits for someone", async () => {
+  const { config, views, post, run } = await recoveryPage();
+  const state = getState(config, "a/b", 7);
+  state.resume!.cause = "credentials";
+  setState(config, "a/b", 7, state);
+  const [s] = await views();
+  assert.ok(s.canResume && s.cause === "credentials");
+  assert.match(s.explanation, /same account/);
+  assert.equal((await run()).run, undefined);
+  assert.equal((await post({ token: s.token })).status, 200);
+  const next = await run();
+  assert.ok(next.run?.cmd.includes("RESUME=1") && next.run.cmd.includes("MODEL=opus"));
+});
+
+test("#110 after repeated losses the last session stays linked and can be retried from the page", async () => {
+  const { config, views, post, sessionId, store } = await recoveryPage();
+  store.update(sessionId, { status: "failed" });
+  setState(config, "a/b", 7, { lostRetries: 1 });
+  const at = (label: string) => tickGate({ dataDir: config.dataDir, labels: ["factory", label], extra: config });
+  const lost = await at("factory:working");
+  assert.ok(lost.labels.some(l => l.includes("--add-label factory:failed")));
+  assert.deepEqual(lost.state, { lastSession: sessionId });
+  recoveryLabel = "factory:failed";
+  try {
+    const [s] = await views();
+    assert.ok(s.canRetry && !s.canResume);
+    assert.equal((await post({ action: "retry", model: "sonnet", token: s.token })).status, 200);
+    const next = await at("factory:failed");
+    assert.ok(next.run?.cmd.includes("MODEL=sonnet"));
+    assert.equal(store.load(next.state.active.sessionId).parentSessionId, sessionId);
+  } finally { recoveryLabel = "factory:paused"; }
 });

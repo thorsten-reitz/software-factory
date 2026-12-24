@@ -217,8 +217,8 @@ separately.
 - **Resume** continues the interrupted attempt in the original session.
   The runner keeps the original model and effort even after a configuration
   change. It checks the image, CLI, account, permissions and Git state again.
-  Wait for a cooldown to expire. For an authentication pause, verify the
-  account and post `/factory resume` on the issue.
+  Wait for a cooldown to expire. After an authentication failure, verify the
+  account first: the button confirms it, like `/factory resume` on the issue.
 - **Retry** starts a linked session in a clean checkout of the current
   committed branch. The original session keeps its local changes and native
   history. Choose a model from the factory configuration. The retry uses
@@ -229,16 +229,24 @@ separately.
   inspect the issue and pull request before deciding to retry.
 
 Confirm the action once. The page queues one private request per issue in
-`<dataDir>/recovery/`. The runner checks the operator, current attempt,
-specification, GitHub issue, branch and PR again before launch. A changed
-target or a merged PR invalidates the request. An error before anything is
-reserved, such as an unreachable GitHub, keeps it for the next pass. If a
-retry has to be rolled back before its container starts, the runner starts it
-once more with the chosen model, then marks the issue failed. A request
-expires after 15 minutes. The page rechecks eligibility once a minute. Holds, stops and provider limits prevent launches. Refresh the
-history for the current decision and check `session:request` in the runner
-log if a request was refused. Deploy the admin service and runner together.
-The admin service needs no provider credentials.
+`<dataDir>/recovery/`. It waits as long as necessary for a free slot or for
+the end of a usage limit, a hold or a repository pause, so you can choose
+another model for a retry during a usage limit. **Withdraw request** removes
+it while it waits. While a request waits, the session does not resume by
+itself.
+
+Right before launch the runner checks the operator, current attempt,
+specification, GitHub issue, branch and PR again. Something relevant that
+changed meanwhile, such as a push, a merge or a comment from the factory or a
+trusted person, refuses the request. Other comments and a changed title do
+not. A stop also removes it. An error before anything is reserved, such as an
+unreachable GitHub, keeps it for the next pass. If a retry has to be rolled
+back before its container starts, the runner starts it once more with the
+chosen model, then marks the issue failed. The session shows why its last
+request did not run; the runner log has it as `session:request`.
+
+The page rechecks eligibility once a minute. Deploy the admin service and
+runner together. The admin service needs no provider credentials.
 
 ## After a crash or provider outage
 

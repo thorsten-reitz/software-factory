@@ -4,7 +4,7 @@ import { lstatSync, appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { containerName } from "./control.ts";
-import { checkRequest, pendingRecovery, recoveryHeld, type RecoveryRequest } from "./session-actions.ts";
+import { checkRequest, pendingRecovery, recoveryHold, stopRequested, type RecoveryRequest } from "./session-actions.ts";
 import { type Config, type Issue, type Container, type Phase, type Mode, runModel } from "./config.ts";
 import { atomic, type Session } from "./sessions.ts";
 import { capture, render, saveVerification } from "./session-history.ts";
@@ -305,12 +305,16 @@ async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode
         (phase === "accept" && (current.pull?.headRefOid !== opts.head || current.pull?.url !== prUrl)) ||
         !checkRequest(cfg, repo, issue.number, manual, current, spec)))
       throw new RecoveryError({ action: "wait", code: "stale", reason: "The recovery request is no longer current." });
-    if (recoveryHeld(cfg, repo, issue.number) || (!manual && pendingRecovery(cfg, repo, issue.number)))
+    const queued = pendingRecovery(cfg, repo, issue.number);
+    if (manual && (queued?.sessionId !== manual.sessionId || queued.at !== manual.at))
+      throw new RecoveryError({ action: "wait", code: "cancelled", reason: "The operator withdrew the request." });
+    if (stopRequested(cfg, repo, issue.number) || recoveryHold(cfg, repo) || (!manual && queued))
       throw new RecoveryError({ action: "wait", code: "held", reason: "A hold, stop or operator request is pending." });
   };
   guard();
   if (manual && phase === "build") prUrl = remote.pull?.url;
-  const request = { revalidated: humanCommentsSinceFactory(cfg, issue, repo).at(-1)?.body.trim() === "/factory resume",
+  // Resume on the admin page confirms the account like "/factory resume" on the issue. checkBinding still compares it.
+  const request = { revalidated: manual?.action === "resume" || humanCommentsSinceFactory(cfg, issue, repo).at(-1)?.body.trim() === "/factory resume",
     action: mode as "resume" | "retry", repo, issue: issue.number, phase, revision, imageDigest, head: opts.head };
   let decision = mode === "resume" || mode === "retry" ? recoveryDecision(store, before, request) : undefined;
   if (decision?.action === "blocked" && decision.code === "image_changed")

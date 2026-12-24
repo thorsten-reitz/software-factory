@@ -10,7 +10,7 @@ import { type Config, type Issue, type Container, type Phase, type Mode, CONFIG_
 import { configureGitHub, log, run, gh, docker } from "./shell.ts";
 import { CONTAINER_UID, setContainerUid, readJobJson } from "./jobfiles.ts";
 import { deliver } from "./reconciliation.ts";
-import { finishRequest, pendingRecovery, requestCurrent, type RecoveryRequest } from "./session-actions.ts";
+import { clearRequests, finishRequest, pendingRecovery, requestCurrent, type RecoveryRequest } from "./session-actions.ts";
 import { RecoveryError, retryRequested } from "./recovery.ts";
 import { limitUntil } from "./limit.ts";
 import { heldUntil, stopDir, stopRequests, updateRunnerState } from "./control.ts";
@@ -52,7 +52,11 @@ async function lostJob(cfg: Config, repo: string, issue: Issue): Promise<boolean
   await setStage(cfg, repo, issue, "failed");
   await syncBoard(cfg, issue.url, "failed");
   await comment(repo, issue.number, `failed:${lastFactoryMarker(issue, cfg, repo)?.phase ?? "build"}`, texts(await projectLanguage(repo)).lost);
-  setState(cfg, repo, issue.number, {});
+  // Keep the link to the last session, so the admin page can offer Retry and a later retry names its predecessor.
+  // An active one would block every retry (recoveryDecision), so it is left out.
+  const last = sessions(cfg).list().sessions.filter((x) => x.repo === repo && x.issue === issue.number)
+    .sort((a, b) => a.createdAt.localeCompare(b.createdAt)).at(-1);
+  setState(cfg, repo, issue.number, last && last.status !== "active" ? { lastSession: last.sessionId } : {});
   return false;
 }
 
@@ -150,7 +154,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
   // Ineligibility affects only this issue. It does not consume a slot or
   // change the paused session into a failure or an implicit fresh run.
   async function launch(recovery: RecoveryRequest | undefined, ...args: Parameters<typeof startJob>) {
-    let result = "refused";
+    let result = "launch_failed";
     const state = getState(cfg, repo, args[2].number);
     const owner = (s: typeof state) => JSON.stringify([s.active, s.resume, s.retry]);
     try {
@@ -161,11 +165,12 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       result = "started";
     } catch (e) {
       if (!(e instanceof RecoveryError)) {
-        // Nothing was reserved (e.g. GitHub unreachable): keep the request, the next pass checks it again until it expires
+        // Nothing was reserved (e.g. GitHub unreachable): keep the request, the next pass checks it again
         if (owner(getState(cfg, repo, args[2].number)) === owner(state)) result = "";
         throw e;
       }
       const { action, code, reason } = e.decision;
+      result = code === "held" ? "" : code; // a hold that began during this pass: the request waits
       log("session:recovery", { repo, issue: args[2].number, action, code, reason });
       if (action === "blocked") await recoveryBlocked(cfg, repo, args[2], args[3], code);
     } finally {
@@ -207,6 +212,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       quarantine(cfg, repo, issue.number);
       for (const f of sessions(cfg).markMerged(repo, issue.number)) log("retention:error", { repo, issue: issue.number, ...f });
       rmSync(stateFile(cfg, repo, issue.number), { force: true });
+      clearRequests(cfg, repo, issue.number);
       log("job:done", { repo, issue: issue.number });
     }
   }
@@ -224,9 +230,9 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     if (status) recordStatus(cfg, repo, issue.number, status, {
       ...(status === "waiting" ? { needs: waitingFor(issue, cfg, repo) } : {}), ...(running?.attempt ? { attempt: running.attempt } : {}) });
     const recovery = pendingRecovery(cfg, repo, issue.number);
-    if (recovery && (running || !["paused", "failed"].includes(status ?? "") ||
-        !requestCurrent(cfg, repo, issue.number, recovery))) {
-      finishRequest(cfg, repo, issue.number, recovery, "stale");
+    const allowed = recovery && requestCurrent(cfg, repo, issue.number, recovery);
+    if (recovery && (running || !["paused", "failed"].includes(status ?? "") || !allowed)) {
+      finishRequest(cfg, repo, issue.number, recovery, allowed ? "stale" : "denied");
       if (!running) continue;
     }
     if (running) {
