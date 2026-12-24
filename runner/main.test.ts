@@ -2338,6 +2338,11 @@ test("Lauf startet mit Modell und Aufwand seiner Phase; metrics.jsonl und Zusamm
   assert.equal(state.resume.model, "sonnet");
   calls.length = 0;
   await pausedSession(config, "update", "sonnet", "high");
+  // The issue is ready but the provider-wide cooldown still applies, even to a direct launch.
+  await assert.rejects(launch(config, "a/b", issue([]) as any, "build", "resume"),
+    (e: unknown) => e instanceof RecoveryError && e.decision.code === "held");
+  assert.equal(getState(config, "a/b", 7).active, undefined);
+  rmSync(join(config.dataDir, "limit.json"));
   await launch(config, "a/b", issue([]) as any, "build", "resume");
   run = calls.find((x) => x.cmd[0] === "docker" && x.cmd[1] === "run")!.cmd;
   assert.ok(run.includes("MODEL=sonnet") && run.includes("EFFORT=high") && run.includes("RESUME=1"), run.join(" "));
