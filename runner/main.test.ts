@@ -1,6 +1,7 @@
 // Regressionstests für die sicherheitsrelevanten Teile des Runners und für factory-verify.
 // Ausführen: node --test runner/main.test.ts   (Node 22.6+; braucht kein GitHub, kein Docker, keine Tokens)
 
+import { recoveryDecision, RecoveryError, runtimeBinding, retryRequested } from "./recovery.ts";
 import { SessionStore } from "./sessions.ts";
 import { getState, setState } from "./issues.ts";
 import { mounts, revisionOf } from "./session-work.ts";
@@ -34,7 +35,7 @@ function workOf(dataDir: string, repo = "a/b") {
   return join(dataDir, "sessions", active.sessionId, "attempts", active.attempt, "work");
 }
 
-async function pausedSession(config: Config, mode: "rework" | "update" = "rework", model = "opus", effort?: string) {
+async function pausedSession(config: Config, mode: "rework" | "update" | "reverify" = "rework", model = "opus", effort?: string) {
   const store = new SessionStore(config.dataDir);
   const { sessionId } = store.create({ repo: "a/b", issue: 7, phase: "build", role: "builder", driver: "claude-code",
     model, effort: effort ?? "default", originalMode: mode }, "task");
@@ -43,10 +44,18 @@ async function pausedSession(config: Config, mode: "rework" | "update" = "rework
   const s = store.recordAttempt(sessionId, { sessionId, attempt, startedAt: new Date().toISOString(), schemaVersion: 1,
     cliVersion: "1", imageDigest: "sha256:" + "a".repeat(64), outcome: "running" }, "prompt");
   mounts(config, s, revision);
-  store.finishAttempt(sessionId, attempt, "interrupted", new Date().toISOString());
+  const root = store.path(sessionId);
+  mkdirSync(join(root, "workspace/.git"));
+  writeFileSync(join(root, "workspace/.git/HEAD"), "ref: refs/heads/factory/7\n");
+  mkdirSync(join(root, "native/project"));
+  writeFileSync(join(root, "native/.factory-current"), "original\n");
+  writeFileSync(join(root, "native/project/original.jsonl"), '{"sessionId":"original"}\n');
+  writeFileSync(join(root, "runtime.sha256"), runtimeBinding(config, "a/b", { app: false, args: [], env: { GH_TOKEN: "mock-token" } }));
+  store.finishAttempt(sessionId, attempt, "interrupted", new Date().toISOString(), { nativeId: "original" });
   store.update(sessionId, { status: "paused" });
   setState(config, "a/b", 7, { resume: { sessionId, revision, at: new Date().toISOString(), phase: "build", count: 1,
-    model, effort, attempt, mode } });
+    model, effort, attempt, mode, fingerprint: "b".repeat(64) } });
+  return { store, sessionId, root, revision };
 }
 
 // ---------- Dateien aus dem Job-Ordner ----------
@@ -338,6 +347,8 @@ const openPrs: Record<string, any> = {};
 const ci: { rules: string[]; classic: string[]; runs: any[]; statuses: any[]; logs: Record<string, string> } = { rules: [], classic: [], runs: [], statuses: [], logs: {} };
 const resetCi = () => { ci.rules = []; ci.classic = []; ci.runs = []; ci.statuses = []; ci.logs = {}; };
 /** Ausgabe von claude --help im Job-Image (Aufwand-Werte, #61) */
+/** Ausgabe von claude --version im Job-Image (#101: Fortsetzung nach einem neu gebauten Image) */
+let claudeVersion = "1 (Claude Code)\n";
 let claudeHelp = "  --effort <level>                      Effort level for the current session\n                                        (low, medium, high, xhigh, max)\n  --model <model>   Model for the current session\n";
 /** Antwort von GitHub auf den erbetenen Rebase (Head laut Antwort; GitHub kann ihn auch später ausführen) */
 let rebaseReplyHead = "";
@@ -375,6 +386,7 @@ const ALL_STATUS_LABELS =["new", "checking", "question", "rejected", "waiting", 
     if (failSessionLaunch && cmd[0] === "docker" && cmd[1] === "run" && cmd.includes("software-factory=1"))
       return { stdout: new Blob([]).stream(), stderr: new Blob(["launch failed"]).stream(), kill() {}, exited: Promise.resolve(1) };
     let out = "";
+    if (cmd.join(" ") === "gh auth token") out = "mock-token";
     if (cmd[0] === "git") out = gitOut[cmd[3]] ?? "";
     if (cmd[0] === "docker" && cmd[1] === "ps" && cmd.includes("label=software-factory=1")) out = Object.keys(runningContainers).join("\n");
     if (cmd[0] === "docker" && cmd[1] === "inspect" && runningContainers[cmd[2]]) {
@@ -386,6 +398,7 @@ const ALL_STATUS_LABELS =["new", "checking", "question", "rejected", "waiting", 
     if (cmd[0] === "docker" && cmd[1] === "image" && cmd[2] === "inspect") out = cmd.includes("{{.Id}}") ? "sha256:" + "a".repeat(64) : "2026-11-20T08:00:00Z\n";
     if (cmd[0] === "docker" && cmd[1] === "run" && cmd.includes("id")) out = "1001\n";
     if (cmd[0] === "docker" && cmd[1] === "run" && cmd.includes("claude") && cmd.includes("--help")) out = claudeHelp;
+    if (cmd[0] === "docker" && cmd[1] === "run" && cmd.includes("claude") && cmd.includes("--version")) out = claudeVersion;
     const setupRepo = cmd[0] === "gh" && cmd[1] === "api" && String(cmd[2]).match(/^repos\/(.+)\/contents\/\.factory\/setup\.json$/)?.[1];
     if (setupRepo && setupFiles[setupRepo]) out = JSON.stringify({ content: Buffer.from(setupFiles[setupRepo]).toString("base64") });
     if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "view") out = JSON.stringify(issueViews[viewed] ?? issue([]));
@@ -3630,4 +3643,175 @@ test("#108 scenarios and pauses are bound to the spec, not to the issue title", 
   const base = await revisionOf(config, "a/b", issue([]) as any);
   assert.equal(await revisionOf(config, "a/b", { ...issue([]), title: "Renamed" } as any), base);
   assert.notEqual(await revisionOf(config, "a/b", { ...issue([]), body: "Changed spec" } as any), base);
+});
+
+test("#101 local decisions use the bound session, a fake clock and a bounded budget", async () => {
+  const config = cfg();
+  const { store, sessionId, revision, root } = await pausedSession(config);
+  const state = getState(config, "a/b", 7), r = state.resume!;
+  const request = { action: "resume", repo: "a/b", issue: 7, phase: "build", imageDigest: "sha256:" + "a".repeat(64),
+    revision, now: Date.parse(r.at) } as const;
+  const decide = (patch = {}, override = {}) => recoveryDecision(store, { resume: { ...r, ...patch } }, { ...request, ...override });
+  assert.equal(decide().action, "resume");
+  assert.equal(decide({}, { now: request.now - 1 }).action, "wait");
+  assert.equal(decide({ count: 6 }).code, "invalid_budget");
+  for (const change of [{ phase: "check" }, { model: "sonnet" }, { effort: "max" }, { mode: "retry" }])
+    assert.equal(decide(change).code, "identity_mismatch");
+  assert.equal(decide({ attempt: "older" }).code, "invalid_attempt");
+  assert.equal(decide({ revision: "changed" }).code, "task_changed");
+  // A rebuilt image: resumable with the same Claude Code version, blocked with another or an unreadable one
+  assert.equal(decide({}, { imageDigest: "changed" }).code, "image_changed");
+  assert.equal(decide({}, { imageDigest: "changed", imageCli: "1" }).action, "resume");
+  assert.equal(decide({}, { imageDigest: "changed", imageCli: "2" }).code, "runtime_incompatible");
+  assert.equal(decide({}, { imageDigest: "changed", imageCli: "" }).code, "runtime_incompatible");
+  assert.equal(decide({ fingerprint: undefined }).code, "workspace_missing");
+  writeFileSync(join(root, "native/.factory-current"), "different");
+  assert.equal(decide().code, "native_missing");
+  await assert.rejects(launch(config, "a/b", issue([]) as any, "build", "resume"),
+    (err: any) => err instanceof RecoveryError && err.decision.code === "native_missing");
+  assert.equal(store.load(sessionId).status, "paused");
+  assert.equal(store.load(sessionId).attempts.length, 1);
+});
+
+test("#101 retry uses today's defaults, no private work and a new linked session", async () => {
+  const config = cfg({ model: "sonnet" });
+  const { store, root, sessionId } = await pausedSession(config);
+  writeFileSync(join(root, "workspace/private"), "uncommitted");
+  writeFileSync(join(root, "runtime.sha256"), "different");
+  calls.length = 0;
+  await assert.rejects(launch(config, "a/b", issue([]) as any, "build", "resume"), /identity/);
+  assert.ok(!calls.some(x => x.cmd.includes("RESUME=1")));
+  assert.ok(retryRequested(" /factory retry\n"));
+  assert.ok(!retryRequested("example: /factory retry"));
+  await launch(config, "a/b", issue([]) as any, "build", "retry");
+  const state = getState(config, "a/b", 7), next = store.load(state.active!.sessionId);
+  assert.equal(next.parentSessionId, sessionId);
+  assert.equal(next.model, "sonnet");
+  assert.equal(state.resume, undefined);
+  assert.equal(store.attempts(next)[0].continues, undefined);
+  assert.ok(!existsSync(join(store.path(next.sessionId), "workspace/private")));
+  assert.ok(!existsSync(join(store.path(next.sessionId), "native/.factory-current")));
+  assert.equal(readFileSync(join(root, "workspace/private"), "utf8"), "uncommitted");
+  // Replaced for good: stopped, so cleanup and lifetimes apply; its files stay
+  assert.equal(store.load(sessionId).status, "stopped");
+});
+
+test("#101 a repeated interruption retains the original task and settings", async () => {
+  for (const mode of ["update", "reverify"] as const) {
+    const config = cfg({ model: "haiku" });
+    const { store, sessionId } = await pausedSession(config, mode, "sonnet", "high");
+    for (let round = 0; round < 2; round++) {
+      calls.length = 0;
+      await launch(config, "a/b", issue([]) as any, "build", "resume");
+      const args = lastRun(), dir = workOf(config.dataDir);
+      const attempt = getState(config, "a/b", 7).active!.attempt;
+      assert.equal(labelOf(args, "sf.origin-mode"), mode);
+      assert.ok(args.includes("MODEL=sonnet") && args.includes("EFFORT=high") && args.includes("RESUME_NATIVE=original"));
+      const prompt = readFileSync(join(dir, "prompt.md"), "utf8");
+      assert.match(prompt, mode === "update" ? /update only/ : /re-verify only/);
+      assert.match(prompt, /Continuation after the usage limit/);
+      if (round) break;
+      writeFileSync(join(dir, "claude.jsonl"), result({ result: LIMIT }));
+      writeFileSync(join(dir, "workspace.json"), JSON.stringify({ attempt, at: new Date().toISOString(),
+        git: { head: FULL_SHA, fingerprint: "c".repeat(64), dirty: true } }));
+      await finish(config, { name: "sf-a-b-7", repo: "a/b", issue: 7, phase: "build", mode: "resume", model: "sonnet",
+        effort: "high", running: false, sessionId, attempt, startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(), exitCode: 1 });
+      const paused = getState(config, "a/b", 7);
+      assert.equal(paused.resume!.mode, mode);
+      assert.equal(paused.resume!.count, 2);
+      assert.equal(JSON.parse(readFileSync(join(config.dataDir, "metrics.jsonl"), "utf8")).mode, mode);
+      paused.resume!.at = new Date(0).toISOString();
+      setState(config, "a/b", 7, paused);
+    }
+    const attempts = store.attempts(store.load(sessionId));
+    assert.equal(attempts[2].continues, attempts[1].attempt);
+  }
+});
+
+test("#101 only a trusted retry command can replace a blocked paused session", async () => {
+  const config = cfg({ allowedUsers: ["maintainer"], model: "sonnet" });
+  const { store, sessionId, root } = await pausedSession(config);
+  writeFileSync(join(root, "native/.factory-current"), "wrong");
+  const run = (login: string) => tickGate({ dataDir: config.dataDir, labels: ["factory:paused"], body: "B",
+    comments: [c("alex", "<!-- software-factory:paused:build -->"), c(login, "/factory retry")],
+    extra: { allowedUsers: config.allowedUsers, model: config.model } });
+  const blocked = await run("stranger");
+  assert.ok(!blocked.run);
+  assert.ok(blocked.logged.some(e => e.event === "session:recovery" && e.code === "native_missing"));
+  assert.equal(blocked.state.resume.sessionId, sessionId);
+  const fresh = await run("maintainer");
+  assert.ok(fresh.run && !fresh.run.cmd.includes("RESUME=1"));
+  assert.equal(labelOf(fresh.run.cmd, "sf.mode"), "retry");
+  assert.equal(store.load(fresh.state.active.sessionId).parentSessionId, sessionId);
+  assert.equal(store.load(sessionId).status, "stopped");
+});
+
+test("#101 a /factory retry on a paused issue without resume state starts fresh instead of failing it", async () => {
+  // Resume state is gone, e.g. after a retry whose launch was rolled back, or a pause from before sessions
+  const config = cfg({ allowedUsers: ["maintainer"] });
+  const { sessionId } = await pausedSession(config);
+  setState(config, "a/b", 7, { lastSession: sessionId });
+  const r = await tickGate({ dataDir: config.dataDir, labels: ["factory:paused"], body: "B",
+    comments: [c("alex", "<!-- software-factory:paused:build -->"), c("maintainer", "/factory retry")],
+    extra: { allowedUsers: config.allowedUsers } });
+  assert.ok(!r.labels.some(l => l.includes("factory:failed")), r.labels.join("\n"));
+  assert.ok(r.run && labelOf(r.run.cmd, "sf.mode") === "retry");
+  assert.equal(new SessionStore(config.dataDir).load(r.state.active.sessionId).parentSessionId, sessionId);
+});
+
+test("#101 a retry whose previous session is gone or unreadable starts fresh without a link", async () => {
+  const config = cfg();
+  const { store, sessionId, revision } = await pausedSession(config);
+  const request = { action: "retry", repo: "a/b", issue: 7, phase: "build", imageDigest: "sha256:" + "a".repeat(64), revision } as const;
+  writeFileSync(join(store.path(sessionId), "session.json"), "{");
+  const decision = recoveryDecision(store, { lastSession: sessionId }, request);
+  assert.deepEqual([decision.action, (decision as any).parentSessionId], ["retry", undefined]);
+  const missing = recoveryDecision(store, { lastSession: "00000000-0000-4000-8000-000000000000" }, request);
+  assert.deepEqual([missing.action, (missing as any).parentSessionId], ["retry", undefined]);
+});
+
+test("#101 a blocked resume is explained once per reason and checked again after 15 minutes", async () => {
+  const config = cfg();
+  const { root } = await pausedSession(config);
+  writeFileSync(join(root, "native/.factory-current"), "wrong");
+  const tickOnce = () => tickGate({ dataDir: config.dataDir, labels: ["factory:paused"], body: "B",
+    comments: [c("alex", "<!-- software-factory:paused:build -->")] });
+  const first = await tickOnce();
+  assert.ok(!first.run);
+  assert.equal(first.posted.length, 1);
+  assert.match(first.posted[0], /^<!-- software-factory:paused:build -->\n### ⏸️ Fortsetzung nicht möglich/);
+  assert.match(first.posted[0], /ursprüngliche Claude-Unterhaltung fehlt[\s\S]*\/factory retry/);
+  assert.equal(first.state.recoveryBlocked.code, "native_missing");
+  const quiet = await tickOnce();
+  assert.deepEqual([quiet.posted.length, quiet.logged.filter((e: any) => e.event === "session:recovery").length], [0, 0]);
+  // After the wait the runner checks again, but repeats no comment for the same reason
+  const state = getState(config, "a/b", 7);
+  setState(config, "a/b", 7, { ...state, recoveryBlocked: { code: "native_missing", at: new Date(Date.now() - 16 * 60_000).toISOString() } });
+  const again = await tickOnce();
+  assert.equal(again.posted.length, 0);
+  assert.ok(again.logged.some((e: any) => e.event === "session:recovery" && e.code === "native_missing"));
+  // A token renewal names its cause
+  writeFileSync(join(root, "native/.factory-current"), "original");
+  writeFileSync(join(root, "runtime.sha256"), "renewed");
+  setState(config, "a/b", 7, { ...getState(config, "a/b", 7), recoveryBlocked: { code: "native_missing", at: new Date(0).toISOString() } });
+  const renewed = await tickOnce();
+  assert.match(renewed.posted[0] ?? "", /Claude-Token wurde erneuert/);
+});
+
+test("#101 a rebuilt job image with the same Claude Code version resumes", async () => {
+  const config = cfg();
+  const { store, sessionId } = await pausedSession(config);
+  const s = store.load(sessionId), last = store.attempts(s).at(-1)!;
+  writeFileSync(join(store.path(sessionId), "attempts", last.attempt, "attempt.json"),
+    JSON.stringify({ ...last, imageDigest: "sha256:" + "f".repeat(64) }, null, 2) + "\n");
+  const saved = claudeVersion;
+  try {
+    claudeVersion = "2 (Claude Code)\n";
+    await assert.rejects(launch(config, "a/b", issue([]) as any, "build", "resume"),
+      (e: any) => e instanceof RecoveryError && e.decision.code === "runtime_incompatible");
+    claudeVersion = "1 (Claude Code)\n";
+    calls.length = 0;
+    await launch(config, "a/b", issue([]) as any, "build", "resume");
+    assert.ok(lastRun().includes("RESUME=1") && lastRun().includes("RESUME_CLI=1"));
+  } finally { claudeVersion = saved; }
 });

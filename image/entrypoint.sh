@@ -72,6 +72,8 @@ git fetch --quiet origin
 DEFAULT_BRANCH=$(gh repo view "$REPO" --json defaultBranchRef --jq .defaultBranchRef.name)
 if [ "$RESUME" = "1" ]; then
   [ "$(git rev-parse --abbrev-ref HEAD)" = "$BRANCH" ] || { log "Wrong resume branch"; exit 1; }
+  [ "$(cat /work/cli-version)" = "${RESUME_CLI:?}" ] || { log "Incompatible CLI version"; exit 1; }
+  node /usr/local/bin/factory-checkpoint.mjs --verify
   log "Fortsetzung auf dem lokalen Stand von $BRANCH"
 else
   if git ls-remote --exit-code --heads origin "$BRANCH" >/dev/null 2>&1; then
@@ -83,8 +85,14 @@ else
   fi
 fi
 
+if [ "$PHASE" = accept ] && [ -n "${ACCEPT_HEAD:-}" ]; then
+  [ "$(git rev-parse HEAD)" = "$ACCEPT_HEAD" ] && [ "$(git rev-parse "origin/$BRANCH")" = "$ACCEPT_HEAD" ] ||
+    { log "Acceptance head changed"; exit 1; }
+fi
+
 # Abhängigkeiten installieren (zum Entwickeln und für die Abnahme nötig)
-if [ "$PHASE" != "check" ] && [ -f .factory/setup.json ]; then
+# Re-running repository setup could overwrite the verified interrupted work.
+if [ "$RESUME" != "1" ] && [ "$PHASE" != "check" ] && [ -f .factory/setup.json ]; then
   INSTALL=$(jq -r '.install // empty' .factory/setup.json)
   if [ -n "$INSTALL" ]; then
     log "Setup: $INSTALL"
@@ -99,7 +107,7 @@ RESUME_ARGS=()
 PROMPT="$(cat /work/prompt.md)"
 if [ "$RESUME" = "1" ]; then
   SID=$(head -c 100 "$SESSION_FILE")
-  if [[ ! "$SID" =~ ^[a-zA-Z0-9-]+$ ]] || ! compgen -G "/work/claude-sessions/*/$SID.jsonl" >/dev/null; then
+  if [[ "$SID" != "${RESUME_NATIVE:?}" ]] || [[ ! "$SID" =~ ^[a-zA-Z0-9-]+$ ]] || ! compgen -G "/work/claude-sessions/*/$SID.jsonl" >/dev/null; then
     log "Missing native session. Explicit retry required."
     exit 1
   fi
