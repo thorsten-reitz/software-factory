@@ -24,7 +24,7 @@ import { redactDeep, reportData } from "./report.ts";
 
 // ---------- Jobs ----------
 
-const containerName = (repo: string, n: number) => `sf-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}-${n}`;
+export const containerName = (repo: string, n: number) => `sf-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}-${n}`;
 export const jobDir = legacyDir;
 /** Dateien, die ein Lauf im Job-Ordner hinterlässt und die der Runner auswertet. Der Klon (repo/) bleibt. */
 export const JOB_OUTPUTS = ["status.json", "verify.json", "verify.md", "claude.jsonl", "claude.err", "setup.log", "steps.jsonl", "ci-failed.log", REFUSED_LOG];
@@ -159,7 +159,9 @@ const launching = new Set<string>();
 export async function launch(...params: Parameters<typeof start>) {
   const [cfg, repo, issue] = params;
   const key = join(cfg.dataDir, containerName(repo, issue.number));
-  if (launching.has(key) || getState(cfg, repo, issue.number).active) throw new Error("Attempt already reserved");
+  const state = getState(cfg, repo, issue.number);
+  if (state.delivery) throw new Error("Pending publication");
+  if (launching.has(key) || state.active) throw new Error("Attempt already reserved");
   launching.add(key);
   try {
     if ((await listContainers()).some(c => c.name === containerName(repo, issue.number) || (c.repo === repo && c.issue === issue.number))) throw new Error("Container already exists");
@@ -191,6 +193,7 @@ export async function reconcile(cfg: Config, repo: string, issue: Issue, invento
     return false;
   }
   const last = store.attempts(s).at(-1);
+  if (last && last.attempt !== ref.attempt && last.outcome === "running") throw Error("Mismatched running attempt");
   const lost: Container = { repo, issue: issue.number, phase: s.phase, name, sessionId: s.sessionId, attempt: ref.attempt,
     mode: s.originalMode, model: s.model, effort: s.effort === "default" ? undefined : s.effort, head: ref.head,
     running: false, exitCode: 137, startedAt: last?.startedAt ?? s.createdAt, finishedAt: new Date().toISOString() };
@@ -273,7 +276,8 @@ async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode
       throw new Error("Unexpected phase input");
   }
   if (phase === "accept") scenarioSource(cfg, repo, issue.number, revision);
-  const request = { action: mode as "resume" | "retry", repo, issue: issue.number, phase, revision, imageDigest, head: opts.head };
+  const request = { revalidated: humanCommentsSinceFactory(cfg, issue, repo).at(-1)?.body.trim() === "/factory resume",
+    action: mode as "resume" | "retry", repo, issue: issue.number, phase, revision, imageDigest, head: opts.head };
   let decision = mode === "resume" || mode === "retry" ? recoveryDecision(store, before, request) : undefined;
   if (decision?.action === "blocked" && decision.code === "image_changed")
     decision = recoveryDecision(store, before, { ...request, imageCli: await imageCliVersion(imageDigest) });
@@ -403,8 +407,13 @@ export async function finish(cfg: Config, c: Container, reason?: string, opts: {
   const intended = c.sessionId && lstatSync(intentFile, { throwIfNoEntry: false });
   const crashed = !!opts.lost || c.exitCode === 137 || c.exitCode === 143;
   let confirmed = false, uncertain = false;
-  if (c.sessionId && !reason && !opts.stopped && (intended || (crashed && status.status && !status.step))) {
-    const report = intended ? readJobJson(intentFile) : status;
+  // An ordinary successful terminal report follows the existing validation
+  // path (including re-verification when someone pushed after the build).
+  const intent = intended ? readJobJson(intentFile) : undefined;
+  const incomplete = intended && (!intent || status.attempt !== c.attempt || !status.status ||
+    status.status !== intent.status || status.at !== intent.at || c.exitCode !== 0);
+  if (c.sessionId && !reason && !opts.stopped && (incomplete || (crashed && status.status && !status.step))) {
+    const report = intended ? intent : status;
     const issue = await view();
     const remote = await readRemote(c.repo, c.issue);
     confirmed = !!report && reservation?.revision === await revisionOf(cfg, c.repo, issue) &&
@@ -509,7 +518,7 @@ export async function finish(cfg: Config, c: Container, reason?: string, opts: {
 
   if (c.sessionId && reservation) {
     const store = sessions(cfg), s = store.load(c.sessionId);
-    const outcome = opts.stopped ? "stopped" : pause ? "interrupted" : ended && status.status !== "failed" ? "completed" : "failed";
+    const outcome = opts.stopped || reservation.stop ? "stopped" : pause ? "interrupted" : ended && status.status !== "failed" ? "completed" : "failed";
     const last = store.attempts(s).at(-1)!;
     capture(store, s, true);
     const record = attemptDir(store, s, attempt);
@@ -526,7 +535,7 @@ export async function finish(cfg: Config, c: Container, reason?: string, opts: {
       ...(cli && /^[\w][\w.-]{0,99}$/.test(cli) ? { cliVersion: cli } : {}),
       ...(native && /^[\w-]{1,100}$/.test(native) ? { nativeId: native } : {}),
     });
-    const exitReason = pause ? cause : opts.stopped ? "stopped" : "exit " + c.exitCode;
+    const exitReason = pause ? cause : opts.stopped || reservation.stop ? "stopped" : "exit " + c.exitCode;
     const pr = typeof status.pr === "string" && status.pr.startsWith("https://github.com/" + c.repo + "/pull/") &&
       /\/pull\/\d+$/.test(status.pr) ? status.pr : undefined;
     atomic(join(attemptDir(store, s, attempt), "facts.json"), JSON.stringify({ reason: exitReason, buildCheck, pr }));
@@ -544,7 +553,7 @@ export async function finish(cfg: Config, c: Container, reason?: string, opts: {
   // Release the reservation together with the next durable state or publication intent.
   const publish = async (stage: string, marker: string, text: string) => {
     const issue = await view();
-    if (c.sessionId) return deliver(cfg, c.repo, issue, { ...state, delivery: { stage, marker, text, attempt } });
+    if (c.sessionId && reservation) return deliver(cfg, c.repo, issue, { ...state, delivery: { stage, marker, text, attempt } });
     await setStage(cfg, c.repo, issue, stage, { attempt });
     await syncBoard(cfg, issue.url, stage);
     await comment(c.repo, c.issue, marker, text);

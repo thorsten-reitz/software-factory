@@ -9,13 +9,16 @@ import { RecoveryError } from "./recovery.ts";
 // Keep only a digest in issue state. Never trust a container's account of remote writes.
 type Pull = { url: string; state: string; headRefOid: string; baseRefName: string;
   isCrossRepository: boolean; comments: { totalCount: number; nodes: Comment[] } };
-export type Remote = { branch: string | null; pull?: Pull; comments: Comment[]; truncated: boolean };
+export type Remote = { branch: string | null; latestPR?: string; pull?: Pull; comments: Comment[]; truncated: boolean };
 export async function readRemote(repo: string, issue: number): Promise<Remote> {
   const [owner, name] = repo.split("/");
   const query = `query Recovery($owner:String!,$name:String!,$number:Int!,$branch:String!,$ref:String!) {
     repository(owner:$owner,name:$name) {
       ref(qualifiedName:$ref) { target { oid } }
       issue(number:$number) { comments(last:100) { totalCount nodes { id body createdAt updatedAt author { login } } } }
+      latest: pullRequests(headRefName:$branch,last:1,orderBy:{field:CREATED_AT,direction:ASC}) {
+        nodes { number state headRefOid }
+      }
       pullRequests(headRefName:$branch,last:2,states:[OPEN],orderBy:{field:CREATED_AT,direction:ASC}) {
         nodes { url headRefOid baseRefName state isCrossRepository
           comments(last:100) { totalCount nodes { id body createdAt updatedAt author { login } } } }
@@ -28,7 +31,7 @@ export async function readRemote(repo: string, issue: number): Promise<Remote> {
   if (result.errors?.length || !Array.isArray(comments?.nodes) || !Array.isArray(pulls) ||
       !Object.hasOwn(r, "ref") || (r.ref && !/^[a-f0-9]{40}$/.test(r.ref.target?.oid))) throw Error("Incomplete recovery inventory");
   const pull = pulls[0];
-  return { branch: r.ref?.target.oid ?? null, pull, comments: comments.nodes,
+  return { branch: r.ref?.target.oid ?? null, latestPR: JSON.stringify(r.latest?.nodes?.[0]), pull, comments: comments.nodes,
     truncated: pulls.length > 1 || comments.totalCount !== comments.nodes.length ||
       (!!pull && (pull.isCrossRepository || pull.comments.totalCount !== pull.comments.nodes.length)) };
 }
@@ -39,7 +42,7 @@ export function baseline(cfg: Config, repo: string, remote: Remote) {
   // PR comment, push or PR replacement requires reconciliation before continuation.
   const reports = remote.comments.filter(c => isFactoryComment(c, cfg, repo) &&
     !/^<!-- software-factory:(claimed|paused(?::\w+)?) -->/.test(c.body));
-  return createHash("sha256").update(JSON.stringify([remote.branch, remote.pull, reports])).digest("hex");
+  return createHash("sha256").update(JSON.stringify([remote.branch, remote.latestPR, remote.pull, reports])).digest("hex");
 }
 
 export async function checkRemote(cfg: Config, repo: string, phase: Phase, paused: NonNullable<IssueState["resume"]>, remote: Remote) {
@@ -67,8 +70,9 @@ export function published(cfg: Config, c: Container, issue: Issue, remote: Remot
     stage === "working" ? report.update ? "update" : "rework" : stage;
   if (stageOf(issue) !== stage) return false;
   const matches = (comments: Comment[], prefix: string) => {
-    const found = comments.filter(x => isFactoryComment(x, cfg, c.repo) && x.body.trimEnd().endsWith(receipt(c.attempt!)));
-    return found.length === 1 && found[0].body.startsWith("<!-- software-factory:" + prefix + " -->");
+    const trusted = comments.filter(x => isFactoryComment(x, cfg, c.repo));
+    const found = trusted.filter(x => x.body.trimEnd().endsWith(receipt(c.attempt!)));
+    return found.length === 1 && trusted.at(-1) === found[0] && found[0].body.startsWith("<!-- software-factory:" + prefix + " -->");
   };
   if (!matches(remote.comments, marker + ":" + c.phase)) return false;
   const pr = remote.pull;

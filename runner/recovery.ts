@@ -15,6 +15,7 @@ type Request = {
   head?: string; now?: number; action: "resume" | "retry";
   /** Claude Code version in the current job image; asked only when the image differs from the interrupted attempt's */
   imageCli?: string;
+  revalidated?: boolean;
 };
 export type InventoryDecision = { action: "reattach" | "complete" | "blocked" | "resume" | "wait"; code: string; reason: string };
 export function inventoryDecision(e: { live: boolean; published: boolean; uncertain: boolean; stopped: boolean; checkpoint: boolean }): InventoryDecision {
@@ -90,6 +91,10 @@ export function recoveryDecision(store: SessionStore, state: IssueState, req: Re
         return blocked("invalid_parent", "The previous session is unrelated or still running.");
       return { action: "retry", code: "fresh", reason: "Start a clean checkout with current settings.", parentSessionId };
     }
+    if (r?.cause === "uncertain_write")
+      return blocked("uncertain_write", "Inspect the publication before an explicit retry.");
+    if (r?.cause === "credentials" && !req.revalidated)
+      return { action: "wait", code: "credentials", reason: "Waiting for operator confirmation of the original credentials." };
     if (!r?.sessionId || !r.revision || r.revision !== req.revision)
       return blocked("task_changed", "Missing session binding or changed specification.");
     const s = store.load(r.sessionId);

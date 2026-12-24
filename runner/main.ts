@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { type Config, type Issue, type Container, type Phase, type Mode, CONFIG_PATH, EFFORTS, FACTORY_DIR, isPaused, loadConfig, modelConfigErrors } from "./config.ts";
 import { configureGitHub, log, run, gh, docker } from "./shell.ts";
 import { CONTAINER_UID, setContainerUid, readJobJson } from "./jobfiles.ts";
+import { deliver } from "./reconciliation.ts";
 import { RecoveryError, retryRequested } from "./recovery.ts";
 import { limitUntil } from "./limit.ts";
 import { heldUntil, stopDir, stopRequests, updateRunnerState } from "./control.ts";
@@ -26,7 +27,7 @@ import { pipelinesPass } from "./pipelines.ts";
 import { branchRules, isOwnRebase, reviewUpdateReason } from "./build-check.ts";
 import { capture } from "./session-history.ts";
 import { containerWork, quarantine, sessions } from "./session-work.ts";
-import { reconcile, listContainers, launch as startJob, finish, reusableVerify, markReady } from "./jobs.ts";
+import { containerName, reconcile, listContainers, launch as startJob, finish, reusableVerify, markReady } from "./jobs.ts";
 import {
   type CiCheck, REBASE_WAIT_MS, ciGate, failingLog, gateRed, gateTimeout, gateToReview, isPlatformSpec, requestRebase, requiredChecks, startGate,
 } from "./ci.ts";
@@ -131,12 +132,17 @@ const RECOVERY_RECHECK_MS = 15 * 60_000;
  */
 async function recoveryBlocked(cfg: Config, repo: string, issue: Issue, phase: Phase, code: string) {
   const state = getState(cfg, repo, issue.number);
+  const recoveryBlocked = { code, at: new Date().toISOString() };
   if (code !== "reserved" && state.recoveryBlocked?.code !== code) {
     const t = texts(await projectLanguage(repo));
     const status = stageOf(issue) === "failed" ? "failed" : "paused";
-    await comment(repo, issue.number, `${status}:${phase}`, t.resumeBlocked(t.recoveryReasons[code] ?? code));
+    const attempt = (state.resume?.attempt ?? state.lastSession ?? "legacy") + "-blocked-" + code;
+    await deliver(cfg, repo, issue, { ...state, recoveryBlocked, delivery: {
+      attempt, stage: status, marker: `${status}:${phase}`, text: t.resumeBlocked(t.recoveryReasons[code] ?? code),
+    } });
+    return;
   }
-  setState(cfg, repo, issue.number, { ...getState(cfg, repo, issue.number), recoveryBlocked: { code, at: new Date().toISOString() } });
+  setState(cfg, repo, issue.number, { ...state, recoveryBlocked });
 }
 
 async function tickRepo(cfg: Config, repo: string, containers: Container[], slots: { free: number }) {
@@ -420,7 +426,7 @@ async function runTick(cfg: Config) {
   // vanished between the operator request and the first inventory.
   if (stops.size) {
     for (const s of sessions(cfg).list().sessions) {
-      const name = `sf-${s.repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}-${s.issue}`;
+      const name = containerName(s.repo, s.issue);
       if (!stops.has(name)) continue;
       const state = getState(cfg, s.repo, s.issue);
       if (state.active?.sessionId === s.sessionId)
