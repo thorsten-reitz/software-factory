@@ -4178,3 +4178,62 @@ test("#110 a stop supersedes a queued retry before scheduling", async () => {
   assert.equal((await run()).run, undefined);
   assert.equal(pendingRecovery(config, "a/b", 7), undefined);
 });
+
+test("#110 a rolled-back retry keeps the operator's choice: same model, one more start, never the legacy path", async () => {
+  const fails: Record<string, (cmd: string[]) => string | null> = {
+    label: cmd => cmd[1] === "issue" && cmd[2] === "edit" && cmd.includes("factory:working") ? "HTTP 502" : null,
+    docker: cmd => cmd[0] === "docker" && cmd[1] === "run" && cmd.includes("-d") ? "daemon unavailable" : null,
+  };
+  for (const [name, fail] of Object.entries(fails)) {
+    const { config, post, views, sessionId, store } = await recoveryPage();
+    setState(config, "a/b", 7, { ...getState(config, "a/b", 7), lastSession: sessionId }); // as finish() leaves it
+    const token = (await views())[0].token;
+    const at = (label: string) => tickGate({ dataDir: config.dataDir, labels: ["factory", label], extra: config });
+    assert.equal((await post({ action: "retry", model: "sonnet", token })).status, 200);
+    failWith = fail;
+    try { await at("factory:paused"); } finally { failWith = () => null; }
+    // Before the label changed it is still "paused"; a failed docker run leaves "working" and is settled by the inventory
+    const label = name === "label" ? "factory:paused" : "factory:working";
+    if (name === "docker") assert.equal((await at(label)).run, undefined);
+    const next = await at(label);
+    assert.ok(!next.labels.some(l => l.includes("factory:failed")), name + ": " + next.labels.join("\n"));
+    assert.deepEqual(next.posted, [], name);
+    assert.ok(next.run?.cmd.includes("MODEL=sonnet") && !next.run.cmd.includes("RESUME=1"), name + ": " + next.run?.cmd.join(" "));
+    assert.equal(store.load(next.state.active.sessionId).parentSessionId, sessionId);
+    assert.equal(next.state.retry, undefined);
+  }
+});
+
+test("#110 an error before anything was reserved keeps the request for the next pass", async () => {
+  const { config, post, run } = await recoveryPage();
+  assert.equal((await post({ action: "retry", model: "sonnet" })).status, 200);
+  failWith = cmd => cmd.some(x => x.includes("query Recovery(")) ? "HTTP 502" : null;
+  try { assert.equal((await run()).run, undefined); } finally { failWith = () => null; }
+  assert.ok(pendingRecovery(config, "a/b", 7));
+  const next = await run();
+  assert.ok(next.run?.cmd.includes("MODEL=sonnet") && !next.run.cmd.includes("RESUME=1"));
+  assert.equal(pendingRecovery(config, "a/b", 7), undefined);
+});
+
+test("#110 an unreadable request is dropped instead of blocking the repository", async () => {
+  for (const text of ["", "{", "null"]) {
+    const { config, run, views } = await recoveryPage();
+    const file = join(config.dataDir, "recovery", "a__b__7.json");
+    mkdirSync(join(config.dataDir, "recovery"), { recursive: true });
+    writeFileSync(file, text);
+    assert.equal((await views()).length, 1, "the history stays visible");
+    await run();
+    assert.ok(!existsSync(file), JSON.stringify(text));
+    assert.ok((await run()).run?.cmd.includes("RESUME=1"));
+  }
+});
+
+test("#110 the configured default is named even when the provider refuses it", async () => {
+  const { config, views } = await recoveryPage();
+  config.model = "opus";
+  const state = getState(config, "a/b", 7);
+  state.resume!.cause = "model_unavailable";
+  setState(config, "a/b", 7, state);
+  const [s] = await views();
+  assert.deepEqual([s.defaultModel, s.models], ["opus", ["sonnet"]]);
+});

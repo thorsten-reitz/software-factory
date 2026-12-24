@@ -22,12 +22,12 @@ const session = {
   sessionId: "id", phase: "build", role: "builder", originalMode: "update", driver: "claude-code", model: "original",
   effort: "high", status: "paused", eligibility: "resumable", updatedAt: "2026-12-01T00:00:00Z",
   attempts: [], summary: "<img src=x> [link](https://example.org)", cause: "outage",
-  token: "version", canResume: true, canRetry: true, models: ["new-default", "other"],
+  token: "version", canResume: true, canRetry: true, models: ["new-default", "other"], defaultModel: "new-default",
 };
 
 function page() {
   const settings = { confirm: true, post: 200, get: 200, sessions: [{ ...session }] };
-  const prompts: string[] = [], errors: string[] = [], posts: object[] = [];
+  const prompts: string[] = [], errors: string[] = [], posts: object[] = [], reads: string[] = [];
   const fetch = async (path: string, init: RequestInit) => {
     if (init.method === "POST") {
       assert.equal(path, "/api/recovery");
@@ -36,20 +36,21 @@ function page() {
       return Response.json(settings.post === 200 ? {} : { error: "stale" }, { status: settings.post });
     }
     assert.match(path, /^\/api\/sessions\?/);
+    reads.push(path);
     assert.equal(init.cache, "no-store");
     return Response.json({ sessions: settings.sessions }, { status: settings.get });
   };
   const section = (a: string, b: string) => PAGE_JS.slice(PAGE_JS.indexOf(a), PAGE_JS.indexOf(b, PAGE_JS.indexOf(a)));
   const build = new Function("T", "Node", "document", "fetch", "confirm", "alert",
-    'const LANG = "en", CSRF = "csrf", statusAt = 0, last = null, sel = "a/b#7";' +
-    'function load() {} function renderDetail() {}' +
+    'const LANG = "en", CSRF = "csrf", last = null, sel = "a/b#7";' +
+    'let statusAt = 0; function load() {} function renderDetail() {}' +
     section("const fmt =", "const body =") + section("async function post(", "// ---------- Theme") +
     section("const since =", ";") + ";" + section("let sessionPanel =", "function gapText(") +
-    'const draw = () => sessionsNode("a/b", 7); draw(); return { draw, refresh: () => fetchSessions(sessionPanel) };');
-  const ui: { draw: () => Element; refresh: () => Promise<void> } = build(ADMIN_TEXT.en, Element, {
+    'const draw = () => sessionsNode("a/b", 7); draw(); return { draw, refresh: () => fetchSessions(sessionPanel), poll: (at) => { statusAt = at; return draw(); } };');
+  const ui: { draw: () => Element; refresh: () => Promise<void>; poll: (at: number) => Element } = build(ADMIN_TEXT.en, Element, {
     createElement: (tag: string) => new Element(tag), createTextNode: (text: string) => text,
   }, fetch, (text: string) => { prompts.push(text); return settings.confirm; }, (text: string) => errors.push(text));
-  return { ...ui, settings, prompts, errors, posts };
+  return { ...ui, settings, prompts, errors, posts, reads };
 }
 
 test("private inspection renders text only and disappears on permission loss or empty history", async () => {
@@ -101,4 +102,26 @@ test("retry selects a fresh model, refreshes after a stale action and never sile
   assert.ok(ui.errors[0].includes(ADMIN_TEXT.en.error_stale));
   assert.equal(ui.draw().all("button").length, 1);
   assert.ok("disabled" in ui.draw().all("button")[0].attrs);
+});
+
+test("eligibility is read once a minute, a queued request with every status poll", async () => {
+  const ui = page(), start = Date.now();
+  await ui.refresh();
+  for (const s of [5, 10, 55]) ui.poll(start + s * 1000);
+  assert.equal(ui.reads.length, 1);
+  ui.poll(start + 65_000);
+  await new Promise(r => setTimeout(r, 10));
+  assert.equal(ui.reads.length, 2);
+  ui.settings.sessions[0].eligibility = "queued";
+  await ui.refresh();
+  ui.poll(Date.now() + 5000);
+  assert.equal(ui.reads.length, 4);
+});
+
+test("only the configured default is labelled as such", async () => {
+  const ui = page();
+  ui.settings.sessions[0].defaultModel = "original"; // refused by the provider, so not on offer
+  await ui.refresh();
+  const labels = ui.draw().all("option").map(o => o.children.join(""));
+  assert.deepEqual(labels, ["new-default", "other"]);
 });

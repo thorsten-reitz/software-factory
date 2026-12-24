@@ -28,7 +28,7 @@ import { pipelinesPass } from "./pipelines.ts";
 import { branchRules, isOwnRebase, reviewUpdateReason } from "./build-check.ts";
 import { capture } from "./session-history.ts";
 import { containerWork, quarantine, sessions } from "./session-work.ts";
-import { containerName, reconcile, listContainers, launch as startJob, finish, reusableVerify, markReady } from "./jobs.ts";
+import { containerName, runningStage, reconcile, listContainers, launch as startJob, finish, reusableVerify, markReady } from "./jobs.ts";
 import {
   type CiCheck, REBASE_WAIT_MS, ciGate, failingLog, gateRed, gateTimeout, gateToReview, isPlatformSpec, requestRebase, requiredChecks, startGate,
 } from "./ci.ts";
@@ -151,18 +151,25 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
   // change the paused session into a failure or an implicit fresh run.
   async function launch(recovery: RecoveryRequest | undefined, ...args: Parameters<typeof startJob>) {
     let result = "refused";
+    const state = getState(cfg, repo, args[2].number);
+    const owner = (s: typeof state) => JSON.stringify([s.active, s.resume, s.retry]);
     try {
       if (recovery) args[8] = { ...args[8], recovery };
+      else if (args[4] === "retry" && state.retry) args[8] = { ...args[8], model: state.retry.model };
       await startJob(...args);
       slots.free--;
       result = "started";
     } catch (e) {
-      if (!(e instanceof RecoveryError)) throw e;
+      if (!(e instanceof RecoveryError)) {
+        // Nothing was reserved (e.g. GitHub unreachable): keep the request, the next pass checks it again until it expires
+        if (owner(getState(cfg, repo, args[2].number)) === owner(state)) result = "";
+        throw e;
+      }
       const { action, code, reason } = e.decision;
       log("session:recovery", { repo, issue: args[2].number, action, code, reason });
       if (action === "blocked") await recoveryBlocked(cfg, repo, args[2], args[3], code);
     } finally {
-      if (recovery) finishRequest(cfg, repo, args[2].number, recovery, result);
+      if (recovery && result) finishRequest(cfg, repo, args[2].number, recovery, result);
     }
   }
   // Auch Issues mit "incident" oder "deploy-failed": Setzt der Mensch das Label "factory", übernimmt die Factory sie
@@ -281,9 +288,14 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     let lost = false;
     let released: number[] | null = null;                                                       // Abhängigkeiten gemergt
     let reviewUpdate: { why: "conflict" | "behind"; base: string; sha: string } | null = null;  // PR im Review veraltet
+    const again = getState(cfg, repo, issue.number).retry;
     if (recovery) {
       phase = recovery.phase;
       mode = recovery.action;
+      if (phase !== "check") prUrl = (await findPr(repo, issue.number, "open"))?.url;
+    } else if (again && ["paused", "failed", runningStage(again.phase)].includes(current)) {
+      // The operator's retry was rolled back before its container started: one more start, then the human decides (lostJob)
+      phase = again.phase; mode = "retry"; lost = true;
       if (phase !== "check") prUrl = (await findPr(repo, issue.number, "open"))?.url;
     } else if (current === "new") phase = "check";
     else if (current === "checking") { phase = "check"; mode = "retry"; lost = true; }          // Prüf-Job verloren

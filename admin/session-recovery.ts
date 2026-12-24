@@ -1,4 +1,4 @@
-import type { Config } from "../runner/config.ts";
+import { runModel, type Config } from "../runner/config.ts";
 import { getState, humanCommentsSinceFactory, type IssueState } from "../runner/issues.ts";
 import { listContainers } from "../runner/jobs.ts";
 import { recoveryDecision, RecoveryError } from "../runner/recovery.ts";
@@ -26,7 +26,7 @@ const messages = {
 function eligibility(lang: Lang, status: string, code = status) {
   const message = Object.hasOwn(messages, code) ? messages[code as keyof typeof messages][lang === "de" ? 0 : 1] :
     Object.hasOwn(TEXT[lang].recoveryReasons, code) ? TEXT[lang].recoveryReasons[code] : messages.blocked[lang === "de" ? 0 : 1];
-  return { eligibility: status, explanation: message, canResume: false, canRetry: false, models: [] as string[], token: "" };
+  return { eligibility: status, explanation: message, canResume: false, canRetry: false, models: [] as string[], defaultModel: "", token: "" };
 }
 
 // Host-only preview. No credential issuance, image builds or native conversations in the admin service.
@@ -66,7 +66,7 @@ async function controls(cfg: Config, store: SessionStore, s: Session, state: Iss
         view = eligibility(lang, e.decision.action === "wait" ? "waiting" : "blocked", e.decision.code);
       }
     }
-    return { ...view, token, canRetry, models };
+    return { ...view, token, canRetry, models, defaultModel: runModel(cfg, phase, "retry").model };
   } catch { return eligibility(lang, "waiting", "checking"); }
 }
 

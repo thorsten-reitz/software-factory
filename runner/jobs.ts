@@ -173,7 +173,7 @@ export async function launch(...params: Parameters<typeof start>) {
   } finally { launching.delete(key); }
 }
 
-const runningStage = (phase: Phase) => phase === "check" ? "checking" : phase === "build" ? "working" : "accepting";
+export const runningStage = (phase: Phase) => phase === "check" ? "checking" : phase === "build" ? "working" : "accepting";
 
 export async function reconcile(cfg: Config, repo: string, issue: Issue, inventory: Container[]) {
   const state = getState(cfg, repo, issue.number);
@@ -248,6 +248,7 @@ export async function reconcile(cfg: Config, repo: string, issue: Issue, invento
 /**
  * A start that provably produced no container (#108): nothing ran, so nothing is lost. A fresh session is closed as
  * failed. A continuation goes back to paused and stays resumable. Reconciliation restores the label if needed.
+ * A retry with a model the operator chose keeps that choice for its one automatic restart (IssueState.retry).
  */
 async function abandonLaunch(cfg: Config, repo: string, n: number, attempt: string, reason: string) {
   const state = getState(cfg, repo, n), ref = state.active;
@@ -261,6 +262,7 @@ async function abandonLaunch(cfg: Config, repo: string, n: number, attempt: stri
   }
   render(store, store.update(s.sessionId, { status: resumed ? "paused" : "failed" }));
   setState(cfg, repo, n, { ...state, active: undefined,
+    ...(!resumed && ref.retryModel ? { retry: { model: ref.retryModel, phase: s.phase } } : {}),
     ...(resumed && recorded ? { resume: { ...state.resume!, attempt: ref.attempt } } : {}) });
   log("job:launch-abandoned", { repo, issue: n, sessionId: s.sessionId, attempt: ref.attempt, reason: redact(reason).slice(0, 300) });
 }
@@ -275,7 +277,7 @@ async function imageCliVersion(image: string) {
 }
 
 async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode: Mode, prUrl?: string, extra?: string, files: Record<string, string> = {},
-  opts: { head?: string; recovery?: RecoveryRequest } = {}) {
+  opts: { head?: string; recovery?: RecoveryRequest; model?: string } = {}) {
   const name = containerName(repo, issue.number);
   // Token nur für dieses Repo und diese Phase (#76). Fortsetzung nach dem Limit: Rechte des unterbrochenen Modus.
   // Plattform-Spec entscheidet der Runner aus der Spec auf dem Standard-Branch, nicht der Agent.
@@ -319,7 +321,8 @@ async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode
   const tokenMode = resume?.session.originalMode ?? mode;
   const run = resume ? { model: resume.session.model, effort: resume.session.effort === "default" ? undefined : resume.session.effort }
     : runModel(cfg, phase, mode);
-  if (mode === "retry" && manual?.model) run.model = manual.model;
+  const chosen = mode === "retry" ? manual?.model ?? opts.model : undefined;
+  if (chosen) run.model = chosen;
   const prompt = buildPrompt(cfg, repo, issue, phase, tokenMode, prUrl, extra, language, !!resume);
   let session: Session;
   const github = await runGitHub(cfg, name, repo, { kind: "job", phase, mode: tokenMode, platform });
@@ -346,8 +349,8 @@ async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode
       }, "# " + issue.title + "\n\n" + (issue.body ?? ""));
     }
     const sessionId = session.sessionId;
-    setState(cfg, repo, issue.number, { ...before, ready: undefined, resume: paused, recoveryBlocked: undefined,
-      active: { sessionId, attempt, revision, baseline: initial, head: opts.head }, ...(phase === "check" ? { scenarios: undefined } : {}) });
+    setState(cfg, repo, issue.number, { ...before, ready: undefined, resume: paused, recoveryBlocked: undefined, retry: undefined,
+      active: { sessionId, attempt, revision, baseline: initial, head: opts.head, ...(chosen ? { retryModel: chosen } : {}) }, ...(phase === "check" ? { scenarios: undefined } : {}) });
     // A fresh retry replaces a paused session for good: stop it, so merge cleanup and backup lifetimes apply to it.
     // Its files stay inspectable.
     if (decision?.action === "retry" && decision.parentSessionId) {

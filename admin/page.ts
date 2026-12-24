@@ -658,6 +658,10 @@ function timelineOf(repo, number) {
 }
 // ---------- Sessions (#110). Private summaries live only with the selected issue. ----------
 let sessionPanel = null;
+// Checking eligibility asks GitHub, so read it once a minute like the board, not with every 5 s status poll.
+// A queued request is read from the server's own files: follow it closely.
+const SESSION_REFRESH_MS = 60000;
+const sessionsDue = (panel) => panel.at + (panel.sessions.some((s) => s.eligibility === "queued") ? 0 : SESSION_REFRESH_MS) < statusAt;
 const recovering = new Set();
 async function fetchSessions(panel) {
   const request = ++panel.request;
@@ -717,9 +721,9 @@ function sessionActions(panel, s) {
         el("label", {}, T.sessionRetryModel, " ",
           el("select", { "data-k": key + ":model", disabled: busy || !s.models.length, onchange: ev => {
             panel.choices.set(s.sessionId, ev.target.value);
-            renderDetail(last);
+            renderDetail(last, true);
           } }, available ? null : el("option", { selected: true, disabled: true }, T.session_model_unavailable),
-            s.models.map((m, i) => el("option", { value: m, selected: m === model }, i ? m : fmt("sessionDefault", { model: m }))))),
+            s.models.map((m) => el("option", { value: m, selected: m === model }, m === s.defaultModel ? fmt("sessionDefault", { model: m }) : m)))),
         el("button", { type: "button", "data-k": key + ":retry", disabled: busy || !available,
           onclick: () => requestRecovery(panel, s, "retry", model) }, T.sessionRetry)),
       available ? fmt("sessionRetryImpact", { model }) : null) : null,
@@ -754,7 +758,7 @@ function sessionsNode(repo, issue) {
   if (sessionPanel?.key !== key) sessionPanel = { key, repo, issue, request: 0, at: 0,
     sessions: [], inspect: new Set(), choices: new Map() };
   const panel = sessionPanel;
-  if (!panel.loading && panel.at < statusAt && !recovering.has(key)) fetchSessions(panel);
+  if (!panel.loading && sessionsDue(panel) && !recovering.has(key)) fetchSessions(panel);
   if (panel.error) return el("div", { class: "warn", role: "status" }, T.sessionLoadError);
   if (!panel.sessions.length) return null;
   return el("section", { class: "sessions" }, el("h3", {}, T.sessions), panel.sessions.map(s => sessionNode(panel, s)));
@@ -1678,11 +1682,13 @@ function findLane(s, key) {
   for (const c of s.board.repos) for (const l of c.lanes ?? []) if (l.key === key) return { c, l };
   return null;
 }
-function renderDetail(s) {
+function renderDetail(s, chosen = false) {
   const box = document.getElementById("detail");
   // Während jemand im Formular schreibt, nicht neu aufbauen (Fokus und Cursor blieben sonst nicht)
   const f = document.activeElement;
   if (f && f.closest && f.closest("#board .act-form") && (f.tagName === "TEXTAREA" || f.tagName === "INPUT")) return;
+  // Ebenso, solange die Modellauswahl einer Sitzung offen sein kann: ein Neuaufbau schlösse sie (nach der Wahl: chosen)
+  if (!chosen && f && f.tagName === "SELECT" && f.closest(".session")) return;
   const found = sel ? findLane(s, sel) : null;
   if (!found || !visibleLanes.has(sel) || found.l.kind !== "issue") sessionPanel = null;
   if (!found || !visibleLanes.has(sel)) { box.hidden = true; box.replaceChildren(); return; }

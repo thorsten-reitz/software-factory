@@ -49,9 +49,16 @@ export function recoveryToken(cfg: Config, s: Session, state: IssueState, remote
 
 const directory = (cfg: Config) => join(cfg.dataDir, "recovery");
 const file = (cfg: Config, repo: string, issue: number) => join(directory(cfg), repo.replace("/", "__") + "__" + issue + ".json");
+/** An unreadable file (e.g. cut off by a power loss) counts as an expired request: the runner refuses and removes it. */
 export function pendingRecovery(cfg: Config, repo: string, issue: number): RecoveryRequest | undefined {
-  try { return JSON.parse(readFileSync(file(cfg, repo, issue), "utf8")); }
-  catch (e) { if ((e as NodeJS.ErrnoException).code !== "ENOENT") throw e; }
+  let text: string;
+  try { text = readFileSync(file(cfg, repo, issue), "utf8"); }
+  catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return undefined; throw e; }
+  try {
+    const r = JSON.parse(text);
+    if (r && typeof r === "object" && !Array.isArray(r)) return r;
+  } catch { /* refused below */ }
+  return { repo, issue, sessionId: "", token: "", phase: "build", login: "", at: 0, action: "resume" };
 }
 
 // Publish one complete file per issue, with no overwrite window between processes.
@@ -59,7 +66,7 @@ export function enqueueRecovery(cfg: Config, r: RecoveryRequest) {
   mkdirSync(directory(cfg), { recursive: true, mode: 0o700 });
   const tmp = join(directory(cfg), randomUUID() + ".tmp");
   try {
-    writeFileSync(tmp, JSON.stringify(r), { flag: "wx", mode: 0o600 });
+    writeFileSync(tmp, JSON.stringify(r), { flag: "wx", mode: 0o600, flush: true });
     linkSync(tmp, file(cfg, r.repo, r.issue));
     return true;
   } catch (e) {

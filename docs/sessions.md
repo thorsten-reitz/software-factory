@@ -231,8 +231,11 @@ separately.
 Confirm the action once. The page queues one private request per issue in
 `<dataDir>/recovery/`. The runner checks the operator, current attempt,
 specification, GitHub issue, branch and PR again before launch. A changed
-target or a merged PR invalidates the request. A request expires after
-15 minutes. Holds, stops and provider limits prevent launches. Refresh the
+target or a merged PR invalidates the request. An error before anything is
+reserved, such as an unreachable GitHub, keeps it for the next pass. If a
+retry has to be rolled back before its container starts, the runner starts it
+once more with the chosen model, then marks the issue failed. A request
+expires after 15 minutes. The page rechecks eligibility once a minute. Holds, stops and provider limits prevent launches. Refresh the
 history for the current decision and check `session:request` in the runner
 log if a request was refused. Deploy the admin service and runner together.
 The admin service needs no provider credentials.
