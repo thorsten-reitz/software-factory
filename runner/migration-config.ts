@@ -3,7 +3,7 @@ import { execFileSync } from "node:child_process";
 import { randomBytes } from "node:crypto";
 import { lstatSync, mkdirSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
-import { requireValid } from "./archive-envelope.ts";
+import { Refusal, requireValid } from "./archive-envelope.ts";
 import { directory, regular } from "./archive-files.ts";
 import { target } from "./backup-storage.ts";
 import { CONFIG_PATH, loadConfig, type Config } from "./config.ts";
@@ -18,7 +18,7 @@ export function ask(label: string, hidden = false): string {
       'if [ "$2" = -s ]; then printf "\\n" >/dev/tty; fi; printf "%s" "$value"', "prompt", label, hidden ? "-s" : ""], {
       encoding: "utf8", env: {}, stdio: ["ignore", "pipe", "inherit"],
     }).trim();
-  } catch { throw Error("Migration requires an interactive terminal"); }
+  } catch { throw new Refusal("Migration requires an interactive terminal"); }
 }
 
 export async function confirm(question: string, prompt = ask) {
@@ -49,7 +49,7 @@ function identity(ui: UI, service: "github" | "backup", otherId?: string) {
     const v = JSON.parse(regular(path, 16_384, true).data.toString());
     if (typeof v.clientId === "string" && v.clientId.trim() && typeof v.clientSecret === "string" && v.clientSecret.trim()) return v.clientId;
   } catch { /* A syntax error may include part of the secret. */ }
-  throw Error("Invalid Infisical " + service + " credential file");
+  throw new Refusal("Invalid Infisical " + service + " credential file");
 }
 
 /** Before discovery the operator must supply trusted destination endpoints independently of the archive. */
@@ -57,7 +57,7 @@ export async function bootstrap(ui = cli): Promise<Config> {
   regular(ui.path, 1024 * 1024);
   let cfg: Config;
   try { cfg = loadConfig(ui.path); }
-  catch { throw Error("Invalid destination configuration"); }
+  catch { throw new Refusal("Invalid destination configuration"); }
   const vault = cfg.infisical;
   cfg.infisical = {
     url: vault?.url || required(ui, "Trusted Infisical HTTPS origin"),

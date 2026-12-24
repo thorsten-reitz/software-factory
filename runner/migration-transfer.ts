@@ -4,7 +4,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { policy } from "./archive-capture.ts";
-import { maxArchive, openEnvelope, requireValid, seal, type OpenKeys, type SealKeys } from "./archive-envelope.ts";
+import { maxArchive, openEnvelope, Refusal, requireValid, seal, type OpenKeys, type SealKeys } from "./archive-envelope.ts";
 import { GIT_INFO, readGitInfo } from "./archive-git.ts";
 import { verifyArchive } from "./archive-restore.ts";
 import { checkObject, hash, target, type Storage } from "./backup-storage.ts";
@@ -168,7 +168,7 @@ export async function mirror(cfg: Config, repo: string, dest: string, deps = def
         GIT_CONFIG_GLOBAL: "/dev/null", GIT_TERMINAL_PROMPT: "0", GIT_ALLOW_PROTOCOL: "https",
         GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader",
         GIT_CONFIG_VALUE_0: "Authorization: Basic " + basic } });
-  } catch { throw new Error("Cannot obtain pushed history for " + repo); }
+  } catch { throw new Refusal("Cannot obtain pushed history for " + repo); }
   finally { await deps.revoke(auth.token); }
 }
 

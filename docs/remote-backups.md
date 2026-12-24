@@ -126,7 +126,8 @@ journalctl -u software-factory-backup.service -n 30
   staleMinutes and low disk space generate alerts. Check credentials,
   available space, Git state and [quarantine](local-archives.md). Resolve
   the cause and restart the oneshot. Retries back off from one to 60
-  minutes. Low space blocks new captures. Uploads of sealed files continue.
+  minutes. `run --checkpoint` retries everything at once. Low space blocks
+  new captures. Uploads of sealed files continue.
 - A session whose recoverable capture is rejected for good (size limits,
   symbolic links, quarantine) or whose repository no longer has backups
   keeps its workspace after merge. Release that hold explicitly:

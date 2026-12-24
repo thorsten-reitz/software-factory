@@ -136,6 +136,8 @@ export async function backupPass(cfg: Config, opts: WorkerOptions) {
   state.alerts = [];
   state.deferred = [];
   if (invalid.length) alert("Unreadable sessions: " + invalid.length);
+  // An explicit checkpoint decides a cutover on a stopped factory. An earlier failure must not make it wait up to an hour.
+  if (opts.checkpoint) for (const t of state.tasks) t.retry = 0;
   let connection: Promise<Storage> | undefined;
   const remote = () => connection ??= opts.connect();
   const lowDisk = () => (opts.freeMiB ?? bytesFree(root) / 1048576) < minimum;

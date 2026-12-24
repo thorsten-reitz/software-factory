@@ -8,7 +8,7 @@ import { tmpdir } from "node:os";
 import { SessionStore } from "./sessions.ts";
 import type { Config } from "./config.ts";
 import { verifyArchive } from "./archive-restore.ts";
-import { backupPass, backupStatus, DEFAULT_DAYS, releaseHold } from "./backup-worker.ts";
+import { backupPass, backupStatus, DEFAULT_DAYS, migrationObjects, releaseHold } from "./backup-worker.ts";
 import { hash, storage } from "./backup-storage.ts";
 
 const rsa = generateKeyPairSync("rsa", { modulusLength: 3072 }), ed = generateKeyPairSync("ed25519");
@@ -72,6 +72,24 @@ test("#114 a final checkpoint captures the factory again without waiting for the
   await backupPass(cfg, { checkpoint: true, now: start + 2 * minute, freeMiB: 4096, release: "v1", keys: writeKeys, connect });
   assert.equal(factory().length, 2);
   assert.ok(factory().every((task: any) => task.receipt?.verified));
+});
+
+test("#126 a final checkpoint retries at once what an earlier failure put on hold", async t => {
+  const { cfg, store, run, id, fault, queue, start, connect } = fixture(t);
+  store.update(id, { status: "completed" });
+  const checkpoint = (elapsed: number) => backupPass(cfg, { checkpoint: true, now: start + elapsed, freeMiB: 4096, release: "v1", keys: writeKeys, connect });
+  fault.corrupt = true;
+  for (const n of [0, 2, 5, 10, 20]) await run(n * minute);
+  fault.corrupt = false;
+  const at = 20 * minute + 1000;
+  assert.ok(queue().every((task: any) => task.error && task.retry > start + at));
+  assert.equal((await run(at)).alerts.length, 1); // the timer still waits
+  assert.deepEqual((await checkpoint(at + 1000)).alerts, []);
+  assert.ok(queue().every((task: any) => task.receipt && !task.error));
+  assert.equal(migrationObjects(cfg, start + at).sessions[0].sessionId, id);
+  // A failure in the checkpoint itself still counts
+  fault.corrupt = true;
+  assert.match((await checkpoint(at + 2 * minute)).alerts.join(), /Backup failures/);
 });
 
 test("lost PUT response, merge before first scan, restart, duplicate pass and independent discovery", async t => {

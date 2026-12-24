@@ -4,6 +4,7 @@ import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, 
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { drillFixture } from "../scripts/factory-drill.ts";
+import { archiveRoot } from "./archive-capture.ts";
 import { inventory, restoreFactory } from "./factory-restore.ts";
 import { publishFactory, rollbackFactory } from "./factory-publish.ts";
 import { reconcileFactory } from "./factory-reconcile.ts";
@@ -130,6 +131,23 @@ test("#114 preserve setup artifacts and release the lock only after a complete t
   assert.deepEqual(readdirSync(dataDir).sort(), ["jobs", "release.json"]);
   assert.equal(readFileSync(join(dataDir, "release.json"), "utf8"), "LOCAL");
   assert.equal(readFileSync(join(root, "saved/metrics.jsonl"), "utf8"), "restored");
+  // factory-backup status and factory-sessions list create empty folders. Looking must not block the import or its rollback.
+  const look = () => { archiveRoot(cfg); new SessionStore(dataDir).list(); };
+  look();
+  await publishFactory(cfg, review, stopped, async dir => {
+    await build(dir);
+    mkdirSync(join(dir, "sessions/imported"), { recursive: true });
+  });
+  assert.deepEqual(readdirSync(join(dataDir, "sessions")), ["imported"]);
+  look();
+  await rollbackFactory(cfg, review, join(root, "looked"), stopped);
+  assert.deepEqual(readdirSync(join(root, "looked/sessions")), ["imported"]);
+  assert.deepEqual(readdirSync(dataDir).sort(), ["archives", "jobs", "release.json"]);
+  for (const name of ["archives", "sessions"]) {
+    mkdirSync(join(dataDir, name, "old"), { recursive: true });
+    await assert.rejects(publishFactory(cfg, review, stopped, build), /clean data/);
+    rmSync(join(dataDir, name), { recursive: true });
+  }
   mkdirSync(join(dataDir, ".activation"));
   await assert.rejects(publishFactory(cfg, review, stopped, build), /EEXIST/);
   assert.ok(existsSync(join(dataDir, ".activation")));

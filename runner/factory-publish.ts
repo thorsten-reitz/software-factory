@@ -2,22 +2,24 @@
 import { lstatSync, mkdirSync, readdirSync, realpathSync, renameSync, rmSync, rmdirSync, writeFileSync } from "node:fs";
 import { basename, dirname, join, resolve } from "node:path";
 import { stoppedFactory } from "./activation-runtime.ts";
-import { requireValid } from "./archive-envelope.ts";
+import { Refusal, requireValid } from "./archive-envelope.ts";
 import { directory, regular } from "./archive-files.ts";
 import type { Config } from "./config.ts";
 
 const receipt = "factory-restore.json";
 const allowed = ["runs", "sessions", "state", "events.jsonl", "metrics.jsonl"];
+// setup.sh creates jobs/. Commands that only read, such as factory-backup status and factory-sessions list, create the others.
+const mayBeEmpty = ["jobs", "archives", "sessions"];
 const present = (path: string) => !!lstatSync(path, { throwIfNoEntry: false });
+const empty = (path: string) => !!lstatSync(path, { throwIfNoEntry: false })?.isDirectory() && !readdirSync(path).length;
 const lock = (cfg: Config) => join(directory(cfg.dataDir), ".activation");
 
 export function clean(cfg: Config, imported: string[] = []) {
   for (const name of readdirSync(cfg.dataDir)) {
     if (name === ".activation" || imported.includes(name)) continue;
-    // setup.sh creates both. Neither belongs to the old factory.
-    if (name === "jobs" && !readdirSync(directory(join(cfg.dataDir, name))).length) continue;
-    if (name === "release.json") { regular(join(cfg.dataDir, name), 1024 * 1024); continue; }
-    throw new Error("Use a clean data directory before activation or roll back before starting services");
+    if (mayBeEmpty.includes(name) && empty(join(cfg.dataDir, name))) continue;
+    if (name === "release.json") { regular(join(cfg.dataDir, name), 1024 * 1024); continue; } // setup.sh
+    throw new Refusal("Use a clean data directory before activation or roll back before starting services");
   }
 }
 
@@ -26,13 +28,14 @@ function move(from: string, to: string, names: string[]) {
   const moved: string[] = [];
   try {
     for (const name of names) {
+      if (mayBeEmpty.includes(name) && empty(join(to, name))) rmdirSync(join(to, name));
       requireValid(!present(join(to, name)), "Recovery target already exists");
       renameSync(join(from, name), join(to, name));
       moved.push(name);
     }
   } catch (error) {
     for (const name of moved.reverse()) {
-      if (present(join(from, name))) throw new Error("Incomplete rollback. Keep the factory stopped");
+      if (present(join(from, name))) throw new Refusal("Incomplete rollback. Keep the factory stopped");
       renameSync(join(to, name), join(from, name));
     }
     throw error;

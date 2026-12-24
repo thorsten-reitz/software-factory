@@ -75,6 +75,10 @@ test("#126 recovery installs disabled units and the migration CLI even with a fu
     assert.match(log, /systemctl disable software-factory-backup.timer/);
     assert.ok(existsSync(join(root, "etc/systemd/system/software-factory-admin.service")));
   }
+  // factory-backup status and factory-sessions list on the new host leave empty folders
+  for (const name of ["archives", "sessions"]) mkdirSync(join(root, "var/lib/software-factory", name));
+  const again = run(["setup.sh", "--recovery"]);
+  assert.equal(again.code, 0, again.err);
   const cli = "usr/local/bin/factory-migrate";
   assert.match(read(cli), /FACTORY_ARCHIVE_SIGNING_KEY=/);
   assert.match(read(cli), /FACTORY_ARCHIVE_RECIPIENT=/);
@@ -84,7 +88,7 @@ test("#126 recovery installs disabled units and the migration CLI even with a fu
 });
 
 test("#126 recovery refuses a running source, existing work or an old setup before starting or disabling any service", t => {
-  const { run, put } = fixture(t);
+  const { run, put, root } = fixture(t);
   const refuse = (expected: RegExp, vars = {}) => {
     const { code, log, err } = run(["setup.sh", "--recovery"], vars);
     assert.notEqual(code, 0);
@@ -95,6 +99,9 @@ test("#126 recovery refuses a running source, existing work or an old setup befo
   refuse(/neuen Server/, { UNITS: "software-factory-backup.timer loaded activating start" });
   refuse(/Factory-Jobs/, { CONTAINERS: "job" });
   refuse(/--recovery noch nicht/, { UNSUPPORTED: "yes" });
+  mkdirSync(join(root, "var/lib/software-factory/sessions/old"), { recursive: true });
+  refuse(/leerer dataDir/);
+  rmSync(join(root, "var/lib/software-factory/sessions"), { recursive: true });
   put("var/lib/software-factory/jobs/old", "held");
   refuse(/leerer dataDir/);
 });

@@ -48,7 +48,7 @@ if "$RECOVERY"; then
   if [ -f "$CONFIG" ]; then data=$(jq -er '.dataDir // "/var/lib/software-factory"' "$CONFIG"); fi
   [[ "$data" = /* ]] || { echo "Absoluten dataDir angeben." >&2; exit 1; }
   if [ -d "$data" ]; then
-    existing=$(find -H "$data" -mindepth 1 -maxdepth 1 ! \( -name jobs -type d -empty \) ! \( -name release.json -type f \) -print -quit)
+    existing=$(find -H "$data" -mindepth 1 -maxdepth 1 ! \( \( -name jobs -o -name archives -o -name sessions \) -type d -empty \) ! \( -name release.json -type f \) -print -quit)
     [ -z "$existing" ] || { echo "Für die Wiederherstellung wird ein leerer dataDir benötigt." >&2; exit 1; }
   fi
   if command -v docker >/dev/null; then

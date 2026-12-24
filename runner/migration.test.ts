@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -65,7 +65,11 @@ test("#126 planned move rehearses, drains, reconciles, rolls back before startup
   assert.deepEqual(events, []);
   await rollback(cfg, host);
   await assert.rejects(cutover(), /unused/);
+  // Ctrl+C during a trial skips its cleanup
+  mkdirSync(join(host.root, "trial-Ab12Cd/stage/sessions"), { recursive: true });
+  mkdirSync(join(host.root, "final-Ab12Cd"));
   const ticket = await begin();
+  assert.deepEqual(readdirSync(host.root), ["journal.json"]);
   assert.notEqual(retired, ticket);
   await assert.rejects(cutover(), /No final/);
   await assert.rejects(sendHandover(old, storage, writeKeys, ticket, plan.previousHost,
@@ -177,4 +181,24 @@ test("#126 command rejects unexpected flags before touching the host", () => {
     assert.equal(result.status, 1);
     assert.match(result.stderr, /Usage: factory-migrate/);
   }
+});
+
+test("#126 a refused restore names its reason, other errors stay hidden", t => {
+  const root = mkdtempSync(join(tmpdir(), "sf-messages-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const config = join(root, "config.json"), plan = join(root, "plan.json");
+  const cli = join(import.meta.dirname, "../scripts/factory-backup.ts");
+  writeFileSync(config, JSON.stringify({ dataDir: join(root, "data"), repos: [] }));
+  const run = (content: string) => {
+    writeFileSync(plan, content);
+    const env = { ...process.env, FACTORY_CONFIG: config };
+    for (const name of Object.keys(env)) if (name.startsWith("FACTORY_ARCHIVE_")) delete env[name as keyof typeof env];
+    const result = spawnSync(process.execPath, ["--no-warnings", cli, "restore", plan, "--dry-run"], { encoding: "utf8", env });
+    assert.equal(result.status, 1);
+    return result.stderr;
+  };
+  assert.match(run("{}"), /^Set FACTORY_ARCHIVE_IDENTITY to a PEM file path/);
+  const hidden = run("private-token");
+  assert.match(hidden, /^Backup operation failed/);
+  assert.doesNotMatch(hidden, /private/);
 });

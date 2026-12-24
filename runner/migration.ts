@@ -1,6 +1,6 @@
 // Destination coordinator. Keep the ticket outside the live tree so even a failed trial cannot create a job.
 import { randomUUID } from "node:crypto";
-import { lstatSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { requireValid, type OpenKeys } from "./archive-envelope.ts";
 import { directory, regular } from "./archive-files.ts";
@@ -38,6 +38,8 @@ function journal(host: Host) {
   const details = lstatSync(directory(host.root));
   requireValid(process.platform === "win32" || (!(details.mode & 0o077) && details.uid === process.getuid!()),
     "Use a private migration directory");
+  // An interrupted run (Ctrl+C, lost connection) leaves its decrypted trial behind. The wrapper admits one run at a time.
+  for (const name of readdirSync(host.root)) if (/^(?:trial|final)-\w+$/.test(name)) rmSync(join(host.root, name), { recursive: true, force: true });
   const file = join(host.root, "journal.json");
   const read = (): Journal => JSON.parse(regular(file, 4096, true).data.toString());
   return { exists: present(file), read, save: (entry: Journal) => atomic(file, JSON.stringify(entry, null, 2) + "\n") };

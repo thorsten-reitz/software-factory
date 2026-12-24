@@ -2,7 +2,7 @@ import { existsSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { loadConfig } from "../runner/config.ts";
 import { readKeys, writeKeys } from "../runner/archive-cli.ts";
-import { seal, requireValid } from "../runner/archive-envelope.ts";
+import { Refusal, seal, requireValid } from "../runner/archive-envelope.ts";
 import { regular } from "../runner/archive-files.ts";
 import { hash, objectName, remote } from "../runner/backup-storage.ts";
 import { backupPass, backupStatus, pingHeartbeat, releaseHold } from "../runner/backup-worker.ts";
@@ -87,10 +87,8 @@ async function main() {
   }
 }
 main().catch(e => {
-  const message = e instanceof Error ? e.message : "";
-  // Limit recovery diagnostics to operator guidance. Never echo remote payloads or JSON parse errors.
-  if (/^(Usage: factory-backup|Only a fresh Retry|Missing host setup|Confirm the old host|Provision the host|Choose a new|Use a clean|GitHub changed|Stop (software|the admin)|Provide the local baseRepo|Wrong restore receipt)/.test(message))
-    console.error(message);
+  // Refusals are operator guidance written in this repository. Never echo remote payloads or JSON parse errors.
+  if (e instanceof Refusal) console.error(e.message);
   else console.error("Backup operation failed. Check config, queue, permissions, key files and service credentials.");
   process.exitCode = 1;
 });
