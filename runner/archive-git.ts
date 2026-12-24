@@ -1,11 +1,12 @@
 import { execFileSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readlinkSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { blobOf, blobOfFile, checkPath, copyRegular, directory, excludedPath, Files, regular, removeBelow, safe, scan,
   writeBelow, type Entry } from "./archive-files.ts";
 import { requireValid } from "./archive-envelope.ts";
+import { REPO_NAME } from "./config.ts";
 
 // Recoverable Git state is only what GitHub does not already hold (#102): commits not reachable from a
 // remote-tracking ref, the index (as a commit on top of HEAD) and changed or untracked working files.
@@ -16,6 +17,8 @@ export const BUNDLE = "recovery/workspace.bundle", GIT_INFO = "recovery/git.json
 export type GitInfo = {
   version: 1; branch: string | null; head: string; index: string; prerequisites: string[];
   objects: string; tracked: string[]; deleted: string[];
+  /** Earlier v1 captures recorded only the executable flag. The resume fingerprint includes all ordinary mode bits. */
+  untrackedModes?: [string, number][];
 };
 const sha = /^[0-9a-f]{40}$/;
 const controlFile = /^(?:HEAD|index|packed-refs|refs\/(?:heads|tags|remotes)\/.+|objects\/(?:[0-9a-f]{2}\/[0-9a-f]{38}|pack\/pack-[0-9a-f]{40}\.(?:pack|idx)))$/;
@@ -122,7 +125,7 @@ export function captureGit(session: string, files: Files) {
       const parts = path.split("/");
       for (let i = 1; i < parts.length; i++) dirs.add(parts.slice(0, i).join("/"));
     }
-    const seen = new Set<string>(), changed: string[] = [], candidates: string[] = [];
+    const seen = new Set<string>(), changed: string[] = [], candidates = new Map<string, number>();
     const ignores: [string, Buffer][] = [];
     const visit = (prefix: string) => {
       for (const name of readdirSync(directory(join(root, prefix))).sort()) {
@@ -144,7 +147,7 @@ export function captureGit(session: string, files: Files) {
         }
         safe(st.isFile(), "Unsafe snapshot input");
         if (name === ".gitignore") ignores.push([path, regular(join(root, path), 1024 * 1024).data]);
-        if (!entry) { candidates.push(path); continue; }
+        if (!entry) { candidates.set(path, st.mode & 0o777); continue; }
         const now = blobOfFile(join(root, path), maxWorkingFile);
         const modeChanged = process.platform !== "win32" && now.executable !== (entry.mode === "100755");
         if (now.id !== entry.id || modeChanged || entry.mode === "120000") changed.push(path);
@@ -155,8 +158,8 @@ export function captureGit(session: string, files: Files) {
 
     for (const [path, data] of ignores) writeBelow(work, path, data, false);
     const ignored = new Set<string>();
-    if (candidates.length) {
-      const out = run(["check-ignore", "--stdin", "-z", "--verbose", "--non-matching"], candidates.join("\0") + "\0", [1])
+    if (candidates.size) {
+      const out = run(["check-ignore", "--stdin", "-z", "--verbose", "--non-matching"], [...candidates.keys()].join("\0") + "\0", [1])
         .toString().split("\0");
       for (let i = 0; i + 3 < out.length; i += 4) if (out[i + 2] && !out[i + 2].startsWith("!")) ignored.add(out[i + 3]);
     }
@@ -164,7 +167,11 @@ export function captureGit(session: string, files: Files) {
       files.tracked.add("workspace/" + path);
       files.copy(root, path, "workspace/" + path);
     }
-    for (const path of candidates) if (!ignored.has(path)) files.copy(root, path, "workspace/" + path);
+    const untrackedModes: [string, number][] = [];
+    for (const [path, mode] of candidates) if (!ignored.has(path)) {
+      files.copy(root, path, "workspace/" + path);
+      untrackedModes.push([path, mode]);
+    }
 
     // Unpushed commits and the staged state in one bundle against the remote-tracking refs
     const tree = run(["write-tree"]).toString().trim();
@@ -179,7 +186,7 @@ export function captureGit(session: string, files: Files) {
     const header = bundleHeader(data);
     requireValid(header.refs["refs/factory/index"] === indexCommit, "Invalid Git bundle");
     const info: GitInfo = { version: 1, branch, head, index: indexCommit, prerequisites: header.prerequisites,
-      objects, tracked: changed, deleted };
+      objects, tracked: changed, deleted, ...(untrackedModes.length ? { untrackedModes } : {}) };
     files.add(BUNDLE, data);
     files.json(GIT_INFO, info);
   } finally { rmSync(home, { recursive: true, force: true }); }
@@ -187,12 +194,22 @@ export function captureGit(session: string, files: Files) {
 
 export function readGitInfo(data: Buffer): GitInfo {
   const v = JSON.parse(data.toString("utf8"));
-  requireValid(v && v.version === 1 && Object.keys(v).sort().join(",") === "branch,deleted,head,index,objects,prerequisites,tracked,version" &&
+  requireValid(v && v.version === 1 && Object.keys(v).filter(k => k !== "untrackedModes").sort().join(",") === "branch,deleted,head,index,objects,prerequisites,tracked,version" &&
     (v.branch === null || (typeof v.branch === "string" && /^refs\/heads\/[\w./-]{1,240}$/.test(v.branch) && !v.branch.includes(".."))) &&
     sha.test(v.head) && sha.test(v.index) && /^[0-9a-f]{64}$/.test(v.objects) &&
     [v.prerequisites, v.tracked, v.deleted].every(Array.isArray) && v.prerequisites.every((p: unknown) => typeof p === "string" && sha.test(p)),
     "Invalid recovery Git manifest");
   for (const p of [...v.tracked, ...v.deleted]) { requireValid(typeof p === "string", "Invalid recovery Git manifest"); checkPath(p); }
+  if (v.untrackedModes !== undefined) {
+    requireValid(Array.isArray(v.untrackedModes) && v.untrackedModes.length <= 50000, "Invalid untracked file modes");
+    const seen = new Set(v.tracked);
+    for (const pair of v.untrackedModes) {
+      requireValid(Array.isArray(pair) && pair.length === 2 && !seen.has(pair[0]) &&
+        Number.isInteger(pair[1]) && pair[1] >= 0 && pair[1] <= 0o777, "Invalid untracked file mode");
+      checkPath(pair[0]);
+      seen.add(pair[0]);
+    }
+  }
   return v;
 }
 
@@ -238,15 +255,43 @@ export function rebuildGit(dir: string, info: GitInfo, bundle: Buffer, baseRepo?
 }
 
 /** Write the archived working tree over the restored index: staged files, then deletions, changed and untracked files */
-export function restoreWorkingTree(dir: string, info: GitInfo, entries: Entry[]) {
+export function restoreWorkingTree(dir: string, info: GitInfo, entries: Entry[], activate = false) {
   return (run: Run) => {
     run(["checkout-index", "-a", "-f", "-u"]);
     for (const path of info.deleted) removeBelow(dir, path);
     const tracked = new Set(info.tracked);
+    const modes = new Map(info.untrackedModes);
     for (const e of entries) {
       if (!e.path.startsWith("workspace/")) continue;
       const path = e.path.slice("workspace/".length);
       writeBelow(dir, path, Buffer.from(e.data, "base64"), e.executable, tracked.has(path));
+      // Apply only to the regular file just created inside the new, private checkout, never to an arbitrary manifest path.
+      const mode = modes.get(path);
+      if (mode !== undefined) {
+        safe(!tracked.has(path) && !!(mode & 0o111) === e.executable, "Inconsistent untracked file mode");
+        if (activate && process.platform !== "win32") chmodSync(join(dir, path), mode & 0o777);
+        modes.delete(path);
+      }
     }
+    safe(!modes.size, "Missing untracked file");
   };
+}
+
+/** Activation only, in the private checkout freshly created by rebuildGit, before ownership passes to the job. */
+export function configureOrigin(workspace: string, repo: string, prerequisites: string[]) {
+  requireValid(typeof repo === "string" && REPO_NAME.test(repo), "Invalid recovery repository");
+  directory(workspace);
+  directory(join(workspace, ".git"));
+  const home = privateDir("sf-origin-");
+  try {
+    const run = git(workspace, home);
+    requireValid(!run(["remote"]).length, "Expected a fresh recovery checkout without remotes");
+    run(["remote", "add", "origin", "https://github.com/" + repo + ".git"]);
+    // The backup worker can run before the next fetch. Keep the signed, verified boundary of pushed history
+    // without claiming to know where any actual branch points today.
+    for (const id of prerequisites) {
+      requireValid(sha.test(id), "Invalid recovery prerequisite");
+      run(["update-ref", "refs/remotes/factory-base/" + id, id]);
+    }
+  } finally { rmSync(home, { recursive: true, force: true }); }
 }

@@ -123,6 +123,8 @@ function safeText(text: string) {
   check(typeof text === "string" && !/-----BEGIN [^\n]*PRIVATE KEY-----/.test(text), "Unsafe text");
   return redact(text);
 }
+/** facts.json `reason` of an attempt whose start was rolled back before its container ran (#108) */
+export const LAUNCH_FAILED = "launch failed: ";
 const nextSweep = new Map<string, number>();
 
 // ---------- Writer lock ----------

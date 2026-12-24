@@ -1,6 +1,7 @@
 # Factory session files (v1)
 
-For encrypted capture, inspection and isolated recovery, see [Local factory archives](local-archives.md).
+For encrypted capture, offline staging and activation after host loss,
+see [Local factory archives](local-archives.md).
 
 A session records one phase of an issue using one role and execution configuration.
 Each container execution is an attempt. The host can read the history without a
@@ -182,7 +183,9 @@ branch and acceptance head. A rebuilt job image (rollout or project image)
 does not block a resume while its `claude --version` matches the interrupted
 attempt; the runner reads it from the new image before launching. A private `runtime.sha256`
 in the session root binds the workflow, provider credential and GitHub identity
-and permissions. It is excluded from job mounts and archives. GitHub App token
+and permissions. It stays outside job mounts and archives. A recoverable
+capture can include a session-specific proof derived from this digest in
+the pause record. GitHub App token
 renewal works under the same installation and scope. Rotating an opaque
 provider or legacy GitHub token, including a renewed Claude token, requires a
 fresh session until the account can be revalidated; the issue comment names
@@ -195,9 +198,14 @@ index, tracked changes and non-ignored untracked content. Untracked content
 beyond 128 MiB counts by name, mode, size and modification time instead.
 Resume skips repository installation scripts to protect in-progress files.
 Missing or inconsistent evidence stops startup. A stale Markdown handover
-alone neither authorises nor prevents recovery. Restored-session activation remains separate.
+alone neither authorises nor prevents recovery.
 
 ## Recover a session from the admin page
+
+After [activation from an archive](local-archives.md#activate-one-paused-session),
+the restored pause waits for an explicit admin request. Neither restart,
+cooldown expiry nor an issue comment starts it. A retry-only restoration
+keeps the original history available for review.
 
 Select an issue in the timeline and open **Sessions** in its history.
 You need an admin login trusted to answer for that repository, just as for
@@ -314,10 +322,10 @@ long verification or clarification and before the final report. Each valid
 update replaces the previous snapshot atomically. No GitHub writes or status
 changes occur. The runner imports the latest valid note on polling and at exit.
 
-The job helper records HEAD, dirty state and a fingerprint of tracked changes
-and status paths separately from the agent text. It does not hash untracked
-file contents. Missing exit observations after a crash imply uncertain
-freshness. The host never invokes Git inside an agent-controlled checkout.
+The job helper records HEAD, dirty state and the workspace fingerprint
+described above separately from the agent text. Missing exit observations
+after a crash imply uncertain freshness. The host never invokes Git inside
+an agent-controlled checkout.
 Treat these snapshots and Markdown as private, untrusted information. Only
 the host's build check can record a verified pass. Nothing here authorises a
 resume or export. Run the Docker boundary test on Linux with

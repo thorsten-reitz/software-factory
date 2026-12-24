@@ -10,7 +10,7 @@ function summary(store: SessionStore, s: Session) {
 const usage = "Usage: factory-sessions list | quarantined | (show|inspect|preserve|release-quarantine) <session-id> | unlock <session-id> [--force]";
 
 function main([command, id, ...extra]: string[]) {
-  if (["archive", "archives", "archive-factory", "verify", "inspect-archive", "restore", "extract-history"].includes(command))
+  if (["archive", "archives", "archive-factory", "verify", "inspect-archive", "restore", "extract-history", "activate"].includes(command))
     return archiveCommand(process.argv.slice(2));
   const ok = ["list", "quarantined"].includes(command) ? id === undefined && !extra.length
     : command === "unlock" ? !!id && (!extra.length || (extra.length === 1 && extra[0] === "--force"))
@@ -46,7 +46,7 @@ function main([command, id, ...extra]: string[]) {
   } else console.log(summary(store, s));
 }
 
-try { main(process.argv.slice(2)); }
+try { await main(process.argv.slice(2)); }
 catch (e) {
   console.error(e instanceof SyntaxError ? "Invalid JSON" : e instanceof Error ? e.message : "Session command failed");
   process.exitCode = 1;

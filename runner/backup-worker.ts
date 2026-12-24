@@ -1,5 +1,5 @@
 // Host worker. Never imported by the job image or run as part of a scheduler tick.
-import { existsSync, writeFileSync, statfsSync, unlinkSync } from "node:fs";
+import { existsSync, lstatSync, writeFileSync, statfsSync, unlinkSync } from "node:fs";
 import { userInfo } from "node:os";
 import { basename, join } from "node:path";
 import type { Config } from "./config.ts";
@@ -51,7 +51,9 @@ function verified(t: Task, state: State) {
 }
 function revision(s: Session, cfg: Config) {
   const { pendingBackup, ...source } = s;
-  return hash(JSON.stringify([source, policy(cfg, s.repo)]));
+  const p = policy(cfg, s.repo);
+  // Re-capture an existing pause once to include the new reconciliation evidence.
+  return hash(JSON.stringify(s.status === "paused" && p.mode === "recoverable" ? [source, p, 2] : [source, p]));
 }
 function enabled(cfg: Config, repo: string) {
   return cfg.repos.includes(repo) && policy(cfg, repo).mode !== "off";
@@ -90,6 +92,7 @@ export function backupStatus(cfg: Config, now = Date.now()) {
 }
 
 export async function backupPass(cfg: Config, opts: WorkerOptions) {
+  requireValid(!lstatSync(join(cfg.dataDir, ".activation"), { throwIfNoEntry: false }), "Session activation in progress");
   const dest = cfg.backup, now = opts.now ?? Date.now();
   requireValid(dest?.enabled === true, "Backups disabled");
   const interval = setting(dest.intervalMinutes, 30) * minute;

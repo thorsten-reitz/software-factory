@@ -6,7 +6,7 @@ import { randomBytes } from "node:crypto";
 import { containerName } from "./control.ts";
 import { checkRequest, pendingRecovery, recoveryHold, stopRequested, type RecoveryRequest } from "./session-actions.ts";
 import { type Config, type Issue, type Container, type Phase, type Mode, runModel } from "./config.ts";
-import { atomic, type Session } from "./sessions.ts";
+import { atomic, LAUNCH_FAILED, type Session } from "./sessions.ts";
 import { capture, render, saveVerification } from "./session-history.ts";
 import { attemptDir, containerWork, evidence, legacyDir, mounts, quarantine, revisionOf, scenarioSource, sessions } from "./session-work.ts";
 import { log, gh, docker } from "./shell.ts";
@@ -57,10 +57,16 @@ export async function listContainers(): Promise<Container[]> {
   return result;
 }
 
-/** Job-Image für ein Repo: Standard-Image oder, falls das Repo .factory/Dockerfile hat, ein darauf aufbauendes eigenes. */
-export async function imageFor(cfg: Config, repo: string): Promise<string> {
+/** Job-Image für ein Repo: Standard-Image oder, falls das Repo .factory/Dockerfile hat, ein darauf aufbauendes eigenes.
+ *  `strict`: nur ein bestätigtes 404 heißt "kein eigenes Image"; jeder andere Fehler bricht ab (Aktivierung, #103). */
+export async function imageFor(cfg: Config, repo: string, strict = false): Promise<string> {
   let file: { sha: string; content: string };
-  try { file = JSON.parse(await gh(["api", `repos/${repo}/contents/.factory/Dockerfile`])); } catch { return cfg.image; }
+  try { file = JSON.parse(await gh(["api", `repos/${repo}/contents/.factory/Dockerfile`])); }
+  catch (e) {
+    if (strict && !/HTTP 404\b/.test(String(e))) throw e;
+    return cfg.image;
+  }
+  if (strict && !/^[a-f0-9]{40}$/.test(file?.sha)) throw new Error("Unverified project image");
   const base = (await docker(["image", "inspect", cfg.image, "--format", "{{.Id}}"])).trim().replace("sha256:", "").slice(0, 12);
   const tag = `sf-job-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}:${file.sha.slice(0, 12)}-${base}`;
   const exists = await docker(["image", "inspect", tag]).then(() => true).catch(() => false);
@@ -258,7 +264,7 @@ async function abandonLaunch(cfg: Config, repo: string, n: number, attempt: stri
   const last = store.attempts(s).at(-1), recorded = last?.attempt === ref.attempt;
   if (recorded && last.outcome === "running") {
     store.finishAttempt(s.sessionId, ref.attempt, resumed ? "interrupted" : "failed", new Date().toISOString());
-    atomic(join(attemptDir(store, s, ref.attempt), "facts.json"), JSON.stringify({ reason: "launch failed: " + redact(reason).slice(0, 300) }));
+    atomic(join(attemptDir(store, s, ref.attempt), "facts.json"), JSON.stringify({ reason: LAUNCH_FAILED + redact(reason).slice(0, 300) }));
   }
   render(store, store.update(s.sessionId, { status: resumed ? "paused" : "failed" }));
   setState(cfg, repo, n, { ...state, active: undefined,
@@ -268,7 +274,7 @@ async function abandonLaunch(cfg: Config, repo: string, n: number, attempt: stri
 }
 
 /** First token of `claude --version` in an image, as the job entrypoint records it; "" when it cannot be read */
-async function imageCliVersion(image: string) {
+export async function imageCliVersion(image: string) {
   try {
     const out = await docker(["run", "--rm", "--network", "none", "--entrypoint", "claude", image, "--version"], undefined, 120_000);
     const v = out.split("\n")[0]?.trim().split(/\s+/)[0] ?? "";
@@ -285,6 +291,7 @@ async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode
   const language = await projectLanguage(repo);
   const before = getState(cfg, repo, issue.number);
   if (before.active) throw new Error("Attempt already reserved");
+  if (before.resume?.restored && !opts.recovery) throw new Error("Restored session requires an admin request");
   const paused = mode === "resume" ? before.resume : undefined;
   const store = sessions(cfg);
   const revision = await revisionOf(cfg, repo, issue);

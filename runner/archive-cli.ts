@@ -18,7 +18,8 @@ function readKeys() {
 }
 const usage = "Usage: factory-sessions archive ID [metadata|history|recoverable] | archive-factory | archives | " +
   "verify FILE [--base-repo CLONE] | inspect-archive FILE | " +
-  "(restore|extract-history) FILE --repo OWNER/REPO --session ID (--dry-run | --staging NEW_DIR) [--base-repo CLONE]";
+  "(restore|extract-history) FILE --repo OWNER/REPO --session ID (--dry-run | --staging NEW_DIR) [--base-repo CLONE] | " +
+  "activate FILE --repo OWNER/REPO --session ID --issue N [--dry-run] [--retry-only] [--base-repo CLONE]";
 /** Optional trailing --base-repo CLONE: a local clone that holds the pushed history (factory branch and default branch) */
 function baseRepo(args: string[]) {
   const at = args.indexOf("--base-repo");
@@ -27,7 +28,7 @@ function baseRepo(args: string[]) {
   return { rest: args.slice(0, at), base: args[at + 1] };
 }
 
-export function archiveCommand([command, file, ...all]: string[]) {
+export async function archiveCommand([command, file, ...all]: string[]) {
   const { rest: args, base } = baseRepo(all);
   if (command === "archives" && !file) {
     const root = archiveRoot(loadConfig());
@@ -53,6 +54,15 @@ export function archiveCommand([command, file, ...all]: string[]) {
       const summary = entries.find(e => e.path === "SESSION.md");
       if (summary) console.log(Buffer.from(summary.data, "base64").toString().replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, ""));
     }
+    return;
+  }
+  const flags = args.slice(6);
+  if (command === "activate" && args[0] === "--repo" && args[2] === "--session" && args[4] === "--issue" &&
+      /^[1-9]\d*$/.test(args[5] ?? "") && new Set(flags).size === flags.length && flags.every(f => f === "--dry-run" || f === "--retry-only")) {
+    const { activateSession } = await import("./archive-activation.ts");
+    console.log(JSON.stringify(await activateSession(loadConfig(), file, readKeys(),
+      { repo: args[1], sessionId: args[3], issue: Number(args[5]), baseRepo: base,
+        dryRun: flags.includes("--dry-run"), retryOnly: flags.includes("--retry-only") }), null, 2));
     return;
   }
   if (["restore", "extract-history"].includes(command) && args[0] === "--repo" && args[2] === "--session") {

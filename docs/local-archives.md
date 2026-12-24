@@ -1,11 +1,11 @@
 # Local factory archives
 
-Use `factory-sessions` on the host. This is manual capture and offline staging.
-Local files alone do not protect against host loss. See [remote backups](remote-backups.md)
-for scheduling, R2 receipts and expiry. Activation depends on #101 and
-the remainder of #103. Full factory import is #114. No command here starts a
-job, contacts GitHub, requests provider credentials or changes a live session
-into a runnable job.
+Use `factory-sessions` on the host. Capture, inspection and staging work
+offline. [Activation](#activate-one-paused-session) is a separate operator
+step for a single paused session and requires GitHub access. Full factory
+import is separate (#114). Local files alone do not protect against host
+loss. See [remote backups](remote-backups.md) for scheduling, R2 receipts
+and expiry.
 
 ## Keys
 
@@ -98,7 +98,7 @@ lines torn by a crash are left out. The files on the host are not changed. An un
 version is recorded as unknown. Job logs, action queues, auth stores, locks,
 host bootstrap, token directories and production data are outside this format.
 Reinstall the host runtime and images, provision secrets separately, rebuild
-GitHub state and review all permissions before any future activation.
+GitHub state and review all permissions before activation.
 
 ## Inspect and stage on an isolated host
 
@@ -136,6 +136,116 @@ host permissions. They grant no runtime credentials. Only check archives may
 hold `restricted/scenarios/`. Never mount that folder in a builder. The
 revision binding is kept separately when present. Never reuse unbound scenarios.
 
+## Activate one paused session
+
+Use this after host loss to put one interrupted phase back under the runner's
+control. Activation verifies the original sealed file again, contacts
+GitHub and checks the local runtime. It starts no job. Keep the extracted
+copy for inspection only.
+
+```sh
+factory-sessions activate FILE --repo OWNER/REPO --session ID --issue N [--dry-run] [--retry-only] [--base-repo CLONE]
+```
+
+Start with `--dry-run`. It makes every check, publishes nothing and works next
+to a running factory (`stopFirst` then names what to stop later). `canResume`
+tells whether the original conversation can continue, and `resumeBlocked` why
+not. An activation cannot be repeated, so the real command refuses a session
+that could only be retried until the cause is fixed or you accept it with
+`--retry-only`.
+
+| `resumeBlocked` code | What to check |
+|---|---|
+| runtime_changed | Same Claude token as on the original host in this shell, workflow, GitHub account and its permissions |
+| native_policy | `"native": true` for this repository in the local archive policy |
+| native_missing | Nothing: the archive was captured without the Claude conversation |
+| workspace_incomplete | Untracked files that archives leave out (`.env`, test reports) belonged to the workspace |
+| runtime_incompatible | Job image with the original Claude Code version |
+| model_unavailable, no_observation, no_runtime_proof, legacy_pause | Nothing: only a fresh retry is possible |
+
+1. Fence the old host, including its containers and any automatic restart.
+   On the replacement host, drain unrelated work and prevent new launches.
+   Stop the timer if installed, let any backup pass finish and stop the
+   services. Confirm that no factory containers remain, including exited
+   ones. Investigate any remaining work before proceeding.
+
+   ```sh
+   systemctl stop software-factory-backup.timer
+   systemctl stop software-factory-admin.service software-factory.service
+   systemctl show software-factory-backup.service --property=ActiveState
+   docker ps -a --filter label=software-factory=1
+   ```
+
+2. Use the installed runner's configuration and a trusted data directory.
+   The repository must allow `recoverable` archives locally. The session ID
+   and the repository's issue slot must both be free. Never clear live state
+   to make room. Provision the normal GitHub access, provider credentials
+   (`CLAUDE_CODE_OAUTH_TOKEN` or `ANTHROPIC_API_KEY`) and the job image
+   separately. Use a private root shell with the runner's environment. If the
+   repository has a `.factory/Dockerfile` and its image is missing, the command
+   builds it like the runner does, also in a dry run. That can take a while.
+3. Select the latest matching recoverable file from [R2](remote-backups.md#clean-host-discovery-drill)
+   or local storage. Verify the repo, issue, session and last attempt against
+   the incident. Make the trusted archive key files available temporarily
+   as above, outside the data directory. For issue 7 with pushed history
+   in the mirror clone, run
+
+   ```sh
+   factory-sessions activate "$file" --repo one/example --session "$id" --issue 7 --base-repo "$PWD/base"
+   factory-sessions inspect "$id"
+   ```
+
+   Omit `--base-repo` only if the bundle needs no pushed history. Confirm
+   that the session is paused. Remove access to the recovery key and exit
+   the recovery shell before restarting services.
+
+4. Restart the intended services on this host only. Start the timer only if
+   remote backups are configured and enabled.
+
+   ```sh
+   systemctl start software-factory.service software-factory-admin.service
+   systemctl start software-factory-backup.timer
+   ```
+
+   In the [admin page](sessions.md#recover-a-session-from-the-admin-page),
+   open the issue's **Sessions** and review the attempt. This pause waits
+   for an explicit **Resume** or **Retry**, even after cooldown. **Resume**
+   uses the original driver, model, effort, role and mode. To change models,
+   use **Retry** for a fresh checkout and linked session.
+
+### Eligibility and failures
+
+Activation requires a paused session, a matching interrupted attempt and a
+trusted pause record. Check the current issue, specification, branch, PR and
+comments on GitHub. A conflicting or unverifiable state can block recovery.
+Only the rebuilt checkout gets a fresh HTTPS GitHub origin for this repository.
+
+The v1 archive envelope can contain a version 2 `recovery/resume.json`.
+The new pause record can carry the GitHub baseline and a session-specific
+proof of the original [runtime binding](sessions.md#resume-or-retry-an-interrupted-phase).
+Continuation needs the same workflow, provider credential, GitHub identity
+and permissions, compatible Claude Code, a matching workspace observation
+and the native conversation. The job image itself compares the rebuilt
+workspace with that observation, read-only and without network. Set `"native": true` in the repository's archive
+policy on both hosts only if permitted. Changing policy after capture cannot
+recover missing bytes.
+
+A verified pause without usable native state allows at most a manual linked
+retry. The same limit applies to an older unversioned pause because it has
+no runtime proof. An unversioned pause also needs a matching published
+receipt and an issue with no factory branch or PR history. Acceptance needs
+the signed original head and a current CI decision. Archives without a
+verifiable pause remain available for inspection and staging only.
+
+On failure keep the services stopped. Preserve the sealed file and check the
+reported reason before retrying. After a crash or an aborted command, inspect
+the private scratch area `<dataDir>/.activation`, the session directory and the
+issue record together. While that folder exists, the runner starts nothing and
+logs `activation:pending` once, and backups stop. Keep any partial data private. Never copy a staged tree into live
+storage or overwrite an existing session. If publication is incomplete or
+ambiguous, preserve the affected directory for investigation and repeat
+activation on a clean destination before starting a runner.
+
 ## Format and limits
 
 Version 1 uses a flat, bounded collection of regular files. The gzip-compressed
@@ -155,8 +265,11 @@ job's checkout. Pushed means reachable from a remote-tracking ref
 (`refs/remotes/*`). Unpushed commits and the index, recorded as a commit on top
 of HEAD, go into one Git bundle against those refs; `recovery/git.json` names
 the branch, HEAD, the bundle's prerequisite commits, a digest of the bundled
-objects, and the changed and deleted tracked files. Unchanged tracked files are
-not archived. The exclusion list (credentials, `.env*`, `.claude`, `vendor`,
+objects, and the changed and deleted tracked files. The optional
+`untrackedModes` records ordinary permission bits for untracked files so
+activation can reproduce the workspace fingerprint. Staging keeps private
+permissions. Unchanged tracked files are not archived.
+The exclusion list (credentials, `.env*`, `.claude`, `vendor`,
 caches, dependencies and similar) applies to untracked files only: tracked
 content is already on GitHub. Hooks, remotes, Git config and alternates are
 never captured. Submodules and nested repositories are skipped.

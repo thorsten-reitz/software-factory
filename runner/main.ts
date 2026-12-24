@@ -4,7 +4,7 @@ import { appFor } from "./github-app.ts";
 // startet pro Issue einen Docker-Container mit Claude Code und hält Labels und Board aktuell.
 // Er schreibt selbst nie Code. Das macht der Agent im Container.
 
-import { rmSync } from "node:fs";
+import { lstatSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { type Config, type Issue, type Container, type Phase, type Mode, CONFIG_PATH, EFFORTS, FACTORY_DIR, isPaused, loadConfig, modelConfigErrors } from "./config.ts";
 import { configureGitHub, log, run, gh, docker } from "./shell.ts";
@@ -222,7 +222,12 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
   for (const issue of issues) {
     if (merged.includes(issue)) continue;
     // A reservation that does not match its session or container concerns only this issue, not the whole repo
-    try { if (await reconcile(cfg, repo, issue, containers)) continue; }
+    try {
+      // Imported pauses require a new admin request. Never replay an old comment or automatic reset.
+      const state = getState(cfg, repo, issue.number);
+      if (state.resume?.restored && !state.active && !state.delivery && !pendingRecovery(cfg, repo, issue.number)) continue;
+      if (await reconcile(cfg, repo, issue, containers)) continue;
+    }
     catch (e) { log("session:reconcile-error", { repo, issue: issue.number, error: String(e).slice(0, 300) }); continue; }
     const status = stageOf(issue);
     const running = containers.find((c) => c.repo === repo && c.issue === issue.number && openNumbers.has(c.issue));
@@ -444,9 +449,17 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
   await syncPreviews(cfg, repo, issues).catch((e) => log("preview:error", { repo, error: String(e) }));
 }
 
-const ticking = new Set<string>();
+const ticking = new Set<string>(), activating = new Set<string>();
 async function tick(cfg: Config) {
   if (ticking.has(cfg.dataDir)) return;
+  // A session is being activated, or an activation was cut off (#103): schedule nothing until its folder is gone
+  const scratch = join(cfg.dataDir, ".activation");
+  if (lstatSync(scratch, { throwIfNoEntry: false })) {
+    if (!activating.has(scratch)) log("activation:pending", { path: scratch, note: "Nothing starts while this folder exists. See docs/local-archives.md." });
+    activating.add(scratch);
+    return;
+  }
+  activating.delete(scratch);
   ticking.add(cfg.dataDir);
   try { await runTick(cfg); } finally { ticking.delete(cfg.dataDir); }
 }
