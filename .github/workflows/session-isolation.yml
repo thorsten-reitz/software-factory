@@ -4,6 +4,9 @@ on:
     paths:
       - 'runner/**'
       - 'scripts/factory-sessions.ts'
+      - 'setup.sh'
+      - 'ops/*.sh'
+      - 'ops/admin/**'
       - 'image/**'
       - '.github/workflows/session-isolation.yml'
 permissions:
@@ -25,6 +28,7 @@ jobs:
         run: |
           bash -n image/bin/factory-report
           bash -n image/entrypoint.sh
+          for f in setup.sh ops/*.sh ops/admin/*.sh; do bash -n "$f"; done
           node --test runner/*.test.ts admin/main.test.ts scripts/pipelines-version.test.ts
       - uses: oven-sh/setup-bun@v2
       - name: Exercise the host CLI under Bun
