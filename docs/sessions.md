@@ -11,7 +11,7 @@ Existing timeline and metrics identifiers remain valid.
 
 ## Inspect a session on the host
 
-Run setup to install the host-only wrapper. It uses the runner's config
+Setup and every rollout install the host-only wrapper. It uses the runner's config
 (`FACTORY_CONFIG`, default `/etc/software-factory/config.json`) and dataDir.
 From a checkout, `bun scripts/factory-sessions.ts` accepts the same arguments.
 

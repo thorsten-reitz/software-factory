@@ -139,27 +139,13 @@ for f in $(grep -rlE 'docker (image|system) prune[^#]*-a' /etc/cron* /var/spool/
   }
 done
 
-say "Befehl factory-stats einrichten"
-printf '#!/bin/sh\nexec /root/.bun/bin/bun %s/scripts/factory-stats.ts "$@"\n' "$FACTORY_DIR" > /usr/local/bin/factory-stats
-chmod +x /usr/local/bin/factory-stats
-printf '#!/bin/sh\nexec /root/.bun/bin/bun %s/scripts/factory-sessions.ts "$@"\n' "$FACTORY_DIR" > /usr/local/bin/factory-sessions
-chmod 700 /usr/local/bin/factory-sessions
-cat > /usr/local/bin/factory-improve <<'EOT'
-#!/bin/sh
-# Verbesserungs-Lauf anstoßen: Der Runner startet ihn beim nächsten Durchlauf (innerhalb einer Minute).
-touch /var/lib/software-factory/improve-requested && echo "Verbesserungs-Lauf angefordert. Fortschritt: journalctl -u software-factory -f"
-EOT
-chmod +x /usr/local/bin/factory-improve
-# Version wechseln: neueste Veröffentlichung, eine bestimmte, die vorige oder main (ops/rollout.sh)
-install_rollout_command
-
-say "Befehl factory-obs einrichten"
-printf '#!/bin/sh\nexec %s/ops/observability/obs.sh "$@"\n' "$FACTORY_DIR" > /usr/local/bin/factory-obs
-chmod +x /usr/local/bin/factory-obs
-
-say "Befehl factory-admin einrichten"
-printf '#!/bin/sh\nexec %s/ops/admin/admin.sh "$@"\n' "$FACTORY_DIR" > /usr/local/bin/factory-admin
-chmod +x /usr/local/bin/factory-admin
+# factory-rollout, factory-sessions, factory-backup und die übrigen; jeder Rollout erneuert sie ebenfalls
+say "Befehle factory-* einrichten"
+if "$RECOVERY"; then
+  bash ops/install-commands.sh --recovery
+else
+  bash ops/install-commands.sh
+fi
 
 # Admin-Seite (optional): nur wenn admin.domain in der Config steht
 if ! "$RECOVERY" && jq -e '(.admin.domain // "") | length > 0' "$CONF_DIR/config.json" >/dev/null 2>&1; then
@@ -177,7 +163,7 @@ say "Runner als Dienst einrichten"
 sed "s#/opt/software-factory#$FACTORY_DIR#g" deploy/software-factory.service > /etc/systemd/system/software-factory.service
 if "$RECOVERY"; then
   sed "s#/opt/software-factory#$FACTORY_DIR#g" deploy/software-factory-admin.service > /etc/systemd/system/software-factory-admin.service
-  bash "$FACTORY_DIR/ops/install-backup.sh" --recovery
+  systemctl daemon-reload
   systemctl disable software-factory.service software-factory-admin.service
   check_inactive
   for unit in software-factory.service software-factory-admin.service software-factory-backup.timer; do
@@ -187,7 +173,6 @@ if "$RECOVERY"; then
   echo "  Nächster Schritt: factory-migrate prepare"
   exit 0
 fi
-bash "$FACTORY_DIR/ops/install-backup.sh" || echo "Check backup installation" >&2
 systemctl daemon-reload
 systemctl enable software-factory >/dev/null 2>&1
 

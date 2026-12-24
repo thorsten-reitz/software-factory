@@ -17,7 +17,7 @@ function fixture(t: TestContext) {
   for (const d of ["bin", "deploy", "ops/admin", "ops/observability", "etc/software-factory", "etc/systemd/system",
     "usr/local/bin", "root/.bun/bin", "var/lib/software-factory/jobs"])
     mkdirSync(join(root, d), { recursive: true });
-  for (const path of ["setup.sh", "ops/install-backup.sh"]) {
+  for (const path of ["setup.sh", "ops/install-commands.sh", "ops/install-backup.sh"]) {
     const src = readFileSync(join(import.meta.dirname, "..", path), "utf8").replaceAll("\r\n", "\n");
     put(path, src.replace(/\/(?:etc|var|root|usr\/local|run)\//g, p => pwd + p));
   }
@@ -32,7 +32,6 @@ fetch_image() { echo fetch_image >> trace; }
 use_image() { :; }
 write_state() { :; }
 build_image() { echo build >> trace; }
-install_rollout_command() { :; }
 `);
   put("trace", "");
   put("etc/software-factory/config.json", "{}");
@@ -118,6 +117,6 @@ test("#126 ordinary setup retains service startup and rollout installs the sourc
   assert.match(log, /ops\/observability\/obs.sh/);
   const cli = join(root, "usr/local/bin/factory-migrate");
   rmSync(cli);
-  assert.equal(run(["ops/install-backup.sh"]).code, 0);
+  assert.equal(run(["ops/install-commands.sh"]).code, 0);
   assert.ok(existsSync(cli));
 });
