@@ -4,7 +4,7 @@ import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import { directory } from "./archive-files.ts";
 import { REPO_NAME, type Config } from "./config.ts";
-import { ensure, ExportError, inspect, literal, location, optional, validateFiles, type ExportFile } from "./export-safety.ts";
+import { block, ensure, ExportError, inline, inspect, location, optional, prose, validateFiles, type ExportFile } from "./export-safety.ts";
 import { eligibleFor, SessionStore, type Session } from "./sessions.ts";
 
 export { ExportError };
@@ -44,7 +44,30 @@ function facts(dir: string, s: Session) {
     verification = check.result === "passed" && !passed ? "No pass confirmed for the final revision." :
       "Runner build check: **" + check.result + "**" + (check.sha ? " at `" + check.sha + "`." : ".");
   }
-  return { pr: pr as string | undefined, verification, passed };
+  return { pr: pr as string | undefined, verification, passed, check: check?.result as unknown };
+}
+
+// "completed" only says that the run reported something. These words say what. They are the statuses the factory
+// already shows as labels on the issue, so a check or acceptance reveals nothing else of its private report.
+const results = {
+  approved: "approved", waiting: "approved, waiting for other issues", question: "ended with a question", rejected: "rejected",
+  built: "built", updated: "branch updated", reverify: "to be verified again",
+  passed: "passed", unresolved: "unresolved, left to a human", rework: "returned for rework",
+};
+type Report = { status?: unknown; unresolved?: unknown; update?: unknown; summary?: unknown; assumptions?: unknown };
+function report(dir: string, attempt: string, phase: Session["phase"]): Report | undefined {
+  const raw = optional(dir, "report.json");
+  const r = raw === undefined ? undefined : JSON.parse(raw);
+  return r?.attempt === attempt && r.phase === phase ? r : undefined;
+}
+function resultOf(phase: Session["phase"], r: Report | undefined, check: unknown): keyof typeof results | undefined {
+  const status = r?.status;
+  if (status === "question") return "question";
+  if (phase === "check") return status === "approved" || status === "waiting" || status === "rejected" ? status : undefined;
+  if (phase === "accept") return status === "review" ? (r!.unresolved === true ? "unresolved" : "passed")
+    : status === "working" ? (r!.update === true ? "passed" : "rework") : undefined;
+  if (check === "failed" || !["accepting", "review"].includes(String(status))) return undefined;
+  return check === "reverify" ? "reverify" : status === "review" ? "updated" : "built";
 }
 
 // Never publish verify.md, command strings, or log tails. Even selected details need an exact verified revision.
@@ -67,7 +90,7 @@ function details(root: string, s: Session) {
 }
 
 // History can contain comments, private responses and marker receipts. Never copy it into a prompt export.
-function prompt(dir: string) {
+function prompt(dir: string, attempt: number) {
   const raw = optional(dir, "prompt.md", 512 * 1024);
   ensure(raw && raw.trim(), "Selected prompt is missing.");
   const beforeHistory = raw.split(/^## History\s*$/m, 1)[0];
@@ -78,31 +101,28 @@ function prompt(dir: string) {
   const instructions = (beforeHistory + footer)
     .replace(/\/factory\/workflows\/[\w./-]+\/workflow\.md/g, "[workflow instructions]")
     .replace(/\/work\/(repo|ci-failed\.log)\b/g, "[job input]");
-  return "# Build instructions\n\n" + literal(instructions) + "\n";
+  return "# Build instructions\n\n" + block(instructions, "the build instructions of attempt " + attempt) + "\n";
 }
 
 // A build report contains distinct disclosure fields. Never infer decisions from a handover or publish
 // the checkpoint-derived decisions.md, even when the prose looks harmless.
-function buildNotes(root: string, dir: string, attempt: string, hasHandover: boolean) {
+function buildNotes(root: string, r: Report | undefined, hasHandover: boolean) {
   const decisions: string[] = [];
   let summary = "";
   if (!hasHandover) {
     const record = optional(root, "decisions.md");
     if (record && /^# Decisions\r?\n/.test(record) && !record.includes("Private agent notes.")) {
       const body = record.slice(record.indexOf("\n")).trim();
-      if (body) decisions.push(literal(body));
+      if (body) decisions.push(prose(body, "decisions.md"));
     }
   }
-  const report = optional(dir, "report.json");
-  if (report) {
-    const r = JSON.parse(report);
-    if (r.attempt === attempt && r.phase === "build" && ["accepting", "review"].includes(r.status)) {
-      if (typeof r.summary === "string" && r.summary.trim()) summary = literal(r.summary);
-      if (Array.isArray(r.assumptions) && r.assumptions.length) {
-        ensure(r.assumptions.length <= 20 && r.assumptions.every((v: unknown) => typeof v === "string" && v.length <= 500),
-          "Invalid build assumptions.");
-        decisions.push("## Assumptions reported by the builder\n\n" + literal(r.assumptions.join("\n")));
-      }
+  if (r && ["accepting", "review"].includes(String(r.status))) {
+    if (typeof r.summary === "string" && r.summary.trim()) summary = prose(r.summary, "the builder summary");
+    if (Array.isArray(r.assumptions) && r.assumptions.length) {
+      ensure(r.assumptions.length <= 20 && r.assumptions.every((v: unknown) => typeof v === "string" && v.length <= 500),
+        "Invalid build assumptions.");
+      inspect(r.assumptions.join("\n"), "the builder assumptions");
+      decisions.push("## Assumptions reported by the builder\n\n" + r.assumptions.map(v => "- " + inline(v)).join("\n"));
     }
   }
   return { summary, decisions };
@@ -117,7 +137,7 @@ function render(store: SessionStore, root: string, s: Session, selection: Select
   const task = optional(root, "task.md");
   ensure(task && hash(task) === s.taskDigest, "Invalid task snapshot.");
   const title = task.split(/\r?\n/, 1)[0].replace(/^#\s+/, "").trim();
-  inspect(title);
+  inspect(title, "the task title");
   const path = location(s, title);
   const files: ExportFile[] = [], diagnostics: string[] = [];
   const omissions = ["Native history, handovers, private notes, scenarios, raw logs, commands and working files"];
@@ -127,28 +147,32 @@ function render(store: SessionStore, root: string, s: Session, selection: Select
     ensure(bytes <= 4 * 1024 * 1024, "Export exceeds the size limit.");
     files.push({ path: path + "/" + name, content });
   };
-  add("task.md", "# Task snapshot\n\n" + literal(task) + "\n");
+  add("task.md", "# Task snapshot\n\n" + block(task, "task.md") + "\n");
   const base = "https://github.com/" + s.repo;
   const history: string[] = [], checks: string[] = [];
   const attemptsDir = directory(join(root, "attempts"));
   let pr: string | undefined, hasHandover = false, summary = "", decisions: string[] = [];
+  let result: keyof typeof results | undefined;
   const manifest = attempts.map((a, i) => {
     const n = i + 1, label = String(n).padStart(2, "0");
     const dir = directory(join(attemptsDir, a.attempt));
     const observed = facts(dir, s);
     hasHandover ||= present(join(dir, "handover.md"));
-    const lines = ["# Attempt " + n, "", "**" + a.outcome + "** · " + a.startedAt + " → " + a.endedAt,
+    const last = n === attempts.length, reported = last ? report(dir, a.attempt, s.phase) : undefined;
+    if (last) result = resultOf(s.phase, reported, observed.check);
+    const outcome = a.outcome + (last && result ? " · " + results[result] : "");
+    const lines = ["# Attempt " + n, "", "**" + outcome + "** · " + a.startedAt + " → " + a.endedAt,
       "", observed.verification];
     if (observed.pr) lines.push("", "[Pull request](" + observed.pr + ")");
     if (selection.prompts) {
-      add("attempts/" + label + "-prompt.md", prompt(dir));
+      add("attempts/" + label + "-prompt.md", prompt(dir, n));
       lines.push("", "[Build instructions](" + label + "-prompt.md)");
     }
     checks.push("Attempt " + n + " · " + observed.verification);
-    if (n === attempts.length) {
+    if (last) {
       pr = observed.pr;
       if (s.phase === "build") {
-        ({ summary, decisions } = buildNotes(root, dir, a.attempt, hasHandover));
+        ({ summary, decisions } = buildNotes(root, reported, hasHandover));
         if (summary) lines.push("", "## Builder report", "", summary);
       }
       if (selection.evidence) {
@@ -159,7 +183,7 @@ function render(store: SessionStore, root: string, s: Session, selection: Select
       if (observed.verification === missing) diagnostics.push(missing);
     }
     add("attempts/" + label + ".md", lines.join("\n") + "\n");
-    history.push("| [" + n + "](attempts/" + label + ".md) | " + a.startedAt + " | " + a.endedAt + " | " + a.outcome + " |");
+    history.push("| [" + n + "](attempts/" + label + ".md) | " + a.startedAt + " | " + a.endedAt + " | " + outcome + " |");
     return { number: n, startedAt: a.startedAt, endedAt: a.endedAt, outcome: a.outcome };
   });
   if (!selection.prompts) omissions.push("Effective prompts");
@@ -170,23 +194,21 @@ function render(store: SessionStore, root: string, s: Session, selection: Select
   add("verification.md", "# Verification\n\n" + checks.join("\n\n") + "\n");
   const { repo, issue, phase, role, driver, model, effort, originalMode, status, sessionId, createdAt, headSha } = s;
   add("session.json", JSON.stringify({ schemaVersion: 1, sessionId, repo, issue, phase, role, driver, model, effort,
-    originalMode, status, createdAt, endedAt: attempts.at(-1)!.endedAt, headSha, pr, attempts: manifest }, null, 2) + "\n");
+    originalMode, status, result, createdAt, endedAt: attempts.at(-1)!.endedAt, headSha, pr, attempts: manifest }, null, 2) + "\n");
   const links = ["[" + repo + "#" + issue + "](" + base + "/issues/" + issue + ")"];
   if (headSha) links.push("[Commit " + headSha.slice(0, 12) + "](" + base + "/commit/" + headSha + ")");
   if (pr) links.push("[Pull request](" + pr + ")");
-  const heading = /^[\p{L}\p{N}][\p{L}\p{M}\p{N} ,.'’!?()—–-]{0,159}$/u.test(title) && !/www\./i.test(title);
   const overview = [
-    "# " + (heading ? title : repo + " #" + issue), "", links.join(" · "), "",
-    ...(!heading ? ["## Objective", "", literal(title), ""] : []),
+    "# " + (inline(title) || repo + " #" + issue), "", links.join(" · "), "",
     "[Task snapshot](task.md) · [Decisions](decisions.md) · [Session data](session.json)", "",
-    "## Execution", "", "**" + phase + " · " + status + "** · " + role + " · " + originalMode + " · " + driver + " · `" + model + "` · " + effort, "",
+    "## Execution", "", "**" + phase + " · " + (result ? results[result] : status) + "** · " + role + " · " + originalMode + " · " + driver + " · `" + model + "` · " + effort, "",
     ...(summary ? ["## Builder report", "", summary, ""] : []),
     "## Verification", "", checks[attempts.length - 1], "", "[Verification by attempt](verification.md)", "",
     "## Attempts", "", "| Attempt | Started (UTC) | Finished (UTC) | Outcome |", "| --- | --- | --- | --- |", ...history, "",
   ].join("\n");
   add("README.md", overview);
   files.sort((a, b) => a.path < b.path ? -1 : a.path > b.path ? 1 : 0);
-  validateFiles(files);
+  validateFiles(files, path);
   const digest = hash(JSON.stringify(files.map(f => [f.path, f.content])));
   const preview = { path, digest, overview, omissions, diagnostics,
     files: files.map(f => ({ path: f.path, bytes: Buffer.byteLength(f.content) })) };

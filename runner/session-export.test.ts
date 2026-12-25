@@ -156,7 +156,7 @@ test("#111 unsafe content cannot leak via paths, summaries, selected files, meta
     return true;
   });
   for (const value of ["token=secret-value", "PRIVATE_NOTES", "_PRIVATE_ISSUE", "SCENARIO_MARKER", "file:///etc/passwd",
-    "TMPDIR=C:\\Users\\outside", "path:/etc/factory/key", "AUTH=/root/secrets.env", "/custom/host/config", "sk-" + "a".repeat(25), "/var/lib/software-factory/secret",
+    "TMPDIR=C:\\Users\\outside", "path:/etc/factory/key", "AUTH=/root/secrets.env", "sk-" + "a".repeat(25), "/var/lib/software-factory/secret",
     "<think>outside</think>", "[outside](javascript:alert(1))", "../../outside", "x\u202ey"]) {
     put(dir, "report.json", { ...report, summary: value });
     refuse(run);
@@ -204,6 +204,112 @@ test("#111 known key formats, host paths inside Markdown and private tags block 
     assert.ok(attempt("Changed the parser. " + value + " Done.")().files.length, value);
 });
 
+test("#111 API routes are not host paths, while folders of a server or job stay private", t => {
+  const { dir, report, run } = fixture(t);
+  const attempt = (summary: string) => {
+    put(dir, "report.json", { ...report, summary });
+    return run;
+  };
+  for (const value of ["`GET /v1/reports`", "POST /v1/reports/search", "(/artifacts/sha256/{hex})", "/users/42/roles", "/home", "/data", "/factory resume"])
+    assert.ok(attempt("Added " + value + " to the API.")().preview.overview.includes("Added"), value);
+  for (const value of ["/var/lib/x", "/home/operator/x", "`/Users/operator/x`", "/data/state/x", "/work/repo/x", "/scenarios/scenarios.md", "/media/usb/x",
+    "/usr/local/bin/x", "/opt", "D:/dev/x", "\\\\nas\\share", "../x"])
+    assert.throws(attempt("Read " + value + " first."), /Export blocked: host path in the builder summary\./, value);
+});
+
+test("#111 a refusal names the rule, the source and the line, never the matched text", t => {
+  const message = (run: () => unknown) => {
+    try { run(); } catch (e) { return (e as Error).message; }
+    return assert.fail("Not refused");
+  };
+  const after = ". Review the source before sharing it.";
+  assert.equal(message(fixture(t, "build", "# Title\r\n\r\nFirst line\r\n\r\n/etc/hosts and token=secret-value").run),
+    "Export blocked: possible credential in task.md, line 5" + after);
+  assert.equal(message(fixture(t, "build", "# Title\n\nText\n/etc/hosts").run), "Export blocked: host path in task.md, line 4" + after);
+  assert.equal(message(fixture(t, "build", "# Title\n\nhttp://name:" + "secret-value@host").run), "Export blocked: unsafe link in task.md, line 3" + after);
+  assert.equal(message(fixture(t, "build", "# Read ~/notes").run), "Export blocked: host path in the task title" + after);
+  const { dir, report, run } = fixture(t);
+  put(dir, "report.json", { ...report, assumptions: ["Fine", "See javascript:outside"] });
+  assert.equal(message(run), "Export blocked: unsafe link in the builder assumptions, line 2" + after);
+  // Only the scan shared with the archives and the runner's redaction know a GitHub token.
+  put(dir, "report.json", { ...report, summary: "One\n\ngithub" + "_pat_" + "a1".repeat(12) });
+  assert.equal(message(run), "Export blocked: possible credential in the builder summary, line 3" + after);
+  put(dir, "report.json", { ...report, summary: "One\u200bword" });
+  assert.equal(message(run), "Export blocked: hidden or control character in the builder summary" + after);
+  put(dir, "report.json", report);
+  put(dir, "prompt.md", "# Assignment\n\nRead /srv/data");
+  assert.equal(message(() => run({ prompts: true })), "Export blocked: host path in the build instructions of attempt 2, line 3" + after);
+});
+
+test("#111 the export says how the run ended without publishing a private report", t => {
+  const expected = {
+    check: [["approved", {}, "approved", "approved"], ["waiting", {}, "waiting", "approved, waiting for other issues"],
+      ["question", {}, "question", "ended with a question"], ["rejected", {}, "rejected", "rejected"]],
+    build: [["accepting", {}, "built", "built"], ["review", {}, "updated", "branch updated"], ["question", {}, "question", "ended with a question"]],
+    accept: [["review", {}, "passed", "passed"], ["review", { unresolved: true }, "unresolved", "unresolved, left to a human"],
+      ["working", {}, "rework", "returned for rework"], ["working", { update: true }, "passed", "passed"], ["question", {}, "question", "ended with a question"]],
+  } as const;
+  for (const phase of ["check", "build", "accept"] as const) {
+    const { dir, run, report, facts } = fixture(t, phase);
+    const shown = (value: object) => {
+      put(dir, "report.json", { ...report, summary: "SUMMARY_TEXT", question: "PRIVATE_QUESTION", ...value });
+      const { preview, files } = run(), read = (name: string) => files.find(f => f.path.endsWith("/" + name))!.content;
+      assert.doesNotMatch(JSON.stringify(files), /PRIVATE/);
+      if (phase !== "build") assert.doesNotMatch(JSON.stringify(files), /SUMMARY/);
+      return { result: JSON.parse(read("session.json")).result, overview: preview.overview, attempt: read("attempts/02.md"), first: read("attempts/01.md") };
+    };
+    for (const [status, extra, result, text] of expected[phase]) {
+      const got = shown({ status, ...extra });
+      assert.equal(got.result, result);
+      assert.ok(got.overview.includes("**" + phase + " · " + text + "**") && got.overview.includes("| completed · " + text + " |"), got.overview);
+      assert.ok(got.attempt.includes("**completed · " + text + "**") && got.first.includes("**interrupted**"));
+    }
+    // Unknown words, another attempt or another phase never reach the page.
+    for (const bad of [{ status: "constructor" }, { status: "PRIVATE_STATUS" }, { status: ["approved"] }, { attempt: "first", status: "question" }, { phase: "other", status: "question" }]) {
+      const got = shown(bad);
+      assert.equal(got.result, undefined);
+      assert.ok(got.overview.includes("**" + phase + " · completed**"));
+    }
+    if (phase === "build") {
+      put(dir, "facts.json", { ...facts, buildCheck: { result: "reverify", sha: head } });
+      assert.equal(shown({ status: "accepting" }).result, "reverify");
+      put(dir, "facts.json", { ...facts, buildCheck: { result: "failed", sha: head } });
+      assert.equal(shown({ status: "accepting" }).result, undefined);
+    }
+  }
+});
+
+test("#111 titles and reports wrap as plain text, and long lines of a document are broken between words", t => {
+  const long = "word ".repeat(60).trim();
+  const task = ["# PROJ-3: Import [recipes] #7", "", long, "", "- [ ] " + long, "", "\u0060\u0060\u0060json", "{ \"key\": \"" + long + "\" }", "\u0060\u0060\u0060", "", long, "", "x".repeat(200)].join("\r\n");
+  const { dir, report, run } = fixture(t, "build", task);
+  put(dir, "report.json", { ...report, summary: "Added <b>a_b</b> & `code <i>`: see (https://example.org).\n1. first\n\n# not a *heading*, a stray ` and C:x \\d for @owner, $x$ :tada:",
+    assumptions: ["- [Keep](https://example.org)", "Second\n> one"] });
+  // Escaping must not turn harmless text into something the final check takes for a path.
+  const summary = "**Option B:** keep it, **a:**_b_ and paths without `.`/`..`, see ..*, ~*x* or [c]:[d]";
+  const { preview, files } = run(), read = (name: string) => files.find(f => f.path.endsWith("/" + name))!.content;
+  put(dir, "report.json", { ...report, summary });
+  assert.ok(run().preview.overview.includes("> \\*\\*Option B:\\*\\* keep it"));
+  assert.ok(preview.overview.startsWith("# PROJ-3: Import \\[recipes\\] \\#7\n\n[off/off-evaluator#142]"));
+  assert.ok(preview.overview.includes("\n> Added \\<b\\>a\\_b\\</b\\> \\& `code <i>`: see (`https://example.org`).  \n> 1\\. first\n>\n" +
+    "> \\# not a \\*heading\\*, a stray \\` and C:x &#92;d for `@owner`, `$x$` `:tada`:\n"), preview.overview);
+  assert.ok(read("decisions.md").endsWith("\n- \\- \\[`Keep](https://example.org`)\n- Second \\> one\n"), read("decisions.md"));
+  const lines = read("task.md").split("\n");
+  assert.deepEqual(lines.slice(0, 5), ["# Task snapshot", "", "    # PROJ-3: Import [recipes] #7", "", "    " + "word ".repeat(18).trim()]);
+  assert.ok(lines.includes("    - [ ] " + "word ".repeat(17).trim()) && lines.includes("          " + "word ".repeat(17).trim()));
+  // Code and unbreakable words keep their line. Everything else fits, and no word is lost.
+  assert.deepEqual(lines.filter(line => line.length > 94).map(line => line.slice(4, 14)), ['{ "key": "', "x".repeat(10)]);
+  assert.equal(read("task.md").replace(/\s+/g, " "), "# Task snapshot " + task.replace(/\s+/g, " ") + " ");
+  assert.ok(lines.every(line => !line || line.startsWith("    ") || line === "# Task snapshot"));
+  // Rendering stays linear, so an odd report cannot hold the session's writer lock for long.
+  for (const odd of ["`" + "word ".repeat(36_000), "$" + ",".repeat(180_000) + "x"]) {
+    put(dir, "report.json", { ...report, summary: odd });
+    const start = performance.now();
+    run();
+    assert.ok(performance.now() - start < 3000);
+  }
+});
+
 test("#111 verified checks keep any single-line name a project can choose", t => {
   const { root, run, evidence } = fixture(t);
   const save = (...names: unknown[]) => put(root, "evidence/verify.json", { ...evidence, results: names.map(name => ({ name, exit: 0 })) });
@@ -244,7 +350,7 @@ test("#111 block incomplete sessions, wrong policy, locks, linked inputs and dam
   assert.throws(() => run({ evidence: true }), ExportError);
   assert.ok(!existsSync(join(root, ".writing")));
   put(root, "session.json", { ...s, driver: "PRIVATE_driver" });
-  assert.throws(run, /sensitive/);
+  assert.throws(run, /internal factory text in the generated README\.md, line \d+\./);
   put(root, "session.json", s);
   put(root, "task.md", "Changed original");
   assert.throws(run, ExportError);

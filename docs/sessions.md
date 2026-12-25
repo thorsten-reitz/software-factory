@@ -61,13 +61,31 @@ The default JSON preview includes the exact README, file paths and byte counts.
 `--bundle` wraps it in `preview` alongside a `files` array with the full `path` and
 `content` of each file.
 Review both the omissions and the actual contents before sharing. Keep previews
-and bundles out of CI logs. A safety refusal produces no partial bundle.
+and bundles out of CI logs.
+
+A safety refusal produces no partial bundle. It names the rule, the source and
+the line, such as `host path in task.md, line 14`, and never repeats the matched
+text. The task snapshot is immutable, so a session whose task is refused stays
+on the host.
+
+The path rule knows the usual system folders and the job's own folders. API
+routes such as `/v1/reports` pass. Look for folders of your own, such as
+`/custom/host/config`, during the review.
 
 Read `README.md` first. Relative links lead to the task, decisions, sanitised
-`session.json`, numbered attempt summaries and verification. The builder's report
+`session.json`, numbered attempt summaries and verification. The overview says how
+the run ended, and `result` in `session.json` holds the matching word: `approved`,
+`waiting`, `question` or `rejected` for a check, `built`, `updated`, `reverify` or
+`question` for a build, and `passed`, `unresolved`, `rework` or `question` for an
+acceptance. It is absent if the run left no usable report. The builder's report
 and assumptions are separate from runner-confirmed checks. Private handovers
 and their derived notes, check and acceptance reports, scenarios, native history,
 logs and workspaces stay on the host.
+
+Titles, reports and assumptions wrap as plain text. Only text the author marked
+as `code` keeps its formatting, and links, mentions and formulas appear as code.
+The task and build instructions stay in a code block, with lines over 90
+characters broken between words.
 
 Two optional **build-only** flags each require approval on the source entry.
 
