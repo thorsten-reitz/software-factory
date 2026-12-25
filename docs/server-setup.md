@@ -357,7 +357,7 @@ Open the configured URL and sign in. Use `factory-admin status` to check the ser
 
 ### Enable the optional workspace
 
-The workspace is off by default. It uses the existing GitHub sign-in and has three empty destinations, **My Work**, **Common Context** and **Projects**. This first slice displays the signed-in identity and provides navigation. It reads no live project, repository or session data.
+The workspace is off by default. GitHub establishes identity. A reviewed map on the factory host supplies explicit project grants. **Projects** shows the signed-in account’s roles, default settings and the active revision. My Work and Common Context remain empty until their data sources are connected.
 
 | Access on the host | Opening `/` | Opening `/workspace` |
 | --- | --- | --- |
@@ -366,28 +366,13 @@ The workspace is off by default. It uses the existing GitHub sign-in and has thr
 | Both | Console with workspace link | Workspace with console link |
 | Neither | Denied | Denied |
 
-Keep Caddy in front of OAuth2 Proxy. Caddy strips incoming identity headers, OAuth2 Proxy supplies `X-Forwarded-User` and both backend ports stay on loopback. Never expose either port to clients. OAuth2 Proxy admits the combined list at sign-in. The service checks each surface independently on every request. An unlisted login can be refused by the proxy before reaching the service. An authenticated session that has lost access sees a generic denial with sign-out.
+Keep Caddy in front of OAuth2 Proxy. Caddy strips incoming identity headers, OAuth2 Proxy supplies `X-Forwarded-User` and both backend ports stay on loopback. Never expose either port to clients. OAuth2 Proxy admits the combined list at sign-in. The service independently checks each request against the current host configuration. The proxy can refuse an unlisted login before it reaches the service.
 
-1. Deploy the version with workspace support and verify an existing operator can still use the console. Keep at least one operator in `admin.users`.
-2. In the reviewed, private host configuration, set `admin.workspace` in `/etc/software-factory/config.json` to the object below. These names are synthetic. Replace them with the intended GitHub logins using their GitHub spelling before enabling access.
+Follow [Review and activate a workspace map](workspace-map.md) to validate a private draft, preview gains and losses, activate a reviewed revision and verify access. Set `admin.workspace` to `{ "enabled": true }` only after activation. Run `sudo factory-admin install` to refresh proxy admission. Keep `admin.users` and `allowedUsers` separate.
 
-   ```json
-   {
-     "enabled": true,
-     "memberships": [
-       { "login": "example-contributor", "project": "sample-a", "role": "contributor" },
-       { "login": "example-owner", "project": "sample-a", "role": "owner" },
-       { "login": "example-auditor", "project": "sample-b", "role": "auditor" }
-     ]
-   }
-   ```
+**Upgrading from the entry-only workspace** requires moving the temporary `admin.workspace.memberships` entries into a reviewed map with matching projects. Inline memberships no longer grant access. Without a readable active map, the workspace is unavailable and the existing operator console remains independent.
 
-   Use one entry per login and project. Project IDs start with a lowercase letter or digit and may also contain dots, hyphens and underscores. All three roles grant entry only. A malformed or duplicate grant disables workspace admission for the entire list. Missing or unreadable grants never reuse cached workspace permissions. Keep `admin.users` and runner trust (`allowedUsers`) separate. GitHub organisation and repository membership confer no workspace role.
-
-3. Run `sudo factory-admin install` to regenerate the proxy filter and restart the proxy and admin service. Repeat after grant changes. The service reads the host file on each request, so a removal takes effect there even before proxy refresh. Check `sudo factory-admin status`.
-4. Verify the table with separate browser profiles. For a dual-role test use an existing operator with a project grant. Confirm a workspace-only login gets HTTP 403 at `/api/status` and `/api/log`. Check both languages and themes, Tab and Enter, and 200% text size. Sign out with two tabs open, then use Back and reload. Neither tab should display the previous account’s data. When switching GitHub accounts, check the displayed login after signing in again.
-
-**Rollback** by setting `admin.workspace.enabled` to `false` or removing the workspace block, then run `sudo factory-admin install` again. Verify the operator console and confirm that workspace access is denied, including with an existing cookie. There is no runner restart, change to runner trust or edit to queued requests. For a local check using synthetic identities, run `node --test admin/workspace-tests.ts` from the checkout.
+**Disable the workspace** by setting `admin.workspace.enabled` to `false` and running `sudo factory-admin install`. The reviewed map stays on disk for the next enablement. No runner restart, change to runner trust or edit to queued requests is needed.
 
 ### Find issues and inspect their history
 

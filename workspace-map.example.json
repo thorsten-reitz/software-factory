@@ -1,0 +1,28 @@
+{
+  "organisation": { "id": "example", "name": "Example", "defaults": { "language": "en", "theme": "light" } },
+  "offerings": [
+    { "id": "north", "name": "North", "defaults": { "language": "de" } },
+    { "id": "south", "name": "South", "defaults": { "theme": "navy" } }
+  ],
+  "projects": [
+    {
+      "id": "sample-a", "name": "Data exchange",
+      "offerings": ["north", "south"], "primary": "north",
+      "repositories": ["example/ra", "example/shared"]
+    },
+    {
+      "id": "sample-b", "name": "Data exchange",
+      "offerings": ["south"], "repositories": ["example/rb", "example/shared"]
+    },
+    {
+      "id": "sample-c", "name": "Field observations",
+      "offerings": [], "repositories": [], "defaults": { "language": "de" }
+    }
+  ],
+  "memberships": [
+    { "login": "example-contributor", "project": "sample-a", "role": "contributor" },
+    { "login": "example-owner", "project": "sample-a", "role": "owner" },
+    { "login": "example-owner", "project": "sample-b", "role": "auditor" },
+    { "login": "example-auditor", "project": "sample-c", "role": "auditor" }
+  ]
+}

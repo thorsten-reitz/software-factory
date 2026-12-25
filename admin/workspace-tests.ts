@@ -1,32 +1,51 @@
 // Workspace admission and isolation from the existing operator console (#145).
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Config } from "../runner/config.ts";
 import { adminSecret, createHandler, csrfToken } from "./main.ts";
 import { proxyUsers } from "./workspace-access.ts";
+import { activateWorkspace, activeWorkspace, previewWorkspace } from "./workspace-store.ts";
+import type { WorkspaceMap } from "./workspace-map.ts";
 import { PAGE_JS } from "./page.ts";
 import { SESSION_JS } from "./session-guard.ts";
 
 const domain = "factory.example.org";
 function fixture(t: TestContext) {
   t.mock.method(console, "log", () => {});
+  t.mock.method(console, "error", () => {});
   const dataDir = mkdtempSync(join(tmpdir(), "sf-workspace-"));
   t.after(() => rmSync(dataDir, { recursive: true, force: true }));
   const cfg: Config = {
     dataDir, repos: ["org/secret-repo"], label: "factory", language: "en", maxParallel: 2, model: "opus",
     workflow: "starter-kit", pollSeconds: 60, jobTimeoutMinutes: 90, ciWaitMinutes: 60, image: "job:latest", containerMemory: "3g",
-    maxReworks: 2, admin: { domain, oauthClientId: "example", users: ["operator-only", "dual-user"], workspace: {
-      enabled: true, memberships: [
-        { login: "alice", project: "sample-a", role: "contributor" },
-        { login: "dual-user", project: "sample-a", role: "owner" },
-        { login: "auditor-only", project: "sample-b", role: "auditor" },
-      ],
-    } },
+    maxReworks: 2, admin: { domain, oauthClientId: "example", users: ["operator-only", "dual-user"],
+      workspace: { enabled: true } },
   };
+  publish(cfg, {
+    organisation: { id: "org", name: "Organisation", defaults: { language: "en", theme: "light" } },
+    offerings: [
+      { id: "north", name: "Northern", defaults: { language: "de" } },
+      { id: "south", name: "Southern", defaults: { theme: "navy" } },
+    ],
+    projects: [
+      { id: "sample-a", name: "A <demo>", offerings: ["north", "south"], primary: "north", repositories: cfg.repos },
+      { id: "sample-b", name: "Other scope", offerings: ["south"], repositories: cfg.repos },
+    ],
+    memberships: [
+      { login: "alice", project: "sample-a", role: "contributor" },
+      { login: "dual-user", project: "sample-a", role: "owner" },
+      { login: "auditor-only", project: "sample-b", role: "auditor" },
+    ],
+  });
   return cfg;
+}
+
+function publish(cfg: Config, draft: WorkspaceMap) {
+  const { approval } = previewWorkspace(cfg, { draft });
+  return activateWorkspace(cfg, { draft }, approval, "REVIEW-1", "maintainer");
 }
 
 function request(path: string, user?: string, init: RequestInit = {}) {
@@ -56,7 +75,7 @@ test("workspace entry uses explicit project roles, exposes only the current prin
   }
   const german = await handle(request("/workspace?lang=de", "alice"));
   assert.match(await german.text(), /lang="de"/);
-  assert.deepEqual(readdirSync(cfg.dataDir), []);
+  assert.deepEqual(readdirSync(cfg.dataDir), ["workspace-map"]);
 });
 
 test("workspace revalidation is per request, never cached, and reveals no other memberships", async t => {
@@ -70,10 +89,10 @@ test("workspace revalidation is per request, never cached, and reveals no other 
       assert.doesNotMatch(await res.text(), /alice|dual-user|sample-[ab]|secret-repo/);
     } else {
       assert.equal(res.status, 200);
-      assert.deepEqual(await res.json(), { login: user, operator: user === "dual-user" });
+      assert.deepEqual(await res.json(), { login: user, operator: user === "dual-user", revision: activeWorkspace(cfg).revision });
     }
   }
-  cfg.admin!.workspace!.memberships = [];
+  publish(cfg, { ...activeWorkspace(cfg).map, memberships: [] });
   assert.equal((await handle(request("/workspace/session", "alice"))).status, 403);
 });
 
@@ -134,7 +153,7 @@ test("revoking, disabling or losing workspace grants never reuses a previously v
     return cfg;
   });
   const open = (user = "alice") => handle(request("/workspace", user));
-  const grants = cfg.admin!.workspace!;
+  const grants = activeWorkspace(cfg).map;
   assert.equal((await open()).status, 200);
   unreadable = true;
   assert.ok([403, 503].includes((await open()).status));
@@ -145,9 +164,10 @@ test("revoking, disabling or losing workspace grants never reuses a previously v
   assert.equal((await handle(request("/workspace/session", "alice"))).status, 503);
   unreadable = false;
   grants.memberships = grants.memberships.filter(g => g.login !== "alice");
+  publish(cfg, grants);
   assert.equal((await open()).status, 403);
   assert.equal((await open("dual-user")).status, 200);
-  grants.enabled = false;
+  cfg.admin!.workspace!.enabled = false;
   assert.equal((await open("dual-user")).status, 403);
   const consolePage = await handle(request("/", "dual-user"));
   assert.equal(consolePage.status, 200);
@@ -155,37 +175,48 @@ test("revoking, disabling or losing workspace grants never reuses a previously v
   assert.equal((await handle(request("/", "auditor-only"))).status, 403);
 });
 
-test("malformed membership does not grant access or prevent operator sign-in", async t => {
+test("no fallback to inline grants or cached access when the active map is lost or damaged", async t => {
   const cfg = fixture(t);
   const handle = createHandler(() => cfg);
-  for (const bad of [{ role: "operator" }, { project: "" }, { login: "alice,dual-user" }]) {
-    Object.assign(cfg.admin!.workspace!.memberships[0], { login: "alice", project: "sample-a", role: "contributor" }, bad);
-    assert.equal((await handle(request("/workspace", "alice"))).status, 403);
+  const active = join(cfg.dataDir, "workspace-map", "active.json");
+  const original = readFileSync(active, "utf8");
+  Object.assign(cfg.admin!.workspace!, { memberships: [{ login: "unlisted", project: "sample-a", role: "owner" }] });
+  assert.equal((await handle(request("/workspace", "unlisted"))).status, 403);
+  assert.equal((await handle(request("/workspace", "alice"))).status, 200);
+  for (const corrupted of [null, "{", original.replace("contributor", "owner")]) {
+    if (corrupted === null) rmSync(active);
+    else writeFileSync(active, corrupted);
+    const denied = await handle(request("/workspace?view=projects", "alice"));
+    assert.equal(denied.status, 503);
+    assert.doesNotMatch(await denied.text(), /sample-a|alice|workspace-map|active.json|Organisation/);
+    assert.equal((await handle(request("/workspace/session", "alice"))).status, 503);
     assert.equal((await handle(request("/", "operator-only"))).status, 200);
+    assert.doesNotMatch(await (await handle(request("/", "dual-user"))).text(), /href="\/workspace/);
+    assert.equal(proxyUsers(cfg), "operator-only,dual-user");
   }
+  writeFileSync(active, original);
+  assert.equal((await handle(request("/workspace", "alice"))).status, 200);
 });
 
-test("proxy admission is the explicit union, strips invalid grants and rolls back to operators alone", t => {
+test("proxy admission uses only activated grants and preserves operator and runner lists", t => {
   const cfg = fixture(t);
   const admin = cfg.admin!;
   const operators = "operator-only,dual-user";
   cfg.allowedUsers = ["runner-only"];
-  const grants = admin.workspace!;
-  grants.memberships.push({ login: "alice", project: "sample-b", role: "owner" });
-  assert.equal(proxyUsers(admin), operators + ",alice,auditor-only");
+  const { map } = activeWorkspace(cfg);
+  map.memberships.push({ login: "alice", project: "sample-b", role: "owner" });
+  publish(cfg, map);
+  assert.equal(proxyUsers(cfg), operators + ",alice,auditor-only");
   assert.equal(admin.users.join(","), operators);
   assert.deepEqual(cfg.allowedUsers, ["runner-only"]);
-  grants.memberships.push({ login: "ALICE", project: "sample-b", role: "auditor" });
-  assert.equal(proxyUsers(admin), operators, "ambiguous grant");
-  grants.memberships.pop();
-  grants.memberships[0].login = "alice\nOAUTH2_PROXY_SKIP_AUTH_ROUTES=.*";
-  assert.equal(proxyUsers(admin), operators, "bad login");
-  grants.memberships[0].login = "alice";
-  grants.enabled = false;
-  assert.equal(proxyUsers(admin), operators);
+  map.memberships[0].login = "alice\nOAUTH2_PROXY_SKIP_AUTH_ROUTES=.*";
+  assert.throws(() => publish(cfg, map), /login/);
+  assert.equal(proxyUsers(cfg), operators + ",alice,auditor-only");
+  admin.workspace!.enabled = false;
+  assert.equal(proxyUsers(cfg), operators);
   delete admin.workspace;
-  assert.equal(proxyUsers(admin), operators);
-  for (const users of [[], ["*"], ["operator,alice"]]) assert.throws(() => proxyUsers({ ...admin, users }));
+  assert.equal(proxyUsers(cfg), operators);
+  for (const users of [[], ["*"], ["operator,alice"]]) assert.throws(() => proxyUsers({ ...cfg, admin: { ...admin, users } }));
 });
 
 test("both languages and themes have three navigable destinations and only dual users see console links", async t => {
@@ -199,7 +230,12 @@ test("both languages and themes have three navigable destinations and only dual 
         const html = await (await handle(request(url, "alice"))).text();
         assert.ok(html.includes('data-theme="' + theme + '"'));
         assert.ok(html.includes('<h1>' + titles[i] + '</h1>'));
-        assert.match(html, /<h2>[^<]+<\/h2><p>[^<]+<\/p>/);
+        if (view === "projects") {
+          assert.match(html, /A &lt;demo&gt;/);
+          assert.ok(html.includes(lang === "de" ? "Mitwirkende" : "Contributor"));
+          assert.ok(html.includes(activeWorkspace(cfg).revision));
+          assert.doesNotMatch(html, /Other scope|sample-b|secret-repo|dual-user|workspace-map|maintainer|REVIEW-1/);
+        } else assert.match(html, /<h2>[^<]+<\/h2><p>[^<]+<\/p>/);
         assert.equal(html.match(/aria-current="page"/g)?.length, 1);
         assert.doesNotMatch(html, /href="\/\?lang/);
       }
@@ -216,13 +252,13 @@ test("both languages and themes have three navigable destinations and only dual 
 });
 
 // Exercise the actual script sent to both surfaces, with a controlled browser clock.
-function tab() {
+function tab(revision?: string) {
   const win = new EventTarget(), link = new EventTarget(), channel = new EventTarget();
   const sent: string[] = [], navigations: string[] = [];
   const app = { hidden: false };
   const root = { hidden: false, lang: "en" };
   const body = {
-    dataset: { login: "alice", operator: "false", session: "/workspace/session" },
+    dataset: { login: "alice", operator: "false", revision, session: "/workspace/session" },
     text: "private data",
     replaceChildren() { this.text = ""; },
     append(el: { textContent: string; hidden: boolean }) { if (!el.hidden) this.text += el.textContent; },
@@ -236,7 +272,7 @@ function tab() {
   let tick!: () => Promise<void>;
   let result = Response.json({ login: "alice", operator: false });
   const browser = {
-    document: doc, window: win, location: { replace(url: string) { navigations.push(url); } },
+    document: doc, window: win, location: { reload() { navigations.push("reload"); }, replace(url: string) { navigations.push(url); } },
     BroadcastChannel: function () { return Object.assign(channel, { close() {}, postMessage(data: string) { sent.push(data); } }); },
     setInterval(fn: typeof tick) { tick = fn; }, clearInterval() {},
     fetch: async (path: string, options: RequestInit) => {
@@ -293,4 +329,13 @@ test("sign-out clears sibling tabs, shuts down both console streams and prevents
   assert.equal(history.body.text, "");
   history.win.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
   assert.deepEqual(history.navigations, ["/"]);
+});
+
+test("a change to the active revision clears old scopes even if the login stays the same", async () => {
+  const current = tab("before");
+  await current.check(Response.json({ login: "alice", operator: false, revision: "before" }));
+  assert.equal(current.body.text, "private data");
+  await current.check(Response.json({ login: "alice", operator: false, revision: "after" }));
+  assert.equal(current.body.text, "");
+  assert.deepEqual(current.navigations, ["reload"]);
 });

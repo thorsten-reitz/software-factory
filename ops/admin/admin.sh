@@ -9,6 +9,7 @@
 #   ops/admin/admin.sh refresh   Befehle factory-* erneuern. Nur wenn die Seite schon eingerichtet ist: Dienst, Proxy
 #                                und Site auf den aktuellen Stand bringen und neu starten (ruft factory-rollout auf)
 #   ops/admin/admin.sh status    Zustand von Dienst, Proxy und Site
+#   ops/admin/admin.sh workspace Private Projektzuordnung prüfen, vergleichen und aktivieren
 #
 # Aufbau: Browser → Caddy (sf-caddy, HTTPS, admin.domain) → oauth2-proxy (127.0.0.1:4180, GitHub-Login,
 #         Operatoren und aktivierte Workspace-Mitglieder) → software-factory-admin (127.0.0.1:4190, prüft den Login noch einmal)
@@ -202,6 +203,12 @@ case "${1:-}" in
     configure
     install_all
     ;;
+  workspace)
+    shift
+    export FACTORY_CONFIG="$CONFIG"
+    # Gleiche Sperre wie scripts/lib/config.sh: Bestand der Repos bis zur Aktivierung stabil halten.
+    exec flock -w 60 "$CONFIG.lock" /root/.bun/bin/bun run "$FACTORY_DIR/admin/workspace-cli.ts" "$@"
+    ;;
   install) install_all ;;
   refresh)
     # Hier und nicht in ops/rollout.sh: Nur refresh läuft bei jedem Rollout schon in der Fassung der neuen Version
@@ -213,5 +220,5 @@ case "${1:-}" in
     write_unit
     ;;
   status) status ;;
-  *) sed -n '2,21p' "$0"; exit 1 ;;
+  *) sed -n '2,22p' "$0"; exit 1 ;;
 esac

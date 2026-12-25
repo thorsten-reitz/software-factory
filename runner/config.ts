@@ -102,11 +102,8 @@ export type Config = {
     domain: string; users: string[]; oauthClientId: string; port?: number;
     /** Weitere Besitzer (Accounts oder Organisationen), deren Repos die Seite zum Anbinden anbietet (#49) */
     repoOwners?: string[];
-    /** Explicit project grants for workspace entry only. Never grants operator or runner access. */
-    workspace?: {
-      enabled: boolean;
-      memberships: { login: string; project: string; role: "contributor" | "owner" | "auditor" }[];
-    };
+    /** Memberships are read exclusively from the reviewed active map on this host. */
+    workspace?: { enabled: boolean };
   };
 };
 

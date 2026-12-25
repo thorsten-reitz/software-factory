@@ -1,20 +1,35 @@
 import { escapeHtml as h, TOKENS, vars } from "./page.ts";
 import { ADMIN_TEXT } from "./strings.ts";
+import type { MembershipView } from "./workspace-map.ts";
 
 const copy = {
   en: {
     title: "Workspace", console: "Operator console", denied: "Access denied", skip: "Skip to content",
     unavailable: "Workspace temporarily unavailable", retry: "Try again", light: "Light", navy: "Navy",
+    revision: "Access revision", noGrants: "No projects are assigned to this account.",
+    contributor: "Contributor", owner: "Project owner", auditor: "Auditor",
+    readOnly: "Read-only access. Auditors cannot answer clarification questions.",
+    eligible: "You can read the project summary. To answer clarifications, your account must also be trusted by the runner.",
+    offerings: "Linked offerings", primary: "Primary for defaults", noOffering: "No linked offering",
+    language: "Default language", theme: "Default theme", en: "English", de: "German",
+    source: "Set by", thisProject: "this project", organisation: "the organisation",
     work: ["My Work", "The work queue is not connected yet.", "Once connected, decisions and open questions from your projects will appear here."],
     context: ["Common Context", "No shared context is available yet.", "This space will bring together the documents and decisions your projects share."],
-    projects: ["Projects", "The project list is not connected yet.", "You’re signed in. Your projects and your role in each will appear here once the list is connected."],
+    projects: ["Projects"],
   },
   de: {
     title: "Arbeitsbereich", console: "Betreiberkonsole", denied: "Zugriff verweigert", skip: "Zum Inhalt",
     unavailable: "Arbeitsbereich vorübergehend nicht verfügbar", retry: "Erneut versuchen", light: "Hell", navy: "Navy",
+    revision: "Revision der Zugriffsrechte", noGrants: "Diesem Konto sind keine Projekte zugewiesen.",
+    contributor: "Mitwirkende", owner: "Projektleitung", auditor: "Auditor",
+    readOnly: "Nur Lesezugriff. Auditoren können keine Rückfragen beantworten.",
+    eligible: "Du kannst die Projektübersicht lesen. Um Rückfragen zu beantworten, musst du zusätzlich beim Runner freigeschaltet sein.",
+    offerings: "Verknüpfte Angebote", primary: "Primär für Voreinstellungen", noOffering: "Kein Angebot verknüpft",
+    language: "Standardsprache", theme: "Standarddesign", en: "Englisch", de: "Deutsch",
+    source: "Vorgabe durch", thisProject: "dieses Projekt", organisation: "die Organisation",
     work: ["Meine Arbeit", "Die Aufgabenliste ist noch nicht angebunden.", "Hier erscheinen künftig anstehende Entscheidungen und offene Fragen aus deinen Projekten."],
     context: ["Gemeinsamer Kontext", "Es gibt noch keinen gemeinsamen Kontext.", "Hier findest du künftig Dokumente und Entscheidungen, die mehrere Projekte betreffen."],
-    projects: ["Projekte", "Die Projektliste ist noch nicht angebunden.", "Du bist angemeldet. Sobald die Liste verfügbar ist, siehst du hier deine Projekte und deine jeweilige Rolle."],
+    projects: ["Projekte"],
   },
 };
 type Language = keyof typeof copy;
@@ -38,7 +53,41 @@ const paths = {
 };
 const icon = (section: Section) => `<svg aria-hidden="true" viewBox="0 0 24 24"><path d="${paths[section]}"/></svg>`;
 
-export function workspaceHtml(lang: Language, login: string, operator: boolean, params: URLSearchParams): string {
+type Access = { revision: string; memberships: MembershipView[] };
+
+// Only project grants already scoped to the signed-in account reach this view.
+function membershipCard(lang: Language, project: MembershipView): string {
+  const t = copy[lang];
+  const { id, name, role, offerings, primary, defaults, sources } = project;
+  const source = (key: string) => {
+    if (key === id) return t.thisProject;
+    const offering = offerings.find(o => o.id === key);
+    return offering ? `${h(offering.name)} · <code>${h(offering.id)}</code>` : t.organisation;
+  };
+  return `<article class="project">
+    <div class="project-head">
+      <h2>${h(name)} <code>${h(id)}</code></h2>
+      <strong class="role">${t[role]}</strong>
+    </div>
+    <p>${role === "auditor" ? t.readOnly : t.eligible}</p>
+    <dl>
+      <div class="offerings">
+        <dt>${t.offerings}</dt>
+        <dd>${offerings.length ? `<ul>${offerings.map(o => `<li>${h(o.name)} <code>${h(o.id)}</code>${o.id === primary ? ` <strong>${t.primary}</strong>` : ""}</li>`).join("")}</ul>` : t.noOffering}</dd>
+      </div>
+      <div><dt>${t.language}</dt><dd>${t[defaults.language]} <span>${t.source} ${source(sources.language)}</span></dd></div>
+      <div><dt>${t.theme}</dt><dd>${t[defaults.theme]} <span>${t.source} ${source(sources.theme)}</span></dd></div>
+    </dl>
+  </article>`;
+}
+
+function projectsHtml(lang: Language, access: Access): string {
+  const t = copy[lang];
+  return `<p class="revision">${t.revision} <code>${h(access.revision)}</code></p>
+    ${access.memberships.length ? access.memberships.map(p => membershipCard(lang, p)).join("\n") : `<p>${t.noGrants}</p>`}`;
+}
+
+export function workspaceHtml(lang: Language, login: string, operator: boolean, params: URLSearchParams, access: Access): string {
   const t = copy[lang];
   const section = sections.find(s => params.get("view") === s) ?? "work";
   const theme = params.get("theme") === "navy" ? "navy" : "light";
@@ -57,7 +106,7 @@ export function workspaceHtml(lang: Language, login: string, operator: boolean, 
 <link rel="stylesheet" href="/workspace/style.css">
 <script src="/workspace/session.js" defer></script>
 </head>
-<body data-login="${h(login)}" data-session="/workspace/session" data-operator="${operator}">
+<body data-login="${h(login)}" data-session="/workspace/session" data-operator="${operator}" data-revision="${h(access.revision)}">
 <div id="app">
 <a class="skip" href="#content">${t.skip}</a>
 <header><div class="wrap">
@@ -76,7 +125,8 @@ export function workspaceHtml(lang: Language, login: string, operator: boolean, 
   </nav>
   <main id="content" tabindex="-1">
     <h1>${label}</h1>
-    <div class="empty">${icon(section)}<h2>${title}</h2><p>${description}</p></div>
+    ${section === "projects" ? projectsHtml(lang, access) :
+      `<div class="empty">${icon(section)}<h2>${title}</h2><p>${description}</p></div>`}
   </main>
 </div>
 </div>
@@ -111,7 +161,22 @@ h1 { font-size:1.65rem; margin:0 0 1.2rem; letter-spacing:-.025em }
 .empty { background:var(--tile); border:1px solid var(--line); border-radius:1rem; text-align:center; padding:clamp(2rem,7vw,5rem) 1rem }
 .empty svg { background:var(--sel); padding:.85rem; border-radius:1rem; width:3.5rem }
 h2 { font-size:1.2rem; line-height:1.35; margin:1rem 0 .5rem }
-p { color:var(--muted); max-width:45ch; margin:auto }
+p { color:var(--muted); margin:0 }
+.empty p { max-width:45ch; margin:auto }
+.revision { margin-top:-.9rem; font-size:.9rem }
+code { font: .9em ui-monospace,monospace; color:var(--muted) }
+.project { margin-top:1rem; padding:clamp(.875rem,2vw,1.5rem); background:var(--tile); border:1px solid var(--line); border-radius:1rem }
+.project-head { display:flex; flex-wrap:wrap; align-items:center; justify-content:space-between; gap:.5rem }
+.project h2,.project dd,.project ul { margin:0 }
+.project h2 code { font-size:.75em; margin-inline-start:.25rem }
+.role { color:var(--fg); background:var(--sel); border-radius:.4rem; font-size:.875rem; padding:.2rem .6rem }
+.project p { margin-top:.45rem; font-size:.9375rem }
+.project dl { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,16rem),1fr)); gap:1rem; border-top:1px solid var(--line); margin:1rem 0 0; padding-top:1rem }
+.project dt,.project dd span { display:block; color:var(--muted); font-size:.875rem }
+.project dt { margin-bottom:.25rem; font-weight:600 }
+.offerings { grid-column:1 / -1 }
+.offerings ul { display:flex; flex-wrap:wrap; list-style:none; padding:0; gap:.4rem 1.25rem }
+.offerings strong { color:var(--accent); font-size:.875rem; margin-inline-start:.25rem }
 @media (max-width:48rem) {
   .layout { grid-template-columns:minmax(0,1fr) }
   nav { display:flex; flex-wrap:wrap; gap:.5rem }

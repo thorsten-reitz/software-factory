@@ -11,7 +11,7 @@ const sessionGuard = (() => {
   warning.hidden = true;
   warning.textContent = root.lang === "de" ? "Verbindung unterbrochen. Sitzung wird erneut geprüft." : "Connection lost. Retrying the session check.";
   document.body.append(warning);
-  const { login, session, operator } = document.body.dataset;
+  const { login, session, operator, revision } = document.body.dataset;
   const channel = typeof BroadcastChannel === "function" ? new BroadcastChannel("sf-session") : null;
   let closed = false, generation = 0;
   function clear() {
@@ -59,6 +59,13 @@ const sessionGuard = (() => {
       const identity = await res.json();
       if (closed || current !== generation) return;
       if (identity.login !== login || String(identity.operator) !== operator) return restart();
+      // A still-authorised member may have lost part of their scope. Rebuild
+      // the current view from the new revision before showing it again.
+      if (revision && identity.revision !== revision) {
+        clear();
+        location.reload();
+        return;
+      }
       warning.hidden = true;
       app.hidden = false;
     } catch {
