@@ -96,12 +96,17 @@ export type Config = {
   observability?: { domain?: string };
   /**
    * Admin-Seite (admin/main.ts, eigener Dienst software-factory-admin, eingerichtet mit `factory-admin install`).
-   * Zugang nur mit GitHub-Login über oauth2-proxy, und nur für `users`. Unabhängig von allowedUsers.
+   * Zugang nur mit GitHub-Login über oauth2-proxy, Konsole nur für `users`. Unabhängig von allowedUsers.
    */
   admin?: {
     domain: string; users: string[]; oauthClientId: string; port?: number;
     /** Weitere Besitzer (Accounts oder Organisationen), deren Repos die Seite zum Anbinden anbietet (#49) */
     repoOwners?: string[];
+    /** Explicit project grants for workspace entry only. Never grants operator or runner access. */
+    workspace?: {
+      enabled: boolean;
+      memberships: { login: string; project: string; role: "contributor" | "owner" | "auditor" }[];
+    };
   };
 };
 
