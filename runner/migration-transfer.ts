@@ -8,14 +8,15 @@ import { maxArchive, openEnvelope, Refusal, requireValid, seal, type OpenKeys, t
 import { GIT_INFO, readGitInfo } from "./archive-git.ts";
 import { verifyArchive } from "./archive-restore.ts";
 import { checkObject, hash, target, type Storage } from "./backup-storage.ts";
-import { migrationObjects } from "./backup-worker.ts";
+import { backupProblem, migrationObjects } from "./backup-worker.ts";
 import { REPO_NAME, type Config } from "./config.ts";
 import { archivedConfig } from "./factory-policy.ts";
 import type { RestorePlan } from "./factory-restore.ts";
+import { draining } from "./migration-host.ts";
 import { defaultDeps } from "./run-tokens.ts";
 
 type Pin = { key: string; sha: string };
-type Selection = ReturnType<typeof migrationObjects>;
+type Selection = Omit<ReturnType<typeof migrationObjects>, "skipped">;
 type Handover = Selection & { version: 1; kind: "handover"; ticket: string; previousHost: string; at: number };
 type Read = Pick<Storage, "get">;
 const lifetime = 24 * 3600_000;
@@ -37,15 +38,29 @@ async function readback(source: Read, pin: Pin) {
   return data;
 }
 
+/**
+ * One real backup pass while the source still works. Skipped once a drain has begun: the source is stopping already, and
+ * only the final checkpoint can decide.
+ */
+export async function rehearseBackup(cfg: Config, pass: () => Promise<unknown>) {
+  if (draining(cfg, false)) return;
+  let failed = false;
+  try { await pass(); } catch { failed = true; } // its output can contain remote messages
+  const problem = backupProblem(cfg) ?? (failed ? "The backup pass did not finish. Run factory-backup run --checkpoint" : null);
+  requireValid(!problem, "Backups are not ready for a handover. Nothing was stopped, the factory keeps running.\n" + problem);
+}
+
 export async function sendHandover(cfg: Config, storage: Storage, keys: SealKeys, ticket: string, previousHost: string,
-  host: { fence(cfg: Config): Promise<void>; verify(cfg: Config): Promise<void>; checkpoint(): Promise<void> }) {
+  host: { rehearse(cfg: Config): Promise<void>; fence(cfg: Config): Promise<void>; verify(cfg: Config): Promise<void>; checkpoint(): Promise<void> }) {
   const key = handoverKey(ticket);
   requireValid(/^[a-zA-Z0-9][a-zA-Z0-9.-]{0,252}$/.test(previousHost) && !await storage.get(key),
     "Invalid source hostname or ticket already used");
+  // A broken backup costs nothing while the source still runs. Found after the fence, it would leave both hosts stopped.
+  await host.rehearse(cfg);
   await host.fence(cfg);
   const since = Date.now();
   await host.checkpoint();
-  const selection = migrationObjects(cfg, since);
+  const { skipped, ...selection } = migrationObjects(cfg, since);
   for (const pin of [selection.factory, ...selection.sessions]) await readback(storage, pin);
   await host.verify(cfg);
   const manifest: Handover = { ...selection, kind: "handover", version: 1, ticket, previousHost, at: Date.now() };
@@ -53,7 +68,7 @@ export async function sendHandover(cfg: Config, storage: Storage, keys: SealKeys
   await storage.put(key, data);
   const stored = await storage.get(key);
   requireValid(stored && hash(stored) === hash(data), "Handover readback failed. Leave the source stopped");
-  return { previousHost, sessions: selection.sessions.length };
+  return { previousHost, sessions: selection.sessions.length, skipped };
 }
 
 export async function getHandover(cfg: Config, source: Read, keys: OpenKeys, ticket: string, now = Date.now()) {
@@ -93,12 +108,14 @@ async function inspect(source: Read, key: string, keys: OpenKeys) {
     const { kind, entries } = snapshot;
     const pin = { key, sha: hash(bytes), created: Date.parse(snapshot.createdAt) };
     if (kind === "factory") {
-      const config = entries.find(e => e.path === "factory/config.json")!;
-      return { ...pin, kind, saved: archivedConfig(JSON.parse(Buffer.from(config.data, "base64").toString())) };
+      const json = (e: typeof entries[number]) => JSON.parse(Buffer.from(e.data, "base64").toString());
+      return { ...pin, kind, saved: archivedConfig(json(entries.find(e => e.path === "factory/config.json")!)),
+        scenarios: entries.filter(e => e.path.startsWith("factory/state/")).map(e => json(e)?.scenarios?.sessionId as unknown) };
     }
     requireValid(session, "Missing session identity");
     const { repo, issue, sessionId, status, updatedAt } = session;
-    const git = entries.find(e => e.path === GIT_INFO);
+    // Only a pause gets its checkout back. A finished session is imported as history.
+    const git = status === "paused" && entries.find(e => e.path === GIT_INFO);
     const needsBase = !!git && !!readGitInfo(Buffer.from(git.data, "base64")).prerequisites.length;
     return { ...pin, kind, repo, issue, sessionId, status, updatedAt, needsBase };
   } finally { rmSync(dir, { recursive: true, force: true }); }
@@ -111,8 +128,9 @@ function permitted(mode: string, kind: string) {
   return mode !== "off" && (kind === "metadata" || mode === "recoverable" || mode === kind);
 }
 
-function rank(a: Archive) {
+function rank(a: Archive, scenarios: unknown[]) {
   if (a.kind === "metadata") return 0;
+  if (a.kind === "recoverable" && scenarios.includes(a.sessionId)) return 3; // as in migrationObjects
   return (a.status === "paused" ? a.kind === "recoverable" : a.kind === "history") ? 2 : 1;
 }
 
@@ -129,6 +147,7 @@ export async function discover(storage: Pick<Storage, "get" | "list">, keys: Ope
     } else candidates.push(next);
   }
   requireValid(factory, "No readable factory checkpoint. Check the source backup keys and R2 access");
+  const { scenarios } = factory;
   // The bucket may also contain older copies captured before opt-out or a downgrade to metadata.
   const selected = new Map<string, Archive>();
   for (const next of candidates) {
@@ -136,7 +155,7 @@ export async function discover(storage: Pick<Storage, "get" | "list">, keys: Ope
     if (!factory.saved.repos.includes(next.repo) || !permitted(mode, next.kind)) continue;
     const last = selected.get(next.sessionId);
     if (!last || next.updatedAt > last.updatedAt || (next.updatedAt === last.updatedAt &&
-        (rank(next) > rank(last) || rank(next) === rank(last) && next.created > last.created)))
+        (rank(next, scenarios) > rank(last, scenarios) || rank(next, scenarios) === rank(last, scenarios) && next.created > last.created)))
       selected.set(next.sessionId, next);
   }
   return { factory, sessions: [...selected.values()], unreadable };

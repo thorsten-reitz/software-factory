@@ -233,6 +233,8 @@ separately.
   the current phase effort. An explicit provider rejection of the original
   model blocks continuation and removes that choice from this retry list.
   If no alternative is configured, configure one first.
+- An issue on hold after a move offers neither action until you
+  [release it](server-setup.md#release-held-issues) on the board.
 - Completed and stopped sessions are read-only. For an uncertain publication,
   inspect the issue and pull request before deciding to retry.
 

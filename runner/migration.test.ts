@@ -45,6 +45,7 @@ test("#126 planned move rehearses, drains, reconciles, rolls back before startup
     },
   };
   const source = {
+    async rehearse() { events.push("rehearsed"); },
     async fence() { events.push("fenced"); },
     async verify() { events.push("verified"); },
     async checkpoint() {
@@ -75,14 +76,15 @@ test("#126 planned move rehearses, drains, reconciles, rolls back before startup
   await assert.rejects(sendHandover(old, storage, writeKeys, ticket, plan.previousHost,
     { ...source, async fence() { throw Error("not fenced"); } }), /not fenced/);
   assert.ok(!objects.has(handoverKey(ticket)));
+  assert.deepEqual(events.splice(0), ["rehearsed"]);
   const result = await handover(ticket);
-  assert.deepEqual(events, ["fenced", "checkpoint", "verified"]);
+  assert.deepEqual(events, ["rehearsed", "fenced", "checkpoint", "verified"]);
   assert.equal(result.sessions, 3);
   await assert.rejects(handover(ticket), /already used/);
   const { manifest, source: pinned } = await getHandover(cfg, storage, keys, ticket);
   await assert.rejects(getHandover(cfg, storage, keys, ticket, manifest.at + 86_400_000), /expired/);
   const final = await finalSelection(manifest, pinned, keys);
-  assert.equal(final.sessions.find(s => s.sessionId === f.checker)?.kind, "history");
+  assert.equal(final.sessions.find(s => s.sessionId === f.checker)?.kind, "recoverable", "the only copy with its scenarios");
   assert.equal(final.sessions.find(s => s.sessionId === f.builder)?.kind, "recoverable");
   const pin = manifest.sessions[0];
   objects.get(pin.key)![100] ^= 1;
@@ -117,6 +119,8 @@ test("#126 planned move rehearses, drains, reconciles, rolls back before startup
   assert.ok(!getState(cfg, repo, 9).delivery);
   assert.equal(new SessionStore(cfg.dataDir).list().sessions.length, 3);
   assert.equal(readFileSync(join(cfg.dataDir, "sessions", f.builder, "workspace/file"), "utf8"), "unstaged");
+  assert.equal(readFileSync(join(cfg.dataDir, "sessions", f.checker, "scenarios/private"), "utf8"), "hidden scenario");
+  assert.equal(getState(cfg, repo, 7).scenarios?.sessionId, f.checker);
   for (const name of ["actions", "jobs", "run-tokens", "recovery"]) assert.ok(!existsSync(join(cfg.dataDir, name)));
   await assert.rejects(rollback(cfg, host), /Startup may/);
   await assert.rejects(cutover(), /unused/);
@@ -128,7 +132,7 @@ test("#126 cannot publish without a fresh checkpoint and readback, and discovery
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const { old, keys, storage, objects, writeKeys, repo, builder } = await drillFixture(root, true);
   const ticket = randomUUID();
-  const source = { async fence() {}, async checkpoint() {}, async verify() {} };
+  const source = { async rehearse() {}, async fence() {}, async checkpoint() {}, async verify() {} };
   const send = () => sendHandover(old, storage, writeKeys, ticket, "previous", source);
   await assert.rejects(send(), /No verified final/);
   source.checkpoint = async () => {

@@ -108,7 +108,9 @@ journalctl -u software-factory-backup.service -n 30
   An active attempt cannot be captured consistently by the local producer:
   it waits until the attempt is interrupted or completes. That is routine and
   no alert; `status` lists such sessions under `deferred` once they have run
-  longer than intervalMinutes, and the admin page counts them. A pause that
+  longer than intervalMinutes, and the admin page counts them. The recovery
+  copy of an earlier session waits in the same way while another run works on
+  its issue. A pause that
   ends between scans can be superseded. Already sealed snapshots remain
   queued. Factory snapshots run on config or release changes and daily.
   [Planned migration](#planned-migration) requests the final checkpoint
@@ -126,7 +128,8 @@ journalctl -u software-factory-backup.service -n 30
   staleMinutes and low disk space generate alerts. Check credentials,
   available space, Git state and [quarantine](local-archives.md). Resolve
   the cause and restart the oneshot. Retries back off from one to 60
-  minutes. `run --checkpoint` retries everything at once. Low space blocks
+  minutes. `run --checkpoint` waits for a running pass and retries everything
+  at once. Low space blocks
   new captures. Uploads of sealed files continue.
 - A session whose recoverable capture is rejected for good (size limits,
   symbolic links, quarantine) or whose repository no longer has backups
@@ -161,7 +164,9 @@ journalctl -u software-factory-backup.service -n 30
   than history. The factory defaults are shown above. Records of copies that
   are gone both locally and remotely leave `worker.json`; the newest record
   per session and kind stays so the same state is not captured twice. The
-  latest paused and factory remote copies wait for a verified successor.
+  latest paused and factory remote copies wait for a verified successor. The
+  recovery copy of a check whose hidden scenarios its issue still needs is
+  kept as well.
   Local session history follows sessionLocalDays independently. Merge
   prunes eligible working data only after the required remote checks.
 - Leave provider expiration disabled under `factory/v1/`. The worker
@@ -183,7 +188,9 @@ enabled on the source. The destination needs list and read access during
 preparation and its own working write credentials and capture keys before
 startup. The source never needs the private recovery key.
 
-The source drains and stops its Factory services, takes a fresh checkpoint
+The source first runs a backup pass and refuses the handover while alerts
+remain, without stopping anything. Then it drains and stops its Factory
+services, takes a fresh checkpoint
 and reads back the selected session and factory objects. It writes a signed,
 encrypted manifest under `factory/v1/handover/<uuid>.sfa`. The destination
 checks the ticket, bucket, object identities and hashes before activation.

@@ -857,7 +857,7 @@ test("Texte der Seite: gleiche Schlüssel auf Deutsch und Englisch, alle Zustän
   assert.deepEqual(Object.keys(ADMIN_TEXT.de).sort(), Object.keys(ADMIN_TEXT.en).sort());
   for (const t of [ADMIN_TEXT.de, ADMIN_TEXT.en] as Record<string, string>[]) {
     for (const h of ["running", "restarting", "config-error", "failed", "stopped"]) assert.ok(t[`health_${h}`], h);
-    for (const k of [...ATTENTION, "approval", "incident", "deployFailed", "pr", "todo", "spec"]) assert.ok(t[`kind_${k}`], k);
+    for (const k of [...ATTENTION, "hold", "approval", "incident", "deployFailed", "pr", "todo", "spec"]) assert.ok(t[`kind_${k}`], k);
     for (const d of ["ok", "failed", "running", "waiting", "unknown"]) assert.ok(t[`deploy_${d}`], d);
     for (const c of ["success", "failure", "pending"]) assert.ok(t[`checks_${c}`], c);
     for (const a of ["safe", "careful"]) assert.ok(t[`assessment_${a}`], a);
@@ -2109,6 +2109,82 @@ test("Seite: Steuerelemente nur mit can.act, Formulare überstehen das Neuladen,
     ...["stale", "not-on-board", "not-trusted", "empty", "too-long", "bad-option", "no-pr", "already"].map((e) => `error_${e}`)];
   for (const lang of ["de", "en"] as const) for (const key of keys) assert.ok((ADMIN_TEXT[lang] as Record<string, string>)[key], `${lang}.${key}`);
   assert.equal(itemKey({ action: "answer", issue: 85 }), "issue-85");
+});
+
+// ---------- Nach einem Umzug angehaltene Issues (#126) ----------
+
+const { setState } = await import("../runner/issues.ts");
+const { withHolds } = await import("./main.ts");
+/** Laufendes (#95), pausiertes, Review- (#91), fehlgeschlagenes (#93) und übergebenes Incident-Issue (#97) angehalten */
+const heldCfg = () => {
+  const c = actCfg();
+  for (const [n, hold] of [[95, "no_checkpoint"], [91, "ambiguous_remote"], [93, "publication_unconfirmed"], [97, "uncertain_write"]] as const)
+    setState(c, "a/b", n, { restoreHold: hold, lastSession: "11111111-1111-4111-8111-111111111111" });
+  return c;
+};
+
+test("#126 angehaltene Issues stehen als eigener Eintrag auf dem Board, statt unter einem Status, für den nichts geschieht", async () => {
+  reset();
+  graphs = { "a/b": actGraph() };
+  const c = heldCfg();
+  const card = (await status(c, "alex")).board.repos.find((r: any) => r.repo === "a/b");
+  const held = card.items.filter((i: any) => i.kind === "hold").map((i: any) => [i.number, i.stage, i.hold]).sort((a: any, b: any) => a[0] - b[0]);
+  assert.deepEqual(held, [[91, "review", "ambiguous_remote"], [93, "failed", "publication_unconfirmed"], [95, "working", "no_checkpoint"], [97, "working", "uncertain_write"]]);
+  for (const n of [91, 93, 95, 97]) {
+    assert.equal(card.items.filter((i: any) => i.number === n).length, 1, `#${n} nur einmal`);
+    assert.ok(!card.progress.some((p: any) => p.number === n), `#${n} nicht in Arbeit`);
+    assert.equal(card.items.find((i: any) => i.number === n).url, `https://github.com/a/b/issues/${n}`);
+    const lane = card.lanes.find((l: any) => l.number === n);
+    assert.deepEqual([lane.status, lane.group, lane.marks.at(-1).phase], ["hold", "active", "human"]);
+  }
+  assert.ok(card.items.some((i: any) => i.kind === "question" && i.number === 85), "andere Einträge bleiben");
+  assert.ok(card.items.every((i: any, n: number, all: any[]) => !n || !i.since || !all[n - 1].since || Date.parse(all[n - 1].since) <= Date.parse(i.since)), "nach Wartezeit sortiert");
+  // Ohne Halt bleibt die Karte dieselbe, eine unlesbare Zustandsdatei verdeckt nichts
+  const plain = { ...card, items: [{ kind: "failed", number: 1, title: "x", url: "u", since: null }], progress: [] } as any;
+  assert.equal(withHolds(c, plain), plain);
+  writeFileSync(join(c.dataDir, "state", "a__b__1.json"), "{");
+  assert.equal(withHolds(c, plain), plain);
+});
+
+test("#126 Freigeben: nur im gezeigten Zustand und nur für vertraute Logins; andere Aktionen gelten für ein angehaltenes Issue nicht", async () => {
+  reset();
+  graphs = { "a/b": actGraph() };
+  const c = heldCfg();
+  const body = { action: "release", repo: "a/b", issue: 95, status: "working", hold: "no_checkpoint" };
+  assert.equal((await boardPost(c, "viewer", body)).result.body.error, "not-trusted");
+  for (const [change, error] of [
+    [{ issue: 85, status: "question" }, "not-on-board"],                                // nicht angehalten
+    [{ hold: "merged" }, "stale"], [{ hold: undefined }, "stale"], [{ status: "accepting" }, "stale"],
+    [{ action: "retry", issue: 93, status: "failed", comment: "https://github.com/a/b/issues/93#issuecomment-2" }, "not-on-board"],
+    [{ action: "change", issue: 91, status: "review", comment: "https://github.com/a/b/issues/91#issuecomment-2", text: "x" }, "not-on-board"],
+  ] as const) {
+    const r = await boardPost(c, "alex", { ...body, ...change });
+    assert.deepEqual([r.result.status, r.result.body.error], [409, error], JSON.stringify(change));
+  }
+  assert.deepEqual(requests(c), []);
+  assert.equal((await boardPost(c, "alex", body)).result.status, 202);
+  const [r] = requests(c);
+  assert.deepEqual([r!.action, r!.issue, r!.status, r!.hold, r!.login], ["release", 95, "working", "no_checkpoint", "alex"]);
+  const item = async () => (await status(c, "alex")).board.repos.find((x: any) => x.repo === "a/b").items.find((i: any) => i.number === 95);
+  assert.equal((await item()).act.status, "queued");
+  // Vom Runner freigegeben: wieder in Arbeit, das Ergebnis steht eine Weile unter der Karte
+  rmSync(join(actionRequestDir(c), `${r!.id}.json`));
+  setState(c, "a/b", 95, {});
+  mkdirSync(actionStateDir(c), { recursive: true });
+  writeFileSync(actionResultFile(c, "a/b", "issue-95"), JSON.stringify({ id: r!.id, repo: "a/b", action: "release", key: "issue-95", login: "alex",
+    requestedAt: "", endedAt: new Date().toISOString(), status: "done", token: "no_checkpoint", url: "https://github.com/a/b/issues/95" }));
+  const card = (await status(c, "alex")).board.repos.find((x: any) => x.repo === "a/b");
+  assert.ok(!card.items.some((i: any) => i.number === 95) && card.progress.some((p: any) => p.number === 95));
+  assert.deepEqual(card.actions.map((a: any) => [a.action, a.target, a.view.status]), [["release", "#95", "done"]]);
+});
+
+test("#126 Seite: Grund und Folge der Freigabe für jeden Halt und jeden Status in beiden Sprachen", () => {
+  assert.match(PAGE_JS, /if \(i\.kind === "hold"\) return confirmButton\(T\.act_release/);
+  const holds = ["ambiguous_remote", "publication_unconfirmed", "stopped", "missing_pause", "conflicting_pause", "pause_changed", "unusable_pause",
+    "no_checkpoint", "uncertain_write", "merged", "detached", "other"].map((k) => `hold_${k}`);
+  const stages = [...ATTENTION, "new", "checking", "approved", "working", "accepting", "waiting"].map((k) => `release_${k}`);
+  for (const lang of ["de", "en"] as const) for (const k of [...holds, ...stages, "act_release", "confirmRelease", "actDone_release", "actName_release", "cta_hold", "next_hold"])
+    assert.ok((ADMIN_TEXT[lang] as Record<string, string>)[k], `${lang}.${k}`);
 });
 
 // ---------- GitHub-Board optional (#77) ----------

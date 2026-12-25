@@ -39,7 +39,8 @@ export const BOARD_TTL_MS = 60_000;
 const INDEX_FINAL = new Set(["done", "deployed"]);
 const MAX_SPEC_LOOKUPS = 40;
 
-export type Kind = "question" | "rejected" | "failed" | "paused" | "review" | "approval" | "incident" | "pr" | "todo" | "spec";
+/** hold: nach einem Umzug angehalten (#126), ersetzt den Eintrag oder die Zeile des Issues. Live in main.ts ergänzt. */
+export type Kind = "question" | "rejected" | "failed" | "paused" | "review" | "approval" | "incident" | "pr" | "todo" | "spec" | "hold";
 export type Checks = { state: "success" | "failure" | "pending" | null; passed: number; total: number };
 export type ReviewSummary = {
   assessment?: "safe" | "careful"; assessmentReason?: string; built?: string;
@@ -69,6 +70,9 @@ export type BoardItem = {
   comment?: string;
   /** To-do einer Plattform-Spec: das Factory-Issue der Spec, das mit einer Rückfrage auf den Menschen wartet (#48) */
   issue?: { number: number; url: string; comment: string };
+  /** Angehalten (hold): warum (restoreHold), und der Status, mit dem es nach der Freigabe weitergeht */
+  hold?: string;
+  stage?: string;
   /** Aktion vom Board (#48): gesendet, ausgeführt, abgewiesen. Live in main.ts ergänzt, nicht im Cache. */
   act?: ActionView;
 };

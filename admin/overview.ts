@@ -40,7 +40,7 @@ export function laneGroup(kind: "issue" | "spec", status: string, open: boolean)
 const RUN_PHASE: Record<string, LanePhase> = { check: "clar", build: "build", accept: "accept" };
 /** Phase eines Status ohne laufenden Agent: Arbeitsstatus ohne Lauf heißt warten (Platz, CI) */
 const STATUS_PHASE: Record<string, LanePhase> = {
-  question: "human", rejected: "human", failed: "fail", review: "review",
+  question: "human", rejected: "human", hold: "human", failed: "fail", review: "review",
   new: "wait", checking: "wait", approved: "wait", working: "wait", accepting: "wait", waiting: "wait", paused: "wait",
 };
 /** Ergebnis eines Laufs → Gate: bestanden (mit Beleg) oder offen geblieben */
@@ -184,7 +184,7 @@ export function repoLanes(card: Pick<RepoCard, "repo" | "url" | "items" | "progr
     lanes.push(issueLane(card.repo, row, index.get(card.repo + "#" + row.number), now, gatesOf(row.number)));
   };
   for (const i of card.items) {
-    if (!ATTENTION.includes(i.kind) || !i.number) continue;
+    if (!(ATTENTION.includes(i.kind) || i.kind === "hold") || !i.number) continue;
     add({ number: i.number, title: i.title, url: issueUrl(i.number), status: i.kind, since: i.since, open: true });
   }
   for (const p of card.progress) add({ ...p, url: p.url, open: true });

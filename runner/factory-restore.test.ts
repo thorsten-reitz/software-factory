@@ -1,15 +1,19 @@
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { drillFixture } from "../scripts/factory-drill.ts";
-import { archiveRoot } from "./archive-capture.ts";
+import { archiveFactory, archiveRoot } from "./archive-capture.ts";
+import { seal } from "./archive-envelope.ts";
+import { verifyArchive } from "./archive-restore.ts";
+import { objectName } from "./backup-storage.ts";
 import { inventory, restoreFactory } from "./factory-restore.ts";
 import { publishFactory, rollbackFactory } from "./factory-publish.ts";
 import { reconcileFactory } from "./factory-reconcile.ts";
-import { getState } from "./issues.ts";
+import { getState, setState } from "./issues.ts";
 import { receipt } from "./reconciliation.ts";
+import { scenarioSource } from "./session-work.ts";
 import { SessionStore } from "./sessions.ts";
 
 function temp(t: TestContext) {
@@ -89,6 +93,130 @@ test("#114 activation repeats reconciliation, keeps unverified work on hold and 
   writeFileSync(join(cfg.dataDir, "runner.json"), "{}");
   await assert.rejects(rollbackFactory(cfg, review, join(root, "late"), deps.stopped), /clean data/);
   assert.equal(getState(cfg, repo, 7).resume?.sessionId, builder);
+});
+
+test("#126 after a verified drain, work that waited for a slot or CI goes on with its own facts, everything unclear is held", async t => {
+  const root = temp(t), f = await drillFixture(root, true);
+  const { cfg, old, plan, keys, writeKeys, storage, remotes, repo, checker } = f;
+  const at = new Date().toISOString(), head = "a".repeat(40), base = "b".repeat(40), other = "c".repeat(40);
+  const waiting = (n: number, stage: string) => {
+    const task = { ...structuredClone(remotes.get(9)!), latest: { number: n + 10, state: "OPEN" }, branch: head };
+    Object.assign(task.issue!, { number: n, url: "https://github.com/" + repo + "/issues/" + n, labels: [{ name: "factory" }, { name: "factory:" + stage }] });
+    remotes.set(n, { ...task, pull: { headRefOid: head, baseRefName: "main", state: "OPEN", isCrossRepository: false,
+      url: "https://github.com/" + repo + "/pull/" + (n + 10), comments: { totalCount: 0, nodes: [] } } });
+  };
+  for (const [n, stage] of [[10, "accepting"], [11, "working"], [12, "accepting"], [13, "working"], [14, "review"], [15, "checking"]] as const) waiting(n, stage);
+  const failing = [{ name: "e2e / check", state: "failure", url: "https://ci.example/1", app: "github-actions", id: 5, summary: "red", extra: "ignored" },
+    { name: "two\nlines", state: "failure", url: null }];
+  const facts = { updatedFor: base, noRebaseFor: other, platform: true, lostRetries: 1, ci: { sha: head, since: at, at, result: "red", failing } };
+  setState(old, repo, 10, { ...facts, ready: { phase: "accept", mode: "new", at }, retry: { model: "opus", phase: "accept" } } as object);
+  setState(old, repo, 11, { platform: false, ci: { sha: head, since: at, pending: ["e2e"] } });
+  setState(old, repo, 12, { active: { sessionId: checker, attempt: "gone", revision: "d".repeat(64) } });
+  // 13 has no record at all: its label may be older than the factory's knowledge of it
+  setState(old, repo, 14, { rebased: { from: base, base: other, at, sha: head, verified: true }, verification: checker, updatedFor: "not a commit" });
+  setState(old, repo, 15, {});
+  plan.factory = objectName(false);
+  await storage.put(plan.factory, readFileSync(archiveFactory(old, "v1", writeKeys)));
+  const deps = { ...f.deps, open: async () => [...remotes.keys()] };
+  const { review } = await restoreFactory(cfg, plan, keys, storage, { dryRun: true, move: true }, deps);
+  const mode = { activate: review, fenced: plan.previousHost, networkReady: true };
+  const by = (r: Awaited<ReturnType<typeof restoreFactory>>) => Object.fromEntries((r as any).issues.map((i: any) => [i.issue, i.hold ?? i.continues ?? i.pause ?? null]));
+  // Without the proof of a drain a running label still means a job may be lost
+  assert.deepEqual(by(await restoreFactory(cfg, plan, keys, storage, mode, deps)), { 7: f.builder, 8: "merged", 9: "publication_unconfirmed",
+    10: "no_checkpoint", 11: "no_checkpoint", 12: "uncertain_write", 13: "no_checkpoint", 14: null, 15: "no_checkpoint" });
+  assert.deepEqual(getState(cfg, repo, 10), { restoreHold: "no_checkpoint" });
+  assert.deepEqual(getState(cfg, repo, 14), {});
+  await rollbackFactory(cfg, review, join(root, "manual"), deps.stopped);
+  assert.deepEqual(by(await restoreFactory(cfg, plan, keys, storage, { ...mode, move: true }, deps)), { 7: f.builder, 8: "merged", 9: "publication_unconfirmed",
+    10: "accepting", 11: "working", 12: "uncertain_write", 13: "no_checkpoint", 14: null, 15: "checking" });
+  const { extra, ...check } = failing[0];
+  assert.deepEqual(getState(cfg, repo, 10), { ...facts, ci: { ...facts.ci, failing: [check] } });
+  assert.deepEqual(getState(cfg, repo, 11), { platform: false }, "a CI wait starts over");
+  assert.deepEqual(getState(cfg, repo, 12), { restoreHold: "uncertain_write" });
+  assert.deepEqual(getState(cfg, repo, 14), { rebased: { from: base, base: other, at, sha: head, verified: true }, verification: checker });
+  assert.deepEqual(getState(cfg, repo, 8), { restoreHold: "merged", lastSession: f.merged });
+});
+
+test("#126 hidden scenarios return for exactly their issue and spec revision, readable for the acceptor only", async t => {
+  const root = temp(t), { cfg, plan, keys, storage, deps, repo, checker, builder, writeKeys } = await drillFixture(root);
+  const activate = async (selection: typeof plan, name: string) => {
+    const { review } = await restoreFactory(cfg, selection, keys, storage, { dryRun: true }, deps);
+    const { issues } = await restoreFactory(cfg, selection, keys, storage, { activate: review, fenced: plan.previousHost, networkReady: true }, deps) as any;
+    const state = getState(cfg, repo, 7), dir = join(cfg.dataDir, "sessions", checker);
+    const files = existsSync(join(dir, "scenarios")) ? readdirSync(join(dir, "scenarios")) : null;
+    if (state.scenarios) {
+      assert.equal(scenarioSource(cfg, repo, 7, state.scenarios.revision), join(new SessionStore(cfg.dataDir).path(checker), "scenarios"));
+      if (process.platform !== "win32") {
+        assert.equal(statSync(dir).mode & 0o777, 0o700);
+        assert.deepEqual([statSync(join(dir, "scenarios")).mode & 0o777, statSync(join(dir, "scenarios/private")).mode & 0o777], [0o755, 0o644]);
+      }
+    }
+    for (const path of ["restricted", "workspace", "recovery"]) assert.ok(!existsSync(join(dir, path)));
+    assert.ok(!existsSync(join(cfg.dataDir, "sessions", builder, "scenarios")));
+    assert.equal(state.resume?.sessionId, builder);
+    await rollbackFactory(cfg, review, join(root, name), deps.stopped);
+    return { files, scenarios: state.scenarios?.sessionId, note: issues.find((i: any) => i.issue === 7).scenarios };
+  };
+  assert.deepEqual(await activate(plan, "complete"), { files: ["private"], scenarios: checker, note: undefined });
+  // An archive of another revision, or one without scenarios, must not leave a reference that points nowhere
+  const file = join(root, "checker.sfa"), entry = plan.sessions.find(s => s.sessionId === checker)!;
+  writeFileSync(file, (await storage.get(entry.key))!);
+  for (const [name, change] of [
+    ["revision", (e: any) => e.path !== "restricted/binding.json" ? e : { ...e, data: Buffer.from(JSON.stringify({ sessionId: checker, revision: "f".repeat(64) })).toString("base64") }],
+    ["none", (e: any) => e.path.startsWith("restricted/") ? null : e],
+  ] as const) {
+    const { snapshot } = verifyArchive(file, keys);
+    snapshot.entries = snapshot.entries.map(change).filter(Boolean);
+    const key = objectName(false);
+    await storage.put(key, seal(snapshot, writeKeys));
+    const selection = { ...plan, sessions: plan.sessions.map(s => s === entry ? { ...s, key } : s) };
+    assert.deepEqual(await activate(selection, name), { files: null, scenarios: undefined, note: "not archived" });
+  }
+});
+
+test("#126 a pause that cannot be taken over is held with its reason instead of stopping the import", async t => {
+  const root = temp(t), { cfg, plan, keys, storage, deps, repo, builder, checker, remotes, writeKeys } = await drillFixture(root);
+  const cutover = { fenced: plan.previousHost, networkReady: true };
+  const run = async (selection: typeof plan, move: true | undefined, host = deps) => {
+    const { review } = await restoreFactory(cfg, selection, keys, storage, { dryRun: true, move }, host);
+    let shown: any;
+    await restoreFactory(cfg, selection, keys, storage, { ...cutover, activate: review, move }, host, async cutover => { shown = cutover; });
+    const state = getState(cfg, repo, 7), session = new SessionStore(cfg.dataDir).load(builder);
+    await rollbackFactory(cfg, review, join(root, "back-" + Math.random()), deps.stopped);
+    assert.deepEqual(shown.pauses, []);
+    assert.deepEqual([state.restoreHold, state.resume, state.lastSession, state.scenarios?.sessionId], ["unusable_pause", undefined, builder, checker]);
+    assert.equal(session.status, "stopped", "its history stays readable, nothing resumes it");
+    return shown.issues.find((i: any) => i.issue === 7);
+  };
+  const task = remotes.get(7)!.issue!, body = task.body;
+  task.body = "Another task";
+  assert.match((await run(plan, undefined)).reason, /specification or published pause changed/);
+  task.body = body;
+  remotes.get(7)!.pull!.comments.nodes.push({ author: { login: "somebody" }, body: "New", createdAt: task.updatedAt });
+  const changed = await run(plan, true);
+  assert.deepEqual([changed.hold, changed.pause], ["unusable_pause", undefined]);
+  assert.match(changed.reason, /published report changed/);
+  remotes.get(7)!.pull!.comments.nodes.pop();
+  // Trouble on this host is not the pause's fault: nothing is imported
+  const { review } = await restoreFactory(cfg, plan, keys, storage, { dryRun: true }, deps);
+  await assert.rejects(restoreFactory(cfg, plan, keys, storage, { ...cutover, activate: review },
+    { ...deps, runtime: async () => { throw Error("Docker unavailable"); } }), /Docker unavailable/);
+  assert.deepEqual(readdirSync(cfg.dataDir), []);
+  // A damaged record: a person can still supply another archive, a guided move holds the issue in every step
+  const file = join(root, "builder.sfa"), entry = plan.sessions.find(s => s.sessionId === builder)!;
+  writeFileSync(file, (await storage.get(entry.key))!);
+  const { snapshot } = verifyArchive(file, keys);
+  const resume = snapshot.entries.find(e => e.path === "recovery/resume.json")!;
+  resume.data = Buffer.from(JSON.stringify({ ...JSON.parse(Buffer.from(resume.data, "base64").toString()), mode: "update" })).toString("base64");
+  const key = objectName(false);
+  await storage.put(key, seal(snapshot, writeKeys));
+  const damaged = { ...plan, sessions: plan.sessions.map(s => s === entry ? { ...s, key } : s) };
+  await assert.rejects(restoreFactory(cfg, damaged, keys, storage, { staging: join(root, "refused") }, deps), /Invalid pause identity/);
+  const trial = await restoreFactory(cfg, damaged, keys, storage, { staging: join(root, "trial"), move: true }, deps);
+  assert.deepEqual(trial.sessions.find(s => s.sessionId === builder), { repo, issue: 7, sessionId: builder, kind: "recoverable",
+    eligible: false, unusable: "Invalid pause identity" });
+  assert.ok(!existsSync(join(root, "trial/sessions", builder, "workspace")));
+  assert.equal((await run(damaged, true)).reason, "Invalid pause identity");
 });
 
 test("#114 current GitHub publication evidence wins over reservations without replay", async t => {

@@ -93,8 +93,9 @@ export async function fenceSource(cfg: Config, h = host) {
   atomic(join(directory(dir), "request"), id);
   if (!(await unit(h, admin)).absent) await h.run(["systemctl", "disable", "--now", admin]);
   await h.run(["systemctl", "disable", "--now", timer]);
-  // Let any running backup pass finish too. The final checkpoint also takes the backup lock.
-  const deadline = h.now() + Math.max(60, cfg.jobTimeoutMinutes) * 60_000 + 3 * cfg.pollSeconds * 1000;
+  // Let any running backup pass finish too. The final checkpoint also takes the backup lock. After the last job the runner
+  // still settles its reports to GitHub, for up to 15 minutes (settled in main.ts).
+  const deadline = h.now() + (Math.max(60, cfg.jobTimeoutMinutes) + 20) * 60_000 + 3 * cfg.pollSeconds * 1000;
   const ready = join(dir, "ready");
   for (;;) {
     const service = await unit(h, runner);

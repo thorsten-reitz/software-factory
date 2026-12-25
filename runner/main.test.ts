@@ -4064,6 +4064,113 @@ test("#114 after cutover, a stale running label or queued answer cannot relaunch
   }
 });
 
+test("#126 releasing a hold on the board removes only the hold, and the issue goes on by its status in the same pass", async () => {
+  const dataDir = tmp(), saved = { lastSession: "11111111-1111-4111-8111-111111111111", updatedFor: "a".repeat(40) };
+  const held = { ...saved, restoreHold: "no_checkpoint" };
+  const release = (extra: Record<string, unknown> = {}) => ({ repo: "a/b", action: "release", issue: 7, status: "working", hold: "no_checkpoint", ...extra });
+  const attempt = async (content: any, view: any, state: any = held, o: any = {}) => {
+    setState(cfg({ dataDir }), "a/b", 7, state);
+    const r = await boardAct(content, view, { dataDir, ...o });
+    assert.deepEqual([r.comments, r.edits, r.created, r.left], [[], [], [], []], "GitHub stays as it is");
+    return { status: r.result?.status, code: r.result?.reason?.code, state: getState(r.config, "a/b", 7) };
+  };
+  for (const [content, view, code, o] of [
+    [release(), viewed("review"), "stale", {}],
+    [release({ hold: "merged" }), viewed("working"), "stale", {}],
+    [release(), viewed("working", [], { labels: [{ name: "factory:working" }] }), "stale", {}],
+    [release(), viewed("working", [], { state: "CLOSED" }), "closed", {}],
+    [release(), viewed("working"), "untrusted", { login: "eve" }],
+  ] as any[]) assert.deepEqual(await attempt(content, view, held, o), { status: "refused", code, state: held });
+  assert.deepEqual(await attempt(release(), viewed("working"), saved), { status: "refused", code: "already", state: saved });
+  assert.deepEqual(await attempt(release(), viewed("working")), { status: "done", code: undefined, state: saved });
+  // Invalid requests never reach the state
+  for (const tamper of [(r: any) => { r.hold = "NOT/a code"; }, (r: any) => { delete r.hold; }, (r: any) => { r.text = "x"; }])
+    assert.deepEqual((await attempt(release(), viewed("working"), held, { tamper })).state, held);
+  // Same pass: a paused issue without a usable pause is reported as failed, so that a person can retry it
+  const { config } = await recoveryPage();
+  setState(config, "a/b", 7, { restoreHold: "unusable_pause" });
+  const req: any = release({ status: "paused", hold: "unusable_pause" });
+  req.id = requestId(req);
+  Object.assign(req, { login: "operator", at: "2026-12-10T12:00:00Z" });
+  mkdirSync(actionRequestDir(config), { recursive: true });
+  writeFileSync(join(actionRequestDir(config), `${req.id}.json`), JSON.stringify(req));
+  issueViews[7] = viewed("paused");
+  try {
+    const next = await tickGate({ dataDir: config.dataDir, labels: ["factory", "factory:paused"], extra: config, comments: [c("alex", "<!-- software-factory:paused:build -->")] });
+    assert.equal(next.run, undefined);
+    assert.match(next.labels.join(), /--add-label factory:failed --remove-label factory:paused/);
+    assert.match(next.posted.join(), /failed:build[^]*anderen Server/);
+  } finally { delete issueViews[7]; }
+});
+
+test("#126 a held session offers neither resume nor retry before the release", async () => {
+  const { config, views, post, first } = await recoveryPage();
+  assert.ok(first.canResume);
+  setState(config, "a/b", 7, { ...getState(config, "a/b", 7), restoreHold: "pause_changed" });
+  const [s] = await views();
+  assert.deepEqual([s.eligibility, s.canResume, s.canRetry, s.token], ["blocked", false, false, ""]);
+  assert.match(s.explanation, /Release the issue on the board first/);
+  assert.equal((await post()).status, 409);
+});
+
+test("#126 a draining runner settles reports and reservations before it acknowledges, and starts nothing", async (t) => {
+  const config = cfg({ repos: ["a/b"] }), drain = join(config.dataDir, ".migration-drain");
+  const run = async () => { calls.length = 0; await tick(config); };
+  const acknowledged = () => existsSync(join(drain, "ready"));
+  const posted = () => calls.filter((x) => x.cmd[1] === "issue" && x.cmd[2] === "comment").map((x) => x.stdin ?? "");
+  const view = (stage: string, comments: any[] = []) => { issueViews[7] = { ...issue(comments), state: "OPEN", labels: ["factory", "factory:" + stage].map((name) => ({ name })) }; };
+  const delivery = { attempt: "one", stage: "failed", marker: "failed:build", text: "The run failed" };
+  mkdirSync(drain);
+  writeFileSync(join(drain, "request"), "move");
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  try {
+    // A report that never left the host is sent, then the runner is idle
+    view("working");
+    setState(config, "a/b", 7, { lastSession: "s", platform: true, delivery });
+    await run();
+    assert.equal(posted().length, 1);
+    assert.match(posted()[0], /^<!-- software-factory:failed:build -->\nThe run failed\n\n<!-- factory-attempt:one -->$/);
+    assert.deepEqual(getState(config, "a/b", 7), { lastSession: "s", platform: true });
+    assert.equal(readFileSync(join(drain, "ready"), "utf8"), "move:" + process.pid);
+    assert.ok(!calls.some((x) => x.cmd[0] === "docker" && x.cmd[1] === "run"));
+    // One that may be on its way is not repeated and not acknowledged until its fate is known
+    rmSync(join(drain, "ready"));
+    view("failed");
+    setState(config, "a/b", 7, { delivery: { ...delivery, sent: new Date().toISOString(), tries: 1 } });
+    await run();
+    assert.deepEqual([posted().length, acknowledged()], [0, false]);
+    t.mock.timers.tick(4 * 60_000);
+    view("failed", [c("alex", "<!-- software-factory:failed:build -->\nThe run failed\n\n<!-- factory-attempt:one -->")]);
+    await run();
+    assert.deepEqual([posted().length, acknowledged(), getState(config, "a/b", 7).delivery], [0, true, undefined]);
+    // A reservation without a container is closed like after a restart
+    rmSync(join(drain, "ready"));
+    view("working");
+    const store = new SessionStore(config.dataDir);
+    const { sessionId } = store.create({ repo: "a/b", issue: 7, phase: "build", role: "builder", driver: "claude-code", model: "opus", effort: "default", originalMode: "new" }, "task");
+    setState(config, "a/b", 7, { active: { sessionId, attempt: "two", revision: "a".repeat(64) } });
+    await run();
+    assert.equal(posted().length, 1);
+    assert.deepEqual([acknowledged(), getState(config, "a/b", 7).active, store.load(sessionId).status], [true, undefined, "failed"]);
+    // GitHub stays unreachable for this issue: after 15 minutes the move goes on and the record remains for the hold
+    rmSync(join(drain, "ready"));
+    setState(config, "a/b", 7, { delivery });
+    failWith = (cmd) => cmd[1] === "issue" && cmd[2] === "view" ? "HTTP 502" : null;
+    await run();
+    assert.ok(!acknowledged());
+    t.mock.timers.tick(16 * 60_000);
+    await run();
+    assert.ok(acknowledged() && getState(config, "a/b", 7).delivery);
+    // Work that is no longer the factory's needs no settling
+    rmSync(join(drain, "ready"));
+    failWith = () => null;
+    view("failed");
+    issueViews[7].state = "CLOSED";
+    await run();
+    assert.deepEqual([posted().length, acknowledged()], [0, true]);
+  } finally { delete issueViews[7]; failWith = () => null; }
+});
+
 test("#103 a restored pause ignores automatic recovery and replayed commands until an admin resumes it", async () => {
   const { config, views, post, run, sessionId, store } = await recoveryPage();
   const state = getState(config, "a/b", 7);
