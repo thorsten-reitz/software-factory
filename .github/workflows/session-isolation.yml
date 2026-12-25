@@ -2,6 +2,7 @@ name: Session isolation
 on:
   pull_request:
     paths:
+      - 'admin/**'
       - 'runner/**'
       - 'scripts/factory-sessions.ts'
       - 'setup.sh'

@@ -128,7 +128,7 @@ function buildNotes(root: string, r: Report | undefined, hasHandover: boolean) {
   return { summary, decisions };
 }
 
-function render(store: SessionStore, root: string, s: Session, selection: Selection) {
+function render(store: SessionStore, root: string, s: Session, selection: Selection, template?: string) {
   ensure(s.status === "completed" && !present(join(root, "quarantined")), "Only completed, non-quarantined sessions can be exported.");
   ensure(s.attempts.length > 0 && s.attempts.length <= 1000, "Invalid attempt count.");
   const attempts = store.attempts(s);
@@ -138,7 +138,7 @@ function render(store: SessionStore, root: string, s: Session, selection: Select
   ensure(task && hash(task) === s.taskDigest, "Invalid task snapshot.");
   const title = task.split(/\r?\n/, 1)[0].replace(/^#\s+/, "").trim();
   inspect(title, "the task title");
-  const path = location(s, title);
+  const path = location(s, title, template);
   const files: ExportFile[] = [], diagnostics: string[] = [];
   const omissions = ["Native history, handovers, private notes, scenarios, raw logs, commands and working files"];
   let bytes = 0;
@@ -216,15 +216,15 @@ function render(store: SessionStore, root: string, s: Session, selection: Select
 }
 
 /** No credentials, backup receipts, mutable issue titles or destination names are inputs. */
-export function prepareSessionExport(cfg: Source, id: string, selection: Selection = {}) {
+export function prepareSessionExport(cfg: Source, id: string, selection: Selection = {}, template?: string) {
   try {
     const store = new SessionStore(cfg.dataDir);
     return store.withSnapshot(id, (s, root) => {
       policy(cfg, s, selection);
-      return render(store, root, s, selection);
+      return render(store, root, s, selection, template);
     });
   } catch (error) {
     if (error instanceof ExportError) throw error;
-    throw new ExportError("Session unavailable. Check the completed history, file safety and writer lock.");
+    throw new ExportError("Session unavailable. Check the completed history, file safety and writer lock.", { cause: error });
   }
 }
