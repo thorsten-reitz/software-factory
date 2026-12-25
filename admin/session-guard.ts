@@ -68,11 +68,13 @@ const sessionGuard = (() => {
       }
       warning.hidden = true;
       app.hidden = false;
+      window.dispatchEvent(new Event("session-validated"));
     } catch {
       if (closed || current !== generation) return;
       // A rollout can briefly interrupt the proxy. Retain drafts behind a
       // neutral message until the same account is verified again.
       app.hidden = true;
+      window.dispatchEvent(new Event("session-unavailable"));
       warning.hidden = false;
     }
     root.hidden = false;

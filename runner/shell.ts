@@ -64,7 +64,12 @@ export function githubTarget(args: string[]): string | undefined {
 }
 
 export async function gh(args: string[], input?: string, target = githubTarget(args)) {
-  const auth = target ? await issueAppToken(githubConfig, target) : undefined;
+  return ghWithConfig(githubConfig, args, input, target);
+}
+
+// Keep every page of one request on its own host configuration.
+export async function ghWithConfig(cfg: typeof githubConfig, args: string[], input?: string, target = githubTarget(args)) {
+  const auth = target ? await issueAppToken(cfg, target) : undefined;
   if (!auth) return run(["gh", ...args], { input });
   try {
     return await run(["gh", ...args], { input, env: {

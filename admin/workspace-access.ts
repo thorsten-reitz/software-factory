@@ -2,15 +2,24 @@
 // data never comes from the console allowlist, runner trust or inline grants.
 import { loadConfig, type Config } from "../runner/config.ts";
 import { GITHUB_LOGIN } from "../runner/issues.ts";
-import { membershipsFor } from "./workspace-map.ts";
+import { membershipsFor, permittedRepositories } from "./workspace-map.ts";
 import { activeWorkspace } from "./workspace-store.ts";
 
 export function workspaceAccess(cfg: Config, req: Request) {
-  const login = req.headers.get("x-forwarded-user");
+  return workspacePrincipal(cfg, req.headers.get("x-forwarded-user"));
+}
+
+// The host also uses this with the authenticated actor of a deferred request.
+// Never accept a login from a browser query, request body or saved decision.
+export function workspacePrincipal(cfg: Config, login: string | null) {
   if (!login || !GITHUB_LOGIN.test(login) || cfg.admin?.workspace?.enabled !== true) return null;
   const { revision, map } = activeWorkspace(cfg);
   const memberships = membershipsFor(map, login);
-  return memberships.length ? { login, revision, memberships } : null;
+  if (!memberships.length) return null;
+  return {
+    login, revision, memberships, organisation: map.organisation.id,
+    repositories: permittedRepositories(map, login, cfg.repos),
+  };
 }
 
 // Preserve configured spelling for the GitHub provider. Never write an empty

@@ -1,0 +1,145 @@
+// Project, repository and issue reads for the workspace. A reader retains only
+// the authenticated login and data sources, never a grant or a previous result.
+import type { Config } from "../runner/config.ts";
+import { readRunnerState } from "../runner/control.ts";
+import { trustedByRunner } from "../runner/issues.ts";
+import { workspacePrincipal } from "./workspace-access.ts";
+import { workspaceFacts, type WorkspaceFacts } from "./workspace-facts.ts";
+
+type Member = NonNullable<ReturnType<typeof workspacePrincipal>>;
+type Repository = Member["repositories"][number];
+type Action = "read" | "answer";
+type Target = { project: string; repo: string; issue: number };
+type Filter = { project?: string; repo?: string; q?: string; revision?: string };
+
+export class ScopeError extends Error {
+  constructor(reason: "denied" | "not-found" | "scope-changed" | "unavailable") {
+    super(reason);
+  }
+  get status() {
+    return this.message === "denied" ? 403 : this.message === "not-found" ? 404 : this.message === "scope-changed" ? 409 : 503;
+  }
+}
+
+// The map already resolved all linked roles. A positive answer here describes
+// eligibility only. Posting still requires the runner's final checks (#151).
+function answerReason(cfg: Config, runnerLogin: string | undefined, login: string, repo: Repository, clarification: boolean) {
+  if (!repo.answer) return "read-only";
+  if (!trustedByRunner(cfg, login, repo.repo, runnerLogin)) return "runner-trust";
+  return clarification ? "allowed" : "no-clarification";
+}
+
+function repository(member: Member, target: Pick<Target, "project" | "repo">) {
+  const match = member.repositories.find(r => r.repo === target.repo && r.projects.includes(target.project));
+  if (!match) throw new ScopeError("not-found");
+  return match;
+}
+
+export function workspaceReader(currentConfig: () => Config, login: string | null, read: WorkspaceFacts = workspaceFacts) {
+  function current(revision?: string) {
+    const cfg = currentConfig();
+    const member = workspacePrincipal(cfg, login);
+    if (!member) throw new ScopeError("denied");
+    if (revision !== undefined && revision !== member.revision) throw new ScopeError("scope-changed");
+    return { cfg, member };
+  }
+
+  // Check again after the asynchronous work. A role change or a newly shared
+  // repository must invalidate even an in-flight response from a warm source.
+  function refresh(revision: string, label: string) {
+    const checked = current(revision);
+    if (checked.cfg.label !== label) throw new ScopeError("scope-changed");
+    return { ...checked, runnerLogin: readRunnerState(checked.cfg).login };
+  }
+
+  async function projects(filter: Filter = {}) {
+    const { cfg, member } = current(filter.revision);
+    const q = filter.q?.trim().toLowerCase();
+    const matches = (text: string) => !q || text.toLowerCase().includes(q);
+    if (filter.project !== undefined && !member.memberships.some(p => p.id === filter.project))
+      throw new ScopeError("not-found");
+    if (filter.repo !== undefined) repository(member, { project: filter.project ?? "", repo: filter.repo });
+
+    // Filter within the permitted catalogue. Query each repository at most
+    // once per request, even when two visible projects both reference it.
+    const selected = member.memberships.flatMap(({ id, name }) => {
+      if (filter.project !== undefined && id !== filter.project) return [];
+      const visible = member.repositories.filter(r => r.projects.includes(id)
+        && (filter.repo === undefined || filter.repo === r.repo));
+      if (!matches(id) && !matches(name) && !visible.some(r => matches(r.repo))) return [];
+      return [{ id, name, visible }];
+    });
+    const repos = [...new Set(selected.flatMap(p => p.visible.map(r => r.repo)))];
+    const counts = new Map<string, { open: number; clarifications: number }>();
+    for (let i = 0; i < repos.length; i += 4) {
+      await Promise.all(repos.slice(i, i + 4).map(async repo => {
+        const issues = await read(cfg, repo);
+        counts.set(repo, { open: issues.length, clarifications: issues.filter(issue => issue.clarification).length });
+      }));
+    }
+    const fresh = refresh(member.revision, cfg.label);
+    const projects = selected.map(({ id, name, visible }) => {
+      const total = { open: 0, clarifications: 0 };
+      const repositories = visible.map(({ repo }) => {
+        const scope = repository(fresh.member, { project: id, repo });
+        const work = counts.get(repo)!;
+        total.open += work.open;
+        total.clarifications += work.clarifications;
+        const reason = answerReason(fresh.cfg, fresh.runnerLogin, member.login, scope, work.clarifications > 0);
+        return { repo, counts: work, actions: reason === "allowed" ? ["read", "answer"] : ["read"], reason };
+      });
+      const actions = repositories.some(r => r.reason === "allowed") ? ["read", "answer"] : ["read"];
+      return { id, name, counts: total, actions, repositories };
+    });
+    return { login: member.login, revision: member.revision, projects };
+  }
+
+  // A queued consumer supplies the original target and observed revision,
+  // then calls this immediately before use. No client-provided binding list.
+  async function item(target: Target, action: Action, revision?: string) {
+    const { cfg, member } = current(revision);
+    const { project, repo, issue } = target;
+    if (!Number.isSafeInteger(issue) || issue <= 0 || (action !== "read" && action !== "answer"))
+      throw new ScopeError("not-found");
+    repository(member, { project, repo });
+    const issues = await read(cfg, repo);
+    const fresh = refresh(member.revision, cfg.label);
+    const binding = repository(fresh.member, { project, repo });
+    const work = issues.find(i => i.number === issue);
+    if (!work) throw new ScopeError("not-found");
+    const reason = action === "read" ? "allowed" : answerReason(fresh.cfg, fresh.runnerLogin, member.login, binding, work.clarification);
+    return {
+      action, allowed: reason === "allowed", reason, revision: member.revision,
+      scope: { project, repo, issue, organisation: member.organisation, projects: binding.projects, offerings: binding.offerings },
+      clarification: work.clarification,
+    };
+  }
+
+  return { projects, item };
+}
+
+export async function workspaceQuery(currentConfig: () => Config, req: Request, url: URL, read: WorkspaceFacts) {
+  const reader = workspaceReader(currentConfig, req.headers.get("x-forwarded-user"), read);
+  const param = (key: string) => {
+    const values = url.searchParams.getAll(key);
+    if (values.length > 1) throw new ScopeError("not-found");
+    return values[0] as string | undefined;
+  };
+  try {
+    const project = param("project"), repo = param("repo"), revision = param("revision");
+    if (url.pathname === "/workspace/projects") {
+      const body = await reader.projects({ project, repo, revision, q: param("q") });
+      return { status: 200, body };
+    }
+    const raw = param("issue"), action = param("action") ?? "read";
+    if (!project || !repo || !raw || !/^[1-9][0-9]*$/.test(raw) || (action !== "read" && action !== "answer"))
+      throw new ScopeError("not-found");
+    const body = await reader.item({ project, repo, issue: Number(raw) }, action, revision);
+    return { status: body.allowed ? 200 : 403, body };
+  } catch (error) {
+    // Unknown and out-of-scope targets are indistinguishable. Never reflect
+    // identifiers or raw host, GitHub or configuration errors to the caller.
+    const failure = error instanceof ScopeError ? error : new ScopeError("unavailable");
+    return { status: failure.status, body: { error: failure.message } };
+  }
+}
