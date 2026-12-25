@@ -31,8 +31,12 @@ const grants: Partial<Record<Artifact, readonly Audience[]>> = {
   task: ["check", "build", "accept", "export"], summary: ["export"], decisions: ["export"],
   verification: ["accept", "export"], scenarios: ["accept"],
 };
-export function eligibleFor(target: Audience, artifact: Artifact, sources: readonly Artifact[] = []) {
-  return [artifact, ...sources].every(kind => Object.hasOwn(grants, kind) && grants[kind]?.includes(target));
+export function eligibleFor(target: Audience, artifact: Artifact, sources: readonly Artifact[] = [],
+  approval?: { phase: Phase; prompts: boolean }) {
+  // Only the explicitly selected build prompt can be sanitised for export. No grant to derived summaries.
+  const allowed = (kind: Artifact) => Object.hasOwn(grants, kind) && grants[kind]?.includes(target);
+  const prompt = target === "export" && artifact === "prompt" && approval?.phase === "build" && approval.prompts === true;
+  return !!(prompt || allowed(artifact)) && sources.every(allowed);
 }
 
 const uuid = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
