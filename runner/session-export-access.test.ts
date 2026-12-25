@@ -66,7 +66,7 @@ test("#112 scoped installation credentials stay on the host and are revoked afte
     await assert.rejects(ctx.api("/contents/task.md", {}));
     await assert.rejects(ctx.api("/pulls/1/merge", {}));
     await ctx.api("/git/trees", { tree: [] });
-  }, deps), { message: "GitHub export: HTTP 404" });
+  }, deps), { message: "GitHub export: HTTP 404 at POST docs/context/git/trees" });
   const read = { contents: "read" }, write = { contents: "write", pull_requests: "write" };
   assert.deepEqual(grants, [read, read, write, write]);
   assert.deepEqual(deleted, [1, 2, 3, 4].map(n => "Bearer TOKEN-" + n));

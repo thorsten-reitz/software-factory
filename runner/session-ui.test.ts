@@ -237,6 +237,46 @@ test("#112 editing or a refused publication requires another preview. No automat
   assert.equal(dialog.all("pre").length, 0);
 });
 
+test("#112 a refusal keeps the choices and description, and asks for the destinations again", async () => {
+  const { open, dialog, button, posts, settings } = await exportPage();
+  const t = ADMIN_TEXT.en, edit = () => button(t.exportEdit).events.click();
+  await open();
+  dialog.all("select")[0].events.change({ target: { selectedIndex: 1 } });
+  dialog.all("input")[0].checked = true;
+  dialog.all("input")[1].value = "Our proposal";
+  settings.post = 409;
+  await button(t.exportPreview).events.click();
+  assert.ok(dialog.textContent.includes(t.error_stale));
+  assert.equal(dialog.all("select").length + dialog.all("input").length, 0);
+  assert.equal(posts.length, 2); // Nothing is sent before the operator asks.
+  await edit();
+  assert.ok(button(t.exportEdit), "still offered while GitHub is unreachable");
+  settings.post = 200;
+  await edit();
+  assert.deepEqual(posts.at(-1), { repo: "a/b", issue: 7, sessionId: "id", action: "options" });
+  assert.deepEqual(dialog.all("option").map(o => "selected" in o.attrs), [false, true]);
+  assert.ok(!dialog.textContent.includes(t.error_stale));
+  await button(t.exportPreview).events.click();
+  assert.deepEqual(posts.at(-1), { repo: "a/b", issue: 7, sessionId: "id", action: "preview",
+    destination: "context", prompts: true, evidence: false, description: "Our proposal" });
+
+  // Lost access: another destination never inherits the earlier choices, and the operator learns about the change.
+  settings.post = 409;
+  await button(t.exportPublish).events.click();
+  settings.post = 200;
+  settings.replies.options = { destinations: [{ name: "source", repo: "a/b", visibility: "private", branch: "main", prompts: true, evidence: true }] };
+  await edit();
+  assert.ok(dialog.textContent.includes(t.exportLost) && !dialog.textContent.includes("org/docs"));
+  assert.deepEqual(dialog.all("input").map(i => i.checked || i.value), ["", "", "Our proposal"]);
+  settings.replies.options = { destinations: [] };
+  settings.post = 409;
+  await button(t.exportPreview).events.click();
+  settings.post = 200;
+  await edit();
+  assert.ok(dialog.textContent.includes(t.exportNone));
+  assert.equal(dialog.all("select").length + dialog.all("button").length, 0);
+});
+
 test("#112 a failed refresh keeps the open export. Lost access closes it", async () => {
   const { open, dialog, button, settings, refresh, posts, url } = await exportPage();
   const t = ADMIN_TEXT.en;

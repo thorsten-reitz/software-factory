@@ -35,7 +35,7 @@ function fixture(t: TestContext) {
   } as Config;
   const store = new SessionStore(dataDir);
   const state = { denied: false, offline: false, changed: false, strictError: false, publicSource: false, publicTarget: false,
-    duringRead: () => {}, logins: new Set(["alice"]) };
+    duringRead: () => {}, logins: new Set(["alice"]), refuseWrite: "" };
   const refs = new Map<string, string>();
   const writes: { repo: string; path: string; body: any }[] = [];
   const pulls: any[] = [], folders = new Map([["f".repeat(40), ""]]);
@@ -74,6 +74,7 @@ function fixture(t: TestContext) {
       }
       if (init.method === "POST") {
         const body = JSON.parse(String(init.body));
+        if (path === state.refuseWrite) return Response.json({ message: "PRIVATE_ERROR" }, { status: 422 });
         writes.push({ repo, path, body });
         if (path === "/git/trees") return Response.json({ sha: "f".repeat(40) });
         if (path === "/git/commits") return Response.json({ sha: commit });
@@ -230,6 +231,61 @@ test("#112 forged destinations, unsafe content, branch overrides and disclosure 
   assert.equal((await post("preview")).target.visibility, "public");
   assert.equal((await post("publish", { token })).status, 409);
   assert.deepEqual(writes, []);
+});
+
+test("#112 the host logs every publication and the real reason for a refusal. The browser and the log stay free of secrets", async t => {
+  const { cfg, state, session, store, writes } = fixture(t);
+  const { post, sessionId } = session();
+  const printed = t.mock.method(console, "log", () => {});
+  const entries = () => {
+    const lines = printed.mock.calls.map(c => JSON.parse(String(c.arguments[0])));
+    printed.mock.resetCalls();
+    assert.doesNotMatch(JSON.stringify(lines), /PRIVATE_|TOKEN_/);
+    for (const l of lines) assert.deepEqual([l.event, l.login, l.action, l.repo, l.issue, l.session],
+      ["admin:action", "alice", "session-export", src, 7, sessionId]);
+    return lines.map(l => [l.step, l.destination, l.result, l.reason ?? l.pr]);
+  };
+  const general = "Cannot verify export access. Check GitHub permissions and configuration.";
+
+  state.denied = true;
+  assert.deepEqual((await post("options")).destinations, []);
+  const denied = "Unable to verify GitHub export access: alice has no write access to the destination";
+  assert.deepEqual(entries(), [["options", "shared", "hidden", denied], ["options", "here", "hidden", denied]]);
+  state.denied = false;
+  state.publicTarget = true;
+  await post("options");
+  assert.deepEqual(entries(), [["options", "shared", "hidden", general + " · a private source must not go to a public repository"]]);
+  state.publicTarget = false;
+
+  const { engineering } = cfg.githubApps!;
+  delete cfg.githubApps!.engineering;
+  assert.equal((await post("preview")).error, general);
+  assert.deepEqual(entries(), [["preview", "shared", "failed", general + " · no GitHub App for the owner of " + docs]]);
+  cfg.githubApps!.engineering = engineering;
+
+  const facts = join(store.path(sessionId), "attempts/one/facts.json");
+  writeFileSync(facts, "{PRIVATE_BROKEN");
+  await post("preview");
+  assert.match(entries()[0][3], /^Session unavailable.* · unreadable JSON$/);
+  rmSync(facts);
+
+  const { token } = await post("preview");
+  assert.deepEqual(entries(), []);
+  state.refuseWrite = "/git/refs";
+  assert.doesNotMatch((await post("publish", { token })).error, /422|refs/);
+  assert.deepEqual(entries(), [["publish", "shared", "failed", "GitHub export: HTTP 422 at POST " + docs + "/git/refs"]]);
+  state.refuseWrite = "";
+  const { url } = await post("publish", { token });
+  assert.ok(url);
+  assert.deepEqual(entries(), [["publish", "shared", "published", url]]);
+
+  await post("publish", { token, description: "Edited" });
+  assert.match(entries()[0][3], /expired or changed.* · content, selection, access or configuration changed since the preview$/);
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() + 16 * 60_000 });
+  const count = writes.length;
+  await post("publish", { token });
+  assert.match(entries()[0][3], /preview older than 15 minutes$/);
+  assert.equal(writes.length, count);
 });
 
 test("#112 a quarantined session offers no export", async t => {

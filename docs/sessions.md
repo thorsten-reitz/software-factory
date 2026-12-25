@@ -180,9 +180,20 @@ pass a check for conventional commits.
 - If no destination appears, check both approval lists, repository visibility,
   the App installations and your write access. GitHub lookup failures hide
   affected destinations. Repository rules may still reject a branch or PR.
+- The page gives a general message. The host logs the actual reason, such as a
+  missing App, a missing permission or the GitHub request that failed. It also
+  logs each publication with its PR. File contents and tokens never appear there.
+
+  ```bash
+  journalctl -u software-factory-admin -o cat | grep session-export
+  ```
+
 - Previews expire after 15 minutes. Changes to access, the destination,
   visibility, description or reviewed files require a new preview. The host
   checks access again before writing.
+- After a refusal choose **Edit selection**. The page asks for the destinations
+  again and keeps your options and description if the destination is still
+  available.
 - After an interruption, check the session history. If there is no PR link,
   preview the same selection and publish again. The factory checks
   `factory/export-<sessionId>`, its commit, the files and existing PRs.

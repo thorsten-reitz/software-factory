@@ -837,15 +837,12 @@ async function exportSession(panel, s, opener) {
     status.className = "bad";
     status.textContent = error || T.exportError;
   }
-  const options = await request("options", T.exportLoading);
-  if (!options || !step.isConnected) return;
-  if (!options.destinations.length) { status.textContent = T.exportNone; return; }
   const target = d => d.repo + " · " + d.branch + " · " + (T["export_" + d.visibility] ?? d.visibility);
   const warning = d => d.visibility === "public" ? el("div", { class: "export-public" }, T.exportPublic) : null;
   const checks = el("div");
   const prompts = el("input", { type: "checkbox" }), evidence = el("input", { type: "checkbox" });
   const description = el("input", { type: "text", maxlength: "500", autocomplete: "off", spellcheck: "false" });
-  let selected;
+  let options = [], selected;
   function choose(d) {
     selected = d;
     prompts.checked = evidence.checked = false;
@@ -853,9 +850,23 @@ async function exportSession(panel, s, opener) {
       d.prompts && el("label", { class: "row" }, prompts, T.exportPrompts),
       d.evidence && el("label", { class: "row" }, evidence, T.exportEvidence)].filter(Boolean));
   }
-  const destinations = el("select", { onchange: e => choose(options.destinations[e.target.selectedIndex]) },
-    options.destinations.map(d => el("option", { value: d.name }, d.name + " · " + target(d))));
-  choose(options.destinations[0]);
+  const destinations = el("select", { onchange: e => choose(options[e.target.selectedIndex]) });
+  // Every return to the form after a refusal asks GitHub again. Only the same destination keeps the choices.
+  async function load() {
+    if (step.disabled) return;
+    const data = await request("options", T.exportLoading);
+    if (!data || !step.isConnected) return;
+    options = data.destinations;
+    if (!options.length) { show(); status.textContent = T.exportNone; return; }
+    const same = options.find(d => d.name === selected?.name), kept = [prompts.checked, evidence.checked];
+    if (selected && !same) { status.className = "warn"; status.textContent = T.exportLost; }
+    choose(same ?? options[0]);
+    if (same) { prompts.checked = kept[0] && !!same.prompts; evidence.checked = kept[1] && !!same.evidence; }
+    destinations.replaceChildren(...options.map(d => el("option", { value: d.name, selected: d === selected }, d.name + " · " + target(d))));
+    edit();
+  }
+  // The operator may have lost access to this destination, so nothing about it stays on screen.
+  function refused() { show(el("div", {}, el("button", { type: "button", onclick: load }, T.exportEdit))); }
   function edit() {
     show(el("label", {}, T.exportDest, destinations), checks, el("label", {}, T.exportDescription, description),
       el("div", {}, el("button", { type: "button", class: "primary", onclick: preview }, T.exportPreview)));
@@ -865,7 +876,7 @@ async function exportSession(panel, s, opener) {
     const choices = { destination: selected.name, prompts: prompts.checked, evidence: evidence.checked, description: description.value };
     const result = await request("preview", T.exportPreparing, choices);
     if (!step.isConnected) return;
-    if (!result) return show(); // A refusal may mean the operator lost access to this destination.
+    if (!result) return refused();
     const { preview: p, files, target: dest } = result;
     // Never parse the Markdown here. Only the selected file needs a text node, even for long histories.
     const content = el("pre", { class: "output", tabindex: "0" }, p.overview);
@@ -879,7 +890,7 @@ async function exportSession(panel, s, opener) {
       const published = await request("publish", T.exportSending, { ...choices, token: result.token });
       if (panel === sessionPanel) fetchSessions(panel);
       if (!step.isConnected) return;
-      if (!published) return show();
+      if (!published) return refused();
       show(el("a", { href: published.url }, fmt("exportPublished", dest)));
     }
     show(el("div", {}, el("b", {}, T.exportDest, " · ", target(dest)), el("div", { class: "mono" }, p.path),
@@ -891,7 +902,7 @@ async function exportSession(panel, s, opener) {
       el("div", { class: "row" }, el("button", { type: "button", onclick: edit }, T.exportEdit),
         el("button", { type: "button", class: "primary", onclick: publish }, T.exportPublish)));
   }
-  edit();
+  await load();
 }
 
 function sessionsNode(repo, issue) {

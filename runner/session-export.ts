@@ -225,6 +225,6 @@ export function prepareSessionExport(cfg: Source, id: string, selection: Selecti
     });
   } catch (error) {
     if (error instanceof ExportError) throw error;
-    throw new ExportError("Session unavailable. Check the completed history, file safety and writer lock.");
+    throw new ExportError("Session unavailable. Check the completed history, file safety and writer lock.", { cause: error });
   }
 }
