@@ -34,7 +34,7 @@ as tab-separated ID, `invalid` and reason, so one damaged record never hides the
 
 Use the root-only `factory-sessions` command in a private shell. It reads local
 history offline, needs no backup receipt or publication token and writes only to
-stdout. GitHub destination checks and PR creation belong to [#112](https://github.com/thorsten-reitz/software-factory/issues/112).
+stdout. To propose the files on GitHub, use the [Admin UI](#export-a-session-through-a-pull-request).
 
 To approve a source already listed in `repos`, add a `sessionExports` entry to
 `config.json`. Enable it only if the original issue text and eligible build
@@ -99,6 +99,96 @@ task title, so later GitHub edits leave it unchanged. The `sha256:` digest
 covers the UTF-8 bytes of the compact JSON array of `[path, content]` pairs
 sorted by full path. Limits are 1,000 attempts, 500 detailed checks and 4 MiB
 of rendered file content per session.
+
+## Export a session through a pull request
+
+In the Admin UI, open the issue, find the completed session and choose **Export
+session**. Select a destination and optionally supply a short PR description.
+For a build, the available checkboxes depend on both repositories' policies.
+
+Choose **Preview export**. The preview shows the destination, visibility, base
+branch, folder, digest, exclusions and findings. Use the file list to read the
+exact Markdown and JSON. Review every file and the description for confidential
+material, including unusual local paths. Anyone who can read the destination can
+see the new branch even if the PR fails to open. **Create pull request** publishes
+the reviewed files on a separate branch. A person reviews and merges the PR on
+GitHub.
+
+### Enable an approved destination
+
+Add the following entries to the host's `config.json`, merging any existing
+source policies. The example lets two monitored repositories share a context
+repository. The evaluator can also propose documentation in its own repository.
+
+```json
+{
+  "sessionExportDestinations": {
+    "context": { "repo": "wetransform/off-cc", "path": "sessions/{repo}", "evidence": true },
+    "project": { "repo": "open-fitness-framework/off-evaluator" }
+  },
+  "sessionExports": {
+    "open-fitness-framework/off-evaluator": {
+      "enabled": true, "destinations": ["context", "project"], "evidence": true
+    },
+    "open-fitness-framework/off-gateway": {
+      "enabled": true, "destinations": ["context"]
+    }
+  }
+}
+```
+
+- The destination can be outside `repos`. Use a short name such as `context`.
+  The default folder is `sessions/{repo}`. You may prefix `{repo}` with one to
+  five folders of letters, digits, hyphens or underscores, for example
+  `docs/sessions/{repo}`. The placeholder expands to the source repository name.
+  The destination's default branch is always the PR base. A branch override or
+  direct-write setting invalidates the destination.
+- Both entries must explicitly enable `prompts` or `evidence` before that option
+  is offered. The operator must then select it. The CLI preview alone gives no
+  publication rights. Factory backups omit both approval lists.
+- A private or internal source may export to itself or to an approved private
+  repository. A public source may export to any approved destination that
+  passes the access checks. Approve cross-owner destinations only after
+  reviewing their audience.
+
+### Access checks
+
+Use the existing [GitHub App setup](server-setup.md#github-apps-and-infisical) for both owners. Install
+the corresponding App on each repository, including a context repository that
+the factory does not monitor. The host uses the existing key mapping, with
+Contents read on the source and Contents and Pull requests write on the
+destination for publication. Each token is scoped to one repository and revoked
+after use. There is no additional user token, job credential or backup setting.
+
+The signed-in GitHub user must be in `admin.users`, trusted for the source as
+for session recovery, and have effective write access to the destination
+(including maintain or admin). The host checks the
+[collaborator permission](https://docs.github.com/en/rest/collaborators/collaborators#get-repository-permissions-for-a-user)
+for the login supplied by the authenticated proxy. Keep the Admin service on
+loopback behind that proxy. This flow creates a branch in the destination.
+Fork-only contributions are outside its scope.
+
+### Retry a publication
+
+- If no destination appears, check both approval lists, repository visibility,
+  the App installations and your write access. GitHub lookup failures hide
+  affected destinations. Repository rules may still reject a branch or PR.
+- Previews expire after 15 minutes. Changes to access, the destination,
+  visibility, description or reviewed files require a new preview. The host
+  checks access again before writing.
+- After an interruption, check the session history. If there is no PR link,
+  preview the same selection and publish again. The factory checks
+  `factory/export-<sessionId>`, its commit, the files and existing PRs.
+  It can finish an interrupted proposal or return the original PR, including a
+  closed one. A changed file, conflicting path or unrelated branch stops the
+  operation. Inspect the destination on GitHub before taking further action.
+  The factory never force-pushes, reopens or merges the PR.
+- The host records the operator, session, destination, path, digest, request
+  time and confirmed PR link under `<dataDir>/admin/session-exports/`. A retry
+  that finds a PR also records who reconciled it. Only confirmed links appear
+  in session history, subject to current access. Publication and removal of
+  exported files leave backup receipts, retention and restore eligibility
+  unchanged. Local cleanup leaves the remote documentation intact.
 
 ## Read the folder
 

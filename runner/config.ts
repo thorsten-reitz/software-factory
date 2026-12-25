@@ -45,7 +45,8 @@ export type Config = {
     heartbeatUrl?: string;
   };
   /** Host-only disclosure policy. Never inherited from a backup or implied by archive retention. */
-  sessionExports?: Record<string, { enabled: boolean; prompts?: boolean; evidence?: boolean }>;
+  sessionExports?: Record<string, { enabled: boolean; prompts?: boolean; evidence?: boolean; destinations?: string[] }>;
+  sessionExportDestinations?: Record<string, { repo: string; path?: string; prompts?: boolean; evidence?: boolean }>;
   sessionLocalDays?: Record<string, number>;
   archives?: Record<string, {
     mode: "off" | "metadata" | "history" | "recoverable";

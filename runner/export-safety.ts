@@ -114,13 +114,21 @@ export function block(text: string, source: string) {
   }).map(line => line.trim() && "    " + line.trimEnd()).join("\n");
 }
 
-export function location(s: Session, title: string) {
-  const repo = s.repo.split("/")[1].toLowerCase();
-  ensure(!/^(?:\.git|con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/.test(repo) && !repo.endsWith("."), "Unsupported repository path.");
+// Only the host configuration may supply a template. Keep the same layout and digest rules for CLI and Admin.
+export function exportRoot(source: string, template = "sessions/{repo}") {
+  ensure(typeof template === "string" && /^(?:[a-zA-Z0-9_-]{1,64}\/){1,5}\{repo\}$/.test(template), "Invalid export folder.");
+  const prefix = template.replace("{repo}", source.split("/")[1].toLowerCase());
+  ensure(prefix.split("/").every(p => !/^(?:\.git|con|prn|aux|nul|com[1-9]|lpt[1-9])(?:\.|$)/i.test(p) &&
+    !p.endsWith(".")), "Unsupported repository path.");
+  checkPath(prefix);
+  return prefix;
+}
+
+export function location(s: Session, title: string, template?: string) {
   // The task snapshot is immutable and digest-checked. Never use today's GitHub title or a caller-provided path.
   const slug = title.normalize("NFKD").replace(/\p{M}/gu, "").toLowerCase().replace(/[^a-z0-9]+/g, "-")
     .slice(0, 64).replace(/^-|-$/g, "") || "issue";
-  const path = "sessions/" + repo + "/" + s.issue + "-" + slug + "/" + s.phase + "-" + s.sessionId;
+  const path = exportRoot(s.repo, template) + "/" + s.issue + "-" + slug + "/" + s.phase + "-" + s.sessionId;
   checkPath(path);
   return path;
 }

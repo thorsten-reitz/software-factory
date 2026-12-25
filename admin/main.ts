@@ -16,6 +16,7 @@ import { limitUntil } from "../runner/limit.ts";
 import { listContainers } from "../runner/jobs.ts";
 import { getState, setFactoryLogin } from "../runner/issues.ts";
 import { requestRecovery, sessionViews } from "./session-recovery.ts";
+import { exportFailure, exportGitHub, exportHistory, sessionExport } from "./session-export.ts";
 import { listPreviews, previewLink } from "../runner/previews.ts";
 import { REPO_NAME, isPaused, loadConfig, type Config } from "../runner/config.ts";
 import { redact } from "../runner/jobfiles.ts";
@@ -806,9 +807,12 @@ const text = (status: number, body: string, type = "text/plain") =>
   new Response(body, { status, headers: { ...SECURITY_HEADERS, "content-type": `${type}; charset=utf-8` } });
 
 /** Der ganze HTTP-Teil. Jede Anfrage braucht einen Login aus admin.users, jede Aktion zusätzlich Origin und CSRF-Token. */
-export function createHandler(getConfig: () => Config) {
+export function createHandler(getConfig: (strict?: boolean) => Config, github = exportGitHub) {
   return async (req: Request): Promise<Response> => {
-    const cfg = getConfig();
+    const url = new URL(req.url);
+    let cfg: Config;
+    try { cfg = getConfig(url.pathname === "/api/session-export" || url.pathname === "/api/sessions"); }
+    catch { return json(503, { error: "Configuration unavailable." }); }
     configureGitHub(cfg);
     const login = loginOf(cfg, req);
     if (!login) {
@@ -816,7 +820,6 @@ export function createHandler(getConfig: () => Config) {
       return text(403, "Forbidden");
     }
     const secret = adminSecret(cfg);
-    const url = new URL(req.url);
     // Sprache der Seite: ?lang=de|en (Umschalter der Seite), sonst die der Factory
     const asked = url.searchParams.get("lang");
     const lang = asked === "de" || asked === "en" ? asked : textLang(cfg.language);
@@ -844,7 +847,10 @@ export function createHandler(getConfig: () => Config) {
           const repo = url.searchParams.get("repo") ?? "", issue = Number(url.searchParams.get("issue"));
           const denied = sessionAccess(repo, issue);
           if (denied) return denied;
-          try { return json(200, { sessions: await sessionViews(cfg, repo, issue, lang) }); }
+          try {
+            const views = await sessionViews(cfg, repo, issue, lang);
+            return json(200, { sessions: await exportHistory(cfg, repo, login, views, github) });
+          }
           catch { return json(503, { error: "unavailable" }); }
         }
         case "/api/timeline": {
@@ -904,6 +910,20 @@ export function createHandler(getConfig: () => Config) {
         out = await requestTriage(cfg, login, body);
         break;
       }
+      case "/api/session-export": {
+        const body = await req.json().catch(() => null);
+        const denied = sessionAccess(body?.repo, body?.issue);
+        if (denied) return denied;
+        if (url.search) return json(400, { error: "Invalid export request." });
+        const fresh = () => {
+          const current = getConfig(true);
+          if (loginOf(current, req) !== login || !actionsAllowed(current, login, body.repo) ||
+              !postAllowed(current, req, adminSecret(current), login)) throw new Error("Access changed");
+          return current;
+        };
+        try { return json(200, await sessionExport(cfg, login, secret, body, fresh, github)); }
+        catch (e) { return json(409, { error: exportFailure(e) }); }
+      }
       case "/api/recovery": {
         const body = await req.json().catch(() => null);
         const denied = sessionAccess(body?.repo, body?.issue);
@@ -938,8 +958,11 @@ function main() {
     process.exit(78);
   }
   const port = cfg.admin.port ?? DEFAULT_PORT;
-  const handler = createHandler(() => {
-    try { cfg = loadConfig(); } catch (e) { log("config:warning", { warning: `Konfiguration nicht lesbar, nutze die letzte: ${e}` }); }
+  const handler = createHandler(strict => {
+    try { cfg = loadConfig(); } catch (e) {
+      if (strict) throw e;
+      log("config:warning", { warning: `Konfiguration nicht lesbar, nutze die letzte: ${e}` });
+    }
     return cfg;
   });
   Bun.serve({ hostname: "127.0.0.1", port, fetch: handler, idleTimeout: 0 });

@@ -111,6 +111,7 @@ export function pageHtml(t: AdminText, login: string, csrf: string, lang: string
     <button type="button" id="drill-close" class="dlg-close" aria-label="${h(t.drill_closeAria)}" data-k="drill-close">✕ ${h(t.drill_close)}</button>
   </div>
   <div class="dlg-body" id="drill-body">
+  <section id="session-export" hidden></section>
   <section id="stats" class="drill" hidden>
     <div class="controls">
       <select id="stats-repo" aria-label="${h(t.repos)}"><option value="">${h(t.allRepos)}</option></select>
@@ -350,6 +351,17 @@ dialog#drill::backdrop { background: var(--scrim, #1A1F2B73); }
 .dlg-tabs { display: flex; gap: 1px; flex: 1; min-width: 0; overflow-x: auto; }
 .dlg-head button { border: 0; border-radius: 0; background: var(--foot); padding: 8px 14px; white-space: nowrap; }
 .dlg-tabs button[aria-current="true"] { background: var(--tile); font-weight: 650; box-shadow: inset 0 -2px 0 var(--accent); }
+.dlg-head .export-title { flex: 1; padding: 8px 14px; background: var(--tile); }
+.export-title + .dlg-tabs { display: none; }
+#session-export { overflow-wrap: anywhere; background: var(--tile); padding: 14px; }
+#session-export .export-step { border: 0; padding: 0; margin: 8px 0 0; min-inline-size: 0; display: grid; gap: 14px; grid-template-columns: minmax(0, 1fr); }
+#session-export input[type="text"], #session-export select { display: block; margin-top: 4px; width: 100%; }
+#session-export input[type="text"] { background: var(--soft); border: 1px solid var(--line); border-radius: 4px; padding: 4px 8px; }
+#session-export .export-public { padding: 8px 14px; background: var(--urgent); color: var(--warnText); }
+#session-export .export-files { display: grid; grid-template-columns: minmax(200px, 26%) minmax(0, 1fr); gap: 14px; }
+#session-export .export-files pre { margin: 0; }
+#session-export .export-files select { font-size: 12px; padding: 4px; }
+@media (max-width: 760px) { #session-export .export-files { grid-template-columns: minmax(0, 1fr); } }
 .dlg-body { overflow: auto; padding: 14px 20px; min-height: 0; }
 .drill { background: var(--foot); }
 .drill > .controls, .drill > .body { background: var(--tile); padding: 8px 14px; margin: 0; }
@@ -431,7 +443,7 @@ function keepFocus(fn) {
 let last = null;
 let repoOptionsFilled = false;
 
-async function post(path, payload) {
+async function post(path, payload, report = alert) {
   const res = await fetch(path, {
     method: "POST", credentials: "same-origin",
     headers: { "content-type": "application/json", "x-csrf-token": CSRF },
@@ -439,8 +451,8 @@ async function post(path, payload) {
   });
   let data = {};
   try { data = await res.json(); } catch {}
-  if (res.status === 403 && data.error !== "not-trusted") { alert(T.csrf); return null; }
-  if (!res.ok) { alert(fmt("actionError", { error: T["error_" + data.error] ?? data.error ?? res.status })); return null; }
+  if (res.status === 403 && data.error !== "not-trusted") { report(T.csrf); return null; }
+  if (!res.ok) { report(fmt("actionError", { error: T["error_" + data.error] ?? data.error ?? res.status })); return null; }
   return data;
 }
 
@@ -692,6 +704,7 @@ async function fetchSessions(panel) {
     panel.sessions = [];
     panel.error = true;
   }
+  if (currentExport && !panel.sessions.some(s => s.sessionId === currentExport && s.canExport)) closeDrill();
   panel.at = Date.now();
   panel.loading = false;
   if (last && sel === panel.key) renderDetail(last);
@@ -776,6 +789,10 @@ function sessionNode(panel, s) {
     s.refused ? el("div", { class: "warn" }, fmt("sessionRefused", { reason: s.refused.reason, age: since(s.refused.at),
       action: s.refused.action === "retry" ? T.sessionRetry : T.sessionResume })) : null,
     sessionActions(panel, s),
+    s.canExport ? el("div", {}, el("button", { type: "button", "data-k": "export:" + id,
+      "aria-haspopup": "dialog", "aria-controls": "drill", onclick: ev => exportSession(panel, s, ev.currentTarget) }, T.exportSession)) : null,
+    (s.exports ?? []).map(r => el("div", { class: "row" },
+      el("a", { href: r.url }, fmt("exportPublished", r)), el("span", { class: "muted" }, r.operator, " · ", time(r.at)))),
     el("details", { open: panel.inspect.has(id), ontoggle: ev => {
       if (ev.target.open) panel.inspect.add(id); else panel.inspect.delete(id);
     } }, el("summary", { "data-k": "inspect:" + id }, T.sessionInspect + " · " + fmt("sessionAttempts", { n: s.attempts.length })),
@@ -786,6 +803,96 @@ function sessionNode(panel, s) {
         el("div", {}, time(a.startedAt), a.endedAt ? " – " + time(a.endedAt) : "", " · ", outcome(a.outcome))))),
       el("pre", { tabindex: "0", "data-k": "summary:" + id }, s.summary)));
 }
+// #112. The dialog owns the selection and preview. Closing it discards both, even if a request is pending.
+let currentExport = null;
+async function exportSession(panel, s, opener) {
+  if (panel !== sessionPanel || !s.canExport || currentExport) return;
+  currentExport = s.sessionId;
+  const source = { repo: panel.repo, issue: panel.issue, sessionId: s.sessionId };
+  const status = el("div", { role: "status" });
+  const step = el("fieldset", { class: "export-step", "aria-label": T.exportSession });
+  const heading = el("div", { class: "row", tabindex: "-1" }, el("b", {}, panel.key, " · ", T["phase_" + s.phase] ?? s.phase),
+    el("code", { class: "muted" }, s.sessionId));
+  document.getElementById("session-export").replaceChildren(heading, status, step);
+  openDrill("session-export", opener);
+  function show(...nodes) {
+    step.replaceChildren(...nodes.filter(Boolean));
+    dlgBody.scrollTop = 0;
+    heading.focus();
+  }
+  async function request(action, label, fields = {}) {
+    step.disabled = true;
+    status.className = "muted";
+    status.textContent = label;
+    let error = "";
+    try {
+      const data = await post("/api/session-export", { ...source, action, ...fields }, message => { error = message; });
+      if (data && (action === "options" ? Array.isArray(data.destinations) : action === "preview" ? data.token : data.url)) {
+        status.textContent = "";
+        return data;
+      }
+    } catch { /* The result of a write may be unknown. Never retry automatically. */ }
+    finally { step.disabled = false; }
+    status.className = "bad";
+    status.textContent = error || T.exportError;
+  }
+  const options = await request("options", T.exportLoading);
+  if (!options || !step.isConnected) return;
+  if (!options.destinations.length) { status.textContent = T.exportNone; return; }
+  const target = d => d.repo + " · " + d.branch + " · " + (T["export_" + d.visibility] ?? d.visibility);
+  const warning = d => d.visibility === "public" ? el("div", { class: "export-public" }, T.exportPublic) : null;
+  const checks = el("div");
+  const prompts = el("input", { type: "checkbox" }), evidence = el("input", { type: "checkbox" });
+  const description = el("input", { type: "text", maxlength: "500", autocomplete: "off", spellcheck: "false" });
+  let selected;
+  function choose(d) {
+    selected = d;
+    prompts.checked = evidence.checked = false;
+    checks.replaceChildren(...[warning(d),
+      d.prompts && el("label", { class: "row" }, prompts, T.exportPrompts),
+      d.evidence && el("label", { class: "row" }, evidence, T.exportEvidence)].filter(Boolean));
+  }
+  const destinations = el("select", { onchange: e => choose(options.destinations[e.target.selectedIndex]) },
+    options.destinations.map(d => el("option", { value: d.name }, d.name + " · " + target(d))));
+  choose(options.destinations[0]);
+  function edit() {
+    show(el("label", {}, T.exportDest, destinations), checks, el("label", {}, T.exportDescription, description),
+      el("div", {}, el("button", { type: "button", class: "primary", onclick: preview }, T.exportPreview)));
+  }
+  async function preview() {
+    if (step.disabled || !step.isConnected) return;
+    const choices = { destination: selected.name, prompts: prompts.checked, evidence: evidence.checked, description: description.value };
+    const result = await request("preview", T.exportPreparing, choices);
+    if (!step.isConnected) return;
+    if (!result) return show(); // A refusal may mean the operator lost access to this destination.
+    const { preview: p, files, target: dest } = result;
+    // Never parse the Markdown here. Only the selected file needs a text node, even for long histories.
+    const content = el("pre", { class: "output", tabindex: "0" }, p.overview);
+    const picker = el("select", { size: Math.min(12, p.files.length), onchange: ev => {
+      content.textContent = files[ev.target.selectedIndex].content;
+      content.scrollTop = 0;
+    } }, p.files.map(f => el("option", { selected: f.path === p.path + "/README.md" },
+      f.path.slice(p.path.length + 1), " · ", f.bytes, " B")));
+    async function publish() {
+      if (step.disabled || !step.isConnected) return;
+      const published = await request("publish", T.exportSending, { ...choices, token: result.token });
+      if (panel === sessionPanel) fetchSessions(panel);
+      if (!step.isConnected) return;
+      if (!published) return show();
+      show(el("a", { href: published.url }, fmt("exportPublished", dest)));
+    }
+    show(el("div", {}, el("b", {}, T.exportDest, " · ", target(dest)), el("div", { class: "mono" }, p.path),
+        result.description && el("pre", { class: "output" }, result.description)),
+      el("div", {}, el("b", {}, T.exportOmissions), el("ul", {}, p.omissions.map(x => el("li", {}, x)))),
+      p.diagnostics.length && el("div", { class: "warn" }, el("b", {}, T.exportFindings), el("ul", {}, p.diagnostics.map(x => el("li", {}, x)))),
+      el("div", { class: "export-files" }, el("label", {}, fmt("exportFiles", { n: p.files.length }), picker), content),
+      el("code", { class: "muted" }, p.digest), el("div", {}, T.exportReview), warning(dest),
+      el("div", { class: "row" }, el("button", { type: "button", onclick: edit }, T.exportEdit),
+        el("button", { type: "button", class: "primary", onclick: publish }, T.exportPublish)));
+  }
+  edit();
+}
+
 function sessionsNode(repo, issue) {
   const key = repo + "#" + issue;
   if (sessionPanel?.key !== key) sessionPanel = { key, repo, issue, request: 0, at: 0,
@@ -1758,14 +1865,16 @@ function renderBoard(s) {
 // aktualisiert: Rollposition, Entwürfe und die Pause des Logs bleiben.
 const dlg = document.getElementById("drill");
 const dlgBody = document.getElementById("drill-body");
-const DRILL_IDS = ["stats", "system", "watched", "log"];
+const DRILL_IDS = ["stats", "system", "watched", "log", "session-export"];
 let drillOpen = null;
 let drillOpener = null;
 function applyDrill() {
   for (const id of DRILL_IDS) document.getElementById(id).hidden = drillOpen !== id;
   for (const b of document.querySelectorAll("[data-tab]")) b.setAttribute("aria-current", b.getAttribute("data-tab") === drillOpen ? "true" : "false");
   const tab = drillOpen && document.querySelector('[data-tab="' + drillOpen + '"]');
-  document.getElementById("drill-title").textContent = tab ? tab.textContent : "";
+  const title = document.getElementById("drill-title");
+  title.className = drillOpen === "session-export" ? "export-title" : "vh";
+  title.textContent = drillOpen === "session-export" ? T.exportSession : tab ? tab.textContent : "";
 }
 /**
  * Auf dem Telefon ist die Seite breiter als der Bildschirm (min-width 1100 px) und der Browser weitet den Viewport: dann
@@ -1800,11 +1909,17 @@ function openDrill(id, opener) {
 /** Aufräumen nach dem Schließen, gleich auf welchem Weg (Esc, Knopf, daneben); einmal je Öffnen */
 function drillClosed() {
   if (dlg.open || drillOpen === null) return;
+  if (drillOpen === "session-export") {
+    document.getElementById("session-export").replaceChildren();
+    currentExport = null;
+  }
   drillOpen = null;
   applyDrill();
   document.documentElement.classList.remove("modal-open");
   placeDrill();
-  const o = drillOpener;
+  // The board can replace the opening button while the dialog is visible.
+  const key = drillOpener?.getAttribute("data-k");
+  const o = !drillOpener?.isConnected && key ? document.querySelector('[data-k="' + CSS.escape(key) + '"]') : drillOpener;
   drillOpener = null;
   if (o && o.isConnected) o.focus({ preventScroll: true });
 }

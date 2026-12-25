@@ -1,0 +1,94 @@
+// Host only. GitHub's installation identity never substitutes for the signed-in operator.
+import { REPO_NAME, type Config } from "../runner/config.ts";
+import { credentialJson } from "../runner/credentials.ts";
+import { appTokenIssuer, revokeInstallationToken, type GitHubAuth } from "../runner/github-app.ts";
+import type { Api } from "./export-pr.ts";
+
+export type Repository = { id: number; repo: string; visibility: "public" | "private" | "internal"; branch: string };
+const loginName = /^[A-Za-z0-9][A-Za-z0-9_-]{0,38}$/;
+type Access = { fetcher: typeof fetch; issue: ReturnType<typeof appTokenIssuer> };
+type Destination = {
+  target: Repository; userId: number; bot: { login: string; email: string };
+  api: Api; recheck: () => Promise<void>;
+};
+
+function requireAccess(ok: unknown): asserts ok {
+  if (!ok) throw new Error("Unable to verify GitHub export access.");
+}
+
+async function scoped<T>(cfg: Config, repo: string, write: boolean,
+  use: (api: Api, auth: GitHubAuth) => Promise<T>, { fetcher, issue }: Access = { fetcher: fetch, issue: appTokenIssuer() }) {
+  requireAccess(typeof repo === "string" && REPO_NAME.test(repo));
+  const auth = await issue(cfg, repo, true, write ? { contents: "write", pull_requests: "write" } : { contents: "read" });
+  requireAccess(auth);
+  try {
+    const base = "https://api.github.com/repos/" + repo;
+    const api: Api = async (path, body) => {
+      const url = new URL(base + path);
+      requireAccess(path === "" || path.startsWith("/") && url.href.startsWith(base + "/"));
+      if (body !== undefined) requireAccess(write && ["/git/trees", "/git/commits", "/git/refs", "/pulls"].includes(path));
+      try {
+        return await credentialJson(fetcher, "GitHub export", url.href, {
+          cache: "no-store",
+          headers: {
+            Authorization: "Bearer " + auth.token, Accept: "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28", "Content-Type": "application/json",
+          },
+          ...(body === undefined ? {} : { method: "POST", body: JSON.stringify(body) }),
+        });
+      } catch (e) {
+        if (body === undefined && e instanceof Error && e.message === "GitHub export: HTTP 404") return undefined;
+        throw e;
+      }
+    };
+    return await use(api, auth);
+  } finally {
+    await revokeInstallationToken(auth.token, fetcher);
+  }
+}
+
+async function repository(api: Api, repo: string, destination: boolean): Promise<Repository> {
+  const r = await api("");
+  requireAccess(Number.isSafeInteger(r?.id) && r.id > 0 && typeof r.full_name === "string" && REPO_NAME.test(r.full_name) &&
+    r.full_name.toLowerCase() === repo.toLowerCase() && r.archived === false && r.disabled === false &&
+    ["public", "private", "internal"].includes(r.visibility) && r.private === (r.visibility !== "public"));
+  const branch = r.default_branch;
+  requireAccess(typeof branch === "string" && branch && !/[\s\x00-\x1f\x7f~^:?*\\\[]|\.\.|@\{|^-|\.$/.test(branch) &&
+    branch.split("/").every(s => s && !s.startsWith(".") && !s.endsWith(".lock")));
+  // Older API versions can omit both PR settings. Known policies both allow a collaborator with write access.
+  if (destination) requireAccess((r.has_pull_requests === undefined || r.has_pull_requests === true) &&
+    [undefined, "all", "collaborators_only"].includes(r.pull_request_creation_policy));
+  return { id: r.id, repo: r.full_name, visibility: r.visibility, branch };
+}
+
+export async function sourceRepository(cfg: Config, repo: string, deps?: Access) {
+  return scoped(cfg, repo, false, api => repository(api, repo, false), deps);
+}
+
+async function operator(api: Api, login: string): Promise<number> {
+  // The effective base permission includes team and organisation grants. Maintain maps to write,
+  // triage to read. A role name or permission to submit a PR from a fork is insufficient.
+  const p = await api("/collaborators/" + login + "/permission");
+  const user = p?.user;
+  requireAccess(user?.type === "User" && Number.isSafeInteger(user.id) && user.id > 0 &&
+    typeof user.login === "string" && loginName.test(user.login) && user.login.toLowerCase() === login.toLowerCase() &&
+    (p.permission === "write" || p.permission === "admin") &&
+    (user.permissions === undefined || user.permissions?.push === true));
+  return user.id;
+}
+
+export async function withDestination<T>(cfg: Config, repo: string, login: string, write: boolean,
+  use: (ctx: Destination) => Promise<T>, deps?: Access): Promise<T> {
+  requireAccess(typeof login === "string" && loginName.test(login));
+  return scoped(cfg, repo, write, async (api, auth) => {
+    requireAccess(auth.email);
+    const target = await repository(api, repo, true);
+    const userId = await operator(api, login);
+    const recheck = async () => {
+      const current = await repository(api, repo, true);
+      requireAccess(current.id === target.id && current.repo === target.repo && current.visibility === target.visibility &&
+        current.branch === target.branch && await operator(api, login) === userId);
+    };
+    return use({ target, userId, api, bot: { login: auth.login, email: auth.email }, recheck });
+  }, deps);
+}
