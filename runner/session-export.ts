@@ -58,7 +58,8 @@ function details(root: string, s: Session) {
   if (!v.results?.length) return;
   ensure(Array.isArray(v.results) && v.results.length <= 500, "Invalid verification evidence.");
   const rows = v.results.map((r: { name: string; exit: number }) => {
-    ensure(typeof r?.name === "string" && /^[\p{L}\p{N}][\p{L}\p{N}_.: -]{0,99}$/u.test(r.name) && r.exit === 0,
+    // Any key of "checks" in setup.json. A code span quotes everything but a backtick or line break.
+    ensure(typeof r?.name === "string" && /^[^`\r\n]{1,100}$/.test(r.name) && r.name.trim() && r.exit === 0,
       "Invalid check name or result.");
     return "- `" + r.name + "` · exit 0";
   });

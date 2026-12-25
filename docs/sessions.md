@@ -38,7 +38,8 @@ stdout. GitHub destination checks and PR creation belong to [#112](https://githu
 
 To approve a source already listed in `repos`, add a `sessionExports` entry to
 `config.json`. Enable it only if the original issue text and eligible build
-reports may appear in previews.
+reports may appear in previews. Factory archives leave this approval out, so add
+it again after a move to another host.
 
 ```json
 {

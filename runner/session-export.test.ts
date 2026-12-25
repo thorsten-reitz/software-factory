@@ -181,6 +181,42 @@ test("#111 unsafe content cannot leak via paths, summaries, selected files, meta
   refuse(fixture(t, "build", "# Correct title\n\npassword=secret-value").run);
 });
 
+test("#111 known key formats, host paths inside Markdown and private tags block the export", t => {
+  const { dir, report, run } = fixture(t);
+  const attempt = (summary: string) => {
+    put(dir, "report.json", { ...report, summary });
+    return run;
+  };
+  // Assembled here, so that no scanner mistakes this file for a leak.
+  const body = "a1B2c3D4e5".repeat(4), upper = "A1B2C3D4E5".repeat(4), hex = "0a1b2c3d".repeat(4);
+  const keys = [["sk_", "live_", body], ["rk_", "live_", body], ["wh", "sec_", body], ["AI", "za", body], ["gl", "pat-", body],
+    ["np", "m_", body], ["h", "f_", body], ["AS", "IA", upper.slice(0, 16)], ["AGE-", "SECRET-KEY-1", upper],
+    ["SG", ".", body, ".", body], ["st", ".", hex, ".", hex, ".", hex]].map(parts => parts.join(""));
+  const values = ["passwd=", "pwd: ", "passphrase: ", "Passwort: ", "Kennwort="].map(name => name + "hunter22222");
+  const paths = ["**/var/lib/software-factory/state**", "_/etc/software-factory/config.json_", "|/opt/software-factory|",
+    "a,/home/operator/notes", "<code>/root/notes</code>", "\u201e/srv/data\u201c", "x;/tmp", "**C:\\notes**", "**~/notes**"];
+  const tags = ["<thinking>", "</thinking>", "<" + "antml:thinking>"];
+  for (const value of [...keys, ...values, "Cookie: session=" + hex, ...paths, ...tags])
+    assert.throws(attempt("Changed the parser. " + value + " Done."), /Export blocked/, value);
+  // Similar everyday text stays exportable.
+  for (const value of ["Set the password in the vault", "docs/etc/notes.md", "src/home/index.ts", "npm_config_registry", "the pwd command",
+    "cookie banner: declined", "a thinking step", "{host}/etc", "https://example.org/home/start"])
+    assert.ok(attempt("Changed the parser. " + value + " Done.")().files.length, value);
+});
+
+test("#111 verified checks keep any single-line name a project can choose", t => {
+  const { root, run, evidence } = fixture(t);
+  const save = (...names: unknown[]) => put(root, "evidence/verify.json", { ...evidence, results: names.map(name => ({ name, exit: 0 })) });
+  const names = ["e2e (chromium)", "build & test", "unit/api", "check #1", "[lint] <strict>", "@scope/pkg: test"];
+  save(...names);
+  const text = run({ evidence: true }).files.find(f => f.path.endsWith("/verification.md"))!.content;
+  for (const name of names) assert.ok(text.includes("\n- `" + name + "` · exit 0"), name);
+  for (const bad of ["", " ", "a`b", "a\nb", "x".repeat(101), 7, "token=secret-value"]) {
+    save(bad);
+    assert.throws(() => run({ evidence: true }), ExportError, String(bad));
+  }
+});
+
 test("#111 block incomplete sessions, wrong policy, locks, linked inputs and damaged records", t => {
   const { root, cfg, store, dir, s, id, run } = fixture(t);
   assert.throws(() => prepareSessionExport({ ...cfg, sessionExports: undefined }, id), /disabled/);
