@@ -134,7 +134,12 @@ function isLegacyFactoryComment(c: Comment, cfg?: Config, repo?: string) {
 }
 /** Darf diese Person der Factory antworten oder Änderungen wünschen? */
 export const isTrusted = (cfg: Config, login: string, repo?: string) =>
-  !!login && ((!repo || !appFor(cfg, repo)) && login === FACTORY_LOGIN ||
+  trustedByRunner(cfg, login, repo, FACTORY_LOGIN);
+
+// The workspace uses the same rule with the runner's last reported login,
+// without changing the process-wide identity used for issue comments.
+export const trustedByRunner = (cfg: Config, login: string, repo: string | undefined, runnerLogin: string | undefined) =>
+  !!login && ((!repo || !appFor(cfg, repo)) && login === runnerLogin ||
     (cfg.allowedUsers ?? []).some((u) => u.toLowerCase() === login.toLowerCase()));
 
 // ---------- Kommentare für Aktionen vom Board der Admin-Seite (#48) ----------

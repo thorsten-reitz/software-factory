@@ -143,20 +143,35 @@ export function membershipsFor(map: WorkspaceMap, login: string): MembershipView
   return result;
 }
 
+// Resolve from the complete host map, before filtering for a principal.
+// Presentation defaults never narrow this set of restriction sources.
+export function repositoryScope(map: WorkspaceMap, repo: string) {
+  const projects = repositoryProjects(map, repo);
+  const offerings = new Set(map.projects.filter(p => projects.includes(p.id)).flatMap(p => p.offerings));
+  return { repo, projects, offerings: [...offerings].sort() };
+}
+
 export function inspectMap(map: WorkspaceMap, repos: string[]) {
-  const repositories = repos.map(repo => {
-    const projects = repositoryProjects(map, repo);
-    const offerings = new Set(map.projects.filter(p => projects.includes(p.id)).flatMap(p => p.offerings));
-    return { repo, projects, offerings: [...offerings].sort() };
-  });
+  const repositories = repos.map(repo => repositoryScope(map, repo));
   return { repositories, unlinked: repositories.filter(r => !r.projects.length).map(r => r.repo) };
 }
 
-// Preview only. "answer" is role eligibility; the runner still checks trust.
+// Preview and live checks share one role rule. "answer" still requires runner trust.
+const index = (map: WorkspaceMap | null) => new Map(map?.memberships.map(g => [grantKey(g.login, g.project), g]));
+
 function capabilities(grants: Map<string, Grant>, login: string, projects: string[]) {
   const roles = projects.map(id => grants.get(grantKey(login, id))?.role);
   if (!roles.length || roles.includes(undefined)) return [];
   return roles.includes("auditor") ? ["read"] : ["read", "answer"];
+}
+
+export function permittedRepositories(map: WorkspaceMap, login: string, repos: string[]) {
+  const grants = index(map);
+  return repos.flatMap(repo => {
+    const scope = repositoryScope(map, repo);
+    const allowed = capabilities(grants, login, scope.projects);
+    return allowed.includes("read") ? [{ ...scope, answer: allowed.includes("answer") }] : [];
+  });
 }
 
 export function previewChanges(before: WorkspaceMap | null, after: WorkspaceMap, repos: string[]) {
@@ -171,7 +186,6 @@ export function previewChanges(before: WorkspaceMap | null, after: WorkspaceMap,
   }
   for (const id of oldProjects.keys()) if (!newProjects.has(id)) affected.add(id);
 
-  const index = (map: WorkspaceMap | null) => new Map(map?.memberships.map(g => [grantKey(g.login, g.project), g]));
   const oldGrants = index(before), newGrants = index(after);
   const logins = new Set<string>();
   const roleChanges = [];

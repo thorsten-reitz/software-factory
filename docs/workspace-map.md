@@ -62,7 +62,18 @@ Keep the JSON draft, review output and history private. Copy the reviewed draft 
 3. Run `sudo factory-admin workspace activate /private/draft.json --approve DIGEST --review REFERENCE`. Use the exact `approval` digest from the reviewed preview and a short reference such as `ACCESS-42`. The digest binds the validated proposal, current revision and configured repositories. It detects changes after preview. The maintainer is responsible for verifying approval in the referenced review.
 4. Run `sudo factory-admin workspace inspect` and check the revision, actor, time, review, repository links and gaps. Keep the revision ID for rollback. Use `inspect UUID` to read an archived revision. If the outcome of a command is unclear, inspect before retrying.
 5. Set `admin.workspace` to `{ "enabled": true }` in `/etc/software-factory/config.json` for first enablement. Run `sudo factory-admin install` after enablement, membership changes or rollback to refresh the proxy's login list. Revocations apply at the service on the next request even before the proxy refresh.
-6. Verify the [access table](server-setup.md#enable-the-optional-workspace) in separate browser profiles. Compare **Projects** with the active revision. Check that each account sees only its own roles, project IDs, offerings and default sources. A workspace-only account must receive 403 at `/api/status`. Repository details and work items are outside this view.
+6. Verify the [access table](server-setup.md#enable-the-optional-workspace) in separate browser profiles. Compare **Projects** with the active revision. Check that each account sees only its own roles, project IDs, offerings and default sources. A workspace-only account must receive 403 at `/api/status`. Compare visible repositories, work counts and reply eligibility with the preview and current runner trust.
+
+## Verify a scoped read
+
+Open **Projects** and search for a repository shared by A and B. A member of A alone must see no match or contribution to the work counts. Someone with access to both projects sees it in each. If one grant is read-only, both views show read-only access to the shared repository. The primary offering affects display defaults only.
+
+- The service uses the signed-in GitHub login and the active map. There is no second list of grants, per-user GitHub permission lookup or stored decision history. Direct access on GitHub is independent.
+- Each project counts open issues with the configured factory label in its visible repositories. Open clarifications carry `factory:question`. A shared repository counts once per linked project. Deployment, incident and setup queues belong to My Work.
+- Only eligible contributors and owners with runner trust see that they can answer a current question. Projects provides a read-only preview of eligibility. It cannot submit answers.
+- Session checks run on focus and every 30 seconds in visible tabs. Changing the map revision clears the old view on the next check. Issue counts and reply eligibility load on entry and refresh at the first successful check after five minutes. Reload for an immediate update. Each item request checks the current scope and trust again. An incomplete read clears results and offers a retry. A member with no eligible repositories can still see the project and sign out.
+
+To exercise this without a live installation, run `node --test admin/main.test.ts` on Node 24. The scope tests activate the example map in temporary storage with synthetic users and issue data. They cover alternating sessions, direct requests, grant changes during reads and a delayed consumer. For a rollback of the UI, use the preceding admin release with the same active map, or [disable workspace entry](server-setup.md#enable-the-optional-workspace). Neither path requires a map migration.
 
 ## Roll back or recover
 

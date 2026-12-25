@@ -7,9 +7,10 @@ const copy = {
     title: "Workspace", console: "Operator console", denied: "Access denied", skip: "Skip to content",
     unavailable: "Workspace temporarily unavailable", retry: "Try again", light: "Light", navy: "Navy",
     revision: "Access revision", noGrants: "No projects are assigned to this account.",
+    search: "Find projects by name, ID or repository", loading: "Loading repositories and work counts…",
     contributor: "Contributor", owner: "Project owner", auditor: "Auditor",
     readOnly: "Read-only access. Auditors cannot answer clarification questions.",
-    eligible: "You can read the project summary. To answer clarifications, your account must also be trusted by the runner.",
+    eligible: "To answer clarifications, you need permission in every linked project and the runner must trust your account.",
     offerings: "Linked offerings", primary: "Primary for defaults", noOffering: "No linked offering",
     language: "Default language", theme: "Default theme", en: "English", de: "German",
     source: "Set by", thisProject: "this project", organisation: "the organisation",
@@ -21,9 +22,10 @@ const copy = {
     title: "Arbeitsbereich", console: "Betreiberkonsole", denied: "Zugriff verweigert", skip: "Zum Inhalt",
     unavailable: "Arbeitsbereich vorübergehend nicht verfügbar", retry: "Erneut versuchen", light: "Hell", navy: "Navy",
     revision: "Revision der Zugriffsrechte", noGrants: "Diesem Konto sind keine Projekte zugewiesen.",
+    search: "Projekte nach Name, ID oder Repository suchen", loading: "Repositorys und offene Aufgaben werden geladen…",
     contributor: "Mitwirkende", owner: "Projektleitung", auditor: "Auditor",
     readOnly: "Nur Lesezugriff. Auditoren können keine Rückfragen beantworten.",
-    eligible: "Du kannst die Projektübersicht lesen. Um Rückfragen zu beantworten, musst du zusätzlich beim Runner freigeschaltet sein.",
+    eligible: "Für Antworten brauchst du die Berechtigung in allen verknüpften Projekten und die Freigabe durch den Runner.",
     offerings: "Verknüpfte Angebote", primary: "Primär für Voreinstellungen", noOffering: "Kein Angebot verknüpft",
     language: "Standardsprache", theme: "Standarddesign", en: "Englisch", de: "Deutsch",
     source: "Vorgabe durch", thisProject: "dieses Projekt", organisation: "die Organisation",
@@ -64,7 +66,7 @@ function membershipCard(lang: Language, project: MembershipView): string {
     const offering = offerings.find(o => o.id === key);
     return offering ? `${h(offering.name)} · <code>${h(offering.id)}</code>` : t.organisation;
   };
-  return `<article class="project">
+  return `<article class="project" data-project="${h(id)}">
     <div class="project-head">
       <h2>${h(name)} <code>${h(id)}</code></h2>
       <strong class="role">${t[role]}</strong>
@@ -78,13 +80,19 @@ function membershipCard(lang: Language, project: MembershipView): string {
       <div><dt>${t.language}</dt><dd>${t[defaults.language]} <span>${t.source} ${source(sources.language)}</span></dd></div>
       <div><dt>${t.theme}</dt><dd>${t[defaults.theme]} <span>${t.source} ${source(sources.theme)}</span></dd></div>
     </dl>
+    <div class="repositories"></div>
   </article>`;
 }
 
 function projectsHtml(lang: Language, access: Access): string {
   const t = copy[lang];
   return `<p class="revision">${t.revision} <code>${h(access.revision)}</code></p>
-    ${access.memberships.length ? access.memberships.map(p => membershipCard(lang, p)).join("\n") : `<p>${t.noGrants}</p>`}`;
+    ${access.memberships.length ? `<label class="project-search">${t.search}
+      <input id="project-filter" type="search" autocomplete="off" spellcheck="false" disabled>
+    </label>
+    <p id="project-status" role="status">${t.loading}</p>
+    <button id="project-retry" type="button" hidden>${t.retry}</button>
+    ${access.memberships.map(p => membershipCard(lang, p)).join("\n")}` : `<p>${t.noGrants}</p>`}`;
 }
 
 export function workspaceHtml(lang: Language, login: string, operator: boolean, params: URLSearchParams, access: Access): string {
@@ -105,6 +113,7 @@ export function workspaceHtml(lang: Language, login: string, operator: boolean, 
 <title>${label} · ${t.title} · Software Factory</title>
 <link rel="stylesheet" href="/workspace/style.css">
 <script src="/workspace/session.js" defer></script>
+${section === "projects" && access.memberships.length ? '<script src="/workspace/projects.js" defer></script>' : ""}
 </head>
 <body data-login="${h(login)}" data-session="/workspace/session" data-operator="${operator}" data-revision="${h(access.revision)}">
 <div id="app">
@@ -177,6 +186,19 @@ code { font: .9em ui-monospace,monospace; color:var(--muted) }
 .offerings { grid-column:1 / -1 }
 .offerings ul { display:flex; flex-wrap:wrap; list-style:none; padding:0; gap:.4rem 1.25rem }
 .offerings strong { color:var(--accent); font-size:.875rem; margin-inline-start:.25rem }
+.project-search { display:flex; align-items:center; gap:.5rem 1rem; flex-wrap:wrap; margin-top:1.25rem; font-weight:600; font-size:.9375rem }
+.project-search input,#project-retry { padding:.55rem .75rem; border-radius:.45rem; font:inherit }
+.project-search input { background:var(--tile); color:var(--fg); border:1px solid var(--muted); flex:1 1 14rem; min-width:0; font-weight:400 }
+#project-status:not(:empty),#project-retry { margin-top:.8rem }
+#project-retry { background:var(--accent); color:var(--accentFg); border:0; cursor:pointer }
+.repositories:not(:empty) { border-top:1px solid var(--line); padding-top:1rem }
+.repositories h3 { margin:0; font-size:1rem }
+.repositories b { background:var(--urgent); border:1px solid var(--urgentLine); color:var(--fg); padding:.05rem .35rem; border-radius:.35rem; box-decoration-break:clone }
+.repositories ul { list-style:none; padding:0 }
+.repositories li { display:flex; align-items:baseline; justify-content:space-between; flex-wrap:wrap; gap:.25rem 1rem; padding:.65rem .85rem; border-radius:.5rem; background:var(--soft); margin-top:.5rem }
+.repositories li strong { font-family:ui-monospace,monospace; font-size:.95rem }
+.repositories li span { color:var(--muted); font-size:.875rem }
+.repositories li small { flex-basis:100%; font-size:.875rem }
 @media (max-width:48rem) {
   .layout { grid-template-columns:minmax(0,1fr) }
   nav { display:flex; flex-wrap:wrap; gap:.5rem }

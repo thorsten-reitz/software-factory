@@ -160,6 +160,8 @@ const { PAGE_JS, pageHtml } = await import("./page.ts");
 await import("./workspace-tests.ts");
 await import("./workspace-map-tests.ts");
 await import("./workspace-store-tests.ts");
+await import("./workspace-facts-tests.ts");
+await import("./workspace-scope-tests.ts");
 const { resetReleaseCache } = await import("./health.ts");
 const {
   addRepoLabels, attachableFrom, codeownersCovers, knownOwners, operatingMode, plannedHere, repoCommand, resetRepoCaches, setupCheck,
