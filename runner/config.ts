@@ -44,6 +44,8 @@ export type Config = {
     /** Private healthchecks.io ping URL: pinged after a pass without alerts, URL/fail after alerts or an error */
     heartbeatUrl?: string;
   };
+  /** Host-only disclosure policy. Never inherited from a backup or implied by archive retention. */
+  sessionExports?: Record<string, { enabled: boolean; prompts?: boolean; evidence?: boolean }>;
   sessionLocalDays?: Record<string, number>;
   archives?: Record<string, {
     mode: "off" | "metadata" | "history" | "recoverable";

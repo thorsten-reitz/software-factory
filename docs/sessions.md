@@ -30,6 +30,57 @@ A missing ID, unexpected schema or invalid record returns a nonzero exit code.
 List still prints every valid session and reports each invalid one on stderr
 as tab-separated ID, `invalid` and reason, so one damaged record never hides the others.
 
+## Preview a session export on the host
+
+Use the root-only `factory-sessions` command in a private shell. It reads local
+history offline, needs no backup receipt or publication token and writes only to
+stdout. GitHub destination checks and PR creation belong to [#112](https://github.com/thorsten-reitz/software-factory/issues/112).
+
+To approve a source already listed in `repos`, add a `sessionExports` entry to
+`config.json`. Enable it only if the original issue text and eligible build
+reports may appear in previews.
+
+```json
+{
+  "sessionExports": {
+    "open-fitness-framework/off-evaluator": { "enabled": true }
+  }
+}
+```
+
+Choose a completed, non-quarantined session ID from `factory-sessions list`.
+
+```sh
+factory-sessions export-preview "$id" | jq '{path, digest, omissions, diagnostics}'
+factory-sessions export-preview "$id" | jq -r '.files[].path'
+factory-sessions export-preview "$id" --bundle | jq -r '.preview.overview'
+```
+
+The default JSON preview includes the exact README, file paths and byte counts.
+`--bundle` wraps it in `preview` alongside a `files` array with the full `path` and
+`content` of each file.
+Review both the omissions and the actual contents before sharing. Keep previews
+and bundles out of CI logs. A safety refusal produces no partial bundle.
+
+Read `README.md` first. Relative links lead to the task, decisions, sanitised
+`session.json`, numbered attempt summaries and verification. The builder's report
+and assumptions are separate from runner-confirmed checks. Private handovers
+and their derived notes, check and acceptance reports, scenarios, native history,
+logs and workspaces stay on the host.
+
+Two optional **build-only** flags each require approval on the source entry.
+
+- `--prompts` requires `"prompts": true`. It includes build instructions without
+  comment history or local input paths.
+- `--evidence` requires `"evidence": true`. It adds check names and exit codes
+  for the verified final commit. Commands and log tails stay private.
+
+The path `sessions/<repo>/<issue>-<slug>/<phase>-<sessionId>/` uses the original
+task title, so later GitHub edits leave it unchanged. The `sha256:` digest
+covers the UTF-8 bytes of the compact JSON array of `[path, content]` pairs
+sorted by full path. Limits are 1,000 attempts, 500 detailed checks and 4 MiB
+of rendered file content per session.
+
 ## Read the folder
 
 Open `<dataDir>/sessions/<sessionId>/SESSION.md`. UUIDs identify sessions

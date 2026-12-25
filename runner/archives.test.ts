@@ -2,7 +2,7 @@ import fs from "node:fs";
 import { syncBuiltinESMExports } from "node:module";
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawnSync } from "node:child_process";
 import { generateKeyPairSync } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -44,6 +44,45 @@ function fixture(t: TestContext) {
   const stage = join(root, "stage");
   return { cfg, root, store, dir, sessionId, expected, stage };
 }
+
+test("#111 host CLI returns a preview or the complete bundle offline, with no partial output on failure", t => {
+  const root = mkdtempSync(join(tmpdir(), "sf-export-cli-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const store = new SessionStore(root);
+  const { sessionId } = store.create({ repo, issue: 7, role: "builder", phase: "build", model: "opus",
+    effort: "high", driver: "claude-code", originalMode: "new" }, "# Revise parser\n\nKeep the API stable.");
+  const time = new Date().toISOString();
+  store.recordAttempt(sessionId, { schemaVersion: 1, sessionId, attempt: "one", outcome: "running",
+    startedAt: time, cliVersion: "1", imageDigest: "sha256:" + "b".repeat(64) }, "PRIVATE_PROMPT");
+  store.finishAttempt(sessionId, "one", "completed", time);
+  store.update(sessionId, { status: "completed" });
+  const config = join(root, "config.json"), cli = join(import.meta.dirname, "../scripts/factory-sessions.ts");
+  writeFileSync(config, JSON.stringify({ dataDir: root, repos: [repo], sessionExports: { [repo]: { enabled: true } } }));
+  const run = (...args: string[]) => spawnSync(process.env.SF_ARCHIVE_TEST_RUNTIME || process.execPath,
+    [cli, "export-preview", sessionId, ...args], { encoding: "utf8",
+      env: { PATH: process.env.PATH, SystemRoot: process.env.SystemRoot, HOME: root, FACTORY_CONFIG: config } });
+  const preview = run(), bundle = run("--bundle");
+  assert.equal(preview.status, 0, preview.stderr);
+  assert.equal(bundle.status, 0, bundle.stderr);
+  const result = JSON.parse(bundle.stdout);
+  assert.deepEqual(JSON.parse(preview.stdout), result.preview);
+  assert.ok(result.files.some((f: { path: string; content: string }) =>
+    f.path.endsWith("README.md") && f.content === result.preview.overview));
+  assert.doesNotMatch(preview.stdout + bundle.stdout, /PRIVATE_PROMPT/);
+  assert.ok(!existsSync(join(root, "archives")));
+  const refused = (...flags: string[]) => {
+    const r = run(...flags);
+    assert.equal(r.status, 1);
+    assert.equal(r.stdout, "");
+    assert.ok(r.stderr && !r.stderr.includes(root) && !r.stderr.includes("PRIVATE_"));
+  };
+  refused("--prompts");
+  refused("--bundle", "--evidence");
+  refused("--bundle", "--bundle");
+  refused("--PRIVATE_FLAG");
+  writeFileSync(config, "PRIVATE_CONFIG");
+  refused("--bundle");
+});
 
 test("#114 the host drill CLI works without installed configuration, keys, or write access", t => {
   const root = mkdtempSync(join(tmpdir(), "sf-drill-cli-"));
