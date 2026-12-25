@@ -1,0 +1,296 @@
+// Workspace admission and isolation from the existing operator console (#145).
+import { test, type TestContext } from "node:test";
+import assert from "node:assert/strict";
+import { mkdtempSync, readdirSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Config } from "../runner/config.ts";
+import { adminSecret, createHandler, csrfToken } from "./main.ts";
+import { proxyUsers } from "./workspace-access.ts";
+import { PAGE_JS } from "./page.ts";
+import { SESSION_JS } from "./session-guard.ts";
+
+const domain = "factory.example.org";
+function fixture(t: TestContext) {
+  t.mock.method(console, "log", () => {});
+  const dataDir = mkdtempSync(join(tmpdir(), "sf-workspace-"));
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const cfg: Config = {
+    dataDir, repos: ["org/secret-repo"], label: "factory", language: "en", maxParallel: 2, model: "opus",
+    workflow: "starter-kit", pollSeconds: 60, jobTimeoutMinutes: 90, ciWaitMinutes: 60, image: "job:latest", containerMemory: "3g",
+    maxReworks: 2, admin: { domain, oauthClientId: "example", users: ["operator-only", "dual-user"], workspace: {
+      enabled: true, memberships: [
+        { login: "alice", project: "sample-a", role: "contributor" },
+        { login: "dual-user", project: "sample-a", role: "owner" },
+        { login: "auditor-only", project: "sample-b", role: "auditor" },
+      ],
+    } },
+  };
+  return cfg;
+}
+
+function request(path: string, user?: string, init: RequestInit = {}) {
+  const headers = new Headers(init.headers);
+  if (user) headers.set("x-forwarded-user", user);
+  return new Request("http://127.0.0.1:4190" + path, { ...init, headers });
+}
+
+test("workspace entry uses explicit project roles, exposes only the current principal and no admin token", async t => {
+  const cfg = fixture(t);
+  const handle = createHandler(() => cfg);
+  const entry = await handle(request("/", "alice"));
+  assert.ok([302, 303, 307].includes(entry.status));
+  assert.equal(new URL(entry.headers.get("location")!, "https://" + domain).pathname, "/workspace");
+  for (const user of ["Alice", "auditor-only", "dual-user"]) {
+    const res = await handle(request("/workspace?lang=en", user));
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("cache-control"), "no-store");
+    assert.equal(res.headers.get("x-frame-options"), "DENY");
+    assert.match(res.headers.get("content-security-policy") ?? "", /default-src 'self'/);
+    const html = await res.text();
+    for (const term of [user.toLowerCase(), "my work", "common context", "projects", "/oauth2/sign_out"]) {
+      assert.ok(html.toLowerCase().includes(term), term);
+    }
+    assert.doesNotMatch(html, /name="csrf"|\/api\/|secret-repo|operator-only|sample-[ab]/);
+    if (user !== "dual-user") assert.doesNotMatch(html, /dual-user/);
+  }
+  const german = await handle(request("/workspace?lang=de", "alice"));
+  assert.match(await german.text(), /lang="de"/);
+  assert.deepEqual(readdirSync(cfg.dataDir), []);
+});
+
+test("workspace revalidation is per request, never cached, and reveals no other memberships", async t => {
+  const cfg = fixture(t);
+  const handle = createHandler(() => cfg);
+  for (const user of ["dual-user", "alice", "operator-only", "unlisted", "auditor-only"]) {
+    const res = await handle(request("/workspace/session", user));
+    assert.equal(res.headers.get("cache-control"), "no-store");
+    if (user === "operator-only" || user === "unlisted") {
+      assert.equal(res.status, 403);
+      assert.doesNotMatch(await res.text(), /alice|dual-user|sample-[ab]|secret-repo/);
+    } else {
+      assert.equal(res.status, 200);
+      assert.deepEqual(await res.json(), { login: user, operator: user === "dual-user" });
+    }
+  }
+  cfg.admin!.workspace!.memberships = [];
+  assert.equal((await handle(request("/workspace/session", "alice"))).status, 403);
+});
+
+test("the operator entitlement is independent and only dual-role users can switch surfaces", async t => {
+  const cfg = fixture(t);
+  const handle = createHandler(() => cfg);
+  for (const user of ["operator-only", "dual-user"]) {
+    const home = await handle(request("/", user));
+    assert.equal(home.status, 200);
+    const html = await home.text();
+    assert.ok(html.includes(csrfToken(adminSecret(cfg), user)));
+    assert.equal(html.includes('href="/workspace'), user === "dual-user");
+    assert.equal((await handle(request("/workspace", user))).status, user === "dual-user" ? 200 : 403);
+  }
+});
+
+test("an unlisted or ambiguous identity cannot select another principal via client fields", async t => {
+  const cfg = fixture(t);
+  cfg.allowedUsers = ["unlisted"];
+  const handle = createHandler(() => cfg);
+  for (const user of [undefined, "unlisted", "alice, dual-user", "bad/login"]) {
+    const res = await handle(request("/workspace?user=alice&role=owner", user, {
+      headers: { "x-forwarded-email": "alice@example.org", "x-forwarded-preferred-username": "alice", "x-role": "owner" },
+    }));
+    assert.equal(res.status, 403);
+    const body = await res.text();
+    assert.doesNotMatch(body, /alice|sample-[ab]|operator-only|dual-user|secret-repo/i);
+    if (user === "unlisted") assert.match(body, /\/oauth2\/sign_out/);
+  }
+});
+
+test("workspace membership cannot access operator APIs, including streams and validly formed POSTs", async t => {
+  const cfg = fixture(t);
+  const handle = createHandler(() => cfg);
+  const user = "alice";
+  const headers = { origin: "https://" + domain, "x-csrf-token": csrfToken(adminSecret(cfg), user) };
+  const before = readdirSync(cfg.dataDir, { recursive: true });
+  for (const path of ["/app.js", "/app.css", "/api/identity", "/workspace/../api/status", "/workspace%2F..%2Fapi%2Fstatus"]) {
+    assert.equal((await handle(request(path, user))).status, 403, path);
+  }
+  const reads = ["status", "log", "action/log", "timeline", "stats", "sessions", "repos/attachable"];
+  const writes = ["board", "recovery", "session-export", "repos", "triage", "stop", "action/rollout",
+    "action/restart", "action/back", "action/improve"];
+  for (const route of [...reads, ...writes]) {
+    const init = writes.includes(route) ? { method: "POST", headers, body: "{}" } : {};
+    const res = await handle(request("/api/" + route, user, init));
+    assert.equal(res.status, 403, route);
+    assert.doesNotMatch(await res.text(), /secret-repo|operator-only|dual-user|sample-[ab]/, route);
+  }
+  assert.deepEqual(readdirSync(cfg.dataDir, { recursive: true }), before);
+});
+
+test("revoking, disabling or losing workspace grants never reuses a previously valid workspace session", async t => {
+  const cfg = fixture(t);
+  let unreadable = false;
+  const handle = createHandler(strict => {
+    if (strict && unreadable) throw new Error("unreadable");
+    return cfg;
+  });
+  const open = (user = "alice") => handle(request("/workspace", user));
+  const grants = cfg.admin!.workspace!;
+  assert.equal((await open()).status, 200);
+  unreadable = true;
+  assert.ok([403, 503].includes((await open()).status));
+  const fallback = await handle(request("/", "dual-user"));
+  assert.equal(fallback.status, 200);
+  assert.doesNotMatch(await fallback.text(), /href="\/workspace/);
+  assert.equal((await handle(request("/", "alice"))).status, 403);
+  assert.equal((await handle(request("/workspace/session", "alice"))).status, 503);
+  unreadable = false;
+  grants.memberships = grants.memberships.filter(g => g.login !== "alice");
+  assert.equal((await open()).status, 403);
+  assert.equal((await open("dual-user")).status, 200);
+  grants.enabled = false;
+  assert.equal((await open("dual-user")).status, 403);
+  const consolePage = await handle(request("/", "dual-user"));
+  assert.equal(consolePage.status, 200);
+  assert.doesNotMatch(await consolePage.text(), /href="\/workspace/);
+  assert.equal((await handle(request("/", "auditor-only"))).status, 403);
+});
+
+test("malformed membership does not grant access or prevent operator sign-in", async t => {
+  const cfg = fixture(t);
+  const handle = createHandler(() => cfg);
+  for (const bad of [{ role: "operator" }, { project: "" }, { login: "alice,dual-user" }]) {
+    Object.assign(cfg.admin!.workspace!.memberships[0], { login: "alice", project: "sample-a", role: "contributor" }, bad);
+    assert.equal((await handle(request("/workspace", "alice"))).status, 403);
+    assert.equal((await handle(request("/", "operator-only"))).status, 200);
+  }
+});
+
+test("proxy admission is the explicit union, strips invalid grants and rolls back to operators alone", t => {
+  const cfg = fixture(t);
+  const admin = cfg.admin!;
+  const operators = "operator-only,dual-user";
+  cfg.allowedUsers = ["runner-only"];
+  const grants = admin.workspace!;
+  grants.memberships.push({ login: "alice", project: "sample-b", role: "owner" });
+  assert.equal(proxyUsers(admin), operators + ",alice,auditor-only");
+  assert.equal(admin.users.join(","), operators);
+  assert.deepEqual(cfg.allowedUsers, ["runner-only"]);
+  grants.memberships.push({ login: "ALICE", project: "sample-b", role: "auditor" });
+  assert.equal(proxyUsers(admin), operators, "ambiguous grant");
+  grants.memberships.pop();
+  grants.memberships[0].login = "alice\nOAUTH2_PROXY_SKIP_AUTH_ROUTES=.*";
+  assert.equal(proxyUsers(admin), operators, "bad login");
+  grants.memberships[0].login = "alice";
+  grants.enabled = false;
+  assert.equal(proxyUsers(admin), operators);
+  delete admin.workspace;
+  assert.equal(proxyUsers(admin), operators);
+  for (const users of [[], ["*"], ["operator,alice"]]) assert.throws(() => proxyUsers({ ...admin, users }));
+});
+
+test("both languages and themes have three navigable destinations and only dual users see console links", async t => {
+  const cfg = fixture(t);
+  const handle = createHandler(() => cfg);
+  for (const [lang, titles] of [["en", ["My Work", "Common Context", "Projects"]],
+    ["de", ["Meine Arbeit", "Gemeinsamer Kontext", "Projekte"]]] as const) {
+    for (const theme of ["light", "navy"]) {
+      for (const [i, view] of ["work", "context", "projects"].entries()) {
+        const url = "/workspace?lang=" + lang + "&theme=" + theme + "&view=" + view;
+        const html = await (await handle(request(url, "alice"))).text();
+        assert.ok(html.includes('data-theme="' + theme + '"'));
+        assert.ok(html.includes('<h1>' + titles[i] + '</h1>'));
+        assert.match(html, /<h2>[^<]+<\/h2><p>[^<]+<\/p>/);
+        assert.equal(html.match(/aria-current="page"/g)?.length, 1);
+        assert.doesNotMatch(html, /href="\/\?lang/);
+      }
+    }
+  }
+  assert.match(await (await handle(request("/workspace", "dual-user"))).text(), /href="\/\?lang=en"/);
+  for (const path of ["/workspace/session.js", "/workspace/style.css"]) {
+    assert.equal((await handle(request(path, "operator-only"))).status, 403);
+    assert.equal((await handle(request(path, "alice"))).status, 200);
+  }
+  const home = await handle(request("/?user=dual-user&lang=de&view=projects", "alice"));
+  assert.equal(home.headers.get("location"), "/workspace?lang=de");
+  assert.equal(home.headers.get("cache-control"), "no-store");
+});
+
+// Exercise the actual script sent to both surfaces, with a controlled browser clock.
+function tab() {
+  const win = new EventTarget(), link = new EventTarget(), channel = new EventTarget();
+  const sent: string[] = [], navigations: string[] = [];
+  const app = { hidden: false };
+  const root = { hidden: false, lang: "en" };
+  const body = {
+    dataset: { login: "alice", operator: "false", session: "/workspace/session" },
+    text: "private data",
+    replaceChildren() { this.text = ""; },
+    append(el: { textContent: string; hidden: boolean }) { if (!el.hidden) this.text += el.textContent; },
+  };
+  const doc = Object.assign(new EventTarget(), {
+    body, documentElement: root, hidden: false,
+    querySelector: (selector: string) => selector.startsWith("a[") ? link : null,
+    getElementById: () => app,
+    createElement: () => ({ setAttribute() {} }),
+  });
+  let tick!: () => Promise<void>;
+  let result = Response.json({ login: "alice", operator: false });
+  const browser = {
+    document: doc, window: win, location: { replace(url: string) { navigations.push(url); } },
+    BroadcastChannel: function () { return Object.assign(channel, { close() {}, postMessage(data: string) { sent.push(data); } }); },
+    setInterval(fn: typeof tick) { tick = fn; }, clearInterval() {},
+    fetch: async (path: string, options: RequestInit) => {
+      assert.equal(path, "/workspace/session");
+      assert.equal(options.redirect, "manual");
+      assert.equal(options.cache, "no-store");
+      return result;
+    },
+  };
+  new Function(...Object.keys(browser), SESSION_JS)(...Object.values(browser));
+  return { root, body, app, doc, win, channel, link, sent, navigations, async check(response: Response) {
+    result = response;
+    await tick();
+  } };
+}
+
+test("a changed principal, lost entitlement or expired session removes private state before re-entry", async () => {
+  for (const response of [Response.json({ login: "bob", operator: false }), Response.json({ login: "alice", operator: true }),
+    new Response(null, { status: 401 }), new Response(null, { status: 403 }), new Response("Sign in"),
+    { type: "opaqueredirect" } as Response]) {
+    const current = tab();
+    await current.check(response);
+    assert.equal(current.body.text, "");
+    assert.equal(current.root.hidden, true);
+    assert.deepEqual(current.navigations, ["/"]);
+  }
+  const current = tab();
+  await current.check(new Response(null, { status: 502 }));
+  assert.ok(current.app.hidden);
+  await current.check(Response.json({ login: "alice", operator: false }));
+  assert.ok(!current.app.hidden);
+  assert.equal(current.body.text, "private data");
+});
+
+test("sign-out clears sibling tabs, shuts down both console streams and prevents stale history restores", () => {
+  const here = tab(), other = tab(), history = tab();
+  let closed = 0;
+  const stream = { close() { ++closed; } };
+  const listener = PAGE_JS.slice(PAGE_JS.lastIndexOf('window.addEventListener("session-ended"'));
+  new Function("window", "statusTimer", "logSource", "actionSource", listener)(other.win, undefined, stream, stream);
+  here.link.dispatchEvent(new Event("click"));
+  assert.deepEqual(here.sent, ["sign-out"]);
+  assert.equal(here.body.text, "");
+  other.channel.dispatchEvent(new MessageEvent("message", { data: here.sent[0] }));
+  assert.equal(closed, 2);
+  other.doc.hidden = true;
+  other.doc.dispatchEvent(new Event("visibilitychange"));
+  other.doc.hidden = false;
+  other.doc.dispatchEvent(new Event("visibilitychange"));
+  assert.equal(other.root.hidden, false);
+  assert.equal(other.body.text, "Sign in again");
+  assert.deepEqual(other.navigations, []);
+  history.win.dispatchEvent(new Event("pagehide"));
+  assert.equal(history.body.text, "");
+  history.win.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+  assert.deepEqual(history.navigations, ["/"]);
+});

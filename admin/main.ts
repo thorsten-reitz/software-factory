@@ -1,7 +1,7 @@
 import { appFor } from "../runner/github-app.ts";
 // Software Factory – Admin-Seite
 // Eigener Dienst (software-factory-admin), unabhängig vom Runner: Die Seite funktioniert auch, wenn der Runner steht.
-// Lauscht nur auf 127.0.0.1. Davor stehen oauth2-proxy (GitHub-Login, nur admin.users) und Caddy (HTTPS),
+// Lauscht nur auf 127.0.0.1. Davor stehen oauth2-proxy (GitHub-Login) und Caddy (HTTPS),
 // eingerichtet mit ops/admin/admin.sh. Die Seite ändert selbst keine Labels, Kommentare oder Container:
 // Sie schreibt Anfragen in den Datenordner (Haltesignal, Stopp, Verbesserungs-Lauf, Triage, Aktionen vom Board), den Rest erledigt der Runner.
 // Rollout, Neustart und die Repo-Aktionen (#49: anbinden, reparieren, pausieren, fortsetzen, abhängen) starten feste
@@ -24,6 +24,9 @@ import { configureGitHub, run } from "../runner/shell.ts";
 import { textLang } from "../runner/strings.ts";
 import { ADMIN_TEXT } from "./strings.ts";
 import { PAGE_CSS, PAGE_JS, pageHtml } from "./page.ts";
+import { workspaceLogin } from "./workspace-access.ts";
+import { WORKSPACE_CSS, deniedHtml, workspaceHtml } from "./workspace.ts";
+import { SESSION_JS } from "./session-guard.ts";
 import { ATTENTION, board, bySince, resetBoardCache, type BoardItem, type RepoCard } from "./board.ts";
 import {
   ACTION_STATUS, BOARD_ACTIONS, MAX_TEXT, SHOW_GONE_MS, actionRequestDir, actionRequestFile, actionResults, actionView, cleanText, itemKey,
@@ -806,23 +809,46 @@ const json = (status: number, body: unknown) =>
 const text = (status: number, body: string, type = "text/plain") =>
   new Response(body, { status, headers: { ...SECURITY_HEADERS, "content-type": `${type}; charset=utf-8` } });
 
-/** Der ganze HTTP-Teil. Jede Anfrage braucht einen Login aus admin.users, jede Aktion zusätzlich Origin und CSRF-Token. */
+/** Workspace reads have a closed route list. Everything else requires an operator, writes also need Origin and CSRF. */
 export function createHandler(getConfig: (strict?: boolean) => Config, github = exportGitHub) {
   return async (req: Request): Promise<Response> => {
     const url = new URL(req.url);
+    const home = req.method === "GET" && url.pathname === "/";
+    const workspace = req.method === "GET" && ["/workspace", "/workspace/session", "/workspace/session.js", "/workspace/style.css"].includes(url.pathname);
+    const asked = url.searchParams.get("lang");
     let cfg: Config;
-    try { cfg = getConfig(url.pathname === "/api/session-export" || url.pathname === "/api/sessions"); }
-    catch { return json(503, { error: "Configuration unavailable." }); }
-    configureGitHub(cfg);
+    let current = true;
+    try {
+      cfg = getConfig(home || workspace || url.pathname === "/api/session-export" || url.pathname === "/api/sessions");
+    } catch {
+      // Only the existing console may fall back to its last known configuration.
+      if (workspace && url.pathname === "/workspace") return text(503, deniedHtml(textLang(asked ?? undefined), true), "text/html");
+      if (!home) return json(503, { error: "Configuration unavailable." });
+      current = false;
+      try { cfg = getConfig(); } catch { return json(503, { error: "Configuration unavailable." }); }
+    }
+    const lang = asked === "de" || asked === "en" ? asked : textLang(cfg.language);
     const login = loginOf(cfg, req);
-    if (!login) {
-      log("admin:denied", { user: (req.headers.get("x-forwarded-user") ?? "").slice(0, 60), path: new URL(req.url).pathname });
+    const member = current && (home || workspace) ? workspaceLogin(cfg.admin, req) : null;
+    if (workspace && member) {
+      switch (url.pathname) {
+        case "/workspace": return text(200, workspaceHtml(lang, member, !!login, url.searchParams), "text/html");
+        case "/workspace/session": return json(200, { login: member, operator: !!login });
+        case "/workspace/session.js": return text(200, SESSION_JS, "text/javascript");
+        case "/workspace/style.css": return text(200, WORKSPACE_CSS, "text/css");
+      }
+    }
+    if (home && member && !login) {
+      return new Response(null, { status: 303, headers: { ...SECURITY_HEADERS, location: "/workspace?lang=" + lang } });
+    }
+    if (!login || workspace) {
+      log("admin:denied", { user: (req.headers.get("x-forwarded-user") ?? "").slice(0, 60), path: url.pathname });
+      if (home || url.pathname === "/workspace") return text(403, deniedHtml(lang), "text/html");
       return text(403, "Forbidden");
     }
+    if (req.method === "GET" && url.pathname === "/api/identity") return json(200, { login, operator: true });
+    configureGitHub(cfg);
     const secret = adminSecret(cfg);
-    // Sprache der Seite: ?lang=de|en (Umschalter der Seite), sonst die der Factory
-    const asked = url.searchParams.get("lang");
-    const lang = asked === "de" || asked === "en" ? asked : textLang(cfg.language);
     const t = ADMIN_TEXT[lang];
     // Reading private history and requesting a recovery both require repository trust.
     const sessionAccess = (repo: string, issue: number) => {
@@ -833,7 +859,7 @@ export function createHandler(getConfig: (strict?: boolean) => Config, github = 
     };
     if (req.method === "GET") {
       switch (url.pathname) {
-        case "/": return text(200, pageHtml(t, login, csrfToken(secret, login), lang), "text/html");
+        case "/": return text(200, pageHtml(t, login, csrfToken(secret, login), lang, !!member), "text/html");
         case "/app.js": return text(200, PAGE_JS, "text/javascript");
         case "/app.css": return text(200, PAGE_CSS, "text/css");
         case "/api/status": return json(200, await status(cfg, login));

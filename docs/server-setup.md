@@ -355,9 +355,43 @@ The admin page runs as a separate service. It shows runner health, version, acti
 
 Open the configured URL and sign in. Use `factory-admin status` to check the services and `journalctl -u software-factory-admin` for `admin:action` and `admin:denied` events.
 
+### Enable the optional workspace
+
+The workspace is off by default. It uses the existing GitHub sign-in and has three empty destinations, **My Work**, **Common Context** and **Projects**. This first slice displays the signed-in identity and provides navigation. It reads no live project, repository or session data.
+
+| Access on the host | Opening `/` | Opening `/workspace` |
+| --- | --- | --- |
+| Operator in `admin.users` only | Console | Access denied |
+| Explicit project member only | Redirect to workspace | Workspace |
+| Both | Console with workspace link | Workspace with console link |
+| Neither | Denied | Denied |
+
+Keep Caddy in front of OAuth2 Proxy. Caddy strips incoming identity headers, OAuth2 Proxy supplies `X-Forwarded-User` and both backend ports stay on loopback. Never expose either port to clients. OAuth2 Proxy admits the combined list at sign-in. The service checks each surface independently on every request. An unlisted login can be refused by the proxy before reaching the service. An authenticated session that has lost access sees a generic denial with sign-out.
+
+1. Deploy the version with workspace support and verify an existing operator can still use the console. Keep at least one operator in `admin.users`.
+2. In the reviewed, private host configuration, set `admin.workspace` in `/etc/software-factory/config.json` to the object below. These names are synthetic. Replace them with the intended GitHub logins using their GitHub spelling before enabling access.
+
+   ```json
+   {
+     "enabled": true,
+     "memberships": [
+       { "login": "example-contributor", "project": "sample-a", "role": "contributor" },
+       { "login": "example-owner", "project": "sample-a", "role": "owner" },
+       { "login": "example-auditor", "project": "sample-b", "role": "auditor" }
+     ]
+   }
+   ```
+
+   Use one entry per login and project. Project IDs start with a lowercase letter or digit and may also contain dots, hyphens and underscores. All three roles grant entry only. A malformed or duplicate grant disables workspace admission for the entire list. Missing or unreadable grants never reuse cached workspace permissions. Keep `admin.users` and runner trust (`allowedUsers`) separate. GitHub organisation and repository membership confer no workspace role.
+
+3. Run `sudo factory-admin install` to regenerate the proxy filter and restart the proxy and admin service. Repeat after grant changes. The service reads the host file on each request, so a removal takes effect there even before proxy refresh. Check `sudo factory-admin status`.
+4. Verify the table with separate browser profiles. For a dual-role test use an existing operator with a project grant. Confirm a workspace-only login gets HTTP 403 at `/api/status` and `/api/log`. Check both languages and themes, Tab and Enter, and 200% text size. Sign out with two tabs open, then use Back and reload. Neither tab should display the previous account’s data. When switching GitHub accounts, check the displayed login after signing in again.
+
+**Rollback** by setting `admin.workspace.enabled` to `false` or removing the workspace block, then run `sudo factory-admin install` again. Verify the operator console and confirm that workspace access is denied, including with an existing cookie. There is no runner restart, change to runner trust or edit to queued requests. For a local check using synthetic identities, run `node --test admin/workspace-tests.ts` from the checkout.
+
 ### Find issues and inspect their history
 
-The status bar shows the runner state, agent slots, version and operator controls. Rollout, rollback and restart wait until jobs, including triage, are idle. The interface refreshes every five seconds and keeps your selection, focus, search and drafts. Theme and language preferences are stored in the browser.
+The status bar shows the runner state, agent slots, version and operator controls. Rollout, rollback and restart wait until jobs, including triage, are idle. The interface refreshes every five seconds and keeps your selection, focus, search and drafts. Theme and language preferences are stored in the browser. Collapsed repository groups last for the current page so that repository names stay out of shared browser storage.
 
 The **Waiting for you** cards show open questions, failed or paused work, PRs ready to review, deployment approvals, incidents, outstanding prerequisites, and planned specs ready to hand over. Use search to filter by repository, issue, spec ID, title, status or dependency. The timeline's Planned, Active and Closed filters control its rows. Choose a window from 6 to 144 hours.
 
@@ -717,6 +751,7 @@ Edit `/etc/software-factory/config.json` on the server. See the [example configu
 | `infisical` | Unset | Host credential project, environment and service-specific references |
 | `allowedUsers` | `[]` | GitHub logins authorized to answer and request changes. The host login also counts in legacy mode |
 | `project` | Unset | Optional GitHub Projects board with an owner and project number |
+| `admin.workspace` | disabled | Optional project memberships for [workspace entry](#enable-the-optional-workspace) |
 | `admin.repoOwners` | `[]` | Additional owners whose readable repositories are candidates for attachment |
 | `paused` | Empty | Repositories paused through the admin page or `scripts/repo-control.sh` |
 | `maxParallel` | `2` | Concurrent check, build, acceptance, improvement and triage jobs across repos |

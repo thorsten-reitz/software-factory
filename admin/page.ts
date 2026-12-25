@@ -9,8 +9,9 @@
 // Ort und Stelle aktualisiert: Auswahl, Fokus, Suche, Filter, Entwürfe und das offene Modal bleiben.
 
 import type { AdminText } from "./strings.ts";
+import { SESSION_JS } from "./session-guard.ts";
 
-const escapeHtml = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
+export const escapeHtml = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
 /** JSON in einem <script type="application/json">: "<" maskieren, damit kein </script> den Block beendet */
 const safeJson = (v: unknown) => JSON.stringify(v).replace(/</g, "\\u003c");
 
@@ -40,7 +41,7 @@ export const TOKENS = {
 /** Phasen mit gefülltem Icon (Schrift onStrong bzw. onBright); die anderen haben nur einen Rand in der Phasenfarbe */
 export const FILLED_ICONS = { build: "onStrong", accept: "onStrong", fail: "onStrong", human: "onBright", review: "onBright" } as const;
 
-const vars = (t: Record<string, string>) => Object.entries(t).map(([k, v]) => `--${k}: ${v};`).join(" ");
+export const vars = (t: Record<string, string>) => Object.entries(t).map(([k, v]) => `--${k}: ${v};`).join(" ");
 
 const SEARCH_ICON = `<svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-4-4"></path></svg>`;
 
@@ -48,7 +49,7 @@ const SEARCH_ICON = `<svg aria-hidden="true" width="14" height="14" viewBox="0 0
 const DRILLS = [["stats", "stats", "drill_stats"], ["system", "drill_system", "drill_systemSub"], ["watched", "repos", "drill_reposSub"],
   ["log", "log", "drill_logSub"]] as const;
 
-export function pageHtml(t: AdminText, login: string, csrf: string, lang: string): string {
+export function pageHtml(t: AdminText, login: string, csrf: string, lang: string, workspace = false): string {
   const h = escapeHtml;
   const other = lang === "en" ? "de" : "en";
   return `<!doctype html>
@@ -63,7 +64,7 @@ export function pageHtml(t: AdminText, login: string, csrf: string, lang: string
 <script type="application/json" id="texts">${safeJson(t)}</script>
 <script src="/app.js" defer></script>
 </head>
-<body>
+<body data-login="${h(login)}" data-session="/api/identity" data-operator="true">
 <div id="app">
 <header class="bar" aria-label="${h(t.runner)}">
   <div class="cell" id="bar-brand"><h1>${h(t.title)}</h1><div class="s muted" id="bar-version"></div></div>
@@ -71,6 +72,7 @@ export function pageHtml(t: AdminText, login: string, csrf: string, lang: string
   <div class="cell prefs">
     <button type="button" id="theme" aria-label="${h(t.themeToggle)}" data-k="theme"></button>
     <button type="button" id="lang" data-lang="${h(other)}" aria-label="${h(t.langToggle)}" data-k="lang"><span${lang === "de" ? ' class="on"' : ""}>DE</span> · <span${lang === "en" ? ' class="on"' : ""}>EN</span></button>
+    ${workspace ? `<a href="/workspace?lang=${h(lang)}">${lang === "de" ? "Arbeitsbereich" : "Workspace"}</a>` : ""}
     <span class="s muted who">${h(login)} · <a href="/oauth2/sign_out">${h(t.logout)}</a></span>
   </div>
 </header>
@@ -391,6 +393,7 @@ table.stats td.indent { padding-left: 20px; }
 
 export const PAGE_JS = `
 "use strict";
+${SESSION_JS}
 const T = JSON.parse(document.getElementById("texts").textContent);
 const CSRF = document.querySelector('meta[name="csrf"]').content;
 const LANG = document.documentElement.lang;
@@ -1606,10 +1609,9 @@ function groupHead(c, open, n) {
       c.error ? el("p", { class: "banner bad" }, fmt("repoError", { error: c.error })) : null,
       actNotesNode(c))];
 }
-// ---------- Reihenfolge der Repos (Name oder letzte Aktivität) und eingeklappte Repos; beides in localStorage ----------
+// ---------- Reihenfolge der Repos (Name oder letzte Aktivität) und eingeklappte Repos (nur im aktuellen Dokument) ----------
 let repoOrder = store.get("sf-order") === "activity" ? "activity" : "name";
-let folded = new Set();
-try { const f = JSON.parse(store.get("sf-folded") || "null"); if (Array.isArray(f)) folded = new Set(f.filter((x) => typeof x === "string")); } catch {}
+const folded = new Set();
 /**
  * Letzte Aktivität eines Repos aus dem, was der Status schon enthält (keine Abfrage): jüngster Statuswechsel, Lauf oder
  * Gate seiner Zeilen (Beginn einer Spanne, Marken außer "jetzt", Label-Wechsel, Start des laufenden Laufs), sonst der
@@ -1640,7 +1642,6 @@ function groupOpen(repo, foldedSet, hasSel, searching, matches) {
 function setOrder(v) { repoOrder = v === "activity" ? "activity" : "name"; store.set("sf-order", repoOrder); if (last) render(last); }
 function setFolded(repos, on) {
   for (const r of repos) if (on) folded.add(r); else folded.delete(r);
-  store.set("sf-folded", JSON.stringify([...folded]));
   if (last) render(last);
 }
 const orderSel = document.getElementById("order");
@@ -2000,14 +2001,17 @@ function render(s) {
 }
 
 async function load() {
+  if (document.hidden || sessionGuard.closed) return;
   try {
-    const res = await fetch("/api/status", { credentials: "same-origin", headers: { accept: "application/json" } });
-    if (res.redirected || res.status === 401 || res.status === 403) { location.reload(); return; }
+    const res = await fetch("/api/status", { credentials: "same-origin", redirect: "manual", headers: { accept: "application/json" } });
+    if (res.type === "opaqueredirect" || res.status === 401 || res.status === 403) return sessionGuard.restart();
     if (!res.ok) throw new Error("HTTP " + res.status);
     const s = await res.json();
+    if (sessionGuard.closed || s.login !== document.body.dataset.login) return sessionGuard.restart();
     statusAt = Date.now();
     render(s);
   } catch (e) {
+    if (sessionGuard.closed) return;
     const box = document.getElementById("error");
     box.textContent = fmt("loadError", { error: e.message ?? e });
     box.hidden = false;
@@ -2060,5 +2064,10 @@ document.getElementById("log-pause").addEventListener("click", (ev) => {
 renderWindows(); renderLegend();
 load();
 openLog();
-setInterval(load, 5000);
+const statusTimer = setInterval(load, 5000);
+window.addEventListener("session-ended", () => {
+  clearInterval(statusTimer);
+  logSource?.close();
+  actionSource?.close();
+});
 `;

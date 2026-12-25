@@ -11,7 +11,7 @@
 #   ops/admin/admin.sh status    Zustand von Dienst, Proxy und Site
 #
 # Aufbau: Browser → Caddy (sf-caddy, HTTPS, admin.domain) → oauth2-proxy (127.0.0.1:4180, GitHub-Login,
-#         nur admin.users) → software-factory-admin (127.0.0.1:4190, prüft den Login noch einmal)
+#         Operatoren und aktivierte Workspace-Mitglieder) → software-factory-admin (127.0.0.1:4190, prüft den Login noch einmal)
 #
 # Einstellungen:
 #   /etc/software-factory/config.json → admin.domain, admin.users (GitHub-Logins), admin.oauthClientId
@@ -63,8 +63,11 @@ write_unit() {
   echo "  ✓ Dienst software-factory-admin (127.0.0.1:$(admin_port))"
 }
 
-# oauth2-proxy: GitHub-Login, nur die Logins aus admin.users. Die Secrets stehen nur in seiner eigenen env-Datei.
+# oauth2-proxy prüft die Anmeldung. Der Dienst prüft Konsole und Workspace getrennt.
 write_proxy() {
+  local users
+  users=$(/root/.bun/bin/bun run "$FACTORY_DIR/admin/workspace-access.ts" "$CONFIG") || die "Anmeldeliste nicht lesbar"
+  [[ "$users" =~ ^[A-Za-z0-9-]+(,[A-Za-z0-9-]+)*$ ]] || die "Ungültige Anmeldeliste"
   [ -n "$(secret ADMIN_COOKIE_SECRET)" ] || set_secret ADMIN_COOKIE_SECRET "$(openssl rand -hex 16)"
   local d; d=$(conf '.admin.domain')
   install -d -m 700 "$CONF_DIR/admin"
@@ -83,7 +86,7 @@ OAUTH2_PROXY_REVERSE_PROXY=true
 OAUTH2_PROXY_REDIRECT_URL=https://$d/oauth2/callback
 OAUTH2_PROXY_UPSTREAMS=http://127.0.0.1:$(admin_port)/
 OAUTH2_PROXY_EMAIL_DOMAINS=*
-OAUTH2_PROXY_GITHUB_USERS=$(conf '.admin.users | join(",")')
+OAUTH2_PROXY_GITHUB_USERS=$users
 # read:org braucht oauth2-proxy beim Login (liest Organisationen und Teams des Logins), nur lesend.
 # Ohne read:org scheitert der Callback mit 500 ("You need at least read:org scope").
 OAUTH2_PROXY_SCOPE=user:email read:org
@@ -95,7 +98,7 @@ EOF
   docker pull -q "$PROXY_IMAGE" >/dev/null
   docker rm -f "$PROXY_NAME" >/dev/null 2>&1 || true
   docker run -d --name "$PROXY_NAME" --network host --restart unless-stopped --env-file "$PROXY_ENV" "$PROXY_IMAGE" >/dev/null
-  echo "  ✓ oauth2-proxy $PROXY_IMAGE (127.0.0.1:$PROXY_PORT, Zugang: $(conf '.admin.users | join(", ")'))"
+  echo "  ✓ oauth2-proxy $PROXY_IMAGE (127.0.0.1:$PROXY_PORT, Konsole: $(conf '.admin.users | join(", ")'))"
 }
 
 # Caddy-Site für sites.d. Die Factory bindet sie beim nächsten Durchlauf ein (sf-caddy, Ports 80/443).
@@ -126,7 +129,7 @@ status() {
   echo "Proxy:     $(docker inspect -f '{{.State.Status}} ({{.Config.Image}})' "$PROXY_NAME" 2>/dev/null || echo fehlt)"
   echo "Site:      $([ -f "$SITE" ] && echo "$SITE" || echo fehlt)"
   echo "Domain:    $(conf '.admin.domain')"
-  echo "Zugang:    $(conf '.admin.users | join(", ")')"
+  echo "Konsole:   $(conf '.admin.users | join(", ")')"
 }
 
 # Eine Frage mit Vorgabe: Enter übernimmt die Vorgabe. Leerzeichen, Tabs und Windows-Zeilenenden fallen weg.
@@ -145,7 +148,7 @@ configure() {
   d=$(ask "Domain der Seite (z. B. sf-admin.example.org)" "$(conf '.admin.domain')")
   [[ "$d" =~ ^[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?(\.[A-Za-z0-9]([A-Za-z0-9-]*[A-Za-z0-9])?)+$ ]] \
     || die "Ungültige Domain: $d (nur Buchstaben, Ziffern, Punkte und Bindestriche)"
-  users=$(ask "GitHub-Logins mit Zugang, durch Komma getrennt" "$(conf '.admin.users | join(",")')")
+  users=$(ask "GitHub-Logins mit Konsolenzugang, durch Komma getrennt" "$(conf '.admin.users | join(",")')")
   [[ "$users" =~ ^[A-Za-z0-9-]+(,[A-Za-z0-9-]+)*$ ]] || die "Ungültige GitHub-Logins: $users (z. B. thorsten-reitz oder a,b)"
   id=$(ask "Client ID der GitHub OAuth App" "$(conf '.admin.oauthClientId')")
   [[ "$id" =~ ^[A-Za-z0-9._-]+$ ]] || die "Ungültige Client ID: $id"
@@ -160,7 +163,7 @@ configure() {
 
   echo
   echo "  Domain:    $d"
-  echo "  Zugang:    ${users//,/, }"
+  echo "  Konsole:   ${users//,/, }"
   echo "  Client ID: $id"
   echo "  Secret:    $([ -n "$secret" ] && echo neu || echo unverändert)"
   local ok; read -r -p "Speichern und einrichten? [J/n] " ok

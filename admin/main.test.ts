@@ -156,6 +156,8 @@ const {
 } = await import("./board.ts");
 const { ADMIN_TEXT } = await import("./strings.ts");
 const { PAGE_JS, pageHtml } = await import("./page.ts");
+// Include the workspace contract in the same entry point used by PR and release CI.
+await import("./workspace-tests.ts");
 const { resetReleaseCache } = await import("./health.ts");
 const {
   addRepoLabels, attachableFrom, codeownersCovers, knownOwners, operatingMode, plannedHere, repoCommand, resetRepoCaches, setupCheck,
@@ -3272,7 +3274,7 @@ test("Repos: einklappbar; Kopfzeile bleibt; gewählte Zeile oder Treffer der Suc
   assert.match(PAGE_JS, /"aria-expanded": open \? "true" : "false"/);
   assert.match(PAGE_JS, /g\.rows\.hidden = !open;/);
   assert.match(PAGE_JS, /g\.head\.replaceChildren\(\.\.\.groupHead\(c, open, f\.shown\.length\)\)/);
-  assert.match(PAGE_JS, /store\.set\("sf-folded", JSON\.stringify\(\[\.\.\.folded\]\)\)/);
+  assert.doesNotMatch(PAGE_JS, /store\.(get|set)\("sf-folded"/, "keine Repo-Namen im gemeinsamen Browserspeicher");
   assert.match(PAGE_JS, /b\.onclick = \(\) => setFolded\(repos, !all\);/);
   assert.match(pageHtml(ADMIN_TEXT.en as any, "u", "c", "en"), /<button id="fold-all" type="button" class="fold-all" data-k="fold-all"><\/button>/);
 });
