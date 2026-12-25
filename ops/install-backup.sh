@@ -7,6 +7,10 @@ cat > /usr/local/bin/factory-backup <<EOF
 umask 077
 export FACTORY_ARCHIVE_RECIPIENT=/etc/software-factory/credentials/recipient.pem
 export FACTORY_ARCHIVE_SIGNING_KEY=/etc/software-factory/credentials/signing.pem
+# An explicit checkpoint decides a handover. Let a pass of the timer finish first instead of failing.
+if [ "\$1" = run ] && [ "\$2" = --checkpoint ]; then
+  exec flock -w 3600 /run/software-factory-backup.lock /root/.bun/bin/bun "$root/scripts/factory-backup.ts" "\$@"
+fi
 if [ "\$1" = run ]; then
   exec flock -n /run/software-factory-backup.lock /root/.bun/bin/bun "$root/scripts/factory-backup.ts" "\$@"
 fi

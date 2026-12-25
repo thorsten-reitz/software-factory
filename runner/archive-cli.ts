@@ -2,12 +2,13 @@ import { existsSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { CONFIG_PATH, loadConfig } from "./config.ts";
 import { archiveFactory, archiveRoot, archiveSession, type Kind } from "./archive-capture.ts";
+import { Refusal } from "./archive-envelope.ts";
 import { restoreSession, verifyArchive } from "./archive-restore.ts";
 import { regular } from "./archive-files.ts";
 
 function key(name: string, secret = false) {
   const path = process.env["FACTORY_ARCHIVE_" + name];
-  if (!path) throw new Error("Set FACTORY_ARCHIVE_" + name + " to a PEM file path");
+  if (!path) throw new Refusal("Set FACTORY_ARCHIVE_" + name + " to a PEM file path");
   return regular(path, 16384, secret).data;
 }
 export function writeKeys() {

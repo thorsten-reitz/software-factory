@@ -263,7 +263,7 @@ export const TEXT: Record<Lang, ProjectText> = {
     },
     lost: `### ⚠️ Der Lauf ist wiederholt verloren gegangen\n\nDie Factory startet ihn nicht noch einmal automatisch, damit keine Endlosschleife entsteht.\n\n_Schreib einen Kommentar, dann versucht sie es erneut._`,
     reservationLost: `### ⚠️ Der Lauf ist verloren gegangen\n\nSein Container existiert nicht mehr. Der Arbeitsstand bleibt auf dem Server erhalten, die Factory setzt ihn aber nicht automatisch fort.\n\n_Schreib einen Kommentar, dann startet sie einen neuen Versuch._`,
-    legacyPaused: `### ⚠️ Fortsetzung nicht möglich\n\nDer unterbrochene Lauf stammt aus einer älteren Version der Factory. Sein Arbeitsstand liegt zur Prüfung auf dem Server und wird nicht fortgesetzt.\n\n_Schreib einen Kommentar, dann startet die Factory einen neuen Versuch._`,
+    legacyPaused: `### ⚠️ Fortsetzung nicht möglich\n\nDer unterbrochene Lauf stammt aus einer älteren Version der Factory oder von einem anderen Server. Er wird nicht fortgesetzt. Ein vorhandener Arbeitsstand liegt zur Prüfung auf dem Server.\n\n_Schreib einen Kommentar, dann startet die Factory einen neuen Versuch._`,
     released: (needs) =>
       `### 🔓 Abhängigkeiten gemergt\n\n${refs(needs)} ${needs.length === 1 ? "ist" : "sind"} gemergt. ` +
       `Die Factory gleicht die Spec jetzt mit dem neuen Stand ab und baut dann.`,
@@ -410,7 +410,7 @@ export const TEXT: Record<Lang, ProjectText> = {
     },
     lost: `### ⚠️ The run was lost repeatedly\n\nThe factory will not restart it automatically again, to avoid an endless loop.\n\n_Write a comment and it will try again._`,
     reservationLost: `### ⚠️ The run was lost\n\nIts container no longer exists. The working state stays on the server, but the factory does not resume it automatically.\n\n_Write a comment and it will start a new attempt._`,
-    legacyPaused: `### ⚠️ Cannot resume\n\nThe interrupted run comes from an older version of the factory. Its working state is kept on the server for inspection and will not be resumed.\n\n_Write a comment and the factory will start a new attempt._`,
+    legacyPaused: `### ⚠️ Cannot resume\n\nThe interrupted run comes from an older version of the factory or from another server. It will not be resumed. Any working state is kept on the server for inspection.\n\n_Write a comment and the factory will start a new attempt._`,
     released: (needs) =>
       `### 🔓 Dependencies merged\n\n${refs(needs)} ${needs.length === 1 ? "is" : "are"} merged. ` +
       `The factory now compares the spec with the new state and then builds.`,

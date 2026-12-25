@@ -4,7 +4,7 @@ import { appFor } from "./github-app.ts";
 // startet pro Issue einen Docker-Container mit Claude Code und hält Labels und Board aktuell.
 // Er schreibt selbst nie Code. Das macht der Agent im Container.
 
-import { lstatSync, rmSync } from "node:fs";
+import { existsSync, lstatSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { type Config, type Issue, type Container, type Phase, type Mode, CONFIG_PATH, EFFORTS, FACTORY_DIR, isPaused, loadConfig, modelConfigErrors } from "./config.ts";
 import { configureGitHub, log, run, gh, docker } from "./shell.ts";
@@ -452,6 +452,46 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
   await syncPreviews(cfg, repo, issues).catch((e) => log("preview:error", { repo, error: String(e) }));
 }
 
+/** Since when a drained runner settles its issues, per data folder, and how long it tries (reports are resent after 3 and 6 minutes) */
+const settling = new Map<string, number>();
+const SETTLE_MS = 15 * 60_000;
+
+/**
+ * Before the runner reports itself drained, it finishes what its last runs left behind: a report that may not have
+ * reached GitHub, or a reservation without a container. The new host then continues these issues without guessing. What
+ * stays open after SETTLE_MS keeps its record, and the import puts exactly that issue on hold.
+ */
+async function settled(cfg: Config): Promise<boolean> {
+  const since = settling.get(cfg.dataDir) ?? Date.now();
+  settling.set(cfg.dataDir, since);
+  const folder = join(cfg.dataDir, "state");
+  const files = existsSync(folder) ? readdirSync(folder) : [];
+  const open: string[] = [];
+  for (const repo of cfg.repos) {
+    const prefix = repo.replace("/", "__") + "__";
+    for (const file of files) {
+      if (!file.startsWith(prefix) || !/^[1-9]\d*\.json$/.test(file.slice(prefix.length))) continue;
+      const n = parseInt(file.slice(prefix.length), 10);
+      try {
+        const before = getState(cfg, repo, n);
+        if (before.restoreHold || !(before.active || before.delivery || before.resume)) continue;
+        const issue = JSON.parse(await gh(["issue", "view", String(n), "-R", repo, "--json", "number,title,body,url,state,labels,comments"])) as Issue & { state?: string };
+        if (issue.state === "CLOSED" || !issue.labels.some((l) => l.name === cfg.label)) continue; // no longer the factory's work
+        await reconcile(cfg, repo, issue, []);
+        const after = getState(cfg, repo, n);
+        if (after.active || after.delivery) open.push(`${repo}#${n}`);
+      } catch (e) {
+        open.push(`${repo}#${n}`);
+        log("session:reconcile-error", { repo, issue: n, error: String(e).slice(0, 300) });
+      }
+    }
+  }
+  if (!open.length) return true;
+  if (Date.now() - since < SETTLE_MS) return false;
+  log("migration:unsettled", { issues: open, note: "The import puts these issues on hold." });
+  return true;
+}
+
 const ticking = new Set<string>(), activating = new Set<string>();
 async function tick(cfg: Config) {
   if (ticking.has(cfg.dataDir)) return;
@@ -534,7 +574,11 @@ async function runTick(cfg: Config) {
   // Triage-Läufe (#79): beendete auswerten; laufende belegen Plätze wie jeder andere Lauf
   const triage = await syncTriage(cfg).catch((e) => { log("triage:error", { error: String(e).slice(0, 500) }); return null; });
   // Let existing runs finish and their tokens renew. Do not start jobs or process queued actions during a handover.
-  if (draining(cfg, !containers.length && !improving && triage?.running === 0)) return;
+  if (draining(cfg, false)) {
+    if (!containers.length && !improving && triage?.running === 0 && await settled(cfg)) draining(cfg, true);
+    return;
+  }
+  settling.delete(cfg.dataDir);
   // Nutzungslimit oder Haltesignal der Admin-Seite: keine neuen Läufe und keine Fortsetzungen.
   // Laufende Jobs, Labels und Board werden weiter gepflegt.
   const limited = Date.now() < limitUntil(cfg);

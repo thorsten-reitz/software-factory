@@ -20,6 +20,7 @@ const messages = {
   publishing: ["Der Runner schließt gerade eine Meldung auf GitHub ab.", "The runner is finishing a report on GitHub."],
   limited: ["Nutzungslimit erreicht, bis dahin startet nichts. Eine Anfrage wartet darauf:", "Usage limit reached, nothing starts until then. A request waits for it:"],
   held: ["Die Factory oder dieses Repo ist angehalten. Eine Anfrage wartet bis zur Freigabe.", "The factory or this repository is on hold. A request waits for the release."],
+  on_hold: ["Nach dem Umzug angehalten. Zuerst das Issue auf dem Board freigeben.", "Held after the move. Release the issue on the board first."],
   confirm_account: ["Die Anmeldung beim Anbieter war fehlgeschlagen. Fortsetzen bestätigt, dass dasselbe Konto wieder funktioniert.",
     "Provider authentication failed. Resume confirms that the same account works again."],
   stale: ["Status oder Pull Request passt nicht mehr. Issue und PR prüfen.", "This session is no longer current. Check the issue and pull request."],
@@ -61,6 +62,7 @@ function refusal(cfg: Config, s: Session, lang: Lang) {
 async function controls(cfg: Config, store: SessionStore, s: Session, state: IssueState, lang: Lang) {
   const { repo, issue, sessionId, phase } = s;
   if (s.status !== "paused" && s.status !== "failed") return eligibility(lang, s.status);
+  if (state.restoreHold) return eligibility(lang, "blocked", "on_hold");
   if ((state.resume?.sessionId ?? state.lastSession) !== sessionId) return eligibility(lang, "blocked", "stale");
   if (state.active) return eligibility(lang, "waiting", "active");
   if (state.delivery) return eligibility(lang, "waiting", "publishing");

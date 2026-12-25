@@ -3,6 +3,7 @@ import { existsSync, lstatSync, writeFileSync, statfsSync, unlinkSync } from "no
 import { userInfo } from "node:os";
 import { basename, join } from "node:path";
 import type { Config } from "./config.ts";
+import { getState } from "./issues.ts";
 import { atomic, SessionStore, type Session } from "./sessions.ts";
 import { archiveFactory, archiveRoot, archiveSession, policy, type Kind } from "./archive-capture.ts";
 import { directory, regular } from "./archive-files.ts";
@@ -17,7 +18,7 @@ type Task = {
   localDays?: number; remoteDays?: number; localDeleted?: boolean; remoteDeleted?: boolean;
   failures: number; retry: number; error?: string;
 };
-/** deferred: running sessions whose capture waits for interruption or completion. Informational, not an alert. */
+/** deferred: sessions whose capture waits until a run on the same issue ends. Informational, not an alert. */
 type State = { version: 1; destination: string; tasks: Task[]; checked: number; alerts: string[]; deferred?: string[] };
 /** Lifetimes in days when a repository's archive policy sets none: recovery copies are short-lived, history lasts longer */
 export const DEFAULT_DAYS = { localRecovery: 7, remoteRecovery: 30, localHistory: 30, remoteHistory: 365 };
@@ -66,6 +67,12 @@ function releasedRevision(store: SessionStore, id: string): string | null {
   try { return String(JSON.parse(regular(file, 65536).data.toString()).revision); } catch { return null; }
 }
 
+/** This check wrote the hidden scenarios that the issue's next acceptance reads. Only its recovery copy contains them. */
+function holdsScenarios(cfg: Config, s: Session) {
+  if (s.phase !== "check" || s.status !== "completed") return false;
+  try { return getState(cfg, s.repo, s.issue).scenarios?.sessionId === s.sessionId; } catch { return false; }
+}
+
 function local(root: string, t: Task) {
   const data = regular(join(root, t.file!), maxArchive).data;
   requireValid(hash(data) === t.sha && data.subarray(0, 8).toString() === "SFARCH01", "Damaged local archive");
@@ -93,7 +100,18 @@ export function backupStatus(cfg: Config, now = Date.now()) {
     deferred: state.deferred ?? [], alerts: [...new Set(alerts)] };
 }
 
-/** Pin the final checkpoint and exactly one surviving tier per in-scope session. No archive keys on the source. */
+/** Why the last pass is not good enough for a handover, or null. Only fixed texts, session IDs and times. */
+export function backupProblem(cfg: Config, now = Date.now()): string | null {
+  const s = backupStatus(cfg, now);
+  if (!s.alerts.length) return null;
+  const reasons = s.failures.slice(0, 5).map(f => f.source + " (" + f.kind + "): " + f.reason);
+  return [...s.alerts, ...reasons, ...(s.failures.length > 5 ? [s.failures.length - 5 + " more"] : [])].join("\n");
+}
+
+/**
+ * Pin the final checkpoint and exactly one surviving tier per in-scope session. No archive keys on the source.
+ * A session still marked active after the fence could not be settled. It has no archive, and the import holds its issue.
+ */
 export function migrationObjects(cfg: Config, since: number) {
   requireValid(cfg.backup?.enabled, "Enable backups before handover");
   const state = stateOf(cfg, cfg.backup), store = new SessionStore(cfg.dataDir);
@@ -102,23 +120,26 @@ export function migrationObjects(cfg: Config, since: number) {
   const factory = state.tasks.findLast(t => t.kind === "factory");
   requireValid(!invalid.length && !state.alerts.length && state.checked >= since && factory &&
     factory.created >= since && current(factory), "No verified final factory checkpoint");
-  const items = [];
+  const items = [], skipped = [];
+  const unsettled = new Set(sessions.filter(s => s.status === "active").map(s => s.repo + "#" + s.issue));
   for (const s of sessions) {
-    requireValid(s.status !== "active", "A session is still active");
     if (!enabled(cfg, s.repo)) continue;
+    if (s.status === "active") { skipped.push({ repo: s.repo, issue: s.issue }); continue; }
     const rev = revision(s, cfg);
     const copies = state.tasks.filter(t => t.source === s.sessionId && t.repo === s.repo && t.revision === rev);
     const mode = policy(cfg, s.repo).mode;
     const interrupted = s.status === "paused" && mode === "recoverable" && releasedRevision(store, s.sessionId) !== rev;
     const kind = interrupted ? "recoverable" : mode === "metadata" ? "metadata" : "history";
-    const task = copies.findLast(t => t.kind === kind);
+    const hidden = mode === "recoverable" && holdsScenarios(cfg, s) ? copies.findLast(t => t.kind === "recoverable" && current(t)) : undefined;
+    const task = hidden ?? copies.findLast(t => t.kind === kind);
     // Retention can deliberately remove a finished session's last remote copy.
     if (task?.remoteDeleted && s.status !== "paused" && !s.preserve && !s.pendingBackup) continue;
-    requireValid(task && current(task) && !s.pendingBackup, "Session has no current backup receipt: " + s.sessionId);
+    requireValid(task && current(task) && (!s.pendingBackup || unsettled.has(s.repo + "#" + s.issue)),
+      "Session has no current backup receipt: " + s.sessionId);
     items.push({ repo: s.repo, issue: s.issue, sessionId: s.sessionId, key: task.key, sha: task.sha! });
   }
   requireValid(items.length <= 1000, "Too many sessions for a single factory restore");
-  return { destination: state.destination, factory: { key: factory.key, sha: factory.sha! }, sessions: items };
+  return { destination: state.destination, factory: { key: factory.key, sha: factory.sha! }, sessions: items, skipped };
 }
 
 export async function backupPass(cfg: Config, opts: WorkerOptions) {
@@ -136,6 +157,8 @@ export async function backupPass(cfg: Config, opts: WorkerOptions) {
   state.alerts = [];
   state.deferred = [];
   if (invalid.length) alert("Unreadable sessions: " + invalid.length);
+  // An explicit checkpoint decides a cutover on a stopped factory. An earlier failure must not make it wait up to an hour.
+  if (opts.checkpoint) for (const t of state.tasks) t.retry = 0;
   let connection: Promise<Storage> | undefined;
   const remote = () => connection ??= opts.connect();
   const lowDisk = () => (opts.freeMiB ?? bytesFree(root) / 1048576) < minimum;
@@ -208,6 +231,9 @@ export async function backupPass(cfg: Config, opts: WorkerOptions) {
     return t.kind === "metadata" || mode === "recoverable" || (t.kind === "history" && mode === "history");
   }
 
+  // A recovery copy cannot be taken while another run owns the issue. That is as routine as the run itself: no failure,
+  // and no age alert as long as the run lives.
+  const waiting = new Set<Task>();
   // Finish local capture before doing any network I/O. Durable filenames and
   // keys are committed before the first PUT, including when Infisical is down.
   for (const t of state.tasks) {
@@ -222,7 +248,13 @@ export async function backupPass(cfg: Config, opts: WorkerOptions) {
           const file = join(directory(stateDir), t.repo.replace("/", "__") + "__" + current.issue + ".json");
           if (existsSync(file)) {
             const issue = JSON.parse(regular(file, 8 * 1024 * 1024).data.toString());
-            requireValid(issue.active?.sessionId !== current.sessionId, "Finalisation pending");
+            const owner = issue.active?.sessionId;
+            if (owner && (t.kind === "recoverable" || owner === current.sessionId)) {
+              if (byId.get(owner)?.status === "active") waiting.add(t);
+              if (!state.deferred!.includes(current.sessionId)) state.deferred!.push(current.sessionId);
+              t.error = undefined;
+              continue;
+            }
           }
         }
       }
@@ -330,7 +362,7 @@ export async function backupPass(cfg: Config, opts: WorkerOptions) {
         save();
       }
       if (!t.remoteDeleted && t.remoteDays !== undefined && age >= t.remoteDays * day &&
-          (t.source !== "factory" && s?.status !== "paused" ||
+          (t.source !== "factory" && s?.status !== "paused" && !(s && t.kind === "recoverable" && holdsScenarios(cfg, s)) ||
             state.tasks.some(n => n.source === t.source && n.kind === t.kind && n.created > t.created && verified(n, state) && !n.remoteDeleted))) {
         await (await remote()).remove(t.key);
         t.remoteDeleted = true;
@@ -346,7 +378,7 @@ export async function backupPass(cfg: Config, opts: WorkerOptions) {
       (t.kind === "factory" || byId.has(t.source) || invalid.some(i => i.sessionId === t.source))));
   if (state.tasks.some(t => !permitted(t) && !verified(t, state))) alert("Queued upload blocked by current policy");
   if (state.tasks.some(t => t.error)) alert("Backup failures. Inspect factory-backup status");
-  if (state.tasks.some(t => !verified(t, state) && now - t.created >= stale)) alert("Stale unverified backups");
+  if (state.tasks.some(t => !verified(t, state) && !waiting.has(t) && now - t.created >= stale)) alert("Stale unverified backups");
   state.checked = now;
   save();
   return backupStatus(cfg, now);

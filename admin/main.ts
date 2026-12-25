@@ -14,7 +14,7 @@ import { fileURLToPath } from "node:url";
 import { CONTAINER_NAME, heldUntil, holdFile, readRunnerState, stopDir, stopRequests } from "../runner/control.ts";
 import { limitUntil } from "../runner/limit.ts";
 import { listContainers } from "../runner/jobs.ts";
-import { setFactoryLogin } from "../runner/issues.ts";
+import { getState, setFactoryLogin } from "../runner/issues.ts";
 import { requestRecovery, sessionViews } from "./session-recovery.ts";
 import { listPreviews, previewLink } from "../runner/previews.ts";
 import { REPO_NAME, isPaused, loadConfig, type Config } from "../runner/config.ts";
@@ -23,7 +23,7 @@ import { configureGitHub, run } from "../runner/shell.ts";
 import { textLang } from "../runner/strings.ts";
 import { ADMIN_TEXT } from "./strings.ts";
 import { PAGE_CSS, PAGE_JS, pageHtml } from "./page.ts";
-import { ATTENTION, board, resetBoardCache, type BoardItem, type RepoCard } from "./board.ts";
+import { ATTENTION, board, bySince, resetBoardCache, type BoardItem, type RepoCard } from "./board.ts";
 import {
   ACTION_STATUS, BOARD_ACTIONS, MAX_TEXT, SHOW_GONE_MS, actionRequestDir, actionRequestFile, actionResults, actionView, cleanText, itemKey,
   pendingActions, readActionResult, requestId, viewOf, type BoardAction, type RequestContent,
@@ -471,6 +471,7 @@ export const actionsAllowed = triageAllowed;
 function targetOf(item: BoardItem): { key: string; token: string | null } | null {
   switch (item.kind) {
     case "question": case "review": case "failed": return { key: `issue-${item.number}`, token: item.comment ?? null };
+    case "hold": return { key: `issue-${item.number}`, token: item.hold ?? null };
     case "incident": return { key: `issue-${item.number}`, token: `issue-${item.number}` };
     case "todo": return item.spec && !item.secret ? { key: itemKey({ action: "confirm", spec: item.spec, item: item.title }), token: item.issue?.comment ?? null } : null;
     case "spec": return item.spec ? { key: `spec-${item.spec}`, token: `spec-${item.spec}` } : null;
@@ -479,7 +480,7 @@ function targetOf(item: BoardItem): { key: string; token: string | null } | null
 }
 
 /**
- * Eine Aktion vom Board anfordern: answer, change, retry, incident, confirm, handover. Nur für Logins, denen der Runner
+ * Eine Aktion vom Board anfordern: answer, change, retry, incident, confirm, handover, release. Nur für Logins, denen der Runner
  * vertraut, und nur für einen Eintrag, den das Board gerade zeigt, in dem Zustand, den die Seite gezeigt hat (Status und
  * Kommentar der Factory). Schreibt actions/requests/<id>.json; der Runner führt sie aus. Dieselbe Anfrage zweimal bewirkt
  * nichts Neues. Mergen, Deploys freigeben, Issues schließen und Specs ändern gibt es nicht.
@@ -500,7 +501,8 @@ export async function requestBoardAction(cfg: Config, login: string, body: any):
   const raw = typeof body.text === "string" ? body.text.replace(/\r\n?/g, "\n").trim() : "";
   if (raw.length > MAX_TEXT) return refused(400, "too-long");
   const text = cleanText(raw);
-  const items = (await board(cfg)).repos.find((c) => c.repo === repo)?.items ?? [];
+  const card = (await board(cfg)).repos.find((c) => c.repo === repo);
+  const items = card ? withHolds(cfg, card).items : [];
   let req: RequestContent;
   const a = action as BoardAction;
   if (a === "answer" || a === "change" || a === "retry") {
@@ -517,6 +519,11 @@ export async function requestBoardAction(cfg: Config, login: string, body: any):
     if ((a === "answer" && !option && !text) || (a === "change" && !text)) return refused(400, "empty");
     if (a === "change" && !item.pr) return refused(409, "no-pr");
     req = { repo, action: a, issue: item.number, status, comment: item.comment, ...(option ? { option } : {}), ...(text ? { text } : {}) };
+  } else if (a === "release") {
+    const item = items.find((i) => i.kind === "hold" && i.number === body.issue);
+    if (!item) return refused(409, "not-on-board");
+    if (body.hold !== item.hold || body.status !== item.stage) return refused(409, "stale");
+    req = { repo, action: a, issue: item.number!, status: item.stage!, hold: item.hold! };
   } else if (a === "incident") {
     const item = items.find((i) => i.kind === "incident" && i.number === body.issue);
     if (!item) return refused(409, "not-on-board");
@@ -571,6 +578,25 @@ export function withActions(cfg: Config, card: RepoCard, now = Date.now()): Repo
     .sort((a, b) => b.endedAt.localeCompare(a.endedAt))
     .map((r) => ({ action: r.action, target: r.key.startsWith("issue-") ? `#${r.key.slice(6)}` : r.key.replace(/^(spec|todo)-/, "").replace(/-[0-9a-f]{8}$/, ""), view: viewOf(r) }));
   return { ...card, items, ...(actions.length ? { actions } : {}) };
+}
+
+/**
+ * Nach einem Umzug angehaltene Issues (#126): Der Runner überspringt sie, bis ein Mensch sie freigibt. Sie stehen deshalb
+ * als eigener Eintrag bei "Wartet auf dich", statt unter ihrem Status, für den gerade nichts geschieht.
+ */
+export function withHolds(cfg: Config, card: RepoCard): RepoCard {
+  const holds = new Map<number, BoardItem>();
+  const look = (stage: string, x: { number?: number; title: string; url: string; since: string | null }, url = x.url) => {
+    let hold: string | undefined;
+    try { hold = x.number ? getState(cfg, card.repo, x.number).restoreHold : undefined; } catch { /* unlesbar: der Runner meldet es */ }
+    if (hold) holds.set(x.number!, { kind: "hold", since: x.since, title: x.title, url, number: x.number, hold, stage });
+  };
+  for (const i of card.items) if (ATTENTION.includes(i.kind) && i.number) look(i.kind, i, `${card.url}/issues/${i.number}`);
+  for (const p of card.progress) look(p.status, p);
+  if (!holds.size) return card;
+  const replaced = (i: BoardItem) => !!i.number && holds.has(i.number) && (ATTENTION.includes(i.kind) || i.kind === "incident");
+  return { ...card, items: [...card.items.filter((i) => !replaced(i)), ...holds.values()].sort(bySince),
+    progress: card.progress.filter((p) => !holds.has(p.number)) };
 }
 
 /** Triage-Stand je Update (Anfrage, Lauf, Urteil, veraltet, Fehlschlag): live aus dem Datenordner, nicht im Cache */
@@ -684,7 +710,7 @@ export async function status(cfg: Config, login: string) {
     runner: { ...runner, pid: state.pid ?? null, startedAt: state.startedAt ?? null, tickAt: state.tickAt ?? null, pollSeconds: cfg.pollSeconds },
     version, repos: cfg.repos, statDays: STAT_DAYS, dockerError, slots: cfg.maxParallel,
     runs: active.runs.map((r) => ({ ...r, stopping: stopping.has(r.name) })), improve: active.improve, triage: active.triage,
-    board: { total: cards.total, repos: cards.repos.map((c) => withLanes(withRepoState(cfg, withHealth(withActions(cfg, withTriage(cfg, withProgress(cfg, withPreviews(cfg, c, previews), active.runs, progressData))))))) },
+    board: { total: cards.total, repos: cards.repos.map((c) => withLanes(withRepoState(cfg, withHealth(withActions(cfg, withTriage(cfg, withProgress(cfg, withHolds(cfg, withPreviews(cfg, c, previews)), active.runs, progressData))))))) },
     health: {
       githubApps: Object.entries(cfg.githubApps ?? {}).map(([owner, app]) => ({
         owner, keyReference: app?.keyRef ?? null,

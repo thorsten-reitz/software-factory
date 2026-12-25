@@ -1,15 +1,17 @@
 // Run through the root-only, serialized factory-migrate wrapper installed by setup or rollout.
 import { hostname } from "node:os";
 import { readKeys, writeKeys } from "../runner/archive-cli.ts";
-import { requireValid } from "../runner/archive-envelope.ts";
+import { Refusal, requireValid } from "../runner/archive-envelope.ts";
 import { remote } from "../runner/backup-storage.ts";
 import { CONFIG_PATH, loadConfig } from "../runner/config.ts";
 import { activate, emptyDestination, prepare, rollback } from "../runner/migration.ts";
 import { ask, bootstrap } from "../runner/migration-config.ts";
 import { checkBackupKeys, fenceSource, verifyFence } from "../runner/migration-host.ts";
-import { destination, handoverKey, sendHandover } from "../runner/migration-transfer.ts";
+import { destination, handoverKey, rehearseBackup, sendHandover } from "../runner/migration-transfer.ts";
 import { run } from "../runner/shell.ts";
 
+/** The handover began to stop the source */
+let fencing = false;
 const usage = "Usage: factory-migrate prepare | handover TICKET | activate [--no-start] | rollback";
 async function main([command, ...args]: string[]) {
   const handover = command === "handover", noStart = command === "activate" && args[0] === "--no-start";
@@ -27,17 +29,28 @@ async function main([command, ...args]: string[]) {
     const keys = writeKeys();
     const unchanged = () => requireValid(JSON.stringify(cfg) === JSON.stringify(loadConfig()),
       "Source configuration changed. Check the fence and prepare a new handover");
+    const pass = () => run(["factory-backup", "run", "--checkpoint"], { timeoutMs: 3600_000 });
     const result = await sendHandover(cfg, await remote(cfg), keys, ticket, hostname(), {
-      fence: fenceSource,
+      rehearse: cfg => {
+        console.error("Checking backups while the source still runs. This can take several minutes.");
+        return rehearseBackup(cfg, pass);
+      },
+      fence: cfg => {
+        fencing = true;
+        console.error("Backups are ready. Waiting for running jobs, then stopping the factory.");
+        return fenceSource(cfg);
+      },
       verify: async cfg => { await verifyFence(cfg); unchanged(); },
       checkpoint: async () => {
         unchanged();
         console.error("Source fenced. Uploading the final checkpoint and verifying session receipts.");
-        try { await run(["factory-backup", "run", "--checkpoint"], { timeoutMs: 3600_000 }); }
-        catch { throw Error("Final checkpoint failed. Inspect factory-backup status and retry handover"); }
+        try { await pass(); }
+        catch { throw new Refusal("Final checkpoint failed. Inspect factory-backup status and retry handover"); }
       },
     });
     console.log("Verified handover from", result.previousHost, "with", result.sessions, "sessions. Keep this host fenced.");
+    for (const { repo, issue } of result.skipped)
+      console.log("Could not settle " + repo + "#" + issue + ". It arrives on hold, without its last session.");
     console.log("On the destination run factory-migrate activate within 24 hours.");
     return;
   }
@@ -60,15 +73,16 @@ async function main([command, ...args]: string[]) {
   await activate(cfg, remote, keys, !noStart);
   console.log(noStart ? "Import complete. Services remain disabled. You can still run factory-migrate rollback." :
     "Runner, admin, OAuth proxy and backup timer passed startup checks. Verify public access and the next backup readback.");
-  console.log("Remove temporary access to recovery keys. Keep the source fenced. Review held issues and pauses in Admin.");
+  console.log("Remove temporary access to recovery keys. Keep the source fenced. Decide on the imported pauses in Admin.");
+  console.log("The issues listed above with a hold are on the board as On hold. The runner skips them until you release each one there.");
 }
 
 main(process.argv.slice(2)).catch(e => {
-  // Only display operator guidance. JSON parser errors and output from subprocesses may contain credentials.
-  const message = e instanceof Error ? e.message : "";
-  const safe = /^(Usage: factory-migrate|Run as root|Run factory-migrate|Set FACTORY_ARCHIVE_|Check backup credentials|Configure |Finish host settings|Migration requires|Provision |Use |Missing |Invalid (Infisical|credential|source|admin login)|Unexpected or invalid archived|Destination |Source |Check the previous|No (readable|verified|final|migration|unused)|A session |Session has |Factory not fenced|Factory job|Cannot (verify|obtain)|Drain timed|Runner already stopped|Final checkpoint|Startup may|Cutover declined|Handover |Expected the one-time|Wrong or expired|GitHub changed|Inspect the interrupted|Restore the reviewed|Enable backups|Services may be|Check destination|Error: (Check runner tick|factory-admin install failed|systemctl enable)|Infisical( login)?: )/;
-  console.error(safe.test(message) ? message : "Migration stopped. Check host setup, R2 access, keys, GitHub permissions and the migration journal.");
-  if (process.argv[2] === "handover") console.error("The source may be draining or stopped. Verify its state before retrying.");
+  // Refusals are operator guidance written in this repository. Other errors, for example from a JSON parser, a subprocess
+  // or GitHub, may contain credentials.
+  const shown = e instanceof Refusal || e instanceof Error && /^Infisical( login)?: /.test(e.message);
+  console.error(shown ? e.message : "Migration stopped. Check host setup, R2 access, keys, GitHub permissions and the migration journal.");
+  if (fencing) console.error("The source may be draining or stopped. Verify its state before retrying.");
   if (process.argv[2] === "activate") console.error("Keep the source fenced. Check destination services and journal before any rollback.");
   process.exitCode = 1;
 });

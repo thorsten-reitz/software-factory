@@ -8,8 +8,10 @@ import { tmpdir } from "node:os";
 import { SessionStore } from "./sessions.ts";
 import type { Config } from "./config.ts";
 import { verifyArchive } from "./archive-restore.ts";
-import { backupPass, backupStatus, DEFAULT_DAYS, releaseHold } from "./backup-worker.ts";
+import { backupPass, backupStatus, DEFAULT_DAYS, migrationObjects, releaseHold } from "./backup-worker.ts";
 import { hash, storage } from "./backup-storage.ts";
+import { setState } from "./issues.ts";
+import { rehearseBackup } from "./migration-transfer.ts";
 
 const rsa = generateKeyPairSync("rsa", { modulusLength: 3072 }), ed = generateKeyPairSync("ed25519");
 const writeKeys = { recipient: Buffer.from(rsa.publicKey.export({ format: "pem", type: "spki" })),
@@ -72,6 +74,106 @@ test("#114 a final checkpoint captures the factory again without waiting for the
   await backupPass(cfg, { checkpoint: true, now: start + 2 * minute, freeMiB: 4096, release: "v1", keys: writeKeys, connect });
   assert.equal(factory().length, 2);
   assert.ok(factory().every((task: any) => task.receipt?.verified));
+});
+
+test("#126 a final checkpoint retries at once what an earlier failure put on hold", async t => {
+  const { cfg, store, run, id, fault, queue, start, connect } = fixture(t);
+  store.update(id, { status: "completed" });
+  const checkpoint = (elapsed: number) => backupPass(cfg, { checkpoint: true, now: start + elapsed, freeMiB: 4096, release: "v1", keys: writeKeys, connect });
+  fault.corrupt = true;
+  for (const n of [0, 2, 5, 10, 20]) await run(n * minute);
+  fault.corrupt = false;
+  const at = 20 * minute + 1000;
+  assert.ok(queue().every((task: any) => task.error && task.retry > start + at));
+  assert.equal((await run(at)).alerts.length, 1); // the timer still waits
+  assert.deepEqual((await checkpoint(at + 1000)).alerts, []);
+  assert.ok(queue().every((task: any) => task.receipt && !task.error));
+  assert.equal(migrationObjects(cfg, start + at).sessions[0].sessionId, id);
+  // A failure in the checkpoint itself still counts
+  fault.corrupt = true;
+  assert.match((await checkpoint(at + 2 * minute)).alerts.join(), /Backup failures/);
+});
+
+/** A finished check with hidden scenarios that its issue still refers to, and a build on the same issue */
+function checked({ cfg, store, id }: ReturnType<typeof fixture>) {
+  const { sessionId } = store.create({ repo, issue: 7, role: "checker", phase: "check", model: "opus",
+    effort: "high", driver: "claude-code", originalMode: "new" }, "Private task");
+  const root = store.path(sessionId), workspace = join(root, "workspace");
+  for (const dir of [workspace, join(root, "scenarios")]) mkdirSync(dir);
+  writeFileSync(join(root, "scenarios/private"), "hidden");
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=T", "-c", "user.email=t@e", ...args], { cwd: workspace, stdio: "pipe" });
+  git("init", "-q");
+  git("commit", "-q", "--allow-empty", "-m", "first");
+  store.update(sessionId, { status: "completed" });
+  const scenarios = { sessionId, revision: "a".repeat(64) };
+  return { sessionId, build: (active: boolean) => setState(cfg, repo, 7, { scenarios,
+    ...(active ? { active: { sessionId: id, attempt: "one", revision: scenarios.revision } } : {}) }) };
+}
+
+test("#126 a recovery copy waits for the run that owns its issue, without a failure or an age alert", async t => {
+  const f = fixture(t, "recoverable"), { cfg, store, run, id, queue, start } = f;
+  const { sessionId, build } = checked(f);
+  build(true);
+  for (const minutes of [1, 200, 400]) {
+    const status = await run(minutes * minute);
+    assert.deepEqual([status.alerts, status.failures], [[], []], "a long build is routine");
+    assert.ok(status.deferred.includes(sessionId));
+  }
+  assert.ok(store.load(sessionId).pendingBackup, "nothing is cleaned up before the copy exists");
+  // An owner that ended without releasing the issue is not routine
+  store.update(id, { status: "failed" });
+  rmSync(join(store.path(id), "workspace"), { recursive: true });
+  assert.match((await run(401 * minute)).alerts.join(), /Stale/);
+  build(false);
+  store.update(id, { status: "active" });
+  assert.deepEqual((await run(402 * minute)).alerts, []);
+  assert.ok(queue().find((x: any) => x.source === sessionId && x.kind === "recoverable").receipt);
+  // Marked active, but no container is left after a fence: this session is left out, the rest can move
+  const final = migrationObjects(cfg, start);
+  assert.deepEqual([final.sessions.map(s => s.sessionId), final.skipped], [[sessionId], [{ repo, issue: 7 }]]);
+});
+
+test("#126 the copy with the hidden scenarios outlives other recovery copies and is the one that moves", async t => {
+  const f = fixture(t, "recoverable"), { cfg, store, run, id, queue, objects, start } = f;
+  const { sessionId, build } = checked(f);
+  rmSync(store.path(id), { recursive: true });
+  build(false);
+  const pinned = () => {
+    const { key } = migrationObjects(cfg, start).sessions.find(s => s.sessionId === sessionId)!;
+    return queue().find((x: any) => x.key === key).kind;
+  };
+  await run();
+  assert.equal(pinned(), "recoverable");
+  await run(3 * day);
+  assert.equal(pinned(), "recoverable");
+  // Another check replaced them: the ordinary lifetime applies, the history remains
+  setState(cfg, repo, 7, {});
+  assert.equal(pinned(), "history");
+  await run(4 * day);
+  assert.ok(!objects.has(queue().find((x: any) => x.source === sessionId && x.kind === "recoverable").key));
+  build(false);
+  assert.equal(pinned(), "history", "no copy left, so the acceptance has to derive its scenarios");
+});
+
+test("#126 a handover checks the backups while the source still runs", async t => {
+  const { cfg, store, id, fault, connect } = fixture(t);
+  store.update(id, { status: "completed" });
+  let passes = 0;
+  const pass = async () => { passes++; await backupPass(cfg, { checkpoint: true, keys: writeKeys, release: "v1", connect, freeMiB: 4096 }); };
+  fault.corrupt = true;
+  await assert.rejects(rehearseBackup(cfg, pass), (e: Error) => {
+    assert.match(e.message, /Nothing was stopped, the factory keeps running\.\nBackup failures/);
+    assert.ok(e.message.includes(id + " (history): Upload or remote integrity verification failed"));
+    return true;
+  });
+  fault.corrupt = false;
+  await rehearseBackup(cfg, pass);
+  await assert.rejects(rehearseBackup(cfg, async () => { throw Error("TESTSECRET"); }), (e: Error) => /did not finish/.test(e.message) && !/TESTSECRET/.test(e.message));
+  // A repeated handover on a source that is already stopping goes straight to the final checkpoint
+  mkdirSync(join(cfg.dataDir, ".migration-drain"));
+  fault.corrupt = true;
+  await rehearseBackup(cfg, pass);
+  assert.equal(passes, 2);
 });
 
 test("lost PUT response, merge before first scan, restart, duplicate pass and independent discovery", async t => {

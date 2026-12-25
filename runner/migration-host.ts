@@ -3,7 +3,7 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { lstatSync, mkdirSync } from "node:fs";
 import { join } from "node:path";
-import { requireValid, seal } from "./archive-envelope.ts";
+import { Refusal, requireValid, seal } from "./archive-envelope.ts";
 import { directory, regular } from "./archive-files.ts";
 import { isPaused, type Config } from "./config.ts";
 import { readRunnerState, runnerStateFile } from "./control.ts";
@@ -42,12 +42,13 @@ const host = {
       return response.status;
     } catch { return 0; }
   },
+  show: (note: string) => console.error(note),
   // Never inherit the recovery environment, or repeat output containing credentials on errors.
   run([file, ...args]: string[]) {
     const env = { HOME: "/root", LANG: "C", PATH: "/root/.bun/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" };
     return new Promise<string>((resolve, reject) => {
       execFile(file, args, { env, timeout: 300_000 }, (e, stdout) =>
-        e ? reject(new Error([file, ...args].join(" ") + " failed")) : resolve(stdout));
+        e ? reject(new Refusal([file, ...args].join(" ") + " failed")) : resolve(stdout));
     });
   },
 };
@@ -92,8 +93,9 @@ export async function fenceSource(cfg: Config, h = host) {
   atomic(join(directory(dir), "request"), id);
   if (!(await unit(h, admin)).absent) await h.run(["systemctl", "disable", "--now", admin]);
   await h.run(["systemctl", "disable", "--now", timer]);
-  // Let any running backup pass finish too. The final checkpoint also takes the backup lock.
-  const deadline = h.now() + Math.max(60, cfg.jobTimeoutMinutes) * 60_000 + 3 * cfg.pollSeconds * 1000;
+  // Let any running backup pass finish too. The final checkpoint also takes the backup lock. After the last job the runner
+  // still settles its reports to GitHub, for up to 15 minutes (settled in main.ts).
+  const deadline = h.now() + (Math.max(60, cfg.jobTimeoutMinutes) + 20) * 60_000 + 3 * cfg.pollSeconds * 1000;
   const ready = join(dir, "ready");
   for (;;) {
     const service = await unit(h, runner);
@@ -119,8 +121,11 @@ export function checkBackupKeys(cfg: Config, dir = credentials) {
     const signing = regular(join(dir, "signing.pem"), 16_384, true).data;
     requireValid([clientId, clientSecret].every(v => typeof v === "string" && v.trim()) && !recipient.includes("PRIVATE KEY"), "Invalid credentials");
     seal({ probe: true }, { recipient, signing });
-  } catch { throw new Error("Check backup credentials: infisical-backup.json, recipient.pem (public), signing.pem (private)"); }
+  } catch { throw new Refusal("Check backup credentials: infisical-backup.json, recipient.pem (public), signing.pem (private)"); }
 }
+
+/** A tick can build a project's own job image, for up to 45 minutes (imageFor). On a new host the first one does. */
+const FIRST_TICK_MS = 60 * 60_000;
 
 export async function startDestination(cfg: Config, h = host) {
   await verifyFence(cfg, h);
@@ -133,19 +138,29 @@ export async function startDestination(cfg: Config, h = host) {
     await h.run(["systemctl", "enable", "--now", runner]);
     if (cfg.backup?.enabled) await h.run(["systemctl", "enable", "--now", timer]);
     // Wait for a complete tick by the current process. A stale runner.json is not a health check.
-    const deadline = h.now() + Math.max(300, 3 * cfg.pollSeconds) * 1000;
+    // While this process is still in its first tick it is not unhealthy, only busy.
+    const limit = Math.max(300, 3 * cfg.pollSeconds) * 1000, announce = start + limit;
+    let deadline = h.now() + limit, told = false;
     do {
       const service = await unit(h, runner);
       const state = readRunnerState(cfg);
       const startedAt = Date.parse(state.startedAt ?? "");
-      if (service.ready && service.pid === state.pid && startedAt >= start && Date.parse(state.tickAt ?? "") >= startedAt &&
-        cfg.repos.every(repo => isPaused(cfg, repo) || !appFor(cfg, repo) || state.githubHealth?.[repo] === "ok") &&
+      const current = service.ready && service.pid === state.pid && startedAt >= start;
+      const ticked = current && Date.parse(state.tickAt ?? "") >= startedAt;
+      if (current && !ticked) deadline = Math.min(h.now() + limit, start + FIRST_TICK_MS);
+      if (current && !ticked && !told && h.now() >= announce) {
+        told = true;
+        h.show("The runner is still in its first cycle, for example building a project image. Waiting for up to an hour. " +
+          "Follow it with journalctl -fu software-factory.");
+      }
+      if (ticked && cfg.repos.every(repo => isPaused(cfg, repo) || !appFor(cfg, repo) || state.githubHealth?.[repo] === "ok") &&
         (await unit(h, admin)).ready && await h.http(cfg.admin.port ?? 4190, "/") === 403 && await h.http(4180, "/ping") === 200 &&
         (!cfg.backup?.enabled || (await unit(h, timer)).ready)) return;
       await h.sleep(3000);
     } while (h.now() < deadline);
-    throw new Error("Check runner tick and GitHub access, admin and OAuth proxy, and backup timer");
+    throw new Refusal("Check runner tick and GitHub access, admin and OAuth proxy, and backup timer");
   } catch (e) {
-    throw new Error(String(e) + ". Services may be live. Keep the source fenced. Reconcile work before switching back.");
+    throw new Refusal((e instanceof Refusal ? e.message : "Startup failed") +
+      ". Services may be live. Keep the source fenced. Reconcile work before switching back.");
   }
 }

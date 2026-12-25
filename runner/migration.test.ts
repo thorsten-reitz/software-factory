@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -45,6 +45,7 @@ test("#126 planned move rehearses, drains, reconciles, rolls back before startup
     },
   };
   const source = {
+    async rehearse() { events.push("rehearsed"); },
     async fence() { events.push("fenced"); },
     async verify() { events.push("verified"); },
     async checkpoint() {
@@ -65,20 +66,25 @@ test("#126 planned move rehearses, drains, reconciles, rolls back before startup
   assert.deepEqual(events, []);
   await rollback(cfg, host);
   await assert.rejects(cutover(), /unused/);
+  // Ctrl+C during a trial skips its cleanup
+  mkdirSync(join(host.root, "trial-Ab12Cd/stage/sessions"), { recursive: true });
+  mkdirSync(join(host.root, "final-Ab12Cd"));
   const ticket = await begin();
+  assert.deepEqual(readdirSync(host.root), ["journal.json"]);
   assert.notEqual(retired, ticket);
   await assert.rejects(cutover(), /No final/);
   await assert.rejects(sendHandover(old, storage, writeKeys, ticket, plan.previousHost,
     { ...source, async fence() { throw Error("not fenced"); } }), /not fenced/);
   assert.ok(!objects.has(handoverKey(ticket)));
+  assert.deepEqual(events.splice(0), ["rehearsed"]);
   const result = await handover(ticket);
-  assert.deepEqual(events, ["fenced", "checkpoint", "verified"]);
+  assert.deepEqual(events, ["rehearsed", "fenced", "checkpoint", "verified"]);
   assert.equal(result.sessions, 3);
   await assert.rejects(handover(ticket), /already used/);
   const { manifest, source: pinned } = await getHandover(cfg, storage, keys, ticket);
   await assert.rejects(getHandover(cfg, storage, keys, ticket, manifest.at + 86_400_000), /expired/);
   const final = await finalSelection(manifest, pinned, keys);
-  assert.equal(final.sessions.find(s => s.sessionId === f.checker)?.kind, "history");
+  assert.equal(final.sessions.find(s => s.sessionId === f.checker)?.kind, "recoverable", "the only copy with its scenarios");
   assert.equal(final.sessions.find(s => s.sessionId === f.builder)?.kind, "recoverable");
   const pin = manifest.sessions[0];
   objects.get(pin.key)![100] ^= 1;
@@ -113,6 +119,8 @@ test("#126 planned move rehearses, drains, reconciles, rolls back before startup
   assert.ok(!getState(cfg, repo, 9).delivery);
   assert.equal(new SessionStore(cfg.dataDir).list().sessions.length, 3);
   assert.equal(readFileSync(join(cfg.dataDir, "sessions", f.builder, "workspace/file"), "utf8"), "unstaged");
+  assert.equal(readFileSync(join(cfg.dataDir, "sessions", f.checker, "scenarios/private"), "utf8"), "hidden scenario");
+  assert.equal(getState(cfg, repo, 7).scenarios?.sessionId, f.checker);
   for (const name of ["actions", "jobs", "run-tokens", "recovery"]) assert.ok(!existsSync(join(cfg.dataDir, name)));
   await assert.rejects(rollback(cfg, host), /Startup may/);
   await assert.rejects(cutover(), /unused/);
@@ -124,7 +132,7 @@ test("#126 cannot publish without a fresh checkpoint and readback, and discovery
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const { old, keys, storage, objects, writeKeys, repo, builder } = await drillFixture(root, true);
   const ticket = randomUUID();
-  const source = { async fence() {}, async checkpoint() {}, async verify() {} };
+  const source = { async rehearse() {}, async fence() {}, async checkpoint() {}, async verify() {} };
   const send = () => sendHandover(old, storage, writeKeys, ticket, "previous", source);
   await assert.rejects(send(), /No verified final/);
   source.checkpoint = async () => {
@@ -177,4 +185,24 @@ test("#126 command rejects unexpected flags before touching the host", () => {
     assert.equal(result.status, 1);
     assert.match(result.stderr, /Usage: factory-migrate/);
   }
+});
+
+test("#126 a refused restore names its reason, other errors stay hidden", t => {
+  const root = mkdtempSync(join(tmpdir(), "sf-messages-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const config = join(root, "config.json"), plan = join(root, "plan.json");
+  const cli = join(import.meta.dirname, "../scripts/factory-backup.ts");
+  writeFileSync(config, JSON.stringify({ dataDir: join(root, "data"), repos: [] }));
+  const run = (content: string) => {
+    writeFileSync(plan, content);
+    const env = { ...process.env, FACTORY_CONFIG: config };
+    for (const name of Object.keys(env)) if (name.startsWith("FACTORY_ARCHIVE_")) delete env[name as keyof typeof env];
+    const result = spawnSync(process.execPath, ["--no-warnings", cli, "restore", plan, "--dry-run"], { encoding: "utf8", env });
+    assert.equal(result.status, 1);
+    return result.stderr;
+  };
+  assert.match(run("{}"), /^Set FACTORY_ARCHIVE_IDENTITY to a PEM file path/);
+  const hidden = run("private-token");
+  assert.match(hidden, /^Backup operation failed/);
+  assert.doesNotMatch(hidden, /private/);
 });

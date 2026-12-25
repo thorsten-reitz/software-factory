@@ -5,7 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import type { Config } from "./config.ts";
-import { runnerStateFile } from "./control.ts";
+import { readRunnerState, runnerStateFile } from "./control.ts";
 import { checkBackupKeys, draining, fenceSource, type MigrationHost, startDestination, verifyFence } from "./migration-host.ts";
 
 const runner = "software-factory.service", admin = "software-factory-admin.service";
@@ -18,9 +18,15 @@ function fixture(t: TestContext) {
     jobTimeoutMinutes: 90, pollSeconds: 60, admin: { domain: "admin.example", port: 4300 } } as Config;
   let now = Date.UTC(2026, 1, 1);
   const calls: string[] = [], jobs = new Set<string>(), active = new Set<string>(), enabled = new Set<string>();
-  const state = { live: false, missingAdmin: false, github: "ok", proxy: 200, stale: false };
+  const state = { live: false, missingAdmin: false, github: "ok", proxy: 200, stale: false, firstTick: 0 };
+  const notes: string[] = [];
   const h: MigrationHost = {
-    credentials: dataDir, now: () => now, sleep: async ms => { now += ms; }, alive: () => state.live,
+    credentials: dataDir, now: () => now, show: note => { notes.push(note); }, sleep: async ms => {
+      now += ms;
+      const runner = readRunnerState(cfg);
+      if (state.firstTick && runner.startedAt && !runner.tickAt && now >= Date.parse(runner.startedAt) + state.firstTick)
+        writeFileSync(runnerStateFile(cfg), JSON.stringify({ ...runner, tickAt: new Date(now).toISOString() }));
+    }, alive: () => state.live,
     http: async (port, path) => port === 4300 && path === "/" ? 403 : port === 4180 && path === "/ping" ? state.proxy : 500,
     async run(args) {
       const [file, action, name] = args;
@@ -49,7 +55,7 @@ function fixture(t: TestContext) {
           active.add(args[3]); enabled.add(args[3]);
           if (args[3] === runner) {
             const tickAt = new Date(now - Number(state.stale)).toISOString();
-            writeFileSync(runnerStateFile(cfg), JSON.stringify({ pid: process.pid, startedAt: tickAt, tickAt,
+            writeFileSync(runnerStateFile(cfg), JSON.stringify({ pid: process.pid, startedAt: tickAt, tickAt: state.firstTick ? undefined : tickAt,
               githubHealth: { "org/repo": state.github } }));
           }
         }
@@ -57,7 +63,7 @@ function fixture(t: TestContext) {
       return "";
     },
   };
-  return { cfg, h, calls, active, enabled, jobs, state };
+  return { cfg, h, calls, active, enabled, jobs, state, notes };
 }
 
 test("drain needs a fresh idle acknowledgement, no job containers and a completed backup before stopping", async t => {
@@ -156,4 +162,33 @@ test("startup requires fresh runner health and the local OAuth proxy, leaving th
     else await startDestination(cfg, h);
     assert.deepEqual(calls, ["factory-admin install", "systemctl enable --now " + runner]);
   }
+});
+
+test("startup waits for a long first cycle, for example a project image build, but not for a runner that ended or stays unhealthy", async t => {
+  const minute = 60_000;
+  const slow = fixture(t);
+  slow.state.firstTick = 40 * minute;
+  const start = slow.h.now();
+  await startDestination(slow.cfg, slow.h);
+  assert.ok(slow.h.now() - start >= 40 * minute);
+  assert.equal(slow.notes.length, 1);
+  assert.match(slow.notes[0], /first cycle/);
+
+  const elapsed = async (change: (f: ReturnType<typeof fixture>) => void) => {
+    const f = fixture(t), start = f.h.now();
+    change(f);
+    await assert.rejects(startDestination(f.cfg, f.h), /Check runner tick.*Keep the source fenced/);
+    return (f.h.now() - start) / minute;
+  };
+  const endless = await elapsed(f => { f.state.firstTick = 24 * 60 * minute; });
+  assert.ok(endless >= 60 && endless < 61);
+  // Finished its first cycle without GitHub access, or ended during it: the ordinary five minutes from then on
+  const unhealthy = await elapsed(f => { f.state.firstTick = 10 * minute; f.state.github = "error"; });
+  assert.ok(unhealthy > 14 && unhealthy < 16);
+  const ended = await elapsed(f => {
+    f.state.firstTick = 40 * minute;
+    const { sleep } = f.h;
+    f.h.sleep = async ms => { f.active.delete(runner); await sleep(ms); };
+  });
+  assert.ok(ended >= 5 && ended < 6);
 });

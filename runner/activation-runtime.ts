@@ -1,6 +1,6 @@
 // Host checks for explicit, offline activation. No scheduler, job entrypoint or restored credentials.
 import { existsSync } from "node:fs";
-import { requireValid } from "./archive-envelope.ts";
+import { Refusal, requireValid } from "./archive-envelope.ts";
 import { regular } from "./archive-files.ts";
 import { isPlatformSpec } from "./ci.ts";
 import { modelConfigErrors, type Config, type Issue } from "./config.ts";
@@ -30,7 +30,7 @@ export async function stoppedFactory(cfg: Config) {
   if (existsSync(file)) {
     const { pid } = JSON.parse(regular(file, 1_000_000).data.toString());
     requireValid(Number.isSafeInteger(pid) && pid > 0, "Invalid runner PID");
-    try { process.kill(pid, 0); throw new Error("Runner process still alive"); }
+    try { process.kill(pid, 0); throw new Refusal("Runner process still alive"); }
     catch (e) { if ((e as NodeJS.ErrnoException).code !== "ESRCH") throw e; }
   }
   const names = await docker(["ps", "-a", "--filter", "label=software-factory=1", "--format", "{{.Names}}"]);

@@ -375,6 +375,7 @@ Use **Statistics**, **System**, **Repos** and **Runner log** for detail. Reposit
 | Incident or failed deployment | Hand over to the Factory | Adds the `factory` label |
 | Platform prerequisite | Confirm completion | Comments on the waiting issue |
 | Spec ready for handover | Hand over | Opens a labeled issue pointing to the spec |
+| Issue [on hold after a move](#release-held-issues) | Release | Removes the hold, the runner continues from the issue's status |
 
 For App repositories, actions and triage require a login in `allowedUsers`. In legacy mode, the host's legacy login also counts. The admin service records the request, and the runner validates and performs it. Stale requests are rejected when the issue has moved on and repeat requests are deduplicated. Board handover skips the local `/to-factory` preflight and still goes through the Factory's normal spec check. Use the GitHub links to merge, grant deployment approvals, close issues or edit specs.
 
@@ -399,6 +400,10 @@ Use this path to move the runner, admin page and previews while keeping existing
 - [Roll out](#11b-publish-deploy-and-roll-back-releases) a version with `factory-migrate` and runner drain support on the source. Check `factory-backup status`, resolve alerts and verify a current checkpoint in the [R2 bucket](remote-backups.md#planned-migration).
 - On a clean destination follow [steps 1–3](#1-prepare-the-server), substituting **`./setup.sh --recovery`** for ordinary setup. Use a checkout and release with recovery support on both hosts. For an unreleased version on main use `./setup.sh --main --recovery`. Older scripts can ignore the flag and start services. Recovery setup leaves runner, admin and backup timer disabled, even with credentials present. Avoid rollouts and ordinary setup until the move is complete.
 - Follow the [host checklist](#prepare-the-destination) for DNS, firewall, preview ports, a second OAuth App and fresh credentials. Prepare separate Infisical identities and IP allow lists. Install the destination's [backup capture keys](remote-backups.md#provision-the-destination) before preparation. Give the old sites independent Caddy routing, verify them and keep `DEPLOY_HOST` unchanged. Enter the old Grafana HTTPS URL during preparation. If moving monitoring too, install it separately with `factory-obs install`.
+- To continue paused sessions, use the same Claude credential as the source. With a different one every pause allows only a fresh retry.
+- Preparation doesn't ask for `backup.heartbeatUrl` or for a project mapping in `incidents` (`enabled` and `projects`). Add them to the destination's `config.json` before you prepare. A later change to the file requires a new preparation.
+- Running jobs finish before the source stops. Issues that then wait for a slot or for CI continue on the destination on their own. An issue arrives [on hold](#release-held-issues) if its last run, report or pause can't be confirmed.
+- Hidden acceptance scenarios move only for repositories whose archive mode is [`recoverable`](local-archives.md). With `history`, the default, the review marks the affected issues `"scenarios": "not archived"` and their next acceptance derives the scenarios from the spec. To keep them, set the mode on the source and wait for the next successful backup.
 
 **1. Prepare on the destination.** Use a private interactive root shell with temporary access to the source's [recovery keys](#rehearse-and-protect-the-keys). Set file paths only.
 
@@ -410,13 +415,17 @@ factory-migrate prepare
 
 Enter the trusted endpoints, host settings and missing credentials. Review repository access, GitHub App mappings, backup policies and users before saving. Check the trial restore, unreadable objects and excluded sessions while the source still runs. Correct problems and repeat preparation as needed. Only the latest printed command applies.
 
-**2. Hand over on the source.** Run the exact `factory-migrate handover <uuid>` command from step 1 as root. It blocks new jobs, disables admin and the timer, waits for jobs and backups to finish, disables the runner and verifies the final checkpoint. Keep the source fenced. If interrupted, inspect jobs and backup status before retrying an unpublished handover.
+**2. Hand over on the source.** Run the exact `factory-migrate handover <uuid>` command from step 1 as root. It first runs a complete backup pass while the source still works. If that finds a problem, it names the affected sessions and stops nothing. Then it blocks new jobs, disables admin and the timer, waits for jobs and backups to finish, disables the runner and verifies the final checkpoint. Waiting can take about 20 minutes longer than `jobTimeoutMinutes`, so use `tmux`. Keep the source fenced. If interrupted, inspect jobs and backup status, then run the same command again.
 
-**3. Activate on the destination.** Within 24 hours run `factory-migrate activate` in the recovery shell. Review the final GitHub reconciliation, held issues, exclusions and pauses restricted to a fresh retry. Confirm the import only after checking source isolation, DNS, TLS and OAuth. The command starts and checks admin, runner and the backup timer. Use `factory-migrate activate --no-start` instead to inspect the import with services disabled. When ready, follow the [manual startup steps](#verify-or-roll-back) and enable the [backup timer](remote-backups.md#install-and-smoke-test).
+**3. Activate on the destination.** Within 24 hours run `factory-migrate activate` in the recovery shell. Review the final GitHub reconciliation, held issues with their reasons, exclusions and pauses restricted to a fresh retry. A pause that can't be taken over, for example because its spec changed, puts only that issue on hold. Confirm the import only after checking source isolation, DNS, TLS and OAuth. The command starts and checks admin, runner and the backup timer. The runner's first cycle may build project images, so the check waits for up to an hour. Use `factory-migrate activate --no-start` instead to inspect the import with services disabled. When ready, follow the [manual startup steps](#verify-or-roll-back) and enable the [backup timer](remote-backups.md#install-and-smoke-test).
 
-Remove temporary recovery key access. Verify sign-in, heartbeat, repository access, preview links, the old sites, Grafana and the first successful backup readback. Share the new preview password privately. Inspect [restore holds](#fence-the-old-runner-and-activate) and paused sessions before releasing work.
+Remove temporary recovery key access. Verify sign-in, heartbeat, repository access, preview links, the old sites, Grafana and the first successful backup readback. Share the new preview password privately. Inspect [held issues](#release-held-issues) and paused sessions before releasing work. The source keeps its last previews running. Remove them there:
 
-**Retry or cancel before startup.** If you declined activation, retry it while the ticket remains valid. For an interrupted import, check [the journal](remote-backups.md#planned-migration) and [activation state](#verify-or-roll-back) first. To cancel, keep the destination fenced. Run `factory-migrate rollback` there to retire the ticket and move any completed `--no-start` import aside. Only after confirming the destination never started and cannot activate, move `<dataDir>/.migration-drain` on the source to a private directory outside `dataDir` and restore its previous service states. **If startup may have begun, even after a failed health check, keep the source fenced.** Reconcile new activity and plan a fresh move back.
+```bash
+docker ps -aq --filter label=sf.preview=1 | xargs -r docker rm -f
+```
+
+**Retry or cancel before startup.** If you declined activation, retry it while the ticket remains valid. For an interrupted import, check [the journal](remote-backups.md#planned-migration) and [activation state](#verify-or-roll-back) first. To cancel, keep the destination fenced. Run `factory-migrate rollback` there to retire the ticket and move any completed `--no-start` import aside. Only after confirming the destination never started and cannot activate, move `<dataDir>/.migration-drain` on the source to a private directory outside `dataDir` and restore its previous service states. **If startup may have begun, even after a failed health check, keep the source fenced.** Fix the cause on the destination and finish with the [manual startup steps](#verify-or-roll-back). To return to the source instead, reconcile new activity and plan a fresh move back.
 
 ## 6e. Recover or move a factory
 
@@ -519,7 +528,13 @@ factory-backup restore plan.json --activate REVIEW --fenced old.example.com --ne
 
 Activation verifies the sealed inputs again and checks current GitHub issues, branches, PRs, CI and publication evidence. It starts no job and imports no credentials, locks, container identities or queued commands. Merged work stays complete. Imported pauses wait for an explicit [Admin UI decision](sessions.md#recover-a-session-from-the-admin-page). If only a fresh retry is eligible, fix the [resume blocker](local-archives.md#activate-one-paused-session), select history for inspection, or add `"retryOnly": true` to that session in the plan and repeat review. This accepts the restriction without requesting a run.
 
-Inspect every `restoreHold` before releasing it. With the runner stopped, reconcile the issue, branch, PR, CI and last published attempt manually. Keep unresolved work on hold. Remove only the `restoreHold` field from a reviewed issue's state record after confirming that scheduling it is safe. Do not replay pending comments, queued requests or old reservations.
+The activation output lists every issue on hold. The runner skips them until you [release them](#release-held-issues) on the board. Do not replay pending comments, queued requests or old reservations.
+
+### Release held issues
+
+Open issues on hold appear on the admin board under **Needs you** as **On hold**, with the reason and what happens after the release. Compare the issue, branch, PR, CI and last factory comment on GitHub, then select **Release**. This removes only the hold and needs a login in `allowedUsers`. On its next pass the runner continues from the issue's current status. An issue in progress gets a new run on its existing branch. A paused issue is reported as failed first, and you can then retry it. If the latest PR is already merged, close the issue instead.
+
+An issue that was closed or lost its `factory` label is not on the board. It appears there on hold if you reopen it or restore the label.
 
 ### Verify or roll back
 

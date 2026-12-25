@@ -5,7 +5,7 @@ import { basename, join } from "node:path";
 import { readActionRequests } from "./actions.ts";
 import { activationRuntime, stoppedFactory, workspaceMatches } from "./activation-runtime.ts";
 import { policy } from "./archive-capture.ts";
-import { requireValid, type OpenKeys } from "./archive-envelope.ts";
+import { Refusal, requireValid, type OpenKeys } from "./archive-envelope.ts";
 import { directory, regular } from "./archive-files.ts";
 import { configureOrigin } from "./archive-git.ts";
 import { accountFor, proofFor } from "./archive-pause.ts";
@@ -15,7 +15,7 @@ import { containerName } from "./control.ts";
 import { appFor } from "./github-app.ts";
 import { factoryLoginFor, isFactoryComment, isIntakeComment, loginOf, sameLogin, setFactoryLogin, stateFile, type IssueState } from "./issues.ts";
 import { checkRemote, readRemote, receipt } from "./reconciliation.ts";
-import { recoveryDecision, roleFor } from "./recovery.ts";
+import { recoveryDecision, RecoveryError, roleFor } from "./recovery.ts";
 import { recoveryToken } from "./session-actions.ts";
 import { revisionOf } from "./session-work.ts";
 import { atomic, LAUNCH_FAILED, SessionStore, validateSession, type Session } from "./sessions.ts";
@@ -32,6 +32,14 @@ type Target = { repo: string; sessionId: string; issue: number; baseRepo?: strin
   retryOnly?: boolean };
 /** Why the original conversation cannot continue */
 type Limit = { code: string; reason: string };
+/**
+ * This one pause cannot be taken over, whatever the operator changes on this host. A factory restore puts the issue on
+ * hold and goes on. Everything else (services, credentials, settings, a decision to accept a retry) stops the import.
+ */
+export class PauseRefusal extends Refusal {}
+function usable(condition: unknown, reason: string): asserts condition {
+  if (!condition) throw new PauseRefusal(reason);
+}
 const present = (path: string) => !!lstatSync(path, { throwIfNoEntry: false });
 
 function vacant(cfg: Config, s: Session) {
@@ -93,11 +101,11 @@ export async function activateSession(cfg: Config, file: string, keys: OpenKeys,
   const local = policy(cfg, repo);
   requireValid(REPO_NAME.test(repo) && cfg.repos.includes(repo) && local.mode === "recoverable", "Repository or recovery policy mismatch");
   const { snapshot, session: s, git, pause } = verifyArchive(file, keys, target, false, baseRepo);
-  requireValid(snapshot.kind === "recoverable" && snapshot.policy?.mode === "recoverable" && s && pause &&
+  usable(snapshot.kind === "recoverable" && snapshot.policy?.mode === "recoverable" && s && pause &&
     git === "verified", "Activation requires a complete recoverable pause and any referenced base history");
   const { resume, proof, account, legacy } = pause;
-  requireValid(s.issue === issue && s.role === roleFor(s.phase) && s.status === "paused" && resume.cause !== "uncertain_write",
-    "Wrong issue, role, status or uncertain publication");
+  usable(s.issue === issue && s.role === roleFor(s.phase) && s.status === "paused", "Wrong issue, role or status");
+  usable(resume.cause !== "uncertain_write", "The interrupted attempt left an uncertain publication on GitHub");
   const state: IssueState = { lastSession: sessionId, resume };
   // The configured data root can be a link to a data disk. Descendants must be real directories.
   cfg = { ...cfg, dataDir: realpathSync.native(cfg.dataDir) };
@@ -116,7 +124,7 @@ export async function activateSession(cfg: Config, file: string, keys: OpenKeys,
     mkdirSync(root, { mode: 0o700 });
     const entries = snapshot.entries.filter(e => !e.path.startsWith("native/") || local.native && snapshot.policy?.native);
     const info = rebuildSession(root, entries, baseRepo, true);
-    requireValid(info.branch === "refs/heads/factory/" + issue && store.attempts(s).at(-1)?.outcome === "interrupted",
+    usable(info.branch === "refs/heads/factory/" + issue && store.attempts(s).at(-1)?.outcome === "interrupted",
       "Unexpected checkout or attempt");
     const workspace = join(root, "workspace");
     configureOrigin(workspace, repo, info.prerequisites);
@@ -131,14 +139,18 @@ export async function activateSession(cfg: Config, file: string, keys: OpenKeys,
     configureGitHub(cfg);
     if (!appFor(cfg, repo)) setFactoryLogin(await deps.login());
     const login = factoryLoginFor(cfg, repo);
-    requireValid(login && (!account || accountFor(cfg, repo, login) === account), "Factory account mismatch");
+    requireValid(login, "Missing factory account");
+    usable(!account || accountFor(cfg, repo, login) === account, "Factory account mismatch: the pause was saved under another GitHub account");
     const attempts = publishedAttempts(root, s);
     const inspect = async () => {
       const remote = await deps.remote(repo, issue, true);
       const task = remote.issue;
       requireValid(task && !remote.truncated && task.url.toLowerCase() === "https://github.com/" + repo.toLowerCase() + "/issues/" + issue,
         "Incomplete or mismatched GitHub inventory");
-      const revision = await revisionOf(cfg, repo, task);
+      const revision = await revisionOf(cfg, repo, task).catch(e => {
+        usable(!/HTTP 404/.test(String(e)), "The specification is no longer on the default branch");
+        throw e;
+      });
       const token = recoveryToken(cfg, s, state, remote, revision);
       // #101 can append a blocked explanation after the original pause. It must refer to that same attempt.
       const reports = task.comments.filter(c => isFactoryComment(c, cfg, repo) && !isIntakeComment(c));
@@ -149,10 +161,12 @@ export async function activateSession(cfg: Config, file: string, keys: OpenKeys,
         const blocked = c.body.trimEnd().match(/<!-- factory-attempt:([\w.-]+)-blocked-[a-z_]+ -->$/);
         return i === 0 || !!blocked && attempts.includes(blocked[1]);
       });
-      requireValid(token && revision === resume.revision && matches, "Issue, specification or published pause changed");
+      usable(token && revision === resume.revision && matches, "Issue, specification or published pause changed");
       // Old snapshots cannot prove branch ownership or acceptance CI. Only an untouched, PR-free issue can retry.
-      if (legacy) requireValid(!remote.branch && !remote.latest && !remote.pull && s.phase !== "accept", "Missing legacy baseline");
-      else await checkRemote(cfg, repo, s.phase, resume, remote);
+      if (legacy) usable(!remote.branch && !remote.latest && !remote.pull && s.phase !== "accept", "Missing legacy baseline");
+      else await checkRemote(cfg, repo, s.phase, resume, remote).catch(e => {
+        throw e instanceof RecoveryError ? new PauseRefusal(e.decision.reason) : e;
+      });
       return { remote, task, revision, token };
     };
     const { task, revision, token, remote } = await inspect();
@@ -169,7 +183,7 @@ export async function activateSession(cfg: Config, file: string, keys: OpenKeys,
       if (!resume.fingerprint) return { code: "no_observation", reason: "The original workspace was not observed after its last change." };
       const decision = recoveryDecision(store, state, { ...request, action: "resume" });
       if (decision.action === "resume") return undefined;
-      requireValid(["native_missing", "model_unavailable", "runtime_incompatible"].includes(decision.code), decision.reason);
+      usable(["native_missing", "model_unavailable", "runtime_incompatible"].includes(decision.code), decision.reason);
       if (decision.code !== "native_missing") return { code: decision.code, reason: decision.reason };
       return snapshot.entries.some(e => e.path.startsWith("native/")) && !local.native ?
         { code: "native_policy", reason: `This host does not permit the Claude conversation. Set "native": true for ${repo} under archives.` } :
@@ -188,7 +202,7 @@ export async function activateSession(cfg: Config, file: string, keys: OpenKeys,
     if (canResume) atomic(join(root, "runtime.sha256"), runtime.binding);
     else {
       const retry = recoveryDecision(store, state, { ...request, action: "retry" });
-      requireValid(retry.action === "retry" && retry.parentSessionId === sessionId, "Cannot link a fresh retry");
+      usable(retry.action === "retry" && retry.parentSessionId === sessionId, "Cannot link a fresh retry");
     }
     atomic(join(root, "session.json"), JSON.stringify(validateSession({ ...s,
       pendingBackup: cfg.backup?.enabled === true, localDays: cfg.sessionLocalDays?.[repo] ?? null }, sessionId), null, 2) + "\n");

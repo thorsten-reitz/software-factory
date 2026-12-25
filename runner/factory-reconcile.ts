@@ -41,8 +41,13 @@ export const factoryHost = {
 };
 export type FactoryHost = typeof factoryHost;
 type Saved = { repo: string; issue: number; state: IssueState };
-type Candidate = { session: Session; eligible: boolean };
-export type Outcome = { repo: string; issue: number; hold?: string; pause?: string; ci?: string; lastSession?: string };
+type Candidate = { session: Session; eligible: boolean; /** Why its pause cannot be taken over */ unusable?: string };
+/**
+ * For the operator's review only: `reason`, and `scenarios` when the hidden ones are in no archive, so that the next
+ * acceptance derives them from the spec. `continues`: a running stage that goes on without a hold after a verified drain.
+ */
+export type Outcome = { repo: string; issue: number; hold?: string; reason?: string; pause?: string; continues?: string;
+  scenarios?: "not archived"; ci?: string; lastSession?: string };
 
 function pending(cfg: Config, repo: string, remote: Remote, delivery: NonNullable<IssueState["delivery"]>) {
   // Never replay an intent. The only evidence of delivery is the matching trusted publication.
@@ -53,7 +58,7 @@ function pending(cfg: Config, repo: string, remote: Remote, delivery: NonNullabl
     stageOf(remote.issue!) === delivery.stage);
 }
 
-function decide(cfg: Config, saved: Saved, candidates: Candidate[], remote: Remote): Outcome {
+function decide(cfg: Config, saved: Saved & { drained?: boolean }, candidates: Candidate[], remote: Remote): Outcome {
   const { repo, issue, state } = saved;
   const task = remote.issue!;
   const result: Outcome = { repo, issue };
@@ -71,7 +76,8 @@ function decide(cfg: Config, saved: Saved, candidates: Candidate[], remote: Remo
   if (state.active?.stop) return held("stopped");
   const stage = stageOf(task);
   if (stage === "paused") {
-    const matches = candidates.filter(c => c.eligible);
+    const matches = candidates.filter(c => c.eligible), broken = candidates.filter(c => c.unusable);
+    if (!matches.length && broken.length === 1) return { ...held("unusable_pause"), reason: broken[0].unusable };
     if (matches.length !== 1) return held("missing_pause");
     const s = matches[0].session;
     // A resumed attempt can share the UUID of its predecessor. A surviving older receipt cannot supersede it.
@@ -82,6 +88,9 @@ function decide(cfg: Config, saved: Saved, candidates: Candidate[], remote: Remo
     return { ...result, pause: s.sessionId };
   }
   if (state.active || ["working", "checking", "accepting"].includes(stage ?? "")) {
+    // The source finished every job and report before its last checkpoint, so nothing is lost here: this issue waited for
+    // a slot or for CI. The new runner takes it up as the old one would have after a restart.
+    if (saved.drained && !state.active && !state.resume) return { ...result, continues: stage };
     // An active reservation has no portable container. A stale running label must never trigger lostJob.
     const decision = inventoryDecision({ live: false, published: false, uncertain: !!state.active,
       stopped: !!state.active?.stop, checkpoint: false });
@@ -91,8 +100,11 @@ function decide(cfg: Config, saved: Saved, candidates: Candidate[], remote: Remo
   return result;
 }
 
-/** Read the current open queue as well as every archived issue. Repeat just before publication. */
-export async function reconcileFactory(cfg: Config, issues: Saved[], sessions: Candidate[], deps: FactoryHost) {
+/**
+ * Read the current open queue as well as every archived issue. Repeat just before publication.
+ * `drained`: a signed handover proves that the source settled its work first. Only issues with a record profit from it.
+ */
+export async function reconcileFactory(cfg: Config, issues: Saved[], sessions: Candidate[], deps: FactoryHost, drained = false) {
   configureGitHub(cfg);
   const results: Outcome[] = [], tokens: string[] = [];
   for (const repo of cfg.repos) {
@@ -106,7 +118,8 @@ export async function reconcileFactory(cfg: Config, issues: Saved[], sessions: C
       requireValid(task && task.number === issue && ["OPEN", "CLOSED"].includes(task.state) &&
         task.url.toLowerCase() === "https://github.com/" + repo.toLowerCase() + "/issues/" + issue,
         "Missing or mismatched issue during factory recovery");
-      const outcome = decide(cfg, saved.get(issue) ?? { repo, issue, state: {} },
+      const record = saved.get(issue);
+      const outcome = decide(cfg, record ? { ...record, drained } : { repo, issue, state: {} },
         candidates.filter(c => c.session.issue === issue), remote);
       if (remote.pull && !remote.truncated && !remote.pull.isCrossRepository && remote.branch === remote.pull.headRefOid)
         outcome.ci = await deps.ci(repo, remote.pull.baseRefName, remote.pull.headRefOid);

@@ -10,8 +10,10 @@ const magic = Buffer.from("SFARCH01");
 const prefix = magic.length + 32 + 32;
 const rsa = { padding: constants.RSA_PKCS1_OAEP_PADDING, oaepHash: "sha256" };
 
+/** Stops with a reason written in this repository, never output of a subprocess, a parser or a remote service. The CLIs show it. */
+export class Refusal extends Error {}
 export function requireValid(condition: unknown, reason: string): asserts condition {
-  if (!condition) throw new Error(reason);
+  if (!condition) throw new Refusal(reason);
 }
 function fingerprint(key: KeyObject) {
   const pub = key.type === "public" ? key : createPublicKey(key);

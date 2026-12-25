@@ -22,13 +22,13 @@ import type { Config, Issue } from "./config.ts";
 import { log, gh } from "./shell.ts";
 import { redact } from "./jobfiles.ts";
 import { texts, projectLanguage } from "./language.ts";
-import { GITHUB_LOGIN, REQUEST_ID, boardComment, boardMarker, findPr, isTrusted, lastFactoryComment, stageOf } from "./issues.ts";
+import { GITHUB_LOGIN, REQUEST_ID, boardComment, boardMarker, findPr, getState, isTrusted, lastFactoryComment, setState, stageOf } from "./issues.ts";
 import { OPTION_LETTERS, questionOptions } from "./report.ts";
 import { parseIndex, specPath, titleHasId, type IndexRow } from "./feature-index.ts";
 
 // ---------- Formate ----------
 
-export const BOARD_ACTIONS = ["answer", "change", "retry", "incident", "confirm", "handover"] as const;
+export const BOARD_ACTIONS = ["answer", "change", "retry", "incident", "confirm", "handover", "release"] as const;
 export type BoardAction = (typeof BOARD_ACTIONS)[number];
 /** Status, in dem das Issue sein muss, damit eine Aktion mit Kommentar gilt */
 export const ACTION_STATUS: Record<"answer" | "change" | "retry" | "confirm", string> = { answer: "question", change: "review", retry: "failed", confirm: "question" };
@@ -41,19 +41,22 @@ export const MAX_ITEM = 300;
 export const SPEC_ID = /^[A-Za-z][A-Za-z0-9]*-\d+$/;
 const REPO_NAME = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const STATUS = /^[a-z]{1,20}$/;
+const HOLD = /^[a-z][a-z_]{0,79}$/;
 const COMMENT_URL = /^https:\/\/[^\s]{1,500}$/;
 
 /** Anfrage der Admin-Seite. Welche Felder gelten, hängt von der Aktion ab (parseRequest). */
 export type ActionRequest = {
   id: string; repo: string; action: BoardAction; login: string; at: string;
-  /** answer, change, retry, incident, confirm: das Issue (bei confirm das wartende Factory-Issue der Spec) */
+  /** Alle außer handover: das Issue (bei confirm das wartende Factory-Issue der Spec) */
   issue?: number;
   /** confirm, handover: die Feature-ID der Spec, z. B. PROJ-4 */
   spec?: string;
   /** confirm: der Text der Voraussetzung */
   item?: string;
-  /** answer, change, retry, confirm: Status, den das Board zeigte */
+  /** answer, change, retry, confirm, release: Status, den das Board zeigte */
   status?: string;
+  /** release: Grund, aus dem ein Umzug das Issue angehalten hat (restoreHold), wie das Board ihn zeigte */
+  hold?: string;
   /** answer, change, retry, confirm: URL des Kommentars der Factory, auf den die Aktion antwortet */
   comment?: string;
   /** answer: Buchstabe der gewählten Option */
@@ -65,7 +68,8 @@ export type RequestContent = Omit<ActionRequest, "id" | "login" | "at">;
 
 /** Kennung einer Anfrage: Hash über den Inhalt ohne Login und Zeit. Dieselbe Anfrage zweimal ergibt dieselbe Kennung. */
 export function requestId(r: RequestContent): string {
-  const canon = [r.repo, r.action, r.issue ?? "", r.spec ?? "", r.item ?? "", r.status ?? "", r.comment ?? "", r.option ?? "", r.text ?? ""];
+  const canon = [r.repo, r.action, r.issue ?? "", r.spec ?? "", r.item ?? "", r.status ?? "", r.comment ?? "", r.option ?? "", r.text ?? "",
+    ...(r.hold ? [r.hold] : [])];
   return createHash("sha256").update(JSON.stringify(canon)).digest("hex").slice(0, 16);
 }
 
@@ -87,8 +91,8 @@ export function itemKey(r: Pick<ActionRequest, "action" | "issue" | "spec" | "it
   return `issue-${r.issue}`;
 }
 /** Zustand, den das Board beim Absenden zeigte: Kommentar der Factory, sonst Issue bzw. Spec */
-export const tokenOf = (r: Pick<ActionRequest, "action" | "issue" | "spec" | "comment">) =>
-  r.comment ?? (r.action === "incident" ? `issue-${r.issue}` : `spec-${r.spec}`);
+export const tokenOf = (r: Pick<ActionRequest, "action" | "issue" | "spec" | "comment" | "hold">) =>
+  r.comment ?? r.hold ?? (r.action === "incident" ? `issue-${r.issue}` : `spec-${r.spec}`);
 
 const slugOf = (repo: string) => repo.replace("/", "__");
 export const actionsDir = (cfg: Config) => join(cfg.dataDir, "actions");
@@ -107,12 +111,14 @@ export function parseRequest(raw: any): ActionRequest | null {
   if (raw.spec !== undefined) { if (typeof raw.spec !== "string" || !SPEC_ID.test(raw.spec)) return null; r.spec = raw.spec; }
   if (raw.item !== undefined) { if (typeof raw.item !== "string" || !raw.item.trim() || raw.item.length > MAX_ITEM) return null; r.item = raw.item; }
   if (raw.status !== undefined) { if (typeof raw.status !== "string" || !STATUS.test(raw.status)) return null; r.status = raw.status; }
+  if (raw.hold !== undefined) { if (typeof raw.hold !== "string" || !HOLD.test(raw.hold)) return null; r.hold = raw.hold; }
   if (raw.comment !== undefined) { if (typeof raw.comment !== "string" || !COMMENT_URL.test(raw.comment)) return null; r.comment = raw.comment; }
   if (raw.option !== undefined) { if (!OPTION_LETTERS.includes(raw.option)) return null; r.option = raw.option; }
   if (raw.text !== undefined) { if (typeof raw.text !== "string" || !raw.text.trim() || raw.text.length > MAX_TEXT) return null; r.text = raw.text; }
   const need: Record<BoardAction, (keyof ActionRequest)[]> = {
     answer: ["issue", "status", "comment"], change: ["issue", "status", "comment", "text"], retry: ["issue", "status", "comment"],
     incident: ["issue"], confirm: ["issue", "status", "comment", "spec", "item"], handover: ["spec"],
+    release: ["issue", "status", "hold"],
   };
   if (need[action as BoardAction].some((k) => r[k] === undefined)) return null;
   if (action === "answer" && !r.option && !r.text) return null;
@@ -195,7 +201,7 @@ export async function boardActions(cfg: Config) {
     } catch (e) { log("board:error", { error: String(e) }); }
     rmSync(file, { force: true });
     // Eine Zeile je Aktion, ohne den Text
-    log("board:action", { login: r.login, action: r.action, repo: r.repo, target: r.issue ? `#${r.issue}` : r.spec,
+    log("board:action", { login: r.login, action: r.action, repo: r.repo, target: r.issue ? `#${r.issue}` : r.spec, ...(r.hold ? { hold: r.hold } : {}),
       result: o.status, ...(o.reason ? { reason: o.reason.code } : {}), ...(o.url ? { url: o.url } : {}) });
   }
 }
@@ -203,6 +209,7 @@ export async function boardActions(cfg: Config) {
 async function execute(cfg: Config, r: ActionRequest): Promise<Outcome> {
   if (!cfg.repos.includes(r.repo)) return refuse("not-watched");
   if (!GITHUB_LOGIN.test(r.login) || !isTrusted(cfg, r.login, r.repo)) return refuse("untrusted", r.login || "?");
+  if (r.action === "release") return release(cfg, r);
   const language = await projectLanguage(r.repo);
   if (r.action === "handover") return handover(cfg, r, language);
   if (r.action === "incident") return handToFactory(cfg, r);
@@ -242,6 +249,21 @@ async function commentAction(cfg: Config, r: ActionRequest, language: string): P
   const body = `${boardMarker(r.login, r.id)}\n${content}\n\n${t.boardSentBy(r.login)}`;
   const url = (await gh(["issue", "comment", String(issue.number), "-R", r.repo, "--body-file", "-"], body)).trim();
   return done(url || issue.url);
+}
+
+/**
+ * Angehaltenes Issue nach einem Umzug freigeben (#126): Nur der Halt fällt weg, alles andere bleibt. Danach behandelt der
+ * Runner das Issue noch im selben Durchlauf nach seinem Status, wie nach einem Neustart.
+ */
+async function release(cfg: Config, r: ActionRequest): Promise<Outcome> {
+  const issue = await viewIssue(r.repo, r.issue!);
+  if (issue.state !== "OPEN") return refuse("closed");
+  const status = stageOf(issue) ?? "";
+  const { restoreHold, ...rest } = getState(cfg, r.repo, issue.number);
+  if (!restoreHold) return refuse("already", undefined, issue.url);
+  if (!issue.labels.some((l) => l.name === cfg.label) || status !== r.status || restoreHold !== r.hold) return refuse("stale", status || "-");
+  setState(cfg, r.repo, issue.number, rest);
+  return done(issue.url);
 }
 
 /** Incident an die Factory: das Label `factory` setzen (die Entscheidung des Menschen, die sonst auf GitHub fällt) */

@@ -1,6 +1,6 @@
 // Destination coordinator. Keep the ticket outside the live tree so even a failed trial cannot create a job.
 import { randomUUID } from "node:crypto";
-import { lstatSync, mkdirSync, mkdtempSync, rmSync } from "node:fs";
+import { lstatSync, mkdirSync, mkdtempSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { requireValid, type OpenKeys } from "./archive-envelope.ts";
 import { directory, regular } from "./archive-files.ts";
@@ -38,6 +38,8 @@ function journal(host: Host) {
   const details = lstatSync(directory(host.root));
   requireValid(process.platform === "win32" || (!(details.mode & 0o077) && details.uid === process.getuid!()),
     "Use a private migration directory");
+  // An interrupted run (Ctrl+C, lost connection) leaves its decrypted trial behind. The wrapper admits one run at a time.
+  for (const name of readdirSync(host.root)) if (/^(?:trial|final)-\w+$/.test(name)) rmSync(join(host.root, name), { recursive: true, force: true });
   const file = join(host.root, "journal.json");
   const read = (): Journal => JSON.parse(regular(file, 4096, true).data.toString());
   return { exists: present(file), read, save: (entry: Journal) => atomic(file, JSON.stringify(entry, null, 2) + "\n") };
@@ -53,6 +55,7 @@ function ready(report: Awaited<ReturnType<typeof restoreFactory>>) {
   requireValid(report.review, "Missing destination settings: " + report.required.join(", "));
   return { checkpoint: report.checkpoint, sourceRelease: report.release, changesFromArchive: report.changes,
     sessions: report.sessions.length, eligiblePauses: report.sessions.filter(s => s.eligible).length,
+    unusablePauses: report.sessions.filter(s => s.unusable).map(s => ({ repo: s.repo, issue: s.issue, reason: s.unusable })),
     metadataOnly: report.sessions.filter(s => s.kind === "metadata").length };
 }
 
@@ -76,7 +79,7 @@ export async function prepare(cfg: Config, storage: Storage, keys: OpenKeys, hos
   try {
     const plan = await migrationPlan(cfg, "rehearsal", selection, root, host.mirror);
     const report = await restoreFactory(cfg, plan, keys, pinnedSource(storage, selection),
-      { staging: join(root, "stage") }, host.factory);
+      { staging: join(root, "stage"), move: true }, host.factory);
     host.show({ trial: ready(report), excluded: selection.sessions.length - plan.sessions.length });
     await emptyDestination(cfg, host);
     requireValid(digest(host.load()) === digest(cfg), "Configuration changed during preparation");
@@ -105,11 +108,11 @@ export async function activate(cfg: Config, connect: (cfg: Config) => Promise<St
     const plan = await migrationPlan(cfg, manifest.previousHost, selection, root, host.mirror);
     // Allow staging a retry-only pause. The callback below must explicitly accept the actual outcomes before publication.
     for (const item of plan.sessions) item.retryOnly = true;
-    const preview = await restoreFactory(cfg, plan, keys, source, { dryRun: true }, host.factory);
+    const preview = await restoreFactory(cfg, plan, keys, source, { dryRun: true, move: true }, host.factory);
     const summary = ready(preview);
     const chosen = new Set(plan.sessions.map(s => s.sessionId));
     const excluded = selection.sessions.filter(s => !chosen.has(s.sessionId)).map(s => ({ repo: s.repo, issue: s.issue }));
-    const mode = { activate: preview.review, fenced: manifest.previousHost, networkReady: true };
+    const mode = { activate: preview.review, fenced: manifest.previousHost, networkReady: true, move: true as const };
     const installed: Journal = { ...saved, review: preview.review, phase: "installed" };
     await restoreFactory(cfg, plan, keys, source, mode, host.factory, async ({ issues, pauses }) => {
       host.show({ source: manifest.previousHost, admin: cfg.admin?.domain, preview: cfg.preview?.domain,

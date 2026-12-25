@@ -555,12 +555,12 @@ function renderRuns(s) {
 }
 
 // ---------- Einträge des Boards ----------
-const KIND_GLYPH = { question: ["?", "human"], rejected: ["✕", "human"], failed: ["!", "fail"], paused: ["⏸", "wait"], review: ["R", "review"],
+const KIND_GLYPH = { question: ["?", "human"], rejected: ["✕", "human"], failed: ["!", "fail"], paused: ["⏸", "wait"], review: ["R", "review"], hold: ["H", "human"],
   approval: ["D", "ship"], incident: ["⚠", "fail"], pr: ["P", "review"], todo: ["T", "human"], spec: ["S", "spec"] };
-const STATUS_GLYPH = { question: "?", rejected: "✕", failed: "!", paused: "⏸", review: "R", new: "N", checking: "C", approved: "…",
+const STATUS_GLYPH = { question: "?", rejected: "✕", failed: "!", paused: "⏸", review: "R", hold: "H", new: "N", checking: "C", approved: "…",
   working: "B", accepting: "A", waiting: "⧗", done: "✓", spec: "S" };
 const FILLED = { build: "onStrong", accept: "onStrong", fail: "onStrong", human: "onBright", review: "onBright" };
-const ATTN = new Set(["question", "rejected", "failed", "paused", "review"]);
+const ATTN = new Set(["question", "rejected", "failed", "paused", "review", "hold"]);
 function icon(glyph, phase, title) {
   const f = FILLED[phase];
   return el("span", { class: "ic" + (f ? " f f-" + f : ""), title, style: { "--c": "var(--" + phase + ")" } }, glyph);
@@ -598,6 +598,7 @@ function itemReason(i) {
     case "pr": return itemMore(i) || i.title;
     case "approval": return fmt("approvalFor", { env: i.environment }).replace(/:$/, "");
     case "incident": return T.reason_incident;
+    case "hold": return T["hold_" + i.hold] ?? fmt("hold_other", { code: i.hold });
     case "todo": return i.secret ? fmt("todoSecret", { name: i.secret.name, envs: i.secret.environments.join(", ") }) : fmt("reason_todo", { spec: i.spec });
     case "spec": return T.specNotHandedOver;
     default: return T["reason_" + i.kind] ?? kindText(i);
@@ -1033,8 +1034,11 @@ const confirmButton = (label, question, payload, cls) => el("button", { type: "b
   "data-k": "confirm:" + payload.repo + ":" + payload.action + ":" + (payload.issue ?? payload.spec), onclick: () => {
   if (confirm(question)) sendAction(payload.repo + ":" + payload.action + ":" + (payload.issue ?? payload.spec), payload);
 } }, label);
-/** Steuerelement einer Aktion ohne Formular (Incident, Voraussetzung, Spec übergeben) oder null */
+const releaseText = (i) => T["release_" + i.stage] ?? "";
+/** Steuerelement einer Aktion ohne Formular (angehaltenes Issue, Incident, Voraussetzung, Spec übergeben) oder null */
 function directControl(repo, i, cls) {
+  if (i.kind === "hold") return confirmButton(T.act_release, fmt("confirmRelease", { n: i.number, reason: itemReason(i), next: releaseText(i) }),
+    { action: "release", repo, issue: i.number, status: i.stage, hold: i.hold }, cls);
   if (i.kind === "incident" && i.number && !i.handed) return confirmButton(T.act_incident, fmt("confirmIncident", { n: i.number }), { action: "incident", repo, issue: i.number }, cls);
   if (i.kind === "todo" && i.issue && !i.secret) return confirmButton(T.act_confirm, fmt("confirmTodo", { item: i.title, n: i.issue.number }),
     { action: "confirm", repo, issue: i.issue.number, status: "question", comment: i.issue.comment, spec: i.spec, item: i.title }, cls);
@@ -1670,6 +1674,7 @@ function renderQueue(items, q) {
 // ---------- Detail der gewählten Zeile ----------
 function nextText(l, i) {
   if (l.kind === "spec") return T.next_spec;
+  if (i && i.kind === "hold") return fmt("next_hold", { next: releaseText(i) });
   if (!i && !l.run && l.ci) return T.waitingCi;
   if (l.status === "waiting") return fmt("next_waiting", { needs: (l.needs ?? []).map((n) => "#" + n).join(", ") || "–" });
   return T["next_" + l.status] ?? "–";

@@ -15,6 +15,7 @@ const word = /^[\w.-]{1,100}$/;
 const positive = (n: unknown) => Number.isSafeInteger(n) && Number(n) > 0;
 const time = (s: unknown) => typeof s === "string" && Number.isFinite(Date.parse(s));
 const text = (s: unknown, re: RegExp) => typeof s === "string" && re.test(s);
+const line = (s: unknown, max: number) => typeof s === "string" && s.length <= max && /^[^\x00-\x1f\x7f]+$/.test(s);
 const slug = (repo: string) => repo.replace("/", "__");
 function check(valid: unknown): asserts valid {
   requireValid(valid, "Invalid factory record or repository mismatch");
@@ -23,7 +24,7 @@ function row(value: unknown): asserts value is Row {
   check(value && typeof value === "object" && !Array.isArray(value));
 }
 
-// Evidence for reconciliation only. No commands, active reservations or cached decisions are written to state/.
+// Evidence for reconciliation only. No commands, active reservations or waiting starts are written to state/.
 function evidence(v: Row): IssueState {
   const out: IssueState = {};
   if (v.restoreHold !== undefined) {
@@ -58,6 +59,29 @@ function evidence(v: Row): IssueState {
     check(text(d?.attempt, attempt) && text(d.stage, word) && text(d.marker, /^[\w:-]{1,100}$/));
     out.delivery = { attempt: d.attempt, stage: d.stage, marker: d.marker, text: "" };
   }
+  return { ...out, ...progress(v) };
+}
+
+/**
+ * What lets an issue go on where it stopped: for which commits the factory already acted, and the finished CI result.
+ * Bound to commit IDs, so a stale value never applies to newer work. Anything malformed is only left out: the runner
+ * then works it out again. A CI wait without a result starts over, because its clock ran while nobody was looking.
+ */
+function progress(v: Row): IssueState {
+  const out: IssueState = {};
+  for (const key of ["updatedFor", "noRebaseFor"] as const) if (text(v[key], sha)) out[key] = v[key];
+  if (typeof v.platform === "boolean") out.platform = v.platform;
+  if (positive(v.lostRetries)) out.lostRetries = v.lostRetries;
+  const r = v.rebased;
+  if (text(r?.from, sha) && text(r.base, sha) && time(r.at)) out.rebased = { from: r.from, base: r.base, at: r.at,
+    ...(text(r.sha, sha) ? { sha: r.sha, ...(typeof r.verified === "boolean" ? { verified: r.verified } : {}) } : {}) };
+  const ci = v.ci;
+  if (text(ci?.sha, sha) && time(ci.since) && ["green", "red", "none"].includes(ci.result)) out.ci = {
+    sha: ci.sha, since: ci.since, result: ci.result, ...(time(ci.at) ? { at: ci.at } : {}), ...(ci.rebase === true ? { rebase: true } : {}),
+    ...(Array.isArray(ci.failing) ? { failing: ci.failing.slice(0, 50).filter(c => line(c?.name, 300) && text(c.state, word)).map(c => ({
+      name: c.name, state: c.state, url: typeof c.url === "string" && /^https:\/\/\S{1,500}$/.test(c.url) ? c.url : null,
+      ...(line(c.app, 100) ? { app: c.app } : {}), ...(positive(c.id) ? { id: c.id } : {}),
+      ...(typeof c.summary === "string" ? { summary: c.summary.slice(0, 4000) } : {}) })) } : {}) };
   return out;
 }
 
