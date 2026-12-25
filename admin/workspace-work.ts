@@ -1,7 +1,12 @@
 // Scoped queue (#148). Only labels and empty controls are server-rendered.
 // Rows, assignment filters and selection belong to the current tab.
+import { DETAIL_CSS, DETAIL_JS } from "./workspace-detail.ts";
+import { NAVIGATION_JS } from "./workspace-navigation.ts";
+
 const copy = {
   en: {
+    choose: "Choose a project", back: "Back to My Work", missingId: "A stable source link is unavailable.",
+    moved: "The selected item is no longer in these results.", gone: "This item is unavailable.",
     refresh: "Refresh", reset: "Reset", retry: "Try again", loading: "Loading your work…",
     search: "Search", placeholder: "Title, repository or ID", project: "Project", allProjects: "All projects",
     assignment: "Assignment", all: "All", mine: "Mine", others: "Others", unassigned: "Unassigned",
@@ -22,6 +27,8 @@ const copy = {
     },
   },
   de: {
+    choose: "Projekt auswählen", back: "Zurück zu „Meine Arbeit“", missingId: "Kein dauerhafter Link zur Quelle verfügbar.",
+    moved: "Die ausgewählte Aufgabe ist nicht mehr in diesen Ergebnissen.", gone: "Diese Aufgabe ist nicht verfügbar.",
     refresh: "Aktualisieren", reset: "Zurücksetzen", retry: "Erneut versuchen", loading: "Aufgaben werden geladen…",
     search: "Suche", placeholder: "Titel, Repository oder ID", project: "Projekt", allProjects: "Alle Projekte",
     assignment: "Zuweisung", all: "Alle", mine: "Mir zugewiesen", others: "Anderen zugewiesen", unassigned: "Nicht zugewiesen",
@@ -46,7 +53,7 @@ const copy = {
 export function workHtml(lang: keyof typeof copy, title: string) {
   const t = copy[lang];
   const options = (keys: (keyof typeof t)[]) => keys.map(k => `<option value="${k}">${t[k]}</option>`).join("");
-  return `<div class="work-head"><h1>${title}</h1>
+  return `<div id="work-list"><div class="work-head"><h1>${title}</h1>
     <button id="work-refresh" type="button" disabled>${t.refresh}</button>
   </div>
   <fieldset id="work-filters" disabled>
@@ -65,10 +72,12 @@ export function workHtml(lang: keyof typeof copy, title: string) {
         ${group === "delegated" ? `<label><input type="checkbox" id="work-mine" autocomplete="off"> ${t.myJobs}</label>` : ""}
         <ul></ul>
       </details>`).join("")}
-  </div>`;
+  </div></div>
+  <dialog id="work-detail" aria-labelledby="item-title"></dialog>`;
 }
 
 export const WORK_CSS = `
+${DETAIL_CSS}
 .work-head { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:.75rem; margin-bottom:1rem }
 .work-head h1 { margin:0 }
 #work-filters { display:flex; flex-wrap:wrap; align-items:end; gap:.75rem; margin:0; padding:0; border:0; min-width:0 }
@@ -96,19 +105,16 @@ export const WORK_CSS = `
 .work-row { font:inherit; color:inherit; text-align:left; display:grid; grid-template-columns:minmax(0,1fr) auto; gap:.35rem .6rem;
   cursor:pointer; width:100%; padding:.9rem 1.1rem; background:transparent; border:0; overflow-wrap:anywhere }
 .work-row:hover { background:var(--soft) }
-.work-row[aria-expanded=true] { background:var(--sel); box-shadow:inset .2rem 0 var(--accent) }
+.work-row[aria-current=true] { background:var(--sel); box-shadow:inset .2rem 0 var(--accent) }
 .work-row:focus-visible { outline-offset:-.2rem }
 .work-row::after { content:""; width:.45rem; height:.45rem; border-right:2px solid var(--muted); border-bottom:2px solid var(--muted);
-  transform:rotate(45deg); grid-column:2; grid-row:1/4; align-self:center }
-.work-row[aria-expanded=true]::after { transform:rotate(225deg) }
-.work-meta,.work-detail { display:flex; flex-wrap:wrap; gap:.35rem 1rem; align-items:baseline; font-size:.875rem; color:var(--muted) }
+  transform:rotate(-45deg); grid-column:2; grid-row:1/4; align-self:center }
+.work-meta { display:flex; flex-wrap:wrap; gap:.35rem 1rem; align-items:baseline; font-size:.875rem; color:var(--muted) }
 .work-meta b { color:var(--accent) }
 .work-meta b.urgent { color:var(--failText) }
 .work-meta b.question { color:var(--warnText) }
 .work-meta time,.work-meta .age { margin-left:auto; font-variant-numeric:tabular-nums }
 .work-meta code { font-size:.94em }
-.work-detail { background:var(--soft); padding:.85rem 1.1rem; box-shadow:inset .2rem 0 var(--accent) }
-.work-detail a { font-weight:650 }
 `;
 
 export const WORK_JS = `
@@ -140,34 +146,8 @@ export const WORK_JS = `
     return time;
   }
   const ref = item => item.repo + (item.number ? "#" + item.number : "");
-  function detail(item) {
-    const panel = el("div", null, "work-detail");
-    if (item.stage) panel.append(el("span", t.stage + " · factory:" + item.stage));
-    if (item.assignmentSource !== "unknown") panel.append(el("span", t[item.assignmentSource] + " · " + t[item.assignment]));
-    if (item.since) panel.append(el("span", t.since + " " + new Date(item.since).toLocaleString(lang)));
-    if (item.blocker) panel.append(el("span", t.blockedBy + " " + ref(item.blocker)));
-    if (item.delegatedByMe) panel.append(el("span", t.myJob));
-    if (item.reason === "question") panel.append(el("span", item.actions.includes("answer") ? t.answer : t.cannotAnswer));
-    if (item.url) {
-      const url = new URL(item.url, location.origin);
-      const draft = item.type === "draft";
-      if (draft ? url.origin === location.origin && item.actions.includes("continue") : url.origin === "https://github.com") {
-        const link = el("a", draft ? t.resume : t.source);
-        link.href = url.href;
-        link.rel = "noopener noreferrer";
-        link.target = "_blank";
-        panel.append(link);
-      }
-    }
-    return panel;
-  }
-  function expand(button, item) {
-    const open = !!item;
-    button.setAttribute("aria-expanded", String(open));
-    if (open) button.after(detail(item));
-    else button.nextElementSibling?.remove();
-    selected = item?.key;
-  }
+  ${DETAIL_JS}
+  ${NAVIGATION_JS}
   function row(item) {
     const li = el("li"), button = el("button", null, "work-row");
     li.dataset.key = item.key;
@@ -178,14 +158,10 @@ export const WORK_JS = `
     context.append(el("code", ref(item)), el("span", item.projects.map(id => projects.get(id)).join(" · ")));
     button.type = "button";
     button.append(meta, el("strong", item.title || ref(item)), context);
-    button.setAttribute("aria-expanded", "false");
-    button.addEventListener("click", () => {
-      const old = results.querySelector('[aria-expanded="true"]');
-      if (old) expand(old);
-      if (button !== old) expand(button, item);
-    });
+    button.setAttribute("aria-haspopup", "dialog");
+    button.setAttribute("aria-current", String(item.key === selected));
+    button.addEventListener("click", () => openRow(item));
     li.append(button);
-    if (item.key === selected) expand(button, item);
     return li;
   }
   function matches(item, query) {
@@ -206,7 +182,8 @@ export const WORK_JS = `
       if (!Number.isFinite(x) || !Number.isFinite(y)) return Number.isFinite(y) - Number.isFinite(x);
       return sort.value === "oldest" ? x - y : y - x;
     });
-    if (!visible.some(item => item.key === selected)) selected = undefined;
+    if (!visible.some(item => item.key === selected)) selected = selectedProject = undefined;
+    updateLinks(project.value || (selected && selectedProject));
     const active = document.activeElement, focused = active.closest("li[data-key]")?.dataset.key;
     const scroll = window.scrollY;
     for (const group of groups) {
@@ -227,13 +204,13 @@ export const WORK_JS = `
       if (focused) {
         const li = [...results.querySelectorAll("li[data-key]")].find(node => node.dataset.key === focused);
         if (li?.closest("details")) li.closest("details").open = true;
-        const link = active.tagName === "A" && li?.querySelector("a");
-        (link || li?.querySelector("button") || search).focus({preventScroll:true});
+        (li?.querySelector("button") || search).focus({preventScroll:true});
       }
       window.scrollTo(0, scroll);
     }
   }
   function reset() {
+    selected = selectedProject = undefined;
     project.value = search.value = "";
     assignment.value = "all";
     sort.value = "priority";
@@ -242,7 +219,9 @@ export const WORK_JS = `
   }
   function purge() {
     ++generation;
-    queue = selected = undefined;
+    queue = selected = selectedProject = activeProject = undefined;
+    closePanel();
+    updateLinks();
     nextRefresh = 0;
     projects.clear();
     results.hidden = filters.disabled = true;
@@ -257,39 +236,64 @@ export const WORK_JS = `
   async function load() {
     if (sessionGuard.closed) return;
     const current = ++generation;
+    const showingDetail = itemRef !== null;
+    if (showingDetail) {
+      if (!page.open) page.showModal();
+      if (!/^[A-Za-z0-9_-]{40,2048}$/.test(itemRef)) return detailMessage(t.gone, false);
+      if (!page.children.length) page.append(el("p", t.loading));
+    }
     nextRefresh = Date.now() + 5 * 60_000;
     // Keep focus on the refresh control while loading, including on retry.
     refresh.setAttribute("aria-disabled", "true");
-    status.classList.toggle("warn", false);
-    status.textContent = t.loading;
+    if (!showingDetail) {
+      status.classList.toggle("warn", false);
+      status.textContent = t.loading;
+    }
     try {
-      const res = await fetch("/workspace/work?revision=" + encodeURIComponent(revision), {
+      const params = new URLSearchParams({revision});
+      if (showingDetail) params.set("ref", itemRef);
+      const res = await fetch("/workspace/work?" + params, {
         cache:"no-store", redirect:"manual", signal:AbortSignal.timeout(30000)
       });
       if (current !== generation) return;
-      if (res.type === "opaqueredirect" || [401,403,409].includes(res.status)) return sessionGuard.restart();
+      if (res.status === 409) { purge(); return location.reload(); }
+      if (res.type === "opaqueredirect" || [401,403].includes(res.status)) return sessionGuard.restart();
+      if (showingDetail && res.status === 404) return detailMessage(t.gone, false);
       if (!res.ok) throw new Error("Queue unavailable");
       const body = await res.json();
       if (current !== generation) return;
       if (body.login !== login || body.revision !== revision) return sessionGuard.restart();
       const previous = project.value;
       projects.clear();
-      project.replaceChildren(new Option(t.allProjects, ""));
+      if (!showingDetail) project.replaceChildren(new Option(t.allProjects, ""));
       for (const {id,name} of body.projects) {
         const label = name + " (" + id + ")";
         projects.set(id, label);
-        project.add(new Option(label, id));
+        if (!showingDetail) project.add(new Option(label, id));
       }
-      if (projects.has(previous)) project.value = previous;
+      if (showingDetail) return showDetail(body);
+      const initial = new URL(location.href).searchParams.getAll("project");
+      const filter = !queue && initial.length === 1 ? initial[0] : previous;
+      if (projects.has(filter)) project.value = filter;
       if (!Array.isArray(body.items) || body.items.some(item => !groups.includes(item.group) ||
           !item.projects.length || !item.projects.every(id => projects.has(id)))) throw new Error("Incomplete queue");
+      const prior = queue?.items.find(i => i.key === selected)?.contexts.find(c => c.project === selectedProject);
       queue = body;
+      if (prior && !queue.items.some(i => i.contexts.some(c => c.identity === prior.identity))) selected = undefined;
+      if (pending) restore(pending);
       updated = new Date().toLocaleTimeString(lang, {hour:"2-digit", minute:"2-digit"});
       results.hidden = filters.disabled = false;
       refresh.textContent = queue.incomplete ? t.retry : t.refresh;
-      render(true);
+      render(!pending);
+      if (pending) position(pending);
+      pending = undefined;
     } catch {
       if (current !== generation) return;
+      if (showingDetail) return detailMessage(t.unavailable, true);
+      if (queue) {
+        remember();
+        pending = history.state?.list;
+      }
       purge();
       nextRefresh = Date.now() + 5 * 60_000;
       status.classList.add("warn");
@@ -302,10 +306,14 @@ export const WORK_JS = `
   refresh.addEventListener("click", () => { if (refresh.getAttribute("aria-disabled") !== "true") load(); });
   get("reset").addEventListener("click", reset);
   search.addEventListener("input", () => render());
-  for (const input of [assignment, project, sort, mine]) input.addEventListener("change", () => render());
+  project.addEventListener("change", () => {
+    selected = selectedProject = undefined;
+    render();
+  });
+  for (const input of [assignment, sort, mine]) input.addEventListener("change", () => render());
   window.addEventListener("session-ended", purge);
   window.addEventListener("session-unavailable", purge);
   window.addEventListener("session-validated", () => { if (Date.now() >= nextRefresh) load(); });
-  load();
+  route();
 })();
 `;

@@ -40,7 +40,7 @@ function host(t: TestContext, repos = [ra, rb, shared]) {
   ];
   const publish = () => activateWorkspace(cfg, { draft }, previewWorkspace(cfg, { draft }).approval, "QUEUE-1", "maintainer").revision;
   const revision = publish();
-  const sources: QueueSources = { read: async () => [] };
+  const sources: QueueSources = { read: async () => [], historical: async () => null };
   const serve = createHandler(() => cfg, undefined, undefined, sources);
   async function request(login: string, path = "/workspace/work", method = "GET") {
     return serve(new Request("https://factory.example.org" + path, { method, headers: { "x-forwarded-user": login } }));
@@ -316,4 +316,236 @@ test("a positive direct request survives a partial reviewer list without inferri
   assert.equal(mine.incomplete, true);
   assert.equal(mine.items[0].assignment, "mine");
   assert.equal((await queue("both")).items[0].assignment, "unknown");
+});
+
+test("bookmarks identify the object and chosen project across a rename, reordering and a different viewer", async t => {
+  const { queue, request, sources } = host(t);
+  const records = [
+    fact(7, { sourceId: "issue-A", title: "Initial title", sourceRevision: earlier }),
+    fact(12, { sourceId: "issue-B", since: later }),
+    fact(19, { sourceId: undefined }),
+  ];
+  sources.read = async (_, repo) => repo === shared ? records : [fact(7, { sourceId: repo + "-07" })];
+  const initial = await queue();
+  const row = initial.items.find(i => i.repo === shared && i.number === 7)!;
+  const [a, b] = row.contexts;
+  assert.deepEqual([a.project, b.project], ["sample-a", "sample-b"]);
+  assert.match(a.ref, /^[a-zA-Z0-9_-]{40,2048}$/);
+  assert.notEqual(a.ref, b.ref);
+  assert.equal(new Set(initial.items.filter(i => i.number === 7).flatMap(i => i.contexts.map(c => c.ref))).size, 4);
+  assert.deepEqual(initial.items.find(i => i.number === 19)?.contexts, []);
+  assert.doesNotMatch(JSON.stringify(initial), /issue-A|issue-B/);
+  const get = (login: string, ref: string) => request(login, "/workspace/work?ref=" + ref);
+  records[0].title = "Renamed";
+  records[0].sourceRevision = later;
+  records.reverse();
+  const res = await get("mixed", a.ref);
+  assert.equal(res.status, 200);
+  assert.equal(res.headers.get("cache-control"), "no-store");
+  const data = await res.json();
+  assert.equal(data.login, "mixed");
+  assert.equal(data.items, undefined);
+  assert.equal(data.selection.source, "github");
+  assert.equal(data.selection.project, "sample-a");
+  assert.equal(data.selection.ref, a.ref);
+  assert.equal(data.selection.item.title, "Renamed");
+  assert.equal(data.selection.item.sourceRevision, later);
+  assert.deepEqual(data.selection.item.actions, []);
+  const next = (await (await get("both", b.ref)).json()).selection;
+  assert.equal(next.item.key, row.key);
+  assert.equal(next.project, "sample-b");
+  assert.ok(next.item.actions.includes("answer"));
+  for (const ref of [a.ref, b.ref, "A".repeat(43), "", "bad", a.ref + "&ref=" + b.ref]) {
+    const denied = await get("alice", ref);
+    assert.equal(denied.status, 404);
+    assert.deepEqual(await denied.json(), { error: "not-found" });
+  }
+  records.pop();
+  assert.equal((await get("both", a.ref)).status, 404);
+  records.push(fact(7, { sourceId: "replacement", title: "Renamed" }));
+  assert.equal((await get("both", a.ref)).status, 404);
+});
+
+test("history opens closed, completed and merged work read-only, with no history requests on lists or active items", async t => {
+  const repo = "Example/Project-A";
+  const { sources, queue, request } = host(t, [repo, rb, shared]);
+  let rows = [fact(1, { sourceId: "issue-old" }), fact(2, { sourceId: "issue-done" }),
+    pr(3, { sourceId: "pull-merged", requested: true }), fact(4, { sourceId: "issue-active" })];
+  const calls: string[] = [];
+  sources.read = async (_, name) => name === repo ? rows : [];
+  const archive: WorkFact[] = [
+    { ...rows[0], terminal: "closed", title: "Waiting for @private-actor" },
+    { ...rows[1], terminal: "completed", stage: "done" },
+    { ...rows[2], terminal: "merged", sourceRevision: "b".repeat(40) },
+  ];
+  sources.historical = async (_, name, type, number) => {
+    calls.push(name + "/" + type + "/" + number);
+    return { sourceRevision: later, ...archive[number - 1], since: later, assignment: ["private-actor"] };
+  };
+  const original = (await queue("alice")).items;
+  const get = async (number: number) => {
+    const context = original.find(i => i.number === number)!.contexts[0];
+    const res = await request("alice", "/workspace/work?ref=" + context.ref);
+    assert.equal(res.status, 200);
+    assert.equal(res.headers.get("cache-control"), "no-store");
+    const data = await res.json();
+    assert.equal(data.items, undefined);
+    assert.equal(data.selection.project, context.project);
+    assert.equal(data.selection.ref, context.ref);
+    assert.equal(data.selection.item.contexts[0].identity, context.identity);
+    return data.selection;
+  };
+  rows = [{ ...rows[1], stage: "done" }, rows[3]];
+  const active = (await queue("alice")).items;
+  assert.deepEqual(active.map(i => i.number), [4]);
+  assert.deepEqual((await get(4)).item.actions, ["answer", "github"]);
+  assert.deepEqual(calls, []);
+  for (const record of archive) {
+    const selection = await get(record.number);
+    const { item } = selection;
+    assert.deepEqual(selection.related, []);
+    assert.equal(item.group, "history");
+    assert.equal(item.reason, record.terminal);
+    assert.equal(item.actor, "none");
+    assert.equal(item.assignment, "unknown");
+    assert.equal(item.since, later);
+    assert.equal(item.sourceRevision, record.sourceRevision ?? later);
+    assert.deepEqual(item.actions, ["github"]);
+    assert.equal(item.url, "https://github.com/" + repo + (record.type === "issue" ? "/issues/" : "/pull/") + record.number);
+    assert.doesNotMatch(JSON.stringify(selection), /private-actor|issue-old|issue-done|pull-merged/);
+  }
+  assert.deepEqual(calls, [repo + "/issue/1", repo + "/issue/2", repo + "/pr/3"]);
+});
+
+test("missing, nonterminal and replaced history are indistinguishable, provider failures are retryable", async t => {
+  const { sources, request, queue } = host(t);
+  const issue = fact(7, { sourceId: "issue-7" });
+  sources.read = async (_, repo) => repo === ra ? [issue] : [];
+  const path = "/workspace/work?ref=" + (await queue("alice")).items[0].contexts[0].ref;
+  sources.read = async () => [];
+  const closed: WorkFact = { ...issue, terminal: "closed" };
+  for (const record of [null, issue, { ...closed, sourceId: "replacement" },
+    { ...closed, number: 8 }, { ...closed, type: "pr" as const }]) {
+    sources.historical = async () => record;
+    const res = await request("alice", path);
+    assert.equal(res.status, 404);
+    assert.deepEqual(await res.json(), { error: "not-found" });
+  }
+  sources.historical = async () => { throw new Error("private upstream failure"); };
+  const failed = await request("alice", path);
+  assert.equal(failed.status, 503);
+  assert.deepEqual(await failed.json(), { error: "unavailable" });
+  sources.historical = async () => closed;
+  assert.equal((await request("alice", path)).status, 200);
+});
+
+test("shared history checks the whole scope before lookup and again before returning the result", async t => {
+  const { queue, sources, request, draft, publish } = host(t);
+  const issue = fact(7, { sourceId: "private", title: "Private history" });
+  sources.read = async (_, repo) => repo === shared ? [issue] : [];
+  const ref = (await queue()).items[0].contexts[0].ref;
+  const path = "/workspace/work?ref=";
+  let lookups = 0, reads = 0;
+  sources.read = async () => { reads++; return []; };
+  sources.historical = async () => {
+    lookups++;
+    draft.memberships = draft.memberships.filter(m => m.login !== "both" || m.project !== "sample-b");
+    publish();
+    return { ...issue, terminal: "closed" };
+  };
+  const altered = (ref[0] === "A" ? "B" : "A") + ref.slice(1);
+  for (const [login, key] of [["alice", ref], ["both", altered]]) {
+    const denied = await request(login, path + key);
+    assert.equal(denied.status, 404);
+    assert.deepEqual(await denied.json(), { error: "not-found" });
+  }
+  assert.equal(lookups, 0);
+  assert.equal(reads, 0);
+  const changed = await request("both", path + ref);
+  assert.equal(changed.status, 409);
+  assert.deepEqual(await changed.json(), { error: "scope-changed" });
+  assert.equal((await request("both", path + ref)).status, 404);
+  assert.equal(lookups, 1);
+});
+
+test("link resolution never substitutes another project and revalidates a pending read", async t => {
+  const { queue, draft, request, sources, publish } = host(t);
+  const read = async () => [fact(7, { sourceId: "shared" })];
+  sources.read = read;
+  const item = (await queue()).items.find(r => r.repo === shared)!;
+  const [a, b] = item.contexts.map(c => "/workspace/work?ref=" + c.ref);
+  let changed = false;
+  sources.read = async () => {
+    if (!changed) {
+      changed = true;
+      draft.projects[0].repositories = [ra];
+      publish();
+    }
+    return read();
+  };
+  assert.equal((await request("both", a)).status, 409);
+  assert.equal((await request("both", a)).status, 404);
+  assert.equal((await request("both", b)).status, 200);
+  sources.read = async (_, repo) => {
+    if (repo === shared) throw new Error("restricted provider text");
+    return read();
+  };
+  const retry = await request("both", b);
+  assert.equal(retry.status, 503);
+  assert.deepEqual(await retry.json(), { error: "unavailable" });
+  sources.read = read;
+  assert.equal((await request("both", b)).status, 200);
+});
+
+test("related references are bidirectional, restricted to scoped targets, and resolve independently", async t => {
+  const { queue, request, sources } = host(t);
+  sources.read = async (_, repo) => repo === ra ? [
+    fact(1, { sourceId: "one", stage: "waiting", blockers: [{ repo: shared, number: 42 }, { repo: ra, number: 2 }] }),
+    fact(2, { sourceId: "two" }),
+    pr(3, { sourceId: "three", factoryIssue: 2, requested: true, assignment: ["both"] }),
+  ] : repo === shared ? [fact(42, { title: "Restricted", sourceId: "restricted" })] : [];
+  const get = async (login: string, ref: string) => {
+    const res = await request(login, "/workspace/work?ref=" + ref);
+    assert.equal(res.status, 200);
+    return (await res.json()).selection;
+  };
+  const ref = (await queue()).items.find(i => i.number === 1)!.contexts[0].ref;
+  const broad = await get("both", ref);
+  assert.equal(broad.related.length, 2);
+  const narrow = await get("alice", ref);
+  assert.doesNotMatch(JSON.stringify(narrow), /Restricted|example\/shared|sample-b|private/);
+  assert.deepEqual(narrow.related.map(r => r.relation), ["blockedBy"]);
+  const next = await get("alice", narrow.related[0].contexts[0].ref);
+  assert.equal(next.item.number, 2);
+  assert.deepEqual(next.related.map(r => r.relation).sort(), ["blocks", "pr"]);
+  const review = await get("alice", next.related.find(r => r.relation === "pr").contexts[0].ref);
+  assert.equal(review.item.type, "pr");
+  assert.equal(review.related[0].relation, "issue");
+});
+
+test("a factory PR replaces its issue in My Work without breaking the issue bookmark or either relationship", async t => {
+  const { sources, queue, request } = host(t);
+  const issue = fact(4, { sourceId: "fixed-issue" });
+  const records = [issue];
+  sources.read = async (_, repo) => repo === ra ? records : [];
+  sources.historical = async () => assert.fail("both records are active");
+  const open = async (ref: string) => {
+    const result = await request("both", "/workspace/work?ref=" + ref);
+    assert.equal(result.status, 200);
+    return (await result.json()).selection;
+  };
+  const link = (await queue()).items[0].contexts[0].ref;
+  records.push(pr(9, { sourceId: "fixed-pr", factoryIssue: 4 }));
+  assert.deepEqual((await queue()).items.map(i => i.number), [4]);
+  const related = (await open(link)).related[0];
+  assert.equal(related.relation, "pr");
+  const pull = related.contexts[0].ref;
+  assert.equal((await open(pull)).item.group, "waiting");
+  issue.stage = "review";
+  assert.deepEqual((await queue()).items.map(i => i.number), [9]);
+  const original = await open(link);
+  assert.equal(original.item.number, 4);
+  assert.equal(original.item.stage, "review");
+  assert.equal(original.related[0].number, 9);
+  assert.equal((await open(pull)).related[0].number, 4);
 });

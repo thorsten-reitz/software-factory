@@ -2,14 +2,27 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { WORK_JS } from "./workspace-work.ts";
 
-// Small DOM for the script actually served to the tab. No storage or item detail API.
-function tab() {
+// Exercise the served script against a small DOM and independent history entries.
+function tab(initial = "https://factory.example.org/workspace", saved: unknown = null, lang = "en") {
   let y = 0, restarts = 0, active: Node;
   class Node extends EventTarget {
     tagName: string;
     dataset: Record<string, string> = {};
     attributes = new Map<string, string>();
-    classList = { toggle() {} };
+    classes = new Set<string>();
+    classList = {
+      toggle: (name: string, value: boolean) => value ? this.classes.add(name) : this.classes.delete(name),
+      contains: (name: string) => this.classes.has(name),
+      remove: (name: string) => this.classes.delete(name),
+      add: (name: string) => this.classes.add(name),
+    };
+    href = "";
+    open = false;
+    showModal() { this.open = true; }
+    close() { this.open = false; }
+    scrollIntoView() {}
+    hasAttribute(key: string) { return this.attributes.has(key); }
+    cloneNode() { return Object.assign(new Node(this.tagName), { href:this.href }); }
     children: Node[] = [];
     parent?: Node;
     hidden = false;
@@ -48,24 +61,46 @@ function tab() {
   get("sort").value = "priority";
   get("assignment").value = "all";
   active = get("refresh");
-  const identity = { login: "alice", revision: "v1" };
-  const win = Object.assign(new EventTarget(), { scrollY: 250, scrollTo(_: number, top: number) { y = top; } });
+  const identity = { login: "alice", revision: "v1", history: "alice-v1" };
+  const location = { origin: "https://factory.example.org", href: initial };
+  const entries = [{ url: initial, state: saved }];
+  const history = {
+    get state() { return entries.at(-1)!.state; },
+    replaceState(state: unknown, _: string, url = location.href) {
+      entries[entries.length - 1] = { state, url: location.href = String(url) };
+    },
+    pushState(state: unknown, _: string, url: string) {
+      entries.push({ state, url: location.href = String(url) });
+    },
+  };
+  const win = Object.assign(new EventTarget(), { history, scrollY: 250, scrollTo(_: number, top: number) { y = top; } });
+  let clipboard = "";
+  const projects = Object.assign(new Node("a"), {href:location.origin + "/workspace?view=projects"});
   const doc = {
-    documentElement: { lang: "en" }, body: { dataset: identity }, get activeElement() { return active; },
+    querySelectorAll: (selector: string) => selector === "nav a" ? [projects] : [], documentElement: { lang, dataset: { theme: "navy" } }, body: { dataset: identity }, get activeElement() { return active; },
     getElementById: (id: string) => get(id.slice(5)), createElement: (tag: string) => new Node(tag),
   };
   const requests: ((r: Response) => void)[] = [];
   const fetch = (url: string) => {
-    assert.equal(url, "/workspace/work?revision=v1");
+    assert.match(url, /^\/workspace\/work\?revision=v1(?:&ref=[a-zA-Z0-9_-]+)?$/);
     return new Promise<Response>(resolve => requests.push(resolve));
   };
-  new Function("document","window","sessionGuard","fetch","Option","location", WORK_JS)(
-    doc, win, { restart() { ++restarts; } }, fetch, Node, { origin: "https://factory.example.org" },
+  new Function("document","window","sessionGuard","fetch","Option","location","navigator", WORK_JS)(
+    doc, win, { restart() { ++restarts; } }, fetch, Node, location, { clipboard:{ writeText:async (value: string) => { clipboard = value; } } },
   );
   return {
-    get, requests, state: () => ({ active, y, restarts }),
+    get, requests, history, location, projects, copied: () => clipboard, state: () => ({ active, y, restarts }),
+    back() {
+      entries.pop();
+      location.href = entries.at(-1)!.url;
+      win.dispatchEvent(new Event("popstate"));
+    },
     event: (name: string) => win.dispatchEvent(new Event("session-" + name)),
     rows: (id = "decisions") => get(id).querySelectorAll("li[data-key]"),
+    async fail(status: number) {
+      requests.shift()!(new Response("", {status}));
+      await new Promise(resolve => setImmediate(resolve));
+    },
     async show(items: unknown[], extra = {}) {
       requests.shift()!(Response.json({ ...identity, projects: [{ id: "a", name: "Alpha" }, { id: "b", name: "Beta" }], items, ...extra }));
       await new Promise(resolve => setImmediate(resolve));
@@ -74,11 +109,12 @@ function tab() {
 }
 
 test("My Work filters one shared row, restores focus and selection on refresh, then forgets stale results", async () => {
-  const { get, requests, state, event, rows, show } = tab();
+  const { get, requests, state, event, rows, show, projects } = tab();
   const item = { key: "q", repo: "org/repo", number: 7, group: "decisions", title: "Question", projects: ["a", "b"],
     assignment: "mine", assignmentSource: "assignees", reason: "question", actor: "you", actions: ["answer"],
-    since: "2026-03-04", url: "https://github.com/org/repo/issues/7" };
-  const other = { ...item, key: "r", number: 8, projects: ["a"], title: "Review", assignment: "others", since: "2026-01-03" };
+    contexts: [{project:"a", ref:"a".repeat(50), identity:"alpha"}, {project:"b", ref:"b".repeat(50), identity:"beta"}],
+    type:"issue", since: "2026-03-04", url: "https://github.com/org/repo/issues/7" };
+  const other = { ...item, key: "r", number: 8, contexts: [], projects: ["a"], title: "Review", assignment: "others", since: "2026-01-03" };
   const job = { ...item, key: "j", group: "delegated", reason: "running", delegatedByMe: true };
   const change = (id: string, value: string) => { get(id).value = value; get(id).fire(id === "search" ? "input" : "change"); };
   const keys = (id?: string) => rows(id).map(row => row.dataset.key);
@@ -101,17 +137,28 @@ test("My Work filters one shared row, restores focus and selection on refresh, t
   const button = rows()[0].querySelector("button");
   button.focus();
   button.fire("click");
+  assert.equal(get("detail").querySelector("h1").textContent, "Choose a project");
+  assert.equal(requests.length, 0);
+  get("detail").querySelectorAll("button")[1].fire("click");
+  await show([], { selection: { item, ref:item.contexts[0].ref, project:"a", related:[] } });
+  assert.equal(get("detail").querySelector("h1").textContent, "Question");
+  get("detail").fire("cancel");
+  await show([item, other]);
   get("refresh").fire("click");
   await show([item, other]);
   assert.equal(state().active, rows()[0].querySelector("button"));
   assert.equal(state().y, 250);
-  assert.equal(state().active.getAttribute("aria-expanded"), "true");
+  assert.equal(state().active.getAttribute("aria-current"), "true");
   assert.equal(get("search").value, "#7");
+  assert.equal(new URL(projects.href).searchParams.get("project"), "a");
+  change("project", "b");
+  assert.equal(new URL(projects.href).searchParams.get("project"), "b");
   get("refresh").fire("click");
   await show([{ ...item, assignment: "others" }, other]);
   assert.deepEqual(keys(), []);
   get("reset").fire("click");
   assert.deepEqual(keys(), ["q", "r"]);
+  assert.equal(new URL(projects.href).searchParams.get("project"), null);
   get("refresh").fire("click");
   event("unavailable");
   await show([item]);
@@ -120,4 +167,87 @@ test("My Work filters one shared row, restores focus and selection on refresh, t
   event("validated");
   await show([other], { revision: "v2" });
   assert.equal(state().restarts, 1);
+});
+
+const a = {project:"a", identity:"first-a", ref:"A".repeat(120)};
+const b = {project:"b", identity:"first-b", ref:"B".repeat(120)};
+const other = {project:"b", identity:"second-b", ref:"C".repeat(120)};
+const first = {
+  key:"org/shared/issue/8", number:8, repo:"org/shared", projects:["a","b"], contexts:[a,b], type:"issue",
+  assignment:"mine", assignmentSource:"assignees", actor:"you", actions:["github"], group:"waiting",
+  title:"Find this item", reason:"ci", since:"2026-03-04", url:"https://github.com/org/shared/issues/8",
+};
+const second = { ...first, key:"org/rb/issue/8", repo:"org/rb", projects:["b"], contexts:[other], title:"Other item" };
+const selection = { project:"b", ref:b.ref, item:first, related:[{...second,relation:"blocks"}] };
+
+test("related drilldown keeps return state private, restores in German and never falls back to another identity", async () => {
+  const w = tab();
+  await w.show([first, second]);
+  const change = (name: string, value: string) => {
+    w.get(name).value = value;
+    w.get(name).fire(name === "search" ? "input" : "change");
+  };
+  change("search", "Find this");
+  change("assignment", "mine");
+  change("sort", "oldest");
+  change("project", "b");
+  w.get("waiting").open = true;
+  w.get("mine").checked = true;
+  w.rows("waiting")[0].querySelector("button").fire("click");
+  assert.equal(new URL(w.location.href).searchParams.get("item"), b.ref);
+  await w.show([], {selection});
+  const panel = w.get("detail");
+  assert.ok(panel.open);
+  panel.querySelectorAll("button").find(n => n.dataset.action === "maximize")!.fire("click");
+  assert.ok(panel.classList.contains("maximized"));
+  panel.querySelectorAll("button").find(n => n.dataset.action === "copy")!.fire("click");
+  assert.equal(w.copied(), w.location.origin + "/workspace?item=" + b.ref);
+  assert.doesNotMatch(JSON.stringify(w.history.state), /Find this item|org\/shared|github|alice@/);
+  panel.querySelectorAll("a").find(n => n.dataset.action === "related")!.fire("click");
+  assert.equal(new URL(w.location.href).searchParams.get("item"), other.ref);
+  await w.fail(503);
+  assert.equal(panel.querySelector("h1").textContent, "Your work could not be loaded.");
+  panel.querySelectorAll("button").find(n => n.textContent === "Try again")!.fire("click");
+  const next = {selection:{ ...selection, item:second, ref:other.ref, related:[] }};
+  await w.show([], next);
+  assert.equal(panel.querySelector("h1").textContent, "Other item");
+
+  const reloaded = tab(w.location.href, w.history.state, "de");
+  await reloaded.show([], next);
+  reloaded.get("detail").fire("cancel");
+  await reloaded.show([second, {...first, contexts:[a, {...b, ref:"D".repeat(120)}]}]);
+  assert.equal(reloaded.get("search").value, "Find this");
+  assert.equal(reloaded.get("project").value, "b");
+  assert.equal(reloaded.get("assignment").value, "mine");
+  assert.equal(reloaded.get("sort").value, "oldest");
+  assert.ok(reloaded.get("mine").checked && reloaded.get("waiting").open);
+  assert.equal(reloaded.rows("waiting").length, 1);
+  assert.equal(reloaded.state().active, reloaded.rows("waiting")[0].querySelector("button"));
+  assert.equal(reloaded.state().y, 250);
+  assert.equal(reloaded.state().active.getAttribute("aria-current"), "true");
+
+  w.back();
+  await w.show([], {selection});
+  assert.equal(panel.querySelector("h1").textContent, first.title);
+  w.back();
+  await w.show([second, {...first, contexts:[other]}]);
+  assert.match(w.get("status").textContent, /no longer in these results/);
+  assert.equal(w.state().active.getAttribute("aria-current"), "false");
+});
+
+test("malformed links, mismatched contexts and a stale account never display other items or return data", async () => {
+  for (const query of ["?item=", "?item=bad", "?item=" + a.ref + "&item=" + b.ref]) {
+    const w = tab("https://factory.example.org/workspace" + query);
+    assert.equal(w.requests.length, 0);
+    assert.equal(w.get("detail").querySelector("h1").textContent, "This item is unavailable.");
+  }
+  const w = tab("https://factory.example.org/workspace?item=" + a.ref,
+    {scope:"another-account", list:{search:"private"}});
+  await w.show([], {selection});
+  assert.equal(w.get("detail").querySelector("h1").textContent, "This item is unavailable.");
+  assert.equal(w.history.state, null);
+  w.get("detail").fire("cancel");
+  await w.show([first]);
+  assert.equal(w.get("search").value, "");
+  assert.equal(w.rows("waiting")[0].querySelector("button").getAttribute("aria-current"), "false");
 });

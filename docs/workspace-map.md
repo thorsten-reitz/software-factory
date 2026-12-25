@@ -68,18 +68,30 @@ Keep the JSON draft, review output and history private. Copy the reviewed draft 
 
 Open `/workspace` as a project member. Operators still land in the console at `/` and need their own project grant to switch to the workspace.
 
-**Decisions** combines eligible work across every permitted project. The default order is incidents and critical failures, clarifications, failed or interrupted work, reviews, then routine dependency updates. Older decisions come first within each priority. Expand a row to see the source, assignment evidence, observed time and any visible blocker. GitHub checks your permissions when you follow a source link. My Work cannot submit replies, change assignments or start jobs.
+**Decisions** combines eligible work across every permitted project. The default order is incidents and critical failures, clarifications, failed or interrupted work, reviews, then routine dependency updates. Older decisions come first within each priority. My Work cannot submit replies, change assignments or start jobs.
 
 - **Assignment** filters the list using explicit issue assignees and PR review requests. A direct match takes precedence over co-assignees. Team requests appear under Others with a team label. Unknown assignments are separate from confirmed unassigned work. Assignment never grants access.
 - **Waiting** includes dependencies, CI, queued jobs and decisions requiring someone else. Missing wait times stay unknown. A hidden dependency is described generically. Clarifications require contributor or owner rights in every linked project and current runner trust.
 - **Delegated to the factory** includes all visible active jobs. **Only jobs I delegated** needs explicit evidence from the intake label, a confirmed handover or a matching running dependency review. Assignment and authorship do not establish who delegated a job.
 - **Recent drafts** shows whether a provider is connected. The current release exercises editable drafts with a synthetic provider only.
 
-A shared item appears once with both project contexts and matches either project filter. Search, selection and filters stay in this tab. Use **Refresh** for a current overview. Visible tabs also refresh the queue after five minutes. An incomplete result marks missing data and offers a retry. A failed read clears the affected results. A changed account or access revision invalidates the old view.
+Use **Refresh** for a current overview. Visible tabs also refresh the queue after five minutes. An incomplete result marks missing data and offers a retry. A failed read clears the affected results.
+
+### Open and share a work item
+
+Click a row or focus it and press Enter to open the details panel on the right. Check the status, next actor and source. **Maximize** shows additional details including assignment evidence, linked projects and the source revision when available. **Restore** returns to the narrower panel. **Related work** links to permitted blockers, dependent issues and associated pull requests. When the queue shows a review as a single PR, the issue and PR still open separately. GitHub checks your permissions when you follow a source link.
+
+A shared item appears once and matches every linked project filter. From **All projects**, choose a project each time you open a shared item. A project filter or bookmark supplies that choice automatically. Use the project selector in the panel to switch. **Projects** highlights the selected project. **Common Context** identifies it and indicates when shared content is unavailable. Access still requires the appropriate role in every linked project.
+
+Use **Copy link** to share `/workspace?item=<opaque>`. The link identifies the item and selected project. Each recipient signs in and the service checks their current access. An invalid link and an inaccessible item both show **This item is unavailable.** For a temporary source failure, choose **Try again**. If a row lacks a stable source ID, it has no item link. A GitHub number alone cannot identify the original item.
+
+A bookmark can still show a closed issue, merged or closed pull request, or completed factory item as read-only if GitHub confirms the original identity. These records stay out of the queue. There is no history browser.
+
+Choose **Back to My Work** or press Esc to return to the list. Browser Back follows your navigation through items. This tab's history keeps search, filters, sort order, expanded groups, scroll position, selection and focus across refreshes and language or theme changes. If the selected item has left the results, the list says so. A new tab opened from a copied link starts with its own list. A changed account or access revision invalidates the saved view.
 
 ### Check the queue after an upgrade
 
-No extra grants, configuration or migration are required. On a test installation, compare a member of both projects with a member of one. Search for the shared repository, check that the restricted account has no match, and confirm the operator console still opens independently. For a repeatable local check, run `node --test admin/main.test.ts` with Node 24. The fixtures exercise scope changes, GitHub pagination, assignment and recovery, and a 1,000-item overview. The preceding admin release can use the same map if you roll back.
+No extra grants, configuration or migration are required. On a test installation, compare a member of both projects with a member of one. Open a shared item as the member of both projects, copy its link and check that the restricted member can neither find it in search nor see its details through the link. Confirm the operator console still opens independently. For a repeatable local check, run `node --test admin/main.test.ts` with Node 24. The fixtures exercise scope changes, GitHub pagination, assignment and recovery, and a 1,000-item overview. The preceding admin release can use the same map if you roll back.
 
 ## Verify a scoped read
 
@@ -97,5 +109,7 @@ To exercise this without a live installation, run `node --test admin/main.test.t
 Run `sudo factory-admin workspace preview-rollback UUID` for an archived revision. Review the new impact, then run `sudo factory-admin workspace rollback UUID --approve DIGEST --review REFERENCE` with the fresh approval. Inspect the result and refresh the proxy. A rollback creates a new revision and records its source. Old approvals cannot be replayed against a changed base.
 
 The host writes one complete active record atomically under `dataDir/workspace-map` and retains earlier revisions in the same private directory. Back up the directory with restricted access. If the active record is missing or corrupt, restore the complete store from a trusted backup before reviewing another change. Never remove the store to clear an error. If activation was interrupted and `dataDir/.workspace-activating` still exists, first confirm no writer is running, then move the stale lock directory aside and inspect the active state before retrying.
+
+Preserve `dataDir/admin/secret` on the host across restarts and upgrades. Never publish it. The service derives a separate key from this secret to encrypt and authenticate item links. Losing or rotating the secret invalidates existing links. Copy fresh links from the queue after a rotation. The service needs no bookmark database or permission log.
 
 If a bound repository was detached, workspace reads fail closed. Inspect `detached` on the host and review a corrected draft. Prefer removing the binding in a reviewed change before detaching the repository. A failed validation or rejected approval leaves the active revision untouched.

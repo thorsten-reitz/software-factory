@@ -2,6 +2,7 @@
 // survive the request. Only repository-level inputs are read, never item details.
 import type { Config } from "../runner/config.ts";
 import { redact } from "../runner/jobfiles.ts";
+import type { Context, LinkBuilder } from "./workspace-links.ts";
 import { ATTENTION, PROGRESS } from "./board.ts";
 import type { workspacePrincipal } from "./workspace-access.ts";
 import { workFacts, type WorkFacts, type WorkFact } from "./workspace-work-facts.ts";
@@ -13,6 +14,7 @@ type Draft = {
 };
 export type QueueSources = {
   read?: WorkFacts;
+  historical?: (cfg: Config, repo: string, type: "issue" | "pr", number: number) => Promise<WorkFact | null>;
   // A future provider supplies only recent, resumable records in these repositories.
   drafts?: (login: string, repos: string[]) => Promise<Draft[]>;
 };
@@ -25,7 +27,8 @@ type Reason = keyof typeof priority;
 type Actor = "you" | "team" | "reviewer" | "factory" | "ci" | "other" | "operator" | "unknown";
 type Group = "decisions" | "waiting" | "delegated" | "drafts";
 type Assignment = "mine" | "others" | "team" | "unassigned" | "unknown";
-type WorkItem = {
+export type WorkItem = {
+  contexts: Context[]; sourceRevision: string | null;
   key: string; projects: string[]; repo: string; type: "issue" | "pr" | "draft"; number: number | null;
   title: string; group: Group; reason: Reason; stage: string | null; actor: Actor;
   assignment: Assignment; assignmentSource: "assignees" | "reviewRequests" | "unknown";
@@ -124,7 +127,7 @@ function compare(a: WorkItem, b: WorkItem) {
 }
 
 export function projectWork(member: Member, canAnswer: (repo: Repository) => boolean,
-                            inputs: Awaited<ReturnType<typeof collectWork>>) {
+                            inputs: Awaited<ReturnType<typeof collectWork>>, linksFor: LinkBuilder, detail = false) {
   const { login, revision } = member;
   const permitted = new Map(member.repositories.map(r => [r.repo, r]));
   const rows = new Map<string, WorkItem>();
@@ -145,10 +148,15 @@ export function projectWork(member: Member, canAnswer: (repo: Repository) => boo
     for (const f of facts) {
       // Like the operator board, represent a factory review by its PR once.
       // An in-progress factory branch by itself is not a new review request.
-      if (f.type === "issue" && f.stage === "review" && reviews.has(f.number)) continue;
-      if (f.factoryIssue && issues.has(f.factoryIssue) && !reviews.has(f.factoryIssue)) continue;
+      // Details retain both objects so a bookmark still names the issue
+      // when the list starts representing its review by the PR.
+      if (!detail && f.type === "issue" && f.stage === "review" && reviews.has(f.number)) continue;
+      const pending = f.factoryIssue && issues.has(f.factoryIssue) && !reviews.has(f.factoryIssue);
+      if (pending && !detail) continue;
       const assignment = assignmentFor(f, login);
-      const signal = classify(f, assignment, scope.answer, trusted);
+      const signal: Signal | null = pending
+        ? { group: "waiting", reason: "review", actor: "unknown", since: null }
+        : classify(f, assignment, scope.answer, trusted);
       if (!signal) continue;
       if (f.factoryIssue && !f.requested && signal.reason === "review" && !f.draft) {
         const issue = issues.get(f.factoryIssue);
@@ -164,6 +172,7 @@ export function projectWork(member: Member, canAnswer: (repo: Repository) => boo
       const stage = f.stage && (ATTENTION.includes(f.stage) || PROGRESS.includes(f.stage)) ? f.stage : null;
       rows.set(key, {
         key, projects: scope.projects, repo, type: f.type, number: f.number, stage,
+        contexts: linksFor(scope.projects, repo, f.type, f.number, f.sourceId), sourceRevision: f.sourceRevision ?? null,
         title: hidden ? fallback : safeTitle(f.title, fallback), ...signal, assignment,
         assignmentSource: assignment === "unknown" ? "unknown" : f.type === "pr" ? "reviewRequests" : "assignees",
         delegatedByMe: signal.group === "delegated" && same(f.run?.by, login),
@@ -181,6 +190,7 @@ export function projectWork(member: Member, canAnswer: (repo: Repository) => boo
     if (rows.has(key)) continue;
     rows.set(key, {
       key, projects: scope.projects, repo: d.repo, type: "draft", number: d.issue ?? null,
+      contexts: linksFor(scope.projects, d.repo, "draft", d.issue ?? null, JSON.stringify([login.toLowerCase(), d.id])), sourceRevision: time(d.updatedAt),
       title: safeTitle(d.title, d.id), group: "drafts", reason: "draft", stage: null, actor: "you",
       assignment: "unknown", assignmentSource: "unknown", since: time(d.updatedAt), delegatedByMe: false,
       actions: ["continue"], url: "/workspace/drafts/" + d.id,
@@ -189,5 +199,21 @@ export function projectWork(member: Member, canAnswer: (repo: Repository) => boo
   return {
     login, revision, projects: member.memberships.map(({ id, name }) => ({ id, name })),
     items: [...rows.values()].sort(compare), incomplete: inputs.incomplete, draftsAvailable: inputs.draftsAvailable,
+  };
+}
+
+// Historical records never enter the actionable list or reuse a previous role.
+export function historicalItem(scope: Repository, fact: WorkFact, linksFor: LinkBuilder) {
+  const { type, number, sourceId, terminal, sourceRevision } = fact;
+  const { repo, projects } = scope;
+  const fallback = repo + "#" + number;
+  return {
+    key: repo + "/" + type + "/" + number, projects, repo, type, number,
+    title: fact.blockers ? fallback : safeTitle(fact.title, fallback),
+    stage: fact.stage === "done" ? "done" : null,
+    group: "history", reason: terminal, actor: "none", since: time(fact.since),
+    assignment: "unknown", assignmentSource: "unknown", delegatedByMe: false,
+    actions: ["github"], url: "https://github.com/" + repo + (type === "pr" ? "/pull/" : "/issues/") + number,
+    contexts: linksFor(projects, repo, type, number, sourceId), sourceRevision: sourceRevision ?? null,
   };
 }
