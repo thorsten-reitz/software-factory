@@ -162,6 +162,8 @@ await import("./workspace-map-tests.ts");
 await import("./workspace-store-tests.ts");
 await import("./workspace-facts-tests.ts");
 await import("./workspace-scope-tests.ts");
+await import("./workspace-work-facts-tests.ts");
+await import("./workspace-queue-tests.ts");
 const { resetReleaseCache } = await import("./health.ts");
 const {
   addRepoLabels, attachableFrom, codeownersCovers, knownOwners, operatingMode, plannedHere, repoCommand, resetRepoCaches, setupCheck,
@@ -3282,3 +3284,4 @@ test("Repos: einklappbar; Kopfzeile bleibt; gewählte Zeile oder Treffer der Suc
   assert.match(PAGE_JS, /b\.onclick = \(\) => setFolded\(repos, !all\);/);
   assert.match(pageHtml(ADMIN_TEXT.en as any, "u", "c", "en"), /<button id="fold-all" type="button" class="fold-all" data-k="fold-all"><\/button>/);
 });
+await import("./workspace-work-tests.ts");

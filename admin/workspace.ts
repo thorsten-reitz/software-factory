@@ -1,5 +1,6 @@
 import { escapeHtml as h, TOKENS, vars } from "./page.ts";
 import { ADMIN_TEXT } from "./strings.ts";
+import { workHtml, WORK_CSS } from "./workspace-work.ts";
 import type { MembershipView } from "./workspace-map.ts";
 
 const copy = {
@@ -14,7 +15,7 @@ const copy = {
     offerings: "Linked offerings", primary: "Primary for defaults", noOffering: "No linked offering",
     language: "Default language", theme: "Default theme", en: "English", de: "German",
     source: "Set by", thisProject: "this project", organisation: "the organisation",
-    work: ["My Work", "The work queue is not connected yet.", "Once connected, decisions and open questions from your projects will appear here."],
+    work: ["My Work"],
     context: ["Common Context", "No shared context is available yet.", "This space will bring together the documents and decisions your projects share."],
     projects: ["Projects"],
   },
@@ -29,7 +30,7 @@ const copy = {
     offerings: "Verknüpfte Angebote", primary: "Primär für Voreinstellungen", noOffering: "Kein Angebot verknüpft",
     language: "Standardsprache", theme: "Standarddesign", en: "Englisch", de: "Deutsch",
     source: "Vorgabe durch", thisProject: "dieses Projekt", organisation: "die Organisation",
-    work: ["Meine Arbeit", "Die Aufgabenliste ist noch nicht angebunden.", "Hier erscheinen künftig anstehende Entscheidungen und offene Fragen aus deinen Projekten."],
+    work: ["Meine Arbeit"],
     context: ["Gemeinsamer Kontext", "Es gibt noch keinen gemeinsamen Kontext.", "Hier findest du künftig Dokumente und Entscheidungen, die mehrere Projekte betreffen."],
     projects: ["Projekte"],
   },
@@ -103,7 +104,10 @@ export function workspaceHtml(lang: Language, login: string, operator: boolean, 
   const otherLang = lang === "de" ? "en" : "de";
   const link = (view: Section, language = lang, mode = theme) =>
     `/workspace?view=${view}&amp;lang=${language}&amp;theme=${mode}`;
-  const [label, title, description] = t[section];
+  const label = t[section][0];
+  const content = section === "work" ? workHtml(lang, label) :
+    `<h1>${label}</h1>` + (section === "projects" ? projectsHtml(lang, access) :
+      `<div class="empty">${icon(section)}<h2>${t.context[1]}</h2><p>${t.context[2]}</p></div>`);
   return `<!doctype html>
 <html lang="${lang}" data-theme="${theme}">
 <head>
@@ -113,6 +117,7 @@ export function workspaceHtml(lang: Language, login: string, operator: boolean, 
 <title>${label} · ${t.title} · Software Factory</title>
 <link rel="stylesheet" href="/workspace/style.css">
 <script src="/workspace/session.js" defer></script>
+${section === "work" ? '<script src="/workspace/work.js" defer></script>' : ""}
 ${section === "projects" && access.memberships.length ? '<script src="/workspace/projects.js" defer></script>' : ""}
 </head>
 <body data-login="${h(login)}" data-session="/workspace/session" data-operator="${operator}" data-revision="${h(access.revision)}">
@@ -133,9 +138,7 @@ ${section === "projects" && access.memberships.length ? '<script src="/workspace
     ${sections.map(s => `<a href="${link(s)}"${section === s ? ' aria-current="page"' : ""}>${icon(s)}${t[s][0]}</a>`).join("\n    ")}
   </nav>
   <main id="content" tabindex="-1">
-    <h1>${label}</h1>
-    ${section === "projects" ? projectsHtml(lang, access) :
-      `<div class="empty">${icon(section)}<h2>${title}</h2><p>${description}</p></div>`}
+    ${content}
   </main>
 </div>
 </div>
@@ -199,6 +202,7 @@ code { font: .9em ui-monospace,monospace; color:var(--muted) }
 .repositories li strong { font-family:ui-monospace,monospace; font-size:.95rem }
 .repositories li span { color:var(--muted); font-size:.875rem }
 .repositories li small { flex-basis:100%; font-size:.875rem }
+${WORK_CSS}
 @media (max-width:48rem) {
   .layout { grid-template-columns:minmax(0,1fr) }
   nav { display:flex; flex-wrap:wrap; gap:.5rem }
