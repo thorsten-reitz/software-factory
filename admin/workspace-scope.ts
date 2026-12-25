@@ -3,8 +3,10 @@
 import type { Config } from "../runner/config.ts";
 import { readRunnerState } from "../runner/control.ts";
 import { trustedByRunner } from "../runner/issues.ts";
+import { selectionFor, workLinks } from "./workspace-links.ts";
 import { workspacePrincipal } from "./workspace-access.ts";
-import { collectWork, projectWork, type QueueSources } from "./workspace-queue.ts";
+import { historicalFact } from "./workspace-work-facts.ts";
+import { collectWork, historicalItem, projectWork, type QueueSources } from "./workspace-queue.ts";
 import { workspaceFacts, type WorkspaceFacts } from "./workspace-facts.ts";
 
 type Member = NonNullable<ReturnType<typeof workspacePrincipal>>;
@@ -116,18 +118,48 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
     };
   }
 
-  async function work(revision?: string, sources: QueueSources = {}) {
+  async function work(secret: (cfg: Config) => string, revision?: string, sources: QueueSources = {}, ref?: string) {
     const { cfg, member } = current(revision);
+    const links = workLinks(() => secret(cfg));
+    const target = ref === undefined ? null : links.resolve(ref);
+    if (ref !== undefined && !target) throw new ScopeError("not-found");
+    // Preserve the configured spelling when passing a verified locator to GitHub.
+    const lookup = target && {
+      project: target.project, repo: member.repositories.find(r => r.repo.toLowerCase() === target.repo)?.repo ?? "",
+    };
+    if (lookup) repository(member, lookup);
     const inputs = await collectWork(cfg, member, sources);
     const fresh = refresh(member.revision, cfg.label);
-    return projectWork(fresh.member, scope =>
-      answerReason(fresh.cfg, fresh.runnerLogin, fresh.member.login, scope, true) === "allowed", inputs);
+    const queue = projectWork(fresh.member, scope =>
+      answerReason(fresh.cfg, fresh.runnerLogin, fresh.member.login, scope, true) === "allowed", inputs, links.linksFor, !!target);
+    if (!lookup || !target || ref === undefined) return queue;
+    const scope = repository(fresh.member, lookup);
+    const selection = selectionFor(queue.items, inputs.facts, target, ref);
+    const { login, revision: active, projects, incomplete } = queue;
+    const response = { login, revision: active, projects, incomplete };
+    if (selection) return { ...response, selection };
+
+    // At most one additional read, only for a previously issued GitHub link
+    // in an eligible repository. Never turn a partial result into a deletion.
+    if (!inputs.facts.has(scope.repo)) throw new ScopeError("unavailable");
+    if (target.type !== "draft" && target.number) {
+      const readHistory = sources.historical ?? historicalFact;
+      const record = await readHistory(fresh.cfg, scope.repo, target.type, target.number);
+      const currentScope = repository(refresh(active, cfg.label).member, lookup);
+      if (record?.terminal && record.sourceId === target.id && record.number === target.number && record.type === target.type) {
+        const item = historicalItem(currentScope, record, links.linksFor);
+        item.contexts.find(c => c.project === target.project)!.ref = ref;
+        return { ...response, selection: { ref, project: target.project, source: "github", item, related: [] } };
+      }
+    }
+    throw new ScopeError(incomplete ? "unavailable" : "not-found");
   }
 
   return { projects, item, work };
 }
 
-export async function workspaceQuery(currentConfig: () => Config, req: Request, url: URL, read: WorkspaceFacts, queue?: QueueSources) {
+export async function workspaceQuery(currentConfig: () => Config, req: Request, url: URL, read: WorkspaceFacts,
+                                     secret: (cfg: Config) => string, queue?: QueueSources) {
   const reader = workspaceReader(currentConfig, req.headers.get("x-forwarded-user"), read);
   const param = (key: string) => {
     const values = url.searchParams.getAll(key);
@@ -137,7 +169,7 @@ export async function workspaceQuery(currentConfig: () => Config, req: Request, 
   try {
     const project = param("project"), repo = param("repo"), revision = param("revision");
     if (url.pathname === "/workspace/work") {
-      return { status: 200, body: await reader.work(revision, queue) };
+      return { status: 200, body: await reader.work(secret, revision, queue, param("ref")) };
     }
     if (url.pathname === "/workspace/projects") {
       const body = await reader.projects({ project, repo, revision, q: param("q") });

@@ -1,5 +1,5 @@
 // Both private surfaces must revalidate even when the browser restores a page
-// without an HTTP request. Keep no principal or selection in browser storage.
+// without an HTTP request. Never restore private HTML from the page cache.
 export const SESSION_JS = `
 const sessionGuard = (() => {
   // Older consoles remembered repository names across accounts.
@@ -14,8 +14,11 @@ const sessionGuard = (() => {
   const { login, session, operator, revision } = document.body.dataset;
   const channel = typeof BroadcastChannel === "function" ? new BroadcastChannel("sf-session") : null;
   let closed = false, generation = 0;
-  function clear() {
+  function clear(keepView = false) {
     if (closed) return;
+    try {
+      if (!keepView && revision && window.history.state?.scope) window.history.replaceState(null, "");
+    } catch { /* A blocked History API must never prevent sign-out. */ }
     closed = true;
     root.hidden = true;
     channel?.close();
@@ -43,9 +46,11 @@ const sessionGuard = (() => {
     document.body.append(link);
     root.hidden = false;
   });
-  window.addEventListener("pagehide", clear);
+  window.addEventListener("pagehide", () => clear(true));
   window.addEventListener("pageshow", event => {
-    if (event.persisted) location.replace("/");
+    if (!event.persisted) return;
+    if (revision) location.reload();
+    else location.replace("/");
   });
   async function check() {
     if (closed || document.hidden) return;

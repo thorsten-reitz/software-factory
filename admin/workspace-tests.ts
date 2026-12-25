@@ -251,6 +251,52 @@ test("both languages and themes have three navigable destinations and only dual 
   assert.equal(home.headers.get("cache-control"), "no-store");
 });
 
+test("workspace navigation keeps one authorised project across views, language and theme", async t => {
+  const cfg = fixture(t);
+  const { map } = activeWorkspace(cfg);
+  map.memberships.push({ login: "alice", project: "sample-b", role: "auditor" });
+  publish(cfg, map);
+  const handle = createHandler(() => cfg);
+  const open = async (view: string, query: string, login = "alice") =>
+    (await handle(request("/workspace?view=" + view + "&" + query, login))).text();
+  const scope = (html: string) => html.match(/data-history="([a-zA-Z0-9_-]{43})"/)?.[1];
+  const work = await open("work", "project=sample-b");
+  assert.ok(scope(work));
+  assert.notEqual(scope(work), scope(await open("work", "project=sample-b", "auditor-only")));
+  for (const lang of ["en", "de"]) {
+    const selected = lang === "en" ? "Selected project" : "Ausgewähltes Projekt";
+    for (const view of ["projects", "context"]) {
+      const html = await open(view, "project=sample-b&lang=" + lang + "&theme=navy&item=private-item&q=private-query");
+      assert.equal(scope(html), scope(work));
+      assert.ok(html.includes(selected));
+      assert.match(html, /Other scope <code>sample-b<\/code>/);
+      assert.doesNotMatch(html, /private-item|private-query/);
+      const urls = [...html.matchAll(/href="(\/workspace\?[^"]+)"/g)].map(match =>
+        new URL(match[1].replaceAll("&amp;", "&"), "https://factory.example.org"));
+      assert.equal(urls.length, 5);
+      assert.equal((html.match(/data-work-preference/g) ?? []).length, 2);
+      for (const url of urls) assert.deepEqual(url.searchParams.getAll("project"), ["sample-b"]);
+      if (view === "projects") {
+        assert.match(html, /<article [^>]*data-project="sample-b" aria-current="true"/);
+        assert.ok(html.indexOf('data-project="sample-b"') < html.indexOf('data-project="sample-a"'));
+      } else {
+        assert.ok(html.includes(lang === "en" ? "No shared context" : "noch keinen gemeinsamen Kontext"));
+        assert.doesNotMatch(html, /sample-a/);
+      }
+    }
+  }
+  const before = scope(work);
+  map.memberships = map.memberships.filter(m => m.login !== "alice" || m.project !== "sample-b");
+  publish(cfg, map);
+  for (const query of ["project=sample-b", "project=sample-a&project=sample-a", "project=bad%22key"]) {
+    for (const view of ["projects", "context", "work"]) {
+      const html = await open(view, query);
+      assert.notEqual(scope(html), before);
+      assert.doesNotMatch(html, /sample-b|Other scope|bad&quot;key|amp;project=|Selected project/);
+    }
+  }
+});
+
 // Exercise the actual script sent to both surfaces, with a controlled browser clock.
 function tab(revision?: string) {
   const win = new EventTarget(), link = new EventTarget(), channel = new EventTarget();
@@ -338,4 +384,19 @@ test("a change to the active revision clears old scopes even if the login stays 
   await current.check(Response.json({ login: "alice", operator: false, revision: "after" }));
   assert.equal(current.body.text, "");
   assert.deepEqual(current.navigations, ["reload"]);
+});
+
+test("workspace history revalidates the current URL and failed history cleanup cannot prevent logout", () => {
+  const restored = tab("v1");
+  restored.win.dispatchEvent(new Event("pagehide"));
+  assert.equal(restored.body.text, "");
+  restored.win.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
+  assert.deepEqual(restored.navigations, ["reload"]);
+  const current = tab("v1");
+  Object.assign(current.win, { history: {
+    state: { scope: "test" }, replaceState() { throw new Error("history blocked"); },
+  } });
+  current.link.dispatchEvent(new Event("click"));
+  assert.ok(current.root.hidden);
+  assert.equal(current.body.text, "");
 });

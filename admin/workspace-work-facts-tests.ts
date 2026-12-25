@@ -8,7 +8,7 @@ import { actionResultFile, actionStateDir } from "../runner/actions.ts";
 import { stateFile } from "../runner/issues.ts";
 import { bumpBranch } from "../runner/pipelines.ts";
 import { triageStateDir, triageStateFile } from "../runner/triage.ts";
-import { workFactsReader } from "./workspace-work-facts.ts";
+import { historicalFact, workFactsReader } from "./workspace-work-facts.ts";
 
 const repo = "example/repo";
 const intake = "2026-01-01T08:00:00.000Z", at = "2026-01-01T09:00:00.000Z", start = "2026-01-01T10:00:00.000Z";
@@ -38,6 +38,67 @@ const pull = (number: number, ...reviewers: unknown[]) => ({
   timelineItems: { nodes: [{ requestedReviewer: user, createdAt: at }] },
 });
 
+test("History reads one typed terminal target with its original identity and no queue assignments", async t => {
+  const cfg = host(t), head = "b".repeat(40);
+  const closed = { ...issue(1, "done"), id: "I_1", __typename: "Issue", state: "CLOSED",
+    closedAt: at, updatedAt: start, issueDependenciesSummary: { totalBlockedBy: 0 } };
+  const result = await historicalFact(cfg, repo, "issue", 1, async (args, config) => {
+    assert.equal(config, cfg);
+    assert.ok(args.includes("owner=example") && args.includes("name=repo") && args.includes("number=1"));
+    const query = args.find(s => s.startsWith("query="))!;
+    assert.match(query, /issueOrPullRequest\(number: \$number\)/);
+    assert.match(query, /on Issue \{ id number title state closedAt/);
+    assert.doesNotMatch(query, /comments|body|actor|assignees|reviewRequests|blockedBy\(/);
+    return response({ issueOrPullRequest: closed });
+  });
+  assert.deepEqual(result, { type: "issue", number: 1, title: "Example 1", sourceId: "I_1", sourceRevision: start,
+    terminal: "closed", since: at, assignment: null });
+  const pr = { ...pull(3, user), id: "PR_3", __typename: "PullRequest", state: "MERGED", headRefOid: head,
+    closedAt: at, mergedAt: start };
+  const read = (state: string) => historicalFact(cfg, repo, "pr", 3, async args => {
+    assert.match(args.find(s => s.startsWith("query="))!, /on PullRequest \{ id number title state closedAt headRefOid mergedAt/);
+    return response({ issueOrPullRequest: { ...pr, state } });
+  });
+  assert.deepEqual(await read("MERGED"), { type: "pr", number: 3, title: "Review 3", sourceId: "PR_3",
+    sourceRevision: head, terminal: "merged", since: start, assignment: null });
+  assert.deepEqual(await read("CLOSED"), { ...await read("MERGED"), terminal: "closed", since: at });
+  assert.equal(await read("OPEN"), null);
+});
+
+test("History requires unambiguous factory completion for open issues and suppresses potentially restricted titles", async t => {
+  const cfg = host(t), done = { ...issue(1, "done"), id: "I_1", __typename: "Issue", state: "OPEN",
+    updatedAt: start, issueDependenciesSummary: { totalBlockedBy: 0 } };
+  const read = (changes = {}) => historicalFact(cfg, repo, "issue", 1, async () =>
+    response({ issueOrPullRequest: { ...done, ...changes } }));
+  assert.deepEqual(await read(), { type: "issue", number: 1, title: "Example 1", sourceId: "I_1", sourceRevision: start,
+    terminal: "completed", stage: "done", since: at, assignment: null });
+  assert.equal((await read({ timelineItems: { nodes: [] } }))?.since, start);
+  assert.equal((await read({ issueDependenciesSummary: { totalBlockedBy: 2 } }))?.title, "");
+  assert.equal((await read({ state: "CLOSED", issueDependenciesSummary: null }))?.title, "");
+  for (const changes of [issue(1, "review"), issue(1, "done", ["factory:waiting"]),
+    { labels: list([{ name: "factory:done" }]) }, { labels: { ...done.labels, totalCount: 101 } },
+    { number: 2 }, { __typename: "PullRequest" }, { id: 1 }]) assert.equal(await read(changes), null);
+  assert.equal(await historicalFact(cfg, repo, "issue", 1, async () =>
+    response({ issueOrPullRequest: done }, "example/other")), null);
+});
+
+test("History distinguishes unavailable targets from retryable failures", async t => {
+  const cfg = host(t);
+  const read = (body: string) => historicalFact(cfg, repo, "issue", 1, async () => body);
+  const noCall = async (): Promise<string> => assert.fail("unexpected GitHub request");
+  assert.equal(await historicalFact(cfg, "example/foreign", "issue", 1, noCall), null);
+  assert.equal(await historicalFact(cfg, repo, "issue", 0, noCall), null);
+  assert.equal(await historicalFact(cfg, repo, "issue", 2 ** 31, noCall), null);
+  assert.equal(await read(response({ issueOrPullRequest: null })), null);
+  assert.equal(await read(JSON.stringify({ errors: [{ type: "NOT_FOUND" }] })), null);
+  assert.equal(await historicalFact(cfg, repo, "issue", 1, async () => {
+    throw new Error("gh: Could not resolve to an Issue or PullRequest with the number of 1.");
+  }), null);
+  await assert.rejects(read(JSON.stringify({ errors: [{ type: "NOT_FOUND" }, { type: "RATE_LIMITED" }] })));
+  await assert.rejects(read("{}"));
+  await assert.rejects(historicalFact(cfg, repo, "issue", 1, async () => { throw new Error("offline"); }), /offline/);
+});
+
 test("My Work pages each overview connection independently and inventories live jobs once", async t => {
   const cfg = host(t), handed = issue(1, "question", ["incident"]);
   const calls: string[][] = [];
@@ -64,11 +125,43 @@ test("My Work pages each overview connection independently and inventories live 
   assert.ok(calls[0].includes("label=pilot") && calls[0].includes("owner=example") && calls[0].includes("name=repo"));
   assert.ok(calls[1].includes("factory=next") && calls[1].includes("prs=more"));
   const query = calls[0].find(s => s.startsWith("query="))!;
+  assert.match(query, /id number title updatedAt/);
+  assert.match(query, /id number title createdAt .*headRefOid/);
   assert.match(query, /assignees\(/);
   assert.match(query, /reviewRequests\(/);
   assert.doesNotMatch(query, /comments|body|deployments|object\(|issue\(number|pullRequest\(number/);
   await assert.rejects(read(cfg, "foreign/repo"));
   assert.equal(calls.length, 3);
+});
+
+test("GitHub identities survive renames, reordered results and new revisions, never reuse a retired identity", async t => {
+  const cfg = host(t);
+  const task = { ...issue(1, "review"), id: "I_original", updatedAt: at };
+  const review = { ...pull(3, user), id: "PR_original", headRefName: "factory/1", headRefOid: "a".repeat(40) };
+  const replies = [
+    response({ factory: page([task]), prs: page([review]) }),
+    response({ factory: page([issue(2, "checking"), { ...task, title: "Renamed", updatedAt: start }]),
+      prs: page([{ ...review, headRefOid: "b".repeat(40) }]) }),
+    response({ factory: page([{ ...task, id: "I_replacement" }]) }),
+  ];
+  const read = workFactsReader(async () => replies.shift()!, async () => []);
+  const [first, pr] = await read(cfg, repo);
+  const [missing, renamed, changed] = await read(cfg, repo);
+  const [replacement] = await read(cfg, repo);
+  assert.equal(first.sourceId, "I_original");
+  assert.equal(renamed.sourceId, first.sourceId);
+  assert.equal(first.sourceRevision, at);
+  assert.equal(renamed.sourceRevision, start);
+  assert.equal(renamed.since, at);
+  assert.equal(pr.sourceId, "PR_original");
+  assert.equal(changed.sourceId, pr.sourceId);
+  assert.equal(changed.factoryIssue, renamed.number);
+  assert.equal(pr.sourceRevision, review.headRefOid);
+  assert.equal(changed.sourceRevision, "b".repeat(40));
+  assert.equal(missing.sourceId, undefined);
+  assert.equal(missing.sourceRevision, undefined);
+  assert.equal(replacement.number, first.number);
+  assert.notEqual(replacement.sourceId, first.sourceId);
 });
 
 test("assignments require complete explicit facts, review time is independent of PR creation", async t => {
@@ -153,6 +246,8 @@ test("only live jobs and positive matching delegation evidence are attributed, i
   assert.deepEqual(facts.map(r => r.number), [1, 2, 3, 4, 5, 7, 8]);
   assert.deepEqual(facts.map(r => r.run?.by), ["operator", undefined, "alice", undefined, undefined, "alice", undefined]);
   assert.ok(facts[4].run && !facts[4].title);
+  assert.equal(facts[4].sourceId, undefined);
+  assert.equal(facts[4].sourceRevision, undefined);
   assert.ok(!facts[6].run);
 });
 
@@ -167,6 +262,8 @@ test("incomplete inventory and failed or inconsistent GitHub pages never produce
     [start, response({ factory: page([issue(2, "working")], 3, "same") })],
     [start, response({ factory: page([issue(1, "working")], 3) })],
     [response({ factory: page([issue(1, "failed", ["factory:question"])]) })],
+    [response({ factory: page([{ ...issue(1, "working", ["incident"]), id: "I_old" }]),
+      incident: page([{ ...issue(1, "working", ["incident"]), id: "I_new" }]) })],
   ]) {
     const read = workFactsReader(async () => replies.shift()!, async () => []);
     await assert.rejects(read(cfg, repo), /unavailable/);

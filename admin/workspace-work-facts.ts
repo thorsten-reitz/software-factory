@@ -6,7 +6,7 @@ import { readRunnerState } from "../runner/control.ts";
 import { INDEX_BRANCH } from "../runner/feature-index.ts";
 import { GITHUB_LOGIN, getState, LEGACY, stageOf } from "../runner/issues.ts";
 import { redact } from "../runner/jobfiles.ts";
-import { listContainers, sourceTime } from "../runner/jobs.ts";
+import { listContainers, shaOf, sourceTime } from "../runner/jobs.ts";
 import { isBumpBranch } from "../runner/pipelines.ts";
 import { ghWithConfig } from "../runner/shell.ts";
 import { listTriageContainers, readTriageState, type TriageContainer } from "../runner/triage.ts";
@@ -16,6 +16,7 @@ import { eventsAll, needsOf } from "./timeline.ts";
 
 export type WorkFact = {
   type: "issue" | "pr"; number: number; title: string; stage?: string; since: string | null;
+  sourceId?: string; sourceRevision?: string; terminal?: "closed" | "merged" | "completed";
   assignment: string[] | null; team?: boolean; requested?: boolean; incomplete?: boolean;
   incident?: boolean; handed?: boolean; critical?: boolean; hold?: boolean; automatic?: boolean;
   run?: { startedAt: string | null; by?: string };
@@ -25,7 +26,7 @@ export type WorkFact = {
 export type WorkFacts = ((cfg: Config, repo: string) => Promise<WorkFact[]>) & { incomplete?: boolean };
 
 const issueFields = `
-  number title
+  id number title updatedAt
   labels(first: 100) { totalCount nodes { name } }
   assignees(first: 100) { totalCount nodes { login } }
   timelineItems(itemTypes: [LABELED_EVENT], last: 20) {
@@ -35,7 +36,7 @@ const issueFields = `
   blockedBy(first: 20) { nodes { state number repository { nameWithOwner } } }
 `;
 const prFields = `
-  number title createdAt isDraft isCrossRepository headRefName headRefOid author { login }
+  id number title createdAt isDraft isCrossRepository headRefName headRefOid author { login }
   reviewRequests(first: 100) { totalCount nodes {
     requestedReviewer { __typename ... on User { id login } ... on Team { id } }
   } }
@@ -74,11 +75,74 @@ function overviewQuery(done: Set<Source>) {
 function check(value: unknown): asserts value {
   if (!value) throw new Error("Workspace overview unavailable");
 }
+// Use GitHub's opaque node ID. A live job or a reused issue number alone
+// cannot establish the identity behind a bookmark.
+const sourceId = (id: unknown) => typeof id === "string" && id && !/\s/.test(id) ? id : undefined;
 const positive = (n: number) => Number.isSafeInteger(n) && n > 0;
 const login = (s: unknown): s is string => typeof s === "string" && GITHUB_LOGIN.test(s);
 const title = (node: any) => typeof node.title === "string" ? redact(node.title).replace(/\s+/g, " ").trim().slice(0, 200) : "";
 const complete = (connection: any) => Array.isArray(connection?.nodes) && connection.nodes.length === connection.totalCount;
 type RequestPage = (args: string[], cfg: Config) => Promise<string>;
+
+// One selected GitHub target after scope resolution. The caller also compares
+// the returned node ID with the bookmark and rechecks the current grants.
+export async function historicalFact(cfg: Config, repo: string, type: "issue" | "pr", number: number,
+  request: RequestPage = (args, config) => ghWithConfig(config, args)): Promise<WorkFact | null> {
+  if (!REPO_NAME.test(repo) || !cfg.repos.includes(repo) || !positive(number) || number > 2147483647 ||
+      (type !== "issue" && type !== "pr")) return null;
+  const [owner, name] = repo.split("/");
+  const kind = type === "issue" ? "Issue" : "PullRequest";
+  const fields = type === "issue" ? `
+    updatedAt labels(first: 100) { totalCount nodes { name } }
+    issueDependenciesSummary { totalBlockedBy }
+    timelineItems(itemTypes: [LABELED_EVENT], last: 20) {
+      nodes { ... on LabeledEvent { createdAt label { name } } }
+    }` : "headRefOid mergedAt";
+  const query = `query HistoricalWork($owner: String!, $name: String!, $number: Int!) {
+    repository(owner: $owner, name: $name) {
+      nameWithOwner
+      issueOrPullRequest(number: $number) {
+        __typename
+        ... on ${kind} { id number title state closedAt ${fields} }
+      }
+    }
+  }`;
+  let result;
+  try {
+    result = JSON.parse(await request(["api", "graphql", "-f", `owner=${owner}`, "-f", `name=${name}`,
+      "-F", `number=${number}`, "-f", `query=${query}`], cfg));
+  } catch (error) {
+    // gh may surface a deleted target as a nonzero exit instead of JSON.
+    if (/Could not resolve to (?:a Repository|an Issue|a PullRequest)\b/i.test(String(error))) return null;
+    throw error;
+  }
+  if (result?.errors !== undefined) {
+    check(Array.isArray(result.errors));
+    if (result.errors.length && result.errors.every((e: any) => e?.type === "NOT_FOUND")) return null;
+    check(!result.errors.length);
+  }
+  const data = result?.data?.repository;
+  if (data === null) return null;
+  check(typeof data?.nameWithOwner === "string" && Object.hasOwn(data, "issueOrPullRequest"));
+  const node = data.issueOrPullRequest;
+  if (data.nameWithOwner.toLowerCase() !== repo.toLowerCase() || node?.__typename !== kind ||
+      node.number !== number || !sourceId(node.id)) return null;
+
+  const fact: WorkFact = { type, number, title: title(node), sourceId: node.id,
+    sourceRevision: (type === "issue" ? sourceTime(node.updatedAt) : shaOf(node.headRefOid)) ?? undefined,
+    assignment: null, since: sourceTime(node.closedAt) };
+  // A historical snapshot has no scoped dependency graph. Never use free
+  // text as a substitute for missing or potentially restricted relationships.
+  if (type === "issue" && node.issueDependenciesSummary?.totalBlockedBy !== 0) fact.title = "";
+  if (node.state === "CLOSED") return { ...fact, terminal: "closed" };
+  if (type === "pr" && node.state === "MERGED") return { ...fact, terminal: "merged", since: sourceTime(node.mergedAt) };
+  if (type !== "issue" || node.state !== "OPEN" || !complete(node.labels)) return null;
+  const names = node.labels.nodes.map((label: any) => label?.name);
+  if (!names.every((name: unknown) => typeof name === "string") || !names.includes(cfg.label) ||
+      !names.includes("factory:done") || names.filter((name: string) => name.startsWith("factory:")).length !== 1) return null;
+  const done = node.timelineItems?.nodes?.findLast((e: any) => e?.label?.name === "factory:done");
+  return { ...fact, terminal: "completed", stage: "done", since: sourceTime(done?.createdAt) ?? fact.sourceRevision ?? null };
+}
 
 async function overview(cfg: Config, repo: string, request: RequestPage) {
   const [owner, name] = repo.split("/");
@@ -108,7 +172,9 @@ async function overview(cfg: Config, repo: string, request: RequestPage) {
           const expected = key === "factory" ? cfg.label : key === "incident" ? "incident" : "deploy-failed";
           check(node.labels.nodes.some((l: any) => l.name === expected));
           // A handed-over incident can appear in multiple connections.
-          if (!issues.has(node.number)) issues.set(node.number, node);
+          const existing = issues.get(node.number);
+          if (existing) check(sourceId(existing.id) === sourceId(node.id));
+          else issues.set(node.number, node);
         }
       }
       const { endCursor, hasNextPage } = connection.pageInfo;
@@ -166,7 +232,8 @@ function issueFact(cfg: Config, repo: string, node: any, job: Job | undefined,
   const known = Array.isArray(assignees?.nodes) ? assignees.nodes.filter((u: any) => login(u?.login)) : [];
   const completeAssignment = complete(assignees) && known.length === assignees.nodes.length;
   const assignment = completeAssignment || known.length ? known.map((u: any) => u.login) : null;
-  const fact: WorkFact = { type: "issue", number, title: title(node), stage, since, assignment };
+  const fact: WorkFact = { type: "issue", number, title: title(node), stage, since, assignment,
+    sourceId: sourceId(node.id), sourceRevision: sourceTime(node.updatedAt) ?? undefined };
   if (!completeAssignment) fact.incomplete = true;
   if (incident) Object.assign(fact, { incident, handed });
   if (names.some(name => /^(?:(?:priority|severity):\s*)?critical$/i.test(name))) fact.critical = true;
@@ -228,6 +295,7 @@ function pullFact(cfg: Config, repo: string, node: any, triage: Triage | undefin
     (e: any) => e?.requestedReviewer?.id === r.id)?.createdAt));
   const since = requested ? (completeAssignment && times.length && times.every(Boolean) ? times.sort()[0] : null) : sourceTime(node.createdAt);
   const fact: WorkFact = { type: "pr", number, title: title(node), assignment, team: reviewers.some(team), requested,
+    sourceId: sourceId(node.id), sourceRevision: shaOf(node.headRefOid) ?? undefined,
     factoryIssue, factoryMaintenance, dependency, draft: node.isDraft === true, since };
   if (!completeAssignment) fact.incomplete = true;
   const state = checksOf(node).state;

@@ -1,0 +1,193 @@
+// Inserted into the scoped My Work script.
+export const NAVIGATION_JS = `
+  // Return state is scoped to this account and map revision on this tab.
+  // The only part sent to a recipient is the server-issued item reference.
+  const history = window.history, scope = document.body.dataset.history;
+  const page = get("detail");
+  const preferences = document.querySelectorAll("[data-work-preference]");
+  const navigation = document.querySelectorAll("nav a");
+  const sharedUrl = id => location.origin + "/workspace?item=" + encodeURIComponent(id);
+  const rows = () => [...results.querySelectorAll("li[data-key]")];
+  let itemRef, pending, focusHeading, selectedProject, activeProject;
+
+  function updateLinks(id) {
+    for (const link of navigation) {
+      const url = new URL(link.href);
+      if (id) url.searchParams.set("project", id);
+      else url.searchParams.delete("project");
+      link.href = url.href;
+    }
+    for (const link of preferences) {
+      const url = new URL(link.href);
+      url.searchParams.delete("project");
+      if (itemRef == null) url.searchParams.delete("item");
+      else url.searchParams.set("item", itemRef);
+      link.href = url.href;
+    }
+  }
+  function remember() {
+    if (!queue || itemRef !== null || sessionGuard.closed) return;
+    const current = queue.items.find(i => i.key === selected);
+    const list = {
+      search:search.value, project:project.value, assignment:assignment.value, sort:sort.value, mine:mine.checked,
+      open:groups.filter(group => get(group).open), scroll:window.scrollY,
+      identity:current?.contexts.find(c => c.project === selectedProject)?.identity,
+      index:rows().findIndex(li => li.dataset.key === selected)
+    };
+    history.replaceState({scope, list}, "");
+  }
+  function restore(saved) {
+    search.value = saved.search;
+    project.value = projects.has(saved.project) ? saved.project : "";
+    assignment.value = saved.assignment;
+    sort.value = saved.sort;
+    mine.checked = saved.mine;
+    for (const group of groups.slice(1)) get(group).open = saved.open.includes(group);
+    const row = saved.identity && queue.items.find(i => i.contexts.some(c => c.identity === saved.identity));
+    selected = row?.key;
+    selectedProject = row?.contexts.find(c => c.identity === saved.identity)?.project;
+  }
+  function position(saved) {
+    const visible = rows();
+    const same = visible.find(li => li.dataset.key === selected);
+    const target = same || visible[Math.min(saved.index, visible.length - 1)];
+    if (saved.identity && !same) {
+      status.textContent += " · " + t.moved;
+      status.classList.add("warn");
+    }
+    if (target?.closest("details")) target.closest("details").open = true;
+    const control = target?.querySelector("button") || (saved.identity ? search : null);
+    control?.focus({preventScroll:true});
+    window.scrollTo(0, saved.scroll);
+    // Translation and reordering may move focus outside the old viewport.
+    control?.scrollIntoView({block:"nearest"});
+  }
+  function closePanel() {
+    if (page.open) page.close();
+    page.classList.remove("maximized");
+    page.replaceChildren();
+  }
+  function route() {
+    const refs = new URL(location.href).searchParams.getAll("item");
+    itemRef = refs.length > 1 ? "" : refs[0] ?? null;
+    if (history.state && history.state.scope !== scope) history.replaceState(null, "");
+    pending = history.state?.list;
+    activeProject = undefined;
+    if (itemRef === null) {
+      purge();
+    } else {
+      page.replaceChildren();
+      focusHeading = true;
+      if (!page.open) page.showModal();
+    }
+    updateLinks();
+    load();
+  }
+  function navigate(ref, replace = false) {
+    const url = new URL(location.href);
+    url.hash = "";
+    url.search = new URLSearchParams({view:"work", lang, theme:document.documentElement.dataset.theme});
+    if (ref !== null) url.searchParams.set("item", ref);
+    else if (!history.state?.list && activeProject) url.searchParams.set("project", activeProject);
+    remember();
+    const state = {scope, list:history.state?.list};
+    if (replace) history.replaceState(state, "", url);
+    else history.pushState(state, "", url);
+    route();
+  }
+  function back() {
+    if (itemRef === null) { closePanel(); updateLinks(project.value); return; }
+    navigate(null, true);
+  }
+  const controls = {back, open:id => navigate(id), switchProject:id => navigate(id, true), url:sharedUrl};
+  function detailMessage(message, retry) {
+    activeProject = undefined;
+    const button = el("button", t.back);
+    button.type = "button";
+    button.addEventListener("click", back);
+    const tools = el("div", null, "item-tools");
+    tools.append(button);
+    if (retry) {
+      const again = el("button", t.retry);
+      again.type = "button";
+      again.addEventListener("click", () => { focusHeading = true; load(); });
+      tools.append(again);
+    }
+    const heading = el("h1", message);
+    heading.id = "item-title";
+    heading.tabIndex = -1;
+    page.replaceChildren(tools, heading);
+    if (!page.open) page.showModal();
+    updateLinks();
+    heading.focus();
+  }
+  function openRow(item) {
+    selected = item.key;
+    selectedProject = undefined;
+    for (const li of rows()) li.querySelector("button").setAttribute("aria-current", String(li.dataset.key === selected));
+    const choose = c => { selectedProject = c.project; navigate(c.ref); };
+    if (!item.contexts.length) {
+      detailMessage(t.missingId, false);
+      appendSource(page, item);
+      return;
+    }
+    const current = item.contexts.find(c => c.project === project.value);
+    if (current || item.contexts.length === 1) return choose(current || item.contexts[0]);
+    detailMessage(t.choose, false);
+    const choices = el("div", null, "item-choices");
+    for (const c of item.contexts) {
+      const button = el("button", projects.get(c.project));
+      button.type = "button";
+      button.addEventListener("click", () => choose(c));
+      choices.append(button);
+    }
+    page.append(el("p", ref(item)), choices);
+  }
+  function preference(e) {
+    if (e.button || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
+    e.preventDefault();
+    remember();
+    history.replaceState(history.state, "", e.currentTarget.href);
+    location.reload();
+  }
+  function showDetail(body) {
+    const selection = body.selection;
+    if (selection?.ref !== itemRef || !projects.has(selection.project) ||
+        !selection.item.contexts.some(c => c.ref === itemRef && c.project === selection.project))
+      return detailMessage(t.gone, false);
+    const action = document.activeElement.dataset.action;
+    renderDetail(page, selection, controls);
+    activeProject = selection.project;
+    updateLinks(activeProject);
+    // The workspace header is inert while the modal is open.
+    const links = el("div", null, "item-links");
+    for (const link of navigation) if (!link.hasAttribute("aria-current")) links.append(link.cloneNode(true));
+    for (const link of preferences) {
+      const copy = link.cloneNode(true);
+      copy.addEventListener("click", preference);
+      links.append(copy);
+    }
+    page.append(links);
+    if (body.incomplete) {
+      const warning = el("p", t.incomplete);
+      warning.setAttribute("role","status");
+      const retry = el("button", t.retry);
+      retry.type = "button";
+      retry.addEventListener("click", () => { focusHeading = true; load(); });
+      page.querySelector(".item-tools").append(warning, retry);
+    }
+    if (focusHeading) {
+      page.scrollTop = 0;
+      page.querySelector("h1").focus({preventScroll:true});
+    } else if (action) {
+      const next = [...page.querySelectorAll("[data-action]")].find(n => n.dataset.action === action);
+      (next || page.querySelector("h1")).focus({preventScroll:true});
+    }
+    focusHeading = false;
+  }
+  history.scrollRestoration = "manual";
+  page.addEventListener("cancel", e => { e.preventDefault(); back(); });
+  window.addEventListener("popstate", route);
+  window.addEventListener("pagehide", remember, {capture:true});
+  for (const link of preferences) link.addEventListener("click", preference);
+`;
