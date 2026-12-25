@@ -89,9 +89,26 @@ A bookmark can still show a closed issue, merged or closed pull request, or comp
 
 Choose **Back to My Work** or press Esc to return to the list. Browser Back follows your navigation through items. This tab's history keeps search, filters, sort order, expanded groups, scroll position, selection and focus across refreshes and language or theme changes. If the selected item has left the results, the list says so. A new tab opened from a copied link starts with its own list. A changed account or access revision invalidates the saved view.
 
+### Inspect an action
+
+Select an item in **My Work** and choose an action in the panel. The information icon means that you can inspect a missing prerequisite. **Back to item**, Escape and browser Back close the inspection. The item link stays the same, so sharing it never shares an action or answer.
+
+| Action | What opens |
+| --- | --- |
+| Continue | Current item details or a verified factory question with a link to the exact GitHub comment. Answer controls are planned in #151. A draft needs a reachable provider as well as a listing. |
+| Ask | The selected reference and revision, with an explanation when the assistant is unavailable. No model receives content. |
+| New | The selected project and source reference. Creation tools are not connected yet. |
+| Hand over | The destination repository and the need for review and confirmation when permitted. This cannot submit work or start the factory. |
+
+A completed item can provide context for a future **Ask** or **New**. It cannot be handed over. Read-only members can inspect current work and verified questions. The service checks contributor or owner roles across every linked project for other destinations. Runner trust also applies to handover and future replies.
+
+The read-only `/workspace/action` endpoint checks the account, map revision, selected source and current destination again. A changed item or incompatible destination requires reopening the item. A temporary source error offers a retry. The workspace withholds a question if it cannot verify the current factory comment, its author and the absence of a later authorised answer. The check looks back at most 500 relevant timeline entries. Use the issue link to check GitHub when the question is unavailable.
+
 ### Check the queue after an upgrade
 
-No extra grants, configuration or migration are required. On a test installation, compare a member of both projects with a member of one. Open a shared item as the member of both projects, copy its link and check that the restricted member can neither find it in search nor see its details through the link. Confirm the operator console still opens independently. For a repeatable local check, run `node --test admin/main.test.ts` with Node 24. The fixtures exercise scope changes, GitHub pagination, assignment and recovery, and a 1,000-item overview. The preceding admin release can use the same map if you roll back.
+No extra grants, configuration or migration are required. On a test installation, compare a member of both projects with a member of one. Open a shared item as the member of both projects, copy its link and check that the restricted member can neither find it in search nor see its details through the link. Inspect **Continue** on a current clarification and verify the repository, issue number and comment. Check that **Hand over** offers no submission. Change the selection, then use Escape and Back to verify that the earlier filters return. Confirm the operator console still opens independently.
+
+For a repeatable local check, run `node --test admin/main.test.ts` with Node 24. The fixtures exercise scope changes, GitHub pagination, assignment and recovery, a 1,000-item overview and all four action contracts with synthetic destinations. The preceding admin release can use the same map if you roll back.
 
 ## Verify a scoped read
 

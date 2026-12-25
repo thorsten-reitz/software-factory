@@ -156,7 +156,7 @@ export const NAVIGATION_JS = `
         !selection.item.contexts.some(c => c.ref === itemRef && c.project === selection.project))
       return detailMessage(t.gone, false);
     const action = document.activeElement.dataset.action;
-    renderDetail(page, selection, controls);
+    const restoreActions = renderDetail(page, selection, controls, body.actions);
     activeProject = selection.project;
     updateLinks(activeProject);
     // The workspace header is inert while the modal is open.
@@ -184,9 +184,14 @@ export const NAVIGATION_JS = `
       (next || page.querySelector("h1")).focus({preventScroll:true});
     }
     focusHeading = false;
+    restoreActions?.();
   }
   history.scrollRestoration = "manual";
-  page.addEventListener("cancel", e => { e.preventDefault(); back(); });
+  page.addEventListener("cancel", e => {
+    e.preventDefault();
+    if (history.state?.inspect) cancelInspection();
+    else back();
+  });
   window.addEventListener("popstate", route);
   window.addEventListener("pagehide", remember, {capture:true});
   for (const link of preferences) link.addEventListener("click", preference);

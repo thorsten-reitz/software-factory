@@ -163,6 +163,7 @@ await import("./workspace-store-tests.ts");
 await import("./workspace-facts-tests.ts");
 await import("./workspace-scope-tests.ts");
 await import("./workspace-work-facts-tests.ts");
+await import("./workspace-clarification-tests.ts");
 await import("./workspace-queue-tests.ts");
 const { resetReleaseCache } = await import("./health.ts");
 const {

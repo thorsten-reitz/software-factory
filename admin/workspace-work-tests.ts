@@ -38,6 +38,7 @@ function tab(initial = "https://factory.example.org/workspace", saved: unknown =
     setAttribute(key: string, value: string) { this.attributes.set(key, value); }
     getAttribute(key: string) { return this.attributes.get(key); }
     matches(key: string) {
+      if (key === "[data-action]") return !!this.dataset.action;
       if (key === "li[data-key]") return !!this.dataset.key;
       if (key === '[aria-expanded="true"]') return this.getAttribute("aria-expanded") === "true";
       return this.tagName === key.toUpperCase();
@@ -66,10 +67,15 @@ function tab(initial = "https://factory.example.org/workspace", saved: unknown =
   const entries = [{ url: initial, state: saved }];
   const history = {
     get state() { return entries.at(-1)!.state; },
+    back() {
+      entries.pop();
+      location.href = entries.at(-1)!.url;
+      win.dispatchEvent(new Event("popstate"));
+    },
     replaceState(state: unknown, _: string, url = location.href) {
       entries[entries.length - 1] = { state, url: location.href = String(url) };
     },
-    pushState(state: unknown, _: string, url: string) {
+    pushState(state: unknown, _: string, url = location.href) {
       entries.push({ state, url: location.href = String(url) });
     },
   };
@@ -81,20 +87,18 @@ function tab(initial = "https://factory.example.org/workspace", saved: unknown =
     getElementById: (id: string) => get(id.slice(5)), createElement: (tag: string) => new Node(tag),
   };
   const requests: ((r: Response) => void)[] = [];
+  const urls: string[] = [];
   const fetch = (url: string) => {
-    assert.match(url, /^\/workspace\/work\?revision=v1(?:&ref=[a-zA-Z0-9_-]+)?$/);
+    urls.push(url);
+    assert.match(url, /^\/workspace\/(?:work\?revision=v1(?:&ref=[a-zA-Z0-9_-]+)?|action\?revision=v1&ref=[a-zA-Z0-9_-]+&kind=\w+&stamp=[a-zA-Z0-9_-]+&scope=alice-v1)$/);
     return new Promise<Response>(resolve => requests.push(resolve));
   };
   new Function("document","window","sessionGuard","fetch","Option","location","navigator", WORK_JS)(
     doc, win, { restart() { ++restarts; } }, fetch, Node, location, { clipboard:{ writeText:async (value: string) => { clipboard = value; } } },
   );
   return {
-    get, requests, history, location, projects, copied: () => clipboard, state: () => ({ active, y, restarts }),
-    back() {
-      entries.pop();
-      location.href = entries.at(-1)!.url;
-      win.dispatchEvent(new Event("popstate"));
-    },
+    get, requests, urls, history, location, projects, copied: () => clipboard, state: () => ({ active, y, restarts }),
+    back: history.back,
     event: (name: string) => win.dispatchEvent(new Event("session-" + name)),
     rows: (id = "decisions") => get(id).querySelectorAll("li[data-key]"),
     async fail(status: number) {
@@ -250,4 +254,69 @@ test("malformed links, mismatched contexts and a stale account never display oth
   await w.show([first]);
   assert.equal(w.get("search").value, "");
   assert.equal(w.rows("waiting")[0].querySelector("button").getAttribute("aria-current"), "false");
+});
+
+const sourceRevision = "2026-12-25T12:00:00Z";
+const actions = ["ask", "new", "continue", "handover"].map(kind => ({
+  kind, principal:"alice", project:"a", ref:a.ref, revision:"v1", sourceRevision,
+  stamp:"seen-" + kind, eligible:kind === "continue", reason:kind === "continue" ? "available" : "unregistered",
+  target:kind === "continue" ? "clarification" : null,
+}));
+const selected = { ...selection, item:{ ...first, sourceRevision, reason:"question", actions:["answer"] }, project:"a", ref:a.ref };
+const question = {text:"Which release date?", comment:first.url + "#issuecomment-42", reply:false};
+const offer = (kind: string) => actions.find(x => x.kind === kind)!;
+
+test("the action bar inspects without navigating away, Escape restores the item, Back restores the filtered list", async () => {
+  const w = tab();
+  await w.show([first]);
+  const panel = w.get("detail"), project = w.get("project");
+  const action = (kind: string) => panel.querySelectorAll("button").find(n => n.dataset.action === kind)!;
+  project.value = "a";
+  project.fire("change");
+  w.get("waiting").open = true;
+  w.rows("waiting")[0].querySelector("button").fire("click");
+  await w.show([], {selection:selected, actions});
+  const url = w.location.href;
+  for (const kind of ["ask", "new", "handover", "continue"]) {
+    action(kind).fire("click");
+    assert.equal(w.location.href, url);
+    assert.equal(new URL(w.urls.at(-1)!, url).searchParams.get("kind"), kind);
+    assert.equal(action(kind).getAttribute("aria-expanded"), "true");
+    await w.show([], { action:offer(kind), ...(kind === "continue" ? {question} : {}) });
+    assert.equal(panel.querySelectorAll("a").some(n => n.href === question.comment), kind === "continue");
+    if (kind !== "continue") assert.ok(panel.querySelectorAll("p").some(n => /connected|requires/.test(n.textContent)));
+  }
+  assert.ok(panel.querySelectorAll("p").some(n => n.textContent === question.text));
+  assert.doesNotMatch(JSON.stringify(w.history.state), /Which release|issuecomment|Find this item/);
+  panel.fire("cancel");
+  await w.show([], {selection:selected, actions});
+  assert.equal(w.state().active, action("ask"));
+  assert.ok(panel.open);
+  w.back();
+  await w.show([first]);
+  assert.ok(!panel.open);
+  assert.equal(project.value, "a");
+  assert.equal(w.state().active, w.rows("waiting")[0].querySelector("button"));
+});
+
+test("a failed check is retryable, but an obsolete offer requires reselection and a late question cannot replace the new project", async () => {
+  const w = tab("https://factory.example.org/workspace?item=" + a.ref, null, "de");
+  await w.show([], {selection:selected, actions});
+  const panel = w.get("detail");
+  const start = () => panel.querySelectorAll("button").find(n => n.dataset.action === "continue")!.fire("click");
+  start();
+  await w.fail(503);
+  panel.querySelectorAll("button").find(n => n.textContent === "Erneut versuchen")!.fire("click");
+  const change = panel.querySelector("select");
+  change.value = b.ref;
+  change.fire("change");
+  await w.show([], {action:offer("continue"), question});
+  assert.equal(panel.querySelectorAll("a").length, 0);
+  await w.show([], {selection:{ ...selected, project:"b", ref:b.ref }, actions:actions.map(x => ({ ...x, project:"b", ref:b.ref }))});
+  assert.equal(panel.querySelector("select").value, b.ref);
+  start();
+  await w.fail(412);
+  assert.match(panel.querySelector("h1").textContent, /geändert/);
+  assert.equal(panel.querySelectorAll("a").length, 0);
+  assert.equal(w.requests.length, 0);
 });

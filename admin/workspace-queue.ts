@@ -2,6 +2,8 @@
 // survive the request. Only repository-level inputs are read, never item details.
 import type { Config } from "../runner/config.ts";
 import { redact } from "../runner/jobfiles.ts";
+import { reachable, type Destinations } from "./workspace-actions.ts";
+import type { Clarification } from "./workspace-clarification.ts";
 import type { Context, LinkBuilder } from "./workspace-links.ts";
 import { ATTENTION, PROGRESS } from "./board.ts";
 import type { workspacePrincipal } from "./workspace-access.ts";
@@ -14,6 +16,8 @@ type Draft = {
 };
 export type QueueSources = {
   read?: WorkFacts;
+  destinations?: Destinations;
+  clarification?: (cfg: Config, repo: string, number: number) => Promise<Clarification | null>;
   historical?: (cfg: Config, repo: string, type: "issue" | "pr", number: number) => Promise<WorkFact | null>;
   // A future provider supplies only recent, resumable records in these repositories.
   drafts?: (login: string, repos: string[]) => Promise<Draft[]>;
@@ -36,8 +40,9 @@ export type WorkItem = {
   url: string; blocker?: { repo: string; number: number };
 };
 
-export async function collectWork(cfg: Config, member: Member, sources: QueueSources) {
-  const repos = member.repositories.map(r => r.repo);
+export async function collectWork(cfg: Config, member: Member, sources: QueueSources, selected?: Repository) {
+  // Inspecting one action needs only the already-authorised repository.
+  const repos = selected ? [selected.repo] : member.repositories.map(r => r.repo);
   const read = sources.read ?? workFacts();
   const facts = new Map<string, WorkFact[]>();
   let incomplete = false;
@@ -59,7 +64,8 @@ export async function collectWork(cfg: Config, member: Member, sources: QueueSou
     try { drafts = await sources.drafts(member.login, repos); }
     catch { incomplete = true; }
   }
-  return { facts, incomplete: incomplete || !!read.incomplete, drafts, draftsAvailable: !!sources.drafts };
+  const draftTarget = reachable(sources.destinations ?? {}, "draft", "draft");
+  return { facts, incomplete: incomplete || !!read.incomplete, drafts, draftsAvailable: !!sources.drafts, draftTarget };
 }
 
 const same = (a: string | undefined, b: string) => a?.toLowerCase() === b.toLowerCase();
@@ -193,7 +199,8 @@ export function projectWork(member: Member, canAnswer: (repo: Repository) => boo
       contexts: linksFor(scope.projects, d.repo, "draft", d.issue ?? null, JSON.stringify([login.toLowerCase(), d.id])), sourceRevision: time(d.updatedAt),
       title: safeTitle(d.title, d.id), group: "drafts", reason: "draft", stage: null, actor: "you",
       assignment: "unknown", assignmentSource: "unknown", since: time(d.updatedAt), delegatedByMe: false,
-      actions: ["continue"], url: "/workspace/drafts/" + d.id,
+      actions: inputs.draftTarget && time(d.updatedAt) ? ["continue"] : [],
+      url: inputs.draftTarget && time(d.updatedAt) ? "/workspace/drafts/" + d.id : "",
     });
   }
   return {
