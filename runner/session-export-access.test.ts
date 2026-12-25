@@ -15,7 +15,7 @@ const target = { id: 83, full_name: "Docs/Context", visibility: "private", priva
 
 function fixture() {
   const grants: object[] = [], deleted: string[] = [], writes: string[] = [];
-  const state = { target: { ...target } as any, access: writer as any, status: 200 };
+  const state = { target: { ...target } as any, access: writer as any, status: 200, revocation: 204 };
   const fetcher = (async (url: string, init: RequestInit) => {
     const u = new URL(url), path = u.pathname, auth = new Headers(init.headers).get("Authorization")!;
     assert.equal(u.origin, "https://api.github.com");
@@ -34,7 +34,7 @@ function fixture() {
     if (path === "/users/factory-docs%5Bbot%5D") return Response.json({ login: "factory-docs[bot]", type: "Bot", id: 123 });
     if (path === "/installation/token" && init.method === "DELETE") {
       deleted.push(auth);
-      return new Response(null, { status: 204 });
+      return new Response(null, { status: state.revocation });
     }
     assert.equal(init.cache, "no-store");
     if (path === "/repos/docs/context") return Response.json(state.target);
@@ -71,6 +71,18 @@ test("#112 scoped installation credentials stay on the host and are revoked afte
   assert.deepEqual(grants, [read, read, write, write]);
   assert.deepEqual(deleted, [1, 2, 3, 4].map(n => "Bearer TOKEN-" + n));
   assert.deepEqual(writes, ["/repos/docs/context/git/trees"]);
+});
+
+test("#112 a failed revocation changes neither a finished publication nor the reason for a refusal", async t => {
+  const { state, deleted, deps } = fixture();
+  const log = t.mock.method(console, "log", () => {});
+  state.revocation = 503;
+  assert.equal(await withDestination(cfg, repo, "alice", true, async () => "published", deps), "published");
+  await assert.rejects(withDestination(cfg, repo, "alice", true, async () => { throw Error("conflict"); }, deps), { message: "conflict" });
+  assert.equal(deleted.length, 2);
+  const lines = log.mock.calls.map(c => String(c.arguments[0]));
+  assert.equal(lines.length, 2);
+  assert.ok(lines.every(l => l.includes("docs/context") && l.includes("503") && !l.includes("TOKEN-")));
 });
 
 test("#112 only verified human collaborators with effective write permission qualify, including on recheck", async () => {

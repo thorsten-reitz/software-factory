@@ -2,6 +2,7 @@
 import { REPO_NAME, type Config } from "../runner/config.ts";
 import { credentialJson } from "../runner/credentials.ts";
 import { appTokenIssuer, revokeInstallationToken, type GitHubAuth } from "../runner/github-app.ts";
+import { log } from "../runner/shell.ts";
 import type { Api } from "./export-pr.ts";
 
 export type Repository = { id: number; repo: string; visibility: "public" | "private" | "internal"; branch: string };
@@ -43,7 +44,8 @@ async function scoped<T>(cfg: Config, repo: string, write: boolean,
     };
     return await use(api, auth);
   } finally {
-    await revokeInstallationToken(auth.token, fetcher);
+    // A leftover token covers one repository and expires within the hour. The result of the work counts.
+    await revokeInstallationToken(auth.token, fetcher).catch(e => log("admin:export-token-not-revoked", { repo, error: String(e) }));
   }
 }
 

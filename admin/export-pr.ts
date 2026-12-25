@@ -92,7 +92,8 @@ export async function publishPR(api: Api, input: Publication): Promise<string> {
     checkPath(file.path);
     requireMatch(file.path.startsWith(path + "/"));
   }
-  const title = "Document factory session " + sessionId, message = title + "\n\nSession export " + digest;
+  // Conventional commit: destinations can require the format, and rebase merges keep this message.
+  const title = "docs: add factory session " + sessionId, message = title + "\n\nSession export " + digest;
   const by = { name: bot.login, email: bot.email, date };
   const sameRepo = (r: any) => typeof r?.full_name === "string" && r.full_name.toLowerCase() === repo.toLowerCase();
   const url = (pr: any, head: string) => {

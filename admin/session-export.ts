@@ -63,8 +63,9 @@ export async function exportHistory(cfg: Config, repo: string, login: string,
   views: { sessionId: string; status: string; phase: string }[], github: GitHub) {
   const list = names(cfg, repo);
   if (!list.length) return views;
-  const records = [];
+  const records = [], store = new SessionStore(cfg.dataDir);
   const lookups = new Set<string>();
+  const exportable = (id: string) => { try { return !store.quarantine(id); } catch { return false; } };
   for (const s of views) {
     if (s.status !== "completed") continue;
     for (const name of list) {
@@ -77,7 +78,7 @@ export async function exportHistory(cfg: Config, repo: string, login: string,
   }
   const allowed = lookups.size ? await options(cfg, repo, "", login, github, [...lookups]).catch(() => []) : [];
   return views.map(s => s.status !== "completed" ? s : {
-    ...s, canExport: true,
+    ...s, ...(exportable(s.sessionId) ? { canExport: true } : {}),
     exports: records.filter(r => r.sessionId === s.sessionId && allowed.some(d => d.id === r.repositoryId))
       .map(({ url, at, operator, repo }) => ({ url, at, operator, repo })),
   });

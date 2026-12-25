@@ -66,7 +66,7 @@ function github() {
       assert.equal(body.base, "main");
       assert.ok(body.body.includes("\n\n    " + input.description));
       const target = { full_name: repo.toUpperCase() };
-      response = { number: 9, user: { login: bot.login, type: "Bot" }, head: { repo: target, ref: branch, sha: refs.get(branch) },
+      response = { number: 9, title: body.title, user: { login: bot.login, type: "Bot" }, head: { repo: target, ref: branch, sha: refs.get(branch) },
         base: { repo: target, ref: "main" } };
       pulls.push(response);
     }
@@ -96,6 +96,16 @@ test("#112 lost replies at each write leave a single commit on a separate branch
     assert.equal(await f.run(), url);
     assert.equal(f.posts.length, count);
   }
+});
+
+// Repositories can require conventional commits. A person can't reword the commit without breaking a later retry.
+test("#112 the commit and PR title follow the conventional commit format", async () => {
+  const f = github();
+  await f.run();
+  const { message } = [...f.commits.values()].at(-1), rule = /^docs: \S.*$/;
+  assert.match(message.split("\n")[0], rule);
+  assert.ok(message.includes(sessionId) && message.includes(f.input.digest));
+  assert.equal(f.pulls[0].title, message.split("\n")[0]);
 });
 
 test("#112 verify write permission before creating objects and before recovering a branch without a PR", async () => {

@@ -237,6 +237,24 @@ test("#112 editing or a refused publication requires another preview. No automat
   assert.equal(dialog.all("pre").length, 0);
 });
 
+test("#112 a failed refresh keeps the open export. Lost access closes it", async () => {
+  const { open, dialog, button, settings, refresh, posts, url } = await exportPage();
+  const t = ADMIN_TEXT.en;
+  await open();
+  await button(t.exportPreview).events.click();
+  settings.get = 503;
+  await refresh();
+  assert.ok(button(t.exportPublish));
+  settings.get = 200;
+  await refresh();
+  await button(t.exportPublish).events.click();
+  assert.equal(posts.length, 3);
+  assert.equal(dialog.all("a")[0].href, url);
+  settings.get = 403;
+  await refresh();
+  assert.equal(dialog.children.length, 0);
+});
+
 test("#112 no destination means no editing or publishing controls", async () => {
   const { open, dialog, settings } = await exportPage();
   settings.replies.options = { destinations: [] };

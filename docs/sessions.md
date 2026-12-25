@@ -38,8 +38,8 @@ stdout. To propose the files on GitHub, use the [Admin UI](#export-a-session-thr
 
 To approve a source already listed in `repos`, add a `sessionExports` entry to
 `config.json`. Enable it only if the original issue text and eligible build
-reports may appear in previews. Factory archives leave this approval out, so add
-it again after a move to another host.
+reports may appear in previews. Factory archives leave this approval out, so
+[add it again for a move](#exports-and-a-move-to-another-host).
 
 ```json
 {
@@ -103,7 +103,8 @@ of rendered file content per session.
 ## Export a session through a pull request
 
 In the Admin UI, open the issue, find the completed session and choose **Export
-session**. Select a destination and optionally supply a short PR description.
+session**. The board lists finished issues for seven days, under **Closed**.
+Select a destination and optionally supply a short PR description.
 For a build, the available checkboxes depend on both repositories' policies.
 
 Choose **Preview export**. The preview shows the destination, visibility, base
@@ -124,7 +125,7 @@ repository. The evaluator can also propose documentation in its own repository.
 {
   "sessionExportDestinations": {
     "context": { "repo": "wetransform/off-cc", "path": "sessions/{repo}", "evidence": true },
-    "project": { "repo": "open-fitness-framework/off-evaluator" }
+    "project": { "repo": "open-fitness-framework/off-evaluator", "path": "docs/sessions/{repo}" }
   },
   "sessionExports": {
     "open-fitness-framework/off-evaluator": {
@@ -141,6 +142,9 @@ repository. The evaluator can also propose documentation in its own repository.
   The default folder is `sessions/{repo}`. You may prefix `{repo}` with one to
   five folders of letters, digits, hyphens or underscores, for example
   `docs/sessions/{repo}`. The placeholder expands to the source repository name.
+  In a project with a delivery pipeline choose a folder that counts as
+  documentation, such as `docs/`. The pipeline treats the default `sessions/` as
+  code, runs every check and deploys staging after the merge.
   The destination's default branch is always the PR base. A branch override or
   direct-write setting invalidates the destination.
 - Both entries must explicitly enable `prompts` or `evidence` before that option
@@ -168,6 +172,9 @@ for the login supplied by the authenticated proxy. Keep the Admin service on
 loopback behind that proxy. This flow creates a branch in the destination.
 Fork-only contributions are outside its scope.
 
+The commit and the PR are titled `docs: add factory session <sessionId>`, so they
+pass a check for conventional commits.
+
 ### Retry a publication
 
 - If no destination appears, check both approval lists, repository visibility,
@@ -189,6 +196,22 @@ Fork-only contributions are outside its scope.
   in session history, subject to current access. Publication and removal of
   exported files leave backup receipts, retention and restore eligibility
   unchanged. Local cleanup leaves the remote documentation intact.
+
+### Exports and a move to another host
+
+Open PRs and exported files stay on GitHub and don't depend on the host or its
+domain. Two things stay behind, because backups leave them out:
+
+- **Approvals.** Add `sessionExports` and `sessionExportDestinations` to the new
+  host's `config.json`, either before `factory-migrate prepare` or after the
+  activation. Keep the GitHub App of every destination owner, including owners
+  without a monitored repository.
+- **Links in the session history.** To keep them, copy
+  `<dataDir>/admin/session-exports/` as root after the activation. An `admin`
+  folder that exists earlier blocks the activation. Without the copy, preview and
+  publish the same selection again. The factory finds the original PR through its
+  branch, creates nothing new and records the link under your name. This needs
+  the same GitHub App, folder and options as before.
 
 ## Read the folder
 

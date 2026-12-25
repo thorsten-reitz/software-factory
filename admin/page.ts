@@ -704,7 +704,8 @@ async function fetchSessions(panel) {
     panel.sessions = [];
     panel.error = true;
   }
-  if (currentExport && !panel.sessions.some(s => s.sessionId === currentExport && s.canExport)) closeDrill();
+  // Only an answer can end the export. A failed refresh says nothing about access, and the server checks every step.
+  if (currentExport && !panel.error && !panel.sessions.some(s => s.sessionId === currentExport && s.canExport)) closeDrill();
   panel.at = Date.now();
   panel.loading = false;
   if (last && sel === panel.key) renderDetail(last);

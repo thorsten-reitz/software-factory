@@ -1,13 +1,17 @@
 // #112 through the real admin handler, session store, renderer and GitHub checks. No external calls.
 import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
-import { mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { createHash, generateKeyPairSync } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { adminSecret, csrfToken, createHandler } from "../admin/main.ts";
 import { sourceRepository, withDestination } from "../admin/export-access.ts";
 import { confirm, receipt, record } from "../admin/export-history.ts";
 import type { exportGitHub } from "../admin/session-export.ts";
+import { archiveSession } from "./archive-capture.ts";
+import { blobOf } from "./archive-files.ts";
+import { restoreSession } from "./archive-restore.ts";
 import { type Config } from "./config.ts";
 import { SessionStore } from "./sessions.ts";
 
@@ -34,10 +38,26 @@ function fixture(t: TestContext) {
     duringRead: () => {}, logins: new Set(["alice"]) };
   const refs = new Map<string, string>();
   const writes: { repo: string; path: string; body: any }[] = [];
+  const pulls: any[] = [], folders = new Map([["f".repeat(40), ""]]);
+  const posted = (repo: string, path: string) => writes.findLast(w => w.repo === repo && w.path === path)?.body;
+  // Read back the files of the last proposed tree, one folder at a time or all below it.
+  function listing(repo: string, prefix: string, recursive: boolean) {
+    const found = new Map<string, object>();
+    for (const file of posted(repo, "/git/trees").tree) {
+      if (!file.path.startsWith(prefix)) continue;
+      const parts = file.path.slice(prefix.length).split("/");
+      for (let n = 1; n <= (recursive ? parts.length : 1); n++) {
+        const path = parts.slice(0, n).join("/"), sha = createHash("sha1").update(prefix + path).digest("hex");
+        if (n < parts.length) folders.set(sha, prefix + path + "/");
+        found.set(path, n < parts.length ? { path, mode: "040000", sha } : { path, mode: "100644", sha: blobOf(Buffer.from(file.content)) });
+      }
+    }
+    return [...found.values()];
+  }
   const deps = {
     issue: async (_: unknown, repo: string) => ({ ...bot, expires: Date.now() + 600000, token: "PRIVATE_" + repo }),
     fetcher: (async (url: string, init: RequestInit) => {
-      const { pathname } = new URL(url);
+      const { pathname, searchParams } = new URL(url);
       if (pathname === "/installation/token") return new Response(null, { status: 204 });
       const [, repo, path] = /^\/repos\/([^/]+\/[^/]+)(.*)$/.exec(pathname)!;
       assert.equal(new Headers(init.headers).get("Authorization"), "Bearer PRIVATE_" + repo);
@@ -60,16 +80,25 @@ function fixture(t: TestContext) {
         if (path === "/git/refs") { refs.set(repo + "/" + body.ref, body.sha); return Response.json({}); }
         assert.equal(path, "/pulls");
         const r = { full_name: repo };
-        return Response.json({ user: { login: bot.login, type: "Bot" }, head: { repo: r, ref: body.head, sha: commit },
+        pulls.push({ user: { login: bot.login, type: "Bot" }, head: { repo: r, ref: body.head, sha: commit },
           base: { repo: r, ref: body.base }, number: writes.length });
+        return Response.json(pulls.at(-1));
       }
-      if (path === "/pulls") return Response.json([]);
+      if (path === "/pulls") return Response.json(pulls.filter(p => p.base.repo.full_name === repo &&
+        repo.split("/")[0] + ":" + p.head.ref === searchParams.get("head")));
       if (path.startsWith("/git/ref/")) {
         const ref = path.replace("/git/ref/", "refs/");
         const sha = ref === "refs/heads/main" ? tip : refs.get(repo + "/" + ref);
         return sha ? Response.json({ ref, object: { sha, type: "commit" } }) : new Response(null, { status: 404 });
       }
       if (path === "/git/commits/" + tip) return Response.json({ sha: tip, tree: { sha: tree } });
+      if (path === "/git/commits/" + commit) {
+        const c = posted(repo, "/git/commits");
+        return Response.json({ ...c, sha: commit, tree: { sha: c.tree }, parents: [{ sha: tip }] });
+      }
+      const folder = folders.get(path.split("/").at(-1)!);
+      if (folder !== undefined) return Response.json({ sha: path.split("/").at(-1), truncated: false,
+        tree: listing(repo, folder, searchParams.has("recursive")) });
       assert.equal(path, "/git/trees/" + tree);
       state.duringRead();
       return Response.json({ sha: tree, tree: [], truncated: false });
@@ -97,7 +126,7 @@ function fixture(t: TestContext) {
       const selection = { destination: "shared", prompts: false, evidence: false, description: "Describe this report" };
       const body = { sessionId, repo, issue: 7, action, ...(action === "options" ? {} : selection), ...changes };
       const res = await handler()(new Request(domain + "/api/session-export", { method: "POST", headers: {
-        "x-forwarded-user": login, origin: domain, "x-csrf-token": csrf ? csrfToken(adminSecret(cfg), login) : "invalid",
+        "x-forwarded-user": login, origin: "https://" + cfg.admin!.domain, "x-csrf-token": csrf ? csrfToken(adminSecret(cfg), login) : "invalid",
       }, body: JSON.stringify(body) }));
       assert.equal(res.headers.get("cache-control"), "no-store");
       const data = res.headers.get("content-type")?.includes("application/json") ? await res.json() : {};
@@ -201,6 +230,50 @@ test("#112 forged destinations, unsafe content, branch overrides and disclosure 
   assert.equal((await post("preview")).target.visibility, "public");
   assert.equal((await post("publish", { token })).status, 409);
   assert.deepEqual(writes, []);
+});
+
+test("#112 a quarantined session offers no export", async t => {
+  const { session, store } = fixture(t);
+  const { get, post, sessionId } = session();
+  assert.equal((await get())[0].canExport, true);
+  store.markQuarantined(sessionId, "Suspicious content");
+  assert.equal((await get())[0].canExport, undefined);
+  assert.equal((await post("options")).status, 409);
+  store.releaseQuarantine(sessionId);
+  assert.equal((await get())[0].canExport, true);
+});
+
+test("#112 after a move the restored session finds its pull request without receipts and writes nothing", async t => {
+  const { session, store, cfg, state, writes } = fixture(t);
+  const { sessionId, post, get } = session(), root = store.path(sessionId);
+  writeFileSync(join(root, "attempts/one/report.json"), JSON.stringify({ attempt: "one", phase: "build", status: "review", summary: "Built the report." }));
+  writeFileSync(join(root, "attempts/one/facts.json"), JSON.stringify({ pr: "https://github.com/" + src + "/pull/8" }));
+  writeFileSync(join(root, "decisions.md"), "# Decisions\nKeep the API.");
+  const rsa = generateKeyPairSync("rsa", { modulusLength: 3072 }), ed = generateKeyPairSync("ed25519");
+  const pem = (key: any, type: "spki" | "pkcs8") => Buffer.from(key.export({ format: "pem", type }));
+  cfg.archives = { [src]: { mode: "history" } } as Config["archives"];
+  const archive = archiveSession(cfg, sessionId, { recipient: pem(rsa.publicKey, "spki"), signing: pem(ed.privateKey, "pkcs8") });
+  const dataDir = mkdtempSync(join(tmpdir(), "sf-moved-"));
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  mkdirSync(join(dataDir, "sessions"));
+  restoreSession(archive, { identity: pem(rsa.privateKey, "pkcs8"), verifier: pem(ed.publicKey, "spki") }, { sessionId, repo: src },
+    cfg.dataDir, { staging: join(dataDir, "sessions", sessionId), historyOnly: true });
+  const selection = { prompts: true }, before = await post("preview", selection);
+  assert.match(before.preview.overview, /Built the report/);
+  const { url } = await post("publish", { ...selection, token: before.token });
+  assert.match(url, /\/pull\/4$/);
+
+  Object.assign(cfg, { dataDir, admin: { ...cfg.admin, domain: "admin.moved.test" } });
+  state.logins.add("bob");
+  assert.deepEqual((await get("bob"))[0].exports, []);
+  assert.equal((await post("publish", { ...selection, token: before.token }, "bob")).status, 409); // The old host's confirmation
+  const after = await post("preview", selection, "bob");
+  assert.deepEqual([after.preview, after.files], [before.preview, before.files]);
+  assert.equal((await post("publish", { ...selection, token: after.token }, "bob")).url, url);
+  assert.equal(writes.length, 4);
+  assert.deepEqual((await get("bob"))[0].exports.map((e: any) => [e.url, e.operator]), [[url, "bob"]]);
+  const other = await post("preview", {}, "bob");
+  assert.match((await post("publish", { token: other.token }, "bob")).error, /different export already exists/);
 });
 
 test("#112 changing a reviewed input, permissions or configuration invalidates confirmation", async t => {
