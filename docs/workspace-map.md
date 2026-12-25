@@ -1,0 +1,73 @@
+# Review and activate a workspace map
+
+The factory host holds the authoritative copy of project memberships. The authoring repository can be offline. Only a host maintainer can inspect the complete map or activate a change. The browser has no grant editor or activation endpoint.
+
+## Try the synthetic example
+
+The [example map](../workspace-map.example.json) uses two projects with the same display name, a shared repository and a third project without an offering. Use a disposable host configuration for the walkthrough. **Never enable the example accounts on a live host.** This exercise uses the same entry point as `factory-admin workspace` and makes no GitHub calls. Run it from the checkout on a host with Bun and jq.
+
+```bash
+umask 077
+demo=$(mktemp -d)
+jq -n --arg dir "$demo/data" '{
+  dataDir: $dir,
+  repos: ["example/ra", "example/rb", "example/shared", "example/unlinked"]
+}' > "$demo/config.json"
+demo_workspace() { FACTORY_CONFIG="$demo/config.json" bun run admin/workspace-cli.ts "$@"; }
+cp workspace-map.example.json "$demo/draft.json"
+
+demo_workspace validate "$demo/draft.json"
+demo_workspace preview "$demo/draft.json" > "$demo/first.json"
+jq . "$demo/first.json"
+```
+
+Check that `example/shared` links both `sample-a` and `sample-b`, and that `example/unlinked` is reported as a gap. The contributor has a grant only in A. The owner in A is an auditor in B, so only read access is predicted for the shared repository.
+
+```bash
+demo_workspace activate "$demo/draft.json" --approve "$(jq -r .approval "$demo/first.json")" --review DEMO-1
+demo_workspace inspect
+first=$(demo_workspace inspect | jq -r .revision)
+
+jq '.projects[1].repositories = ["example/rb"]' "$demo/draft.json" > "$demo/change.json"
+demo_workspace preview "$demo/change.json" > "$demo/second.json"
+jq .changes "$demo/second.json"
+```
+
+Removing B from the shared repository **expands** access. The contributor gains read and answer eligibility, and the owner gains answer eligibility. The runner still checks trust before accepting any answer. The preview changes no live grants.
+
+```bash
+demo_workspace activate "$demo/change.json" --approve "$(jq -r .approval "$demo/second.json")" --review DEMO-2
+demo_workspace preview-rollback "$first" > "$demo/undo.json"
+jq .changes "$demo/undo.json"
+demo_workspace rollback "$first" --approve "$(jq -r .approval "$demo/undo.json")" --review DEMO-3
+demo_workspace inspect
+```
+
+The final map matches the first one. The new revision points to the second via `previous` and the first via `rollbackOf`. The three demonstration review references stand in for real review records.
+
+## Prepare a private draft
+
+Keep the JSON draft, review output and history private. Copy the reviewed draft to the host outside the source checkout. Do not include customer policy text, credentials or tokens.
+
+- Use a stable, unique lowercase ID for the organisation, each offering and each project. Start with a letter or digit and use letters, digits, dots, underscores or hyphens. Rename display names freely. References and grants follow IDs.
+- Set organisation defaults for `language` (`en` or `de`) and `theme` (`light` or `navy`). Offerings and projects can override individual values.
+- Give every project explicit `offerings` and `repositories` arrays. Both can be empty. With multiple offerings specify one linked ID as `primary`. A single offering is automatically primary. Display defaults come from the project, then its primary offering, then the organisation. Every linked offering remains a source for future restrictions.
+- Use existing `owner/repository` names from the host's `repos` list. A shared repository must appear under every relevant project. An unlinked repository grants no workspace access. The preview requires the relevant capability across all linked projects.
+- Use GitHub's spelling for each `login`. Assign exactly one role per login and project. `contributor` and `owner` are eligible for clarification replies subject to runner trust. `auditor` is read-only. Offering membership, GitHub permissions and operator status confer no project grants.
+
+## Activate on a configured factory host
+
+1. Keep a working operator in `admin.users`. For a first installation leave `admin.workspace.enabled` off during review. When migrating inline grants, copy them into the draft before removing the inline list.
+2. Run `sudo factory-admin workspace validate /private/draft.json`, then `sudo factory-admin workspace preview /private/draft.json`. Check the full proposed map, reverse links, unlinked repositories, affected projects, role changes and gained or lost capabilities. Review the output in the private approval process.
+3. Run `sudo factory-admin workspace activate /private/draft.json --approve DIGEST --review REFERENCE`. Use the exact `approval` digest from the reviewed preview and a short reference such as `ACCESS-42`. The digest binds the validated proposal, current revision and configured repositories. It detects changes after preview. The maintainer is responsible for verifying approval in the referenced review.
+4. Run `sudo factory-admin workspace inspect` and check the revision, actor, time, review, repository links and gaps. Keep the revision ID for rollback. Use `inspect UUID` to read an archived revision. If the outcome of a command is unclear, inspect before retrying.
+5. Set `admin.workspace` to `{ "enabled": true }` in `/etc/software-factory/config.json` for first enablement. Run `sudo factory-admin install` after enablement, membership changes or rollback to refresh the proxy's login list. Revocations apply at the service on the next request even before the proxy refresh.
+6. Verify the [access table](server-setup.md#enable-the-optional-workspace) in separate browser profiles. Compare **Projects** with the active revision. Check that each account sees only its own roles, project IDs, offerings and default sources. A workspace-only account must receive 403 at `/api/status`. Repository details and work items are outside this view.
+
+## Roll back or recover
+
+Run `sudo factory-admin workspace preview-rollback UUID` for an archived revision. Review the new impact, then run `sudo factory-admin workspace rollback UUID --approve DIGEST --review REFERENCE` with the fresh approval. Inspect the result and refresh the proxy. A rollback creates a new revision and records its source. Old approvals cannot be replayed against a changed base.
+
+The host writes one complete active record atomically under `dataDir/workspace-map` and retains earlier revisions in the same private directory. Back up the directory with restricted access. If the active record is missing or corrupt, restore the complete store from a trusted backup before reviewing another change. Never remove the store to clear an error. If activation was interrupted and `dataDir/.workspace-activating` still exists, first confirm no writer is running, then move the stale lock directory aside and inspect the active state before retrying.
+
+If a bound repository was detached, workspace reads fail closed. Inspect `detached` on the host and review a corrected draft. Prefer removing the binding in a reviewed change before detaching the repository. A failed validation or rejected approval leaves the active revision untouched.

@@ -24,7 +24,7 @@ import { configureGitHub, run } from "../runner/shell.ts";
 import { textLang } from "../runner/strings.ts";
 import { ADMIN_TEXT } from "./strings.ts";
 import { PAGE_CSS, PAGE_JS, pageHtml } from "./page.ts";
-import { workspaceLogin } from "./workspace-access.ts";
+import { workspaceAccess } from "./workspace-access.ts";
 import { WORKSPACE_CSS, deniedHtml, workspaceHtml } from "./workspace.ts";
 import { SESSION_JS } from "./session-guard.ts";
 import { ATTENTION, board, bySince, resetBoardCache, type BoardItem, type RepoCard } from "./board.ts";
@@ -829,11 +829,23 @@ export function createHandler(getConfig: (strict?: boolean) => Config, github = 
     }
     const lang = asked === "de" || asked === "en" ? asked : textLang(cfg.language);
     const login = loginOf(cfg, req);
-    const member = current && (home || workspace) ? workspaceLogin(cfg.admin, req) : null;
+    let member: ReturnType<typeof workspaceAccess> = null;
+    if (current && (home || workspace)) {
+      try {
+        member = workspaceAccess(cfg, req);
+      } catch {
+        // An inaccessible map disables only the workspace. Never reuse a prior decision.
+        if (workspace || !login) {
+          return home || url.pathname === "/workspace"
+            ? text(503, deniedHtml(lang, true), "text/html")
+            : json(503, { error: "Workspace unavailable." });
+        }
+      }
+    }
     if (workspace && member) {
       switch (url.pathname) {
-        case "/workspace": return text(200, workspaceHtml(lang, member, !!login, url.searchParams), "text/html");
-        case "/workspace/session": return json(200, { login: member, operator: !!login });
+        case "/workspace": return text(200, workspaceHtml(lang, member.login, !!login, url.searchParams, member), "text/html");
+        case "/workspace/session": return json(200, { login: member.login, operator: !!login, revision: member.revision });
         case "/workspace/session.js": return text(200, SESSION_JS, "text/javascript");
         case "/workspace/style.css": return text(200, WORKSPACE_CSS, "text/css");
       }
