@@ -64,12 +64,29 @@ Keep the JSON draft, review output and history private. Copy the reviewed draft 
 5. Set `admin.workspace` to `{ "enabled": true }` in `/etc/software-factory/config.json` for first enablement. Run `sudo factory-admin install` after enablement, membership changes or rollback to refresh the proxy's login list. Revocations apply at the service on the next request even before the proxy refresh.
 6. Verify the [access table](server-setup.md#enable-the-optional-workspace) in separate browser profiles. Compare **Projects** with the active revision. Check that each account sees only its own roles, project IDs, offerings and default sources. A workspace-only account must receive 403 at `/api/status`. Compare visible repositories, work counts and reply eligibility with the preview and current runner trust.
 
+## Use My Work
+
+Open `/workspace` as a project member. Operators still land in the console at `/` and need their own project grant to switch to the workspace.
+
+**Decisions** combines eligible work across every permitted project. The default order is incidents and critical failures, clarifications, failed or interrupted work, reviews, then routine dependency updates. Older decisions come first within each priority. Expand a row to see the source, assignment evidence, observed time and any visible blocker. GitHub checks your permissions when you follow a source link. My Work cannot submit replies, change assignments or start jobs.
+
+- **Assignment** filters the list using explicit issue assignees and PR review requests. A direct match takes precedence over co-assignees. Team requests appear under Others with a team label. Unknown assignments are separate from confirmed unassigned work. Assignment never grants access.
+- **Waiting** includes dependencies, CI, queued jobs and decisions requiring someone else. Missing wait times stay unknown. A hidden dependency is described generically. Clarifications require contributor or owner rights in every linked project and current runner trust.
+- **Delegated to the factory** includes all visible active jobs. **Only jobs I delegated** needs explicit evidence from the intake label, a confirmed handover or a matching running dependency review. Assignment and authorship do not establish who delegated a job.
+- **Recent drafts** shows whether a provider is connected. The current release exercises editable drafts with a synthetic provider only.
+
+A shared item appears once with both project contexts and matches either project filter. Search, selection and filters stay in this tab. Use **Refresh** for a current overview. Visible tabs also refresh the queue after five minutes. An incomplete result marks missing data and offers a retry. A failed read clears the affected results. A changed account or access revision invalidates the old view.
+
+### Check the queue after an upgrade
+
+No extra grants, configuration or migration are required. On a test installation, compare a member of both projects with a member of one. Search for the shared repository, check that the restricted account has no match, and confirm the operator console still opens independently. For a repeatable local check, run `node --test admin/main.test.ts` with Node 24. The fixtures exercise scope changes, GitHub pagination, assignment and recovery, and a 1,000-item overview. The preceding admin release can use the same map if you roll back.
+
 ## Verify a scoped read
 
 Open **Projects** and search for a repository shared by A and B. A member of A alone must see no match or contribution to the work counts. Someone with access to both projects sees it in each. If one grant is read-only, both views show read-only access to the shared repository. The primary offering affects display defaults only.
 
 - The service uses the signed-in GitHub login and the active map. There is no second list of grants, per-user GitHub permission lookup or stored decision history. Direct access on GitHub is independent.
-- Each project counts open issues with the configured factory label in its visible repositories. Open clarifications carry `factory:question`. A shared repository counts once per linked project. Deployment, incident and setup queues belong to My Work.
+- Each project counts open issues with the configured factory label in its visible repositories. Open clarifications carry `factory:question`. A shared repository counts once per linked project. My Work also covers incidents and review requests. Deployment approvals and repository setup remain in the operator console.
 - Only eligible contributors and owners with runner trust see that they can answer a current question. Projects provides a read-only preview of eligibility. It cannot submit answers.
 - Session checks run on focus and every 30 seconds in visible tabs. Changing the map revision clears the old view on the next check. Issue counts and reply eligibility load on entry and refresh at the first successful check after five minutes. Reload for an immediate update. Each item request checks the current scope and trust again. An incomplete read clears results and offers a retry. A member with no eligible repositories can still see the project and sign out.
 

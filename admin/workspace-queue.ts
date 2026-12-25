@@ -1,0 +1,193 @@
+// Per-request projection. No queue snapshots, actor lists or eligibility decisions
+// survive the request. Only repository-level inputs are read, never item details.
+import type { Config } from "../runner/config.ts";
+import { redact } from "../runner/jobfiles.ts";
+import { ATTENTION, PROGRESS } from "./board.ts";
+import type { workspacePrincipal } from "./workspace-access.ts";
+import { workFacts, type WorkFacts, type WorkFact } from "./workspace-work-facts.ts";
+
+type Member = NonNullable<ReturnType<typeof workspacePrincipal>>;
+type Repository = Member["repositories"][number];
+type Draft = {
+  id: string; login: string; repo: string; issue?: number; title: string; updatedAt: string | null; editable: boolean;
+};
+export type QueueSources = {
+  read?: WorkFacts;
+  // A future provider supplies only recent, resumable records in these repositories.
+  drafts?: (login: string, repos: string[]) => Promise<Draft[]>;
+};
+
+const priority = {
+  incident: 0, critical: 0, question: 1, failed: 2, rejected: 2, paused: 2, review: 3, update: 4,
+  dependency: 5, ci: 5, queued: 5, hold: 5, running: 6, draft: 7,
+};
+type Reason = keyof typeof priority;
+type Actor = "you" | "team" | "reviewer" | "factory" | "ci" | "other" | "operator" | "unknown";
+type Group = "decisions" | "waiting" | "delegated" | "drafts";
+type Assignment = "mine" | "others" | "team" | "unassigned" | "unknown";
+type WorkItem = {
+  key: string; projects: string[]; repo: string; type: "issue" | "pr" | "draft"; number: number | null;
+  title: string; group: Group; reason: Reason; stage: string | null; actor: Actor;
+  assignment: Assignment; assignmentSource: "assignees" | "reviewRequests" | "unknown";
+  since: string | null; delegatedByMe: boolean; actions: ("answer" | "github" | "continue")[];
+  url: string; blocker?: { repo: string; number: number };
+};
+
+export async function collectWork(cfg: Config, member: Member, sources: QueueSources) {
+  const repos = member.repositories.map(r => r.repo);
+  const read = sources.read ?? workFacts();
+  const facts = new Map<string, WorkFact[]>();
+  let incomplete = false;
+  for (let i = 0; i < repos.length; i += 4) {
+    await Promise.all(repos.slice(i, i + 4).map(async repo => {
+      try {
+        const rows = await read(cfg, repo);
+        if (rows.some(row => row.incomplete)) incomplete = true;
+        facts.set(repo, rows);
+      } catch {
+        // A failed repository contributes no stale rows or error text.
+        incomplete = true;
+      }
+    }));
+  }
+  if (repos.length && !facts.size) throw new Error("Queue unavailable");
+  let drafts: Draft[] = [];
+  if (sources.drafts) {
+    try { drafts = await sources.drafts(member.login, repos); }
+    catch { incomplete = true; }
+  }
+  return { facts, incomplete: incomplete || !!read.incomplete, drafts, draftsAvailable: !!sources.drafts };
+}
+
+const same = (a: string | undefined, b: string) => a?.toLowerCase() === b.toLowerCase();
+const time = (value?: string | null) => value && Number.isFinite(Date.parse(value)) ? value : null;
+const issueKey = (repo: string, n: number) => repo + "/issue/" + n;
+
+function assignmentFor(fact: WorkFact, login: string): Assignment {
+  if (!fact.assignment) return "unknown";
+  if (fact.assignment.some(name => same(name, login))) return "mine";
+  if (fact.incomplete) return "unknown";
+  if (fact.team) return "team";
+  return fact.assignment.length ? "others" : "unassigned";
+}
+
+function safeTitle(title: string, fallback: string) {
+  // A title can itself cite a dependency or an actor outside this workspace.
+  // Omit those references from the browser and its search index.
+  if (/(?:^|[^\w])@[a-z\d-]+|github\.com\/|[\w-]+\/[\w.-]+#\d+/i.test(title)) return fallback;
+  return redact(title).replace(/\s+/g, " ").trim().slice(0, 200) || fallback;
+}
+
+type Signal = Pick<WorkItem, "group" | "reason" | "actor" | "since">;
+
+// A request describes responsibility, never authority. External actions open
+// GitHub, where the existing permissions for that operation still apply.
+function classify(f: WorkFact, assignment: Assignment, contributor: boolean, trusted: boolean): Signal | null {
+  const since = time(f.since);
+  const waiting = (reason: Reason, actor: Actor, start = time(f.waitingSince)): Signal =>
+    ({ group: "waiting", reason, actor, since: start });
+  const decision = (reason: Reason, eligible: boolean, actor: Actor): Signal => ({
+    group: eligible ? "decisions" : "waiting", reason, since,
+    actor: eligible && assignment === "mine" ? "you" : actor,
+  });
+  if (f.hold) return waiting("hold", "operator");
+  if (f.type === "issue") {
+    if (f.stage === "question") return decision("question", trusted, "team");
+    if (f.stage === "failed" || f.stage === "rejected" || f.stage === "paused") {
+      if (f.automatic) return waiting("paused", "factory");
+      return decision(f.critical ? "critical" : f.stage, trusted, "team");
+    }
+    if (f.incident && !f.handed) return decision("incident", contributor, "team");
+  } else {
+    if (f.requested && !f.draft) return decision("review", contributor, "reviewer");
+    if (!f.factoryIssue && !f.factoryMaintenance && !f.dependency && !f.requested && !f.run) return null;
+  }
+  if (f.blockers || f.stage === "waiting") return waiting("dependency", "other");
+  if (f.ci) return waiting("ci", "ci");
+  if (f.run) return { group: "delegated", reason: "running", actor: "factory", since: time(f.run.startedAt) };
+  if (f.type === "pr") {
+    if (f.draft) return waiting("review", "other");
+    return decision(f.dependency ? "update" : "review", contributor, "reviewer");
+  }
+  if (f.stage === "review") return waiting("review", "unknown", since);
+  if (f.stage && PROGRESS.includes(f.stage)) return waiting("queued", "factory");
+  return null;
+}
+
+const rank = { decisions: 0, waiting: 1, delegated: 2, drafts: 3 };
+function compare(a: WorkItem, b: WorkItem) {
+  return rank[a.group] - rank[b.group] ||
+    (a.group === "decisions" ? priority[a.reason] - priority[b.reason] : 0) ||
+    (a.since && b.since ? (Date.parse(a.since) - Date.parse(b.since)) * (a.group === "drafts" ? -1 : 1)
+      : Number(!a.since) - Number(!b.since)) ||
+    a.key.localeCompare(b.key);
+}
+
+export function projectWork(member: Member, canAnswer: (repo: Repository) => boolean,
+                            inputs: Awaited<ReturnType<typeof collectWork>>) {
+  const { login, revision } = member;
+  const permitted = new Map(member.repositories.map(r => [r.repo, r]));
+  const rows = new Map<string, WorkItem>();
+  for (const [repo, scope] of permitted) {
+    const facts = inputs.facts.get(repo) ?? [];
+    const issues = new Map(facts.filter(f => f.type === "issue").map(f => [f.number, f]));
+    // A review label can persist while a factory branch is being updated.
+    // Keep that job (or a hold) instead of offering a premature PR review.
+    const reviews = new Set<number>();
+    for (const pr of facts) {
+      if (!pr.factoryIssue) continue;
+      const issue = issues.get(pr.factoryIssue);
+      if (issue?.hold) continue;
+      if (pr.requested && !pr.draft && scope.answer ||
+          issue?.stage === "review" && !issue.run && !issue.blockers && !issue.ci) reviews.add(pr.factoryIssue);
+    }
+    const trusted = canAnswer(scope);
+    for (const f of facts) {
+      // Like the operator board, represent a factory review by its PR once.
+      // An in-progress factory branch by itself is not a new review request.
+      if (f.type === "issue" && f.stage === "review" && reviews.has(f.number)) continue;
+      if (f.factoryIssue && issues.has(f.factoryIssue) && !reviews.has(f.factoryIssue)) continue;
+      const assignment = assignmentFor(f, login);
+      const signal = classify(f, assignment, scope.answer, trusted);
+      if (!signal) continue;
+      if (f.factoryIssue && !f.requested && signal.reason === "review" && !f.draft) {
+        const issue = issues.get(f.factoryIssue);
+        if (issue) signal.since = time(issue.since);
+      }
+      const key = repo + "/" + f.type + "/" + f.number;
+      const prior = rows.get(key);
+      if (prior && rank[prior.group] <= rank[signal.group]) continue;
+      const fallback = repo + "#" + f.number;
+      const blockers = f.blockers?.filter(b => permitted.has(b.repo));
+      const hidden = f.blockers && (!f.blockers.length || blockers?.length !== f.blockers.length);
+      const blocker = signal.reason === "dependency" ? blockers?.[0] : undefined;
+      const stage = f.stage && (ATTENTION.includes(f.stage) || PROGRESS.includes(f.stage)) ? f.stage : null;
+      rows.set(key, {
+        key, projects: scope.projects, repo, type: f.type, number: f.number, stage,
+        title: hidden ? fallback : safeTitle(f.title, fallback), ...signal, assignment,
+        assignmentSource: assignment === "unknown" ? "unknown" : f.type === "pr" ? "reviewRequests" : "assignees",
+        delegatedByMe: signal.group === "delegated" && same(f.run?.by, login),
+        actions: signal.group !== "decisions" ? [] : signal.reason === "question" ? ["answer", "github"] : ["github"],
+        url: "https://github.com/" + repo + (f.type === "pr" ? "/pull/" : "/issues/") + f.number,
+        ...(blocker ? { blocker: { repo: blocker.repo, number: blocker.number } } : {}),
+      });
+    }
+  }
+
+  for (const d of inputs.drafts) {
+    const scope = permitted.get(d.repo);
+    if (!scope?.answer || !d.editable || !same(d.login, login) || !/^[\w-]+$/.test(d.id)) continue;
+    const key = d.issue ? issueKey(d.repo, d.issue) : d.repo + "/draft/" + d.id;
+    if (rows.has(key)) continue;
+    rows.set(key, {
+      key, projects: scope.projects, repo: d.repo, type: "draft", number: d.issue ?? null,
+      title: safeTitle(d.title, d.id), group: "drafts", reason: "draft", stage: null, actor: "you",
+      assignment: "unknown", assignmentSource: "unknown", since: time(d.updatedAt), delegatedByMe: false,
+      actions: ["continue"], url: "/workspace/drafts/" + d.id,
+    });
+  }
+  return {
+    login, revision, projects: member.memberships.map(({ id, name }) => ({ id, name })),
+    items: [...rows.values()].sort(compare), incomplete: inputs.incomplete, draftsAvailable: inputs.draftsAvailable,
+  };
+}

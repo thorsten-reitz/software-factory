@@ -4,6 +4,7 @@ import type { Config } from "../runner/config.ts";
 import { readRunnerState } from "../runner/control.ts";
 import { trustedByRunner } from "../runner/issues.ts";
 import { workspacePrincipal } from "./workspace-access.ts";
+import { collectWork, projectWork, type QueueSources } from "./workspace-queue.ts";
 import { workspaceFacts, type WorkspaceFacts } from "./workspace-facts.ts";
 
 type Member = NonNullable<ReturnType<typeof workspacePrincipal>>;
@@ -115,10 +116,18 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
     };
   }
 
-  return { projects, item };
+  async function work(revision?: string, sources: QueueSources = {}) {
+    const { cfg, member } = current(revision);
+    const inputs = await collectWork(cfg, member, sources);
+    const fresh = refresh(member.revision, cfg.label);
+    return projectWork(fresh.member, scope =>
+      answerReason(fresh.cfg, fresh.runnerLogin, fresh.member.login, scope, true) === "allowed", inputs);
+  }
+
+  return { projects, item, work };
 }
 
-export async function workspaceQuery(currentConfig: () => Config, req: Request, url: URL, read: WorkspaceFacts) {
+export async function workspaceQuery(currentConfig: () => Config, req: Request, url: URL, read: WorkspaceFacts, queue?: QueueSources) {
   const reader = workspaceReader(currentConfig, req.headers.get("x-forwarded-user"), read);
   const param = (key: string) => {
     const values = url.searchParams.getAll(key);
@@ -127,6 +136,9 @@ export async function workspaceQuery(currentConfig: () => Config, req: Request, 
   };
   try {
     const project = param("project"), repo = param("repo"), revision = param("revision");
+    if (url.pathname === "/workspace/work") {
+      return { status: 200, body: await reader.work(revision, queue) };
+    }
     if (url.pathname === "/workspace/projects") {
       const body = await reader.projects({ project, repo, revision, q: param("q") });
       return { status: 200, body };

@@ -27,6 +27,8 @@ import { PAGE_CSS, PAGE_JS, pageHtml } from "./page.ts";
 import { workspaceAccess } from "./workspace-access.ts";
 import { workspaceFacts } from "./workspace-facts.ts";
 import { PROJECTS_JS } from "./workspace-projects.ts";
+import type { QueueSources } from "./workspace-queue.ts";
+import { WORK_JS } from "./workspace-work.ts";
 import { workspaceQuery } from "./workspace-scope.ts";
 import { WORKSPACE_CSS, deniedHtml, workspaceHtml } from "./workspace.ts";
 import { SESSION_JS } from "./session-guard.ts";
@@ -813,15 +815,16 @@ const text = (status: number, body: string, type = "text/plain") =>
   new Response(body, { status, headers: { ...SECURITY_HEADERS, "content-type": `${type}; charset=utf-8` } });
 
 /** Workspace reads have a closed route list. Everything else requires an operator, writes also need Origin and CSRF. */
-export function createHandler(getConfig: (strict?: boolean) => Config, github = exportGitHub, readIssues = workspaceFacts) {
+export function createHandler(getConfig: (strict?: boolean) => Config, github = exportGitHub,
+                              readIssues = workspaceFacts, queue?: QueueSources) {
   return async (req: Request): Promise<Response> => {
     const url = new URL(req.url);
-    if (req.method === "GET" && (url.pathname === "/workspace/projects" || url.pathname === "/workspace/item")) {
-      const result = await workspaceQuery(() => getConfig(true), req, url, readIssues);
+    if (req.method === "GET" && ["/workspace/projects", "/workspace/item", "/workspace/work"].includes(url.pathname)) {
+      const result = await workspaceQuery(() => getConfig(true), req, url, readIssues, queue);
       return json(result.status, result.body);
     }
     const home = req.method === "GET" && url.pathname === "/";
-    const workspace = req.method === "GET" && ["/workspace", "/workspace/session", "/workspace/session.js", "/workspace/projects.js", "/workspace/style.css"].includes(url.pathname);
+    const workspace = req.method === "GET" && ["/workspace", "/workspace/session", "/workspace/session.js", "/workspace/projects.js", "/workspace/work.js", "/workspace/style.css"].includes(url.pathname);
     const asked = url.searchParams.get("lang");
     let cfg: Config;
     let current = true;
@@ -854,6 +857,7 @@ export function createHandler(getConfig: (strict?: boolean) => Config, github = 
         case "/workspace": return text(200, workspaceHtml(lang, member.login, !!login, url.searchParams, member), "text/html");
         case "/workspace/session": return json(200, { login: member.login, operator: !!login, revision: member.revision });
         case "/workspace/session.js": return text(200, SESSION_JS, "text/javascript");
+        case "/workspace/work.js": return text(200, WORK_JS, "text/javascript");
         case "/workspace/projects.js": return text(200, PROJECTS_JS, "text/javascript");
         case "/workspace/style.css": return text(200, WORKSPACE_CSS, "text/css");
       }
