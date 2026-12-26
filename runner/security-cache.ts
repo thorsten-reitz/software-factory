@@ -102,7 +102,14 @@ export function readCache(cfg: Config, name: string, now: number) {
     ensure(chain.includes(row) && row.statement.bundle && staged.has(row.header.commit));
     return checked(regular(file(root, row), maxBytes, true).data, row, bindings);
   }
-  return { chain, payload };
+  // The client cannot nominate a pin. A more recent pending download is
+  // never a preview, but its authenticated notices still apply.
+  function latestStaged(project: string, revision: string) {
+    return chain.findLast(({ header, statement: { bundle } }) =>
+      staged.has(header.commit) && bundle?.coverage.bindingRevision === revision &&
+      bundle.coverage.targets.some(t => t.project === project));
+  }
+  return { chain, payload, latestStaged };
 }
 
 export async function refreshSource(cfg: Config, name: string, reader: ReleaseReader,

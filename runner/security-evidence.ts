@@ -36,39 +36,49 @@ function matches(measure: Measure, context: EvidenceContext, record: Evidence, k
       Object.hasOwn(record.inputs, key) && record.inputs[key] === context.inputs[key]);
 }
 
-function current(measure: Measure, context: EvidenceContext, record: Evidence) {
-  if (record.result !== "passed") return false;
-  if (record.expiresAt !== undefined && (!Number.isSafeInteger(record.expiresAt) || context.now >= record.expiresAt)) return false;
-  const age = context.now - record.at;
-  const { maxAgeMinutes } = measure.verification.validity;
-  if (maxAgeMinutes !== undefined && age >= maxAgeMinutes * 60_000) return false;
-  if (record.kind === "machine-check") return true;
+// Return the effective deadline for a passing record. Keep the age and
+// approval limits here so the UI and the decision use exactly the same cutoff.
+function until(measure: Measure, context: EvidenceContext, record: Evidence) {
+  if (record.result !== "passed" ||
+      (record.expiresAt !== undefined && !Number.isSafeInteger(record.expiresAt))) return -Infinity;
+  let deadline = record.expiresAt ?? Infinity;
+  const limit = (minutes?: number) => {
+    if (minutes === undefined) return;
+    deadline = Number.isSafeInteger(minutes) ? Math.min(deadline, record.at + minutes * 60_000) : -Infinity;
+  };
+  limit(measure.verification.validity.maxAgeMinutes);
+  if (record.kind === "machine-check") return deadline;
 
-  for (const limit of [measure.rule.parameters?.maxApprovalMinutes, context.maxApprovalMinutes]) {
-    if (limit !== undefined && (!Number.isSafeInteger(limit) || age >= limit * 60_000)) return false;
-  }
-  if (!present(record.reviewer)) return false;
+  limit(measure.rule.parameters?.maxApprovalMinutes);
+  limit(context.maxApprovalMinutes);
+  if (!present(record.reviewer)) return -Infinity;
   const reviewer = record.reviewer.toLowerCase();
-  if (!context.owners.some(owner => owner.toLowerCase() === reviewer)) return false;
-  return measure.action !== "release" || (present(context.author) && context.author.trim().toLowerCase() !== reviewer);
+  if (!context.owners.some(owner => owner.toLowerCase() === reviewer)) return -Infinity;
+  if (measure.action === "release" && (!present(context.author) || context.author.trim().toLowerCase() === reviewer))
+    return -Infinity;
+  return deadline;
 }
 
 // Host-supplied records only. A later failure or expiry cannot restore an older
 // approval. Disagreements at the same instant fail closed in either input order.
-export function verified(measure: Measure, context: EvidenceContext, records: Evidence[]): boolean {
+// Emit only the times of a matching, current record, never reviewer or content.
+export function verification(measure: Measure, context: EvidenceContext, records: Evidence[]) {
   const keys = evidenceBindings(measure);
   if (!Number.isSafeInteger(context.now) ||
       ![context.bindingRevision, context.projectRevision, context.repo, context.project].every(present) ||
       (context.workItem !== undefined && !present(context.workItem)) || !context.inputs ||
-      !keys.every(k => Object.hasOwn(context.inputs, k) && present(context.inputs[k]))) return false;
+      !keys.every(k => Object.hasOwn(context.inputs, k) && present(context.inputs[k]))) return;
 
-  let latest = -Infinity;
-  let passed = false;
+  let at = -Infinity, expiresAt = -Infinity;
   for (const record of records) {
-    if (!record || !Number.isSafeInteger(record.at) || record.at > context.now || record.at < latest ||
+    if (!record || !Number.isSafeInteger(record.at) || record.at < 0 || record.at > context.now || record.at < at ||
         !matches(measure, context, record, keys)) continue;
-    passed = (record.at > latest || passed) && current(measure, context, record);
-    latest = record.at;
+    expiresAt = Math.min(record.at > at ? Infinity : expiresAt, until(measure, context, record));
+    at = record.at;
   }
-  return passed;
+  if (context.now < expiresAt) return { at, ...(Number.isSafeInteger(expiresAt) && { expiresAt }) };
+}
+
+export function verified(measure: Measure, context: EvidenceContext, records: Evidence[]): boolean {
+  return !!verification(measure, context, records);
 }

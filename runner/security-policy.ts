@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { securitySettings, type SecurityProfiles } from "./config.ts";
 import { publicCheck } from "./security-foss.ts";
 import { canonicalJSON, type Level, type Measure, type Parameters, type Pin } from "./security-catalogue.ts";
-import { evidenceBindings, verified } from "./security-evidence.ts";
+import { evidenceBindings, verification, verified } from "./security-evidence.ts";
 import {
   relevant, selectRevisions, type PolicyAction, type PolicyInputs, type PolicyScope,
 } from "./security-revisions.ts";
@@ -150,9 +150,12 @@ export function resolvePolicy(scope: PolicyScope, action: PolicyAction, data: Po
 
   const checks = requirements.map(({ measure, origins }) => {
     const unverified: string[] = [];
+    const records = [];
     for (const project of sorted(origins.map(o => o.project))) {
       const context = { ...contextFor(project), maxApprovalMinutes: constraints.maxApprovalMinutes };
-      if (!verified(measure, context, data.evidence ?? [])) unverified.push(project);
+      const record = verification(measure, context, data.evidence ?? []);
+      if (record) records.push({ project, ...record });
+      else unverified.push(project);
     }
     if (measure.inputs.some(k => !Object.hasOwn(inputs, k) || typeof inputs[k] !== "string" || !inputs[k].trim()))
       reasons.push("missing-input");
@@ -161,7 +164,7 @@ export function resolvePolicy(scope: PolicyScope, action: PolicyAction, data: Po
       measure: pin(measure), action: measure.action, kind: measure.rule.type,
       ...(measure.rule.type === "manual-review" && { reviewerRole: measure.rule.reviewerRole }),
       inputs: measure.inputs, validity: { ...measure.verification.validity, boundTo: evidenceBindings(measure) },
-      origins: origins.sort(order), verified: !unverified.length, unverified,
+      origins: origins.sort(order), verified: !unverified.length, unverified, records,
     };
   });
 

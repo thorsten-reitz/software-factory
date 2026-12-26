@@ -59,15 +59,15 @@ export function localPolicy(cfg: Config, options: Options = {}) {
       for (const { id } of projects) {
         const selection = preview ? options.candidate : options.adopted;
         const pin = selection?.(id, scope.revision);
-        if (!pin || pin.source !== name) continue;
-        const row = cache.chain.find(r => r.header.commit === pin.commit && r.digest === pin.digest);
+        const row = preview && !selection ? cache.latestStaged(id, scope.revision) :
+          pin?.source === name ? cache.chain.find(r => r.header.commit === pin.commit && r.digest === pin.digest) : undefined;
         const bundle = row?.statement.bundle;
         if (!row || !bundle || !bundle.coverage.targets.some(t => t.project === id)) continue;
         try {
           const { bindingRevision, mandatoryBaseline, compatibility } = bundle.coverage;
           const payload = cache.payload(row, bindings);
           revisions.push({
-            project: id, revision: pin.commit, source: name, bindingRevision, mandatoryBaseline, compatibility,
+            project: id, revision: row.header.commit, source: name, bindingRevision, mandatoryBaseline, compatibility,
             ismsApproved: true, ownerApproved: !preview, active: !preview,
             effectiveAt: bundle.effectiveAt, expiresAt: ends(row), ...payload,
           });

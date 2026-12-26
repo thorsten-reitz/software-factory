@@ -1,13 +1,14 @@
 import { isDeepStrictEqual } from "node:util";
 import type { Config } from "../runner/config.ts";
 import { resolvePolicy, policyActions, type PolicyScope, type PolicyAction, type PolicyInputs } from "../runner/security-policy.ts";
+import { inspectPolicy } from "../runner/security-inspection.ts";
 import { workspacePrincipal } from "./workspace-access.ts";
-import { ScopeError } from "./workspace-scope.ts";
+import { ScopeError } from "./workspace-scope-error.ts";
 import { activeWorkspace } from "./workspace-store.ts";
 import { localPolicy } from "../runner/security-local.ts";
 
 type Query = { revision: string; repo: string; project: string; workItem?: string; action: PolicyAction };
-type Load = (scope: PolicyScope, action: PolicyAction, preview: boolean) => PolicyInputs;
+export type PolicyLoad = (scope: PolicyScope, action: PolicyAction, preview: boolean) => PolicyInputs;
 
 function query(raw: unknown): Query {
   const fields = ["revision", "repo", "project", "workItem", "action"];
@@ -23,7 +24,7 @@ function query(raw: unknown): Query {
 
 // Inspection uses the existing all-project read decision, even with profiles
 // switched off. Neither the selected project nor a review grants execution.
-export function workspaceSecurity(currentConfig: () => Config, login: string | null, load?: Load) {
+export function workspaceSecurity(currentConfig: () => Config, login: string | null, load?: PolicyLoad) {
   function current(q: Query) {
     const cfg = currentConfig();
     const member = workspacePrincipal(cfg, login);
@@ -46,24 +47,50 @@ export function workspaceSecurity(currentConfig: () => Config, login: string | n
         return { id, offerings: project.offerings, repositories: project.repositories, owners };
       }),
     };
-    return { scope, settings: structuredClone(cfg.securityProfiles) };
+    return { cfg, context: {
+      scope, settings: structuredClone(cfg.securityProfiles),
+      sources: structuredClone(cfg.policySources), dataDir: cfg.dataDir,
+    } };
   }
 
-  function inspect(raw: unknown, preview: boolean) {
+  function evaluate<T>(raw: unknown, run: (q: Query, scope: PolicyScope, settings: Config["securityProfiles"], read: PolicyLoad) => T) {
     try {
       const q = query(raw);
-      const before = current(q);
-      const inputs = (load ?? localPolicy(currentConfig()))(structuredClone(before.scope), q.action, preview);
-      const result = resolvePolicy(before.scope, q.action, inputs, before.settings, preview);
-      if (!isDeepStrictEqual(before, current(q))) throw new ScopeError("scope-changed");
+      const { cfg, context } = current(q);
+      const result = run(q, context.scope, context.settings, load ?? localPolicy(cfg));
+      if (!isDeepStrictEqual(context, current(q).context)) throw new ScopeError("scope-changed");
       return result;
     } catch (error) {
       if (error instanceof ScopeError) throw error;
       throw new ScopeError("unavailable");
     }
   }
+  function resolve(raw: unknown, preview: boolean) {
+    return evaluate(raw, (q, scope, settings, read) =>
+      resolvePolicy(scope, q.action, read(structuredClone(scope), q.action, preview), settings, preview));
+  }
+
+  // Only the verified selection in workspaceReader supplies a work-item key
+  // and source revision. Never serialize the unrestricted #164 result.
+  function inspect(target: Omit<Query, "action">, preview: boolean, sourceRevision?: string) {
+    return evaluate({ ...target, action: "send" }, (q, scope, settings, read) => {
+      // The local host supplies one policy snapshot across actions. Injected
+      // evidence providers may need action-specific inputs and records.
+      const snapshot = load ? undefined : read(structuredClone(scope), q.action, preview);
+      const actions = policyActions.filter(action => action !== "edit-offline").map(action => {
+        const data = snapshot ?? read(structuredClone(scope), action, preview);
+        if (sourceRevision && data.inputs?.sourceRevision !== undefined && data.inputs.sourceRevision !== sourceRevision)
+          throw new ScopeError("stale");
+        const bound = sourceRevision ? { ...data, inputs: { ...data.inputs, sourceRevision } } : data;
+        return inspectPolicy(scope, action, bound, settings, preview);
+      });
+      return { login, revision: q.revision, project: q.project, repo: q.repo, preview, actions };
+    });
+  }
+
   return {
-    preview: (request: unknown) => inspect(request, true),
-    resolve: (request: unknown) => inspect(request, false),
+    preview: (request: unknown) => resolve(request, true),
+    resolve: (request: unknown) => resolve(request, false),
+    inspect,
   };
 }

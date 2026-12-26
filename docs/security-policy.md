@@ -2,6 +2,8 @@
 
 The [workspace service](../admin/workspace-security.ts) answers a read-only question. Given a repository, an optional work item and an action, which requirements apply, and is the evidence current? It uses the [active workspace map](workspace-map.md) and [pinned profiles](security-catalogue.md). It cannot grant access, approve a profile, send data or run a job.
 
+See [Inspect security in the workspace](workspace-security.md) for the repository and item views, display rules and local OFF walkthrough.
+
 ## Choose a host policy
 
 Set `securityProfiles` in the private host `config.json`. The following example is fictional.
@@ -68,4 +70,4 @@ node --test runner/security-policy.test.ts runner/security-evidence.test.ts runn
 
 Check both project views of the shared OFF scenario, access denial, deadline boundaries, incompatible revisions, the FOSS and Off modes, and independent release approval. Run the existing single-bundle command in [the catalogue guide](security-catalogue.md) to check compatibility.
 
-Review private owner mappings before connecting a host. The factory archive excludes these host-only settings. Restore the private mappings separately and recheck them after migration or recovery. This slice has no HTTP route, UI, activation, storage migration or execution hook. To roll back, stop using the service and restore the previous code and reviewed settings. Preserve mandatory mappings. Browser interaction, write retries and operational receipts do not apply to this read-only service.
+Review private owner mappings before connecting a host. The factory archive excludes these host-only settings. Restore the private mappings separately and recheck them after migration or recovery. The resolver itself has no activation, storage migration or execution hook. The workspace provides a separate read-only projection. To roll back, stop using the service and restore the previous code and reviewed settings. Preserve mandatory mappings. Browser interaction, write retries and operational receipts do not apply to this read-only service.
