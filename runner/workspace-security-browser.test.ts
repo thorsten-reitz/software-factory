@@ -1,0 +1,164 @@
+// Run with the Linux CI image's installed Chrome. Only this fresh child
+// accepts test commands, over inherited stdio. No debug port or user profile.
+import assert from "node:assert/strict";
+import { spawn, type ChildProcess } from "node:child_process";
+import { EventEmitter, once } from "node:events";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Readable, Writable } from "node:stream";
+import { test } from "node:test";
+import { fileURLToPath } from "node:url";
+
+const chrome = ["/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium"].find(existsSync);
+
+// Chrome DevTools Protocol over pipe uses NUL-delimited JSON frames. Use
+// actual key and pointer events so focus, native details and Escape are tested.
+async function browser(executable: string, home: string, children: ChildProcess[]) {
+  const child = spawn(executable, [
+    "--headless=new", "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
+    "--disable-component-update", "--disable-sync", "--disable-extensions", "--disable-gpu",
+    "--user-data-dir=" + join(home, "profile"), "--remote-debugging-pipe", "about:blank",
+  ], { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"], env: { PATH: process.env.PATH, HOME: home } });
+  children.push(child);
+  const input = child.stdio[3] as Writable, output = child.stdio[4] as Readable;
+  let seq = 0, buffer = "", sessionId: string | undefined;
+  const events = new EventEmitter();
+  const pending = new Map<number, { resolve: (data: any) => void; reject: (e: Error) => void }>();
+  function send(method: string, params: object = {}): Promise<any> {
+    const id = ++seq;
+    return new Promise((resolve, reject) => {
+      pending.set(id, { resolve, reject });
+      input.write(JSON.stringify({ id, sessionId, method, params }) + "\0");
+    });
+  }
+  output.setEncoding("utf8").on("data", chunk => {
+    const frames = (buffer + chunk).split("\0");
+    buffer = frames.pop()!;
+    for (const frame of frames) {
+      const { id, error, result, method, sessionId: from } = JSON.parse(frame);
+      if (method === "Page.loadEventFired" && from === sessionId) events.emit("load");
+      const request = pending.get(id);
+      if (!request) continue;
+      pending.delete(id);
+      if (error) request.reject(new Error(error.message));
+      else request.resolve(result);
+    }
+  });
+  output.once("close", () => {
+    for (const request of pending.values()) request.reject(new Error("Chrome closed the test pipe"));
+  });
+  const { targetId } = await send("Target.createTarget", { url: "about:blank" });
+  sessionId = (await send("Target.attachToTarget", { targetId, flatten: true })).sessionId;
+  await send("Page.enable");
+  await send("Page.bringToFront");
+  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+  await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+  const evaluate = async (expression: string) => {
+    const data = await send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
+    assert.ok(!data.exceptionDetails, data.exceptionDetails?.exception?.description);
+    return data.result.value;
+  };
+  async function wait(selector: string) {
+    const found = await evaluate(`new Promise(resolve => {
+      const timer = setTimeout(() => resolve(false), 10000);
+      function check() {
+        if (document.querySelector(${JSON.stringify(selector)})) { clearTimeout(timer); resolve(true); }
+        else requestAnimationFrame(check);
+      }
+      check();
+    })`);
+    assert.ok(found, "Expected " + selector);
+  }
+  async function key(key: "Enter" | "Escape" | "Tab") {
+    const windowsVirtualKeyCode = { Enter: 13, Escape: 27, Tab: 9 }[key];
+    const event = { key, code: key, windowsVirtualKeyCode };
+    const down = key === "Enter" ? { type: "keyDown", text: "\r" } : { type: "rawKeyDown" };
+    await send("Input.dispatchKeyEvent", { ...event, ...down });
+    await send("Input.dispatchKeyEvent", { ...event, type: "keyUp" });
+  }
+  async function enter(selector: string) {
+    await wait(selector);
+    for (let i = 0; i < 35; i++) {
+      if (await evaluate("document.activeElement.matches(" + JSON.stringify(selector) + ")")) return key("Enter");
+      await key("Tab");
+    }
+    assert.fail("Tab did not reach " + selector);
+  }
+  async function click(selector: string) {
+    await wait(selector);
+    const point = await evaluate(`(() => {
+      const control = document.querySelector(${JSON.stringify(selector)});
+      control.scrollIntoView({ block: "center", behavior: "instant" });
+      const rect = control.getBoundingClientRect();
+      return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
+    })()`);
+    for (const type of ["mousePressed", "mouseReleased"])
+      await send("Input.dispatchMouseEvent", { type, ...point, button: "left", clickCount: 1 });
+  }
+  async function navigate(url: string) {
+    const loaded = once(events, "load");
+    const result = await send("Page.navigate", { url });
+    assert.ok(!result.errorText, result.errorText);
+    await loaded;
+  }
+  return { navigate, evaluate, wait, click, enter, key };
+}
+
+async function stop(child: ChildProcess) {
+  if (child.exitCode !== null || child.signalCode !== null) return;
+  const exited = once(child, "exit");
+  child.kill();
+  await exited;
+}
+
+test("#166 OFF workspace security by mouse and keyboard at 200% text size", {
+  skip: process.platform !== "linux" || !chrome, timeout: 90_000,
+}, async t => {
+  const home = mkdtempSync(join(tmpdir(), "sf-security-browser-"));
+  const script = fileURLToPath(new URL("../scripts/workspace-security-demo.ts", import.meta.url));
+  const demo = spawn(process.execPath, [script], { env: { PATH: process.env.PATH, TMPDIR: home } });
+  const children: ChildProcess[] = [demo];
+  t.after(async () => {
+    for (const child of children.reverse()) await stop(child);
+    rmSync(home, { force: true, recursive: true, maxRetries: 3 });
+  });
+  const [line] = await once(demo.stdout, "data");
+  const url = String(line).match(/http:\/\/127\.0\.0\.1:\d+\/workspace/)?.[0];
+  assert.ok(url);
+  const { navigate, evaluate, wait, click, enter, key } = await browser(chrome!, home, children);
+  for (const [view, language, theme] of [["projects", "de", "navy"], ["work", "en", "light"]]) {
+    await navigate(url + "?view=" + view + "&lang=" + language + "&theme=" + theme);
+    await wait('#app[data-view="' + view + '"]');
+    assert.equal(await evaluate("document.documentElement.lang"), language);
+    assert.equal(await evaluate("document.documentElement.dataset.theme"), theme);
+    assert.equal(await evaluate('document.documentElement.style.fontSize = "200%", getComputedStyle(document.documentElement).fontSize'), "32px");
+    const work = view === "work";
+    if (work) {
+      await enter('li[data-key$="/pr/42"] .work-row');
+      await enter(".item-card .sec-toggle");
+    } else await click(".repositories li .sec-toggle");
+    await wait('.sec-toggle[aria-expanded="true"]');
+    await wait('.sec-action summary[data-key="verify-change"] .sec-badge.verified');
+    for (const action of ["review-access", "release"])
+      await wait('.sec-action summary[data-key="' + action + '"] .sec-badge.unverified');
+    const name = work ? "Security" : "Sicherheit";
+    assert.equal(await evaluate('document.querySelector(".sec-toggle").textContent'), name);
+    if (work) {
+      await enter('summary[data-key="verify-change"]');
+      await wait('.sec-action[open] summary[data-key="verify-change"]');
+      assert.ok(await evaluate('document.querySelector(".sec-action[open]").innerText.includes("fc1ef17324".repeat(4))'));
+    } else {
+      await click('summary[data-key="send"]');
+      await wait('.sec-action[open] summary[data-key="send"]');
+      assert.ok(await evaluate('document.querySelector(".sec-action[open]").innerText.includes("Straßennetzes")'));
+      await click(".sec-preview");
+      await wait(".sec-badge.preview");
+      assert.equal(await evaluate('document.querySelectorAll(".sec-badge.verified").length'), 0);
+    }
+    assert.ok(await evaluate('Array.from(document.querySelectorAll(".sec-panel")).every(p => p.scrollWidth <= p.clientWidth + 1)'));
+    await key("Escape");
+    await wait('.sec-toggle[aria-expanded="false"]:focus');
+    if (work) await wait("#work-detail[open]");
+  }
+});

@@ -20,6 +20,7 @@ export type ProjectRevision = {
   effectiveAt: number; expiresAt: number; withdrawnAt?: number;
   mandatoryBaseline?: Pin; compatibility?: string;
   catalogues: unknown[]; plan: Plan;
+  display?: { measure: Pin; en: string; de: string }[];
 };
 type Notice = {
   project: string; repo?: string; action?: PolicyAction; effectiveAt: number;
@@ -54,32 +55,46 @@ function adoption(row: ProjectRevision, action: PolicyAction, scope: PolicyScope
   if (row.withdrawnAt !== undefined && (!time(row.withdrawnAt) || data.now >= row.withdrawnAt))
     reasons.push("withdrawn");
 
-  // Notices are independent of the staged payload. At the deadline a
-  // missing replacement cannot extend the old revision's lifetime.
+  return [...reasons, ...noticeStatus(scope, action, data, row.project, row.revision).reasons];
+}
+
+// The workspace and policy decision use the same notice applicability rules.
+// Do not project private revision names, owners or unrelated announcements.
+export function noticeStatus(scope: PolicyScope, action: PolicyAction, data: PolicyInputs,
+                             project: string, revision: string | null) {
+  const reasons: string[] = [];
+  const notices: { project: string; type: "require" | "withdraw"; effectiveAt: number }[] = [];
   const required = new Map<string, { at: number; revisions: Set<string> }>();
   for (const n of data.notices ?? []) {
-    if (n.project !== row.project || (n.repo !== undefined && n.repo.toLowerCase() !== scope.repo.toLowerCase())) continue;
+    if (n.project !== project || (n.repo !== undefined && n.repo.toLowerCase() !== scope.repo.toLowerCase())) continue;
     if (!time(n.effectiveAt) || !reference(n.revision) || !["require", "withdraw"].includes(n.type) ||
         (n.action !== undefined && !policyActions.includes(n.action))) {
       reasons.push("invalid-notice");
       continue;
     }
-    if (data.now < n.effectiveAt || (n.action !== undefined && !relevant(action, n.action))) continue;
-    if (n.type === "withdraw") {
-      if (n.revision === row.revision) reasons.push("withdrawn");
+    if (n.action !== undefined && !relevant(action, n.action)) continue;
+    const { type, effectiveAt } = n;
+    if (type === "withdraw") {
+      if (n.revision !== revision) continue;
+      notices.push({ project, type, effectiveAt });
+      if (data.now >= effectiveAt) reasons.push("withdrawn");
+    } else if (data.now < effectiveAt) {
+      if (n.revision !== revision) notices.push({ project, type, effectiveAt });
     } else {
       const key = JSON.stringify([n.repo?.toLowerCase(), n.action]);
       const prior = required.get(key);
-      if (!prior || n.effectiveAt > prior.at)
-        required.set(key, { at: n.effectiveAt, revisions: new Set([n.revision]) });
-      else if (prior.at === n.effectiveAt) prior.revisions.add(n.revision);
+      if (!prior || effectiveAt > prior.at)
+        required.set(key, { at: effectiveAt, revisions: new Set([n.revision]) });
+      else if (prior.at === effectiveAt) prior.revisions.add(n.revision);
     }
   }
-  for (const { revisions } of required.values()) {
+  for (const { at, revisions } of required.values()) {
+    const missing = !revision || !revisions.has(revision);
     if (revisions.size > 1) reasons.push("conflicting-notices");
-    if (!revisions.has(row.revision)) reasons.push("update-required");
+    if (missing) reasons.push("update-required");
+    if (missing || revisions.size > 1) notices.push({ project, type: "require", effectiveAt: at });
   }
-  return reasons;
+  return { reasons, notices };
 }
 
 function select(scope: PolicyScope, project: PolicyScope["projects"][number], action: PolicyAction,

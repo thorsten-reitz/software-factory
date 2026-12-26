@@ -1,5 +1,6 @@
 // Project, repository and issue reads for the workspace. A reader retains only
 // the authenticated login and data sources, never a grant or a previous result.
+import { createHash } from "node:crypto";
 import type { Config } from "../runner/config.ts";
 import { readRunnerState } from "../runner/control.ts";
 import { trustedByRunner } from "../runner/issues.ts";
@@ -9,6 +10,8 @@ import { answerTarget } from "../runner/answer-request.ts";
 import { answerForm, answerRequest, type Submit } from "./workspace-answer.ts";
 import { readClarification } from "./workspace-clarification.ts";
 import { historyScope, selectionFor, workLinks } from "./workspace-links.ts";
+import { workspaceSecurity, type PolicyLoad } from "./workspace-security.ts";
+import { ScopeError } from "./workspace-scope-error.ts";
 import { workspacePrincipal } from "./workspace-access.ts";
 import { preferenceState } from "./workspace-preference-api.ts";
 import { historicalFact } from "./workspace-work-facts.ts";
@@ -19,18 +22,10 @@ type Member = NonNullable<ReturnType<typeof workspacePrincipal>>;
 type Repository = Member["repositories"][number];
 type Action = "read" | "answer";
 type Target = { project: string; repo: string; issue: number };
-type Inspection = { kind: string; stamp: string; scope: string; submit?: Submit };
+type Inspection = { kind: string; stamp: string; scope: string; submit?: Submit; policy?: { project: string; preview: boolean } };
 type Filter = { project?: string; repo?: string; q?: string; revision?: string };
 
-export class ScopeError extends Error {
-  constructor(reason: "denied" | "not-found" | "scope-changed" | "stale" | "unavailable") {
-    super(reason);
-  }
-  get status() {
-    if (this.message === "stale") return 412;
-    return this.message === "denied" ? 403 : this.message === "not-found" ? 404 : this.message === "scope-changed" ? 409 : 503;
-  }
-}
+export { ScopeError };
 
 // The map already resolved all linked roles. A positive answer here describes
 // eligibility only. Posting still requires the runner's final checks (#151).
@@ -46,7 +41,9 @@ function repository(member: Member, target: Pick<Target, "project" | "repo">) {
   return match;
 }
 
-export function workspaceReader(currentConfig: () => Config, login: string | null, read: WorkspaceFacts = workspaceFacts) {
+export function workspaceReader(currentConfig: () => Config, login: string | null, read: WorkspaceFacts = workspaceFacts,
+                                loadPolicy?: PolicyLoad) {
+  const security = workspaceSecurity(currentConfig, login, loadPolicy);
   function current(revision?: string) {
     const cfg = currentConfig();
     const member = workspacePrincipal(cfg, login);
@@ -134,6 +131,7 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
     const links = workLinks(() => secret(cfg));
     const target = ref === undefined ? null : links.resolve(ref);
     if (ref !== undefined && !target) throw new ScopeError("not-found");
+    if (inspection?.policy && target?.project !== inspection.policy.project) throw new ScopeError("not-found");
     // Preserve the configured spelling when passing a verified locator to GitHub.
     const lookup = target && {
       project: target.project, repo: member.repositories.find(r => r.repo.toLowerCase() === target.repo)?.repo ?? "",
@@ -161,6 +159,20 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
       if (!inspection) return { ...response, selection: selected, actions };
       const action = actions.find(a => a.kind === inspection.kind);
       if (!action || inspection.stamp !== action.stamp) throw new ScopeError("stale");
+      if (inspection.policy) {
+        // Reuse the signed-in user's freshly rebuilt Continue stamp only for
+        // freshness. Inspecting policy never opens a clarification or a draft.
+        const { sourceRevision } = selected.item;
+        if (!sourceRevision) throw new ScopeError("unavailable");
+        // Stable across display projects and reissued bookmarks. Keep the
+        // account-bound draft key private and separate equal repository numbers.
+        const key = target.type === "draft" ? target.id : target.number;
+        if (!key) throw new ScopeError("not-found");
+        const workItem = target.type + ":" + createHash("sha256")
+          .update(JSON.stringify([target.repo.toLowerCase(), target.type, key])).digest("hex");
+        const result = security.inspect({ ...lookup, revision: active, workItem }, inspection.policy.preview, sourceRevision);
+        return { ...result, stamp: action.stamp };
+      }
       const result = { login, revision: active, action };
       if (action.target !== "clarification" || !target.number) return result;
 
@@ -207,12 +219,18 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
     throw new ScopeError(incomplete ? "unavailable" : "not-found");
   }
 
-  return { projects, item, work };
+  function projectSecurity(project: string, repo: string, revision: string, scope: string, preview: boolean) {
+    const { member } = current(revision);
+    if (scope !== historyScope(member.login, revision)) throw new ScopeError("not-found");
+    return security.inspect({ project, repo, revision }, preview);
+  }
+
+  return { projects, item, work, projectSecurity };
 }
 
 export async function workspaceQuery(currentConfig: () => Config, req: Request, url: URL, read: WorkspaceFacts,
-                                     secret: (cfg: Config) => string, queue?: QueueSources) {
-  const reader = workspaceReader(currentConfig, req.headers.get("x-forwarded-user"), read);
+                                     secret: (cfg: Config) => string, queue?: QueueSources, loadPolicy?: PolicyLoad) {
+  const reader = workspaceReader(currentConfig, req.headers.get("x-forwarded-user"), read, loadPolicy);
   const param = (key: string) => {
     const values = url.searchParams.getAll(key);
     if (values.length > 1) throw new ScopeError("not-found");
@@ -226,6 +244,19 @@ export async function workspaceQuery(currentConfig: () => Config, req: Request, 
         }));
     }
     const project = param("project"), repo = param("repo"), revision = param("revision");
+    if (url.pathname === "/workspace/security") {
+      const ref = param("ref"), stamp = param("stamp"), scope = param("scope"), preview = param("preview");
+      const allowed = ["revision", "project", "repo", "scope", "ref", "stamp", "preview"];
+      if (req.method !== "GET" || !revision || !project || !scope || (preview !== undefined && preview !== "1") ||
+          [...url.searchParams.keys()].some(key => !allowed.includes(key))) throw new ScopeError("not-found");
+      if (repo && ref === undefined && stamp === undefined)
+        return { status: 200, body: reader.projectSecurity(project, repo, revision, scope, preview === "1") };
+      if (!ref || !stamp || repo !== undefined) throw new ScopeError("not-found");
+      const body = await reader.work(secret, revision, queue, ref, {
+        kind: "continue", stamp, scope, policy: { project, preview: preview === "1" },
+      });
+      return { status: 200, body };
+    }
     if (url.pathname === "/workspace/action") {
       const ref = param("ref"), kind = param("kind"), stamp = param("stamp"), scope = param("scope");
       if (!revision || !ref || !kind || !kinds.some(k => k === kind) || !stamp || !scope ||

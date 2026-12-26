@@ -47,12 +47,35 @@ function checkCoverage(plan: Plan, { targets, bindingRevision, mandatoryBaseline
 
 const key = (kind: string, id: string, revision: number) => JSON.stringify([kind, id, revision]);
 
+// Optional copy reviewed for every scoped workspace reader. It travels
+// inside the signed payload. No rendering of source TOMs or private IDs.
+type Wording = { measure: Pin; en: string; de: string };
+export function safeWording(text: unknown): text is string {
+  return typeof text === "string" && text.length > 0 && text.length <= 300 && text === text.trim() &&
+    !/[\p{Cc}\p{Cf}\p{Cs}\p{Zl}\p{Zp}<>]|:\/\/|www\.|[\w.+-]+@[\w.-]+/iu.test(text);
+}
+
+function readDisplay(raw: unknown, measures: ReadonlyMap<string, unknown>): Wording[] {
+  ensure(Array.isArray(raw) && raw.length <= measures.size);
+  const used = new Set<string>();
+  return raw.map(row => {
+    exact(Object.keys(row), ["measure", "en", "de"]);
+    const { measure, en, de } = row;
+    exact(Object.keys(measure), ["id", "revision"]);
+    const pin = JSON.stringify([measure.id, measure.revision]);
+    ensure(measures.has(pin) && !used.has(pin) && safeWording(en) && safeWording(de));
+    used.add(pin);
+    return { measure, en, de };
+  });
+}
+
 export function checkPayload(
   bytes: Uint8Array, coverage: Coverage, bindings: Bindings | undefined, known: Map<string, string>,
-): { catalogues: Catalogue[]; plan: Plan } {
+): { catalogues: Catalogue[]; plan: Plan; display?: Wording[] } {
   try {
     const raw = parseCatalogueJSON(bytes) as Record<string, unknown>;
-    exact(Object.keys(raw), ["format", "catalogues", "plan"]);
+    const hasDisplay = Object.hasOwn(raw, "display");
+    exact(Object.keys(raw), ["format", "catalogues", "plan", ...(hasDisplay ? ["display"] : [])]);
     ensure(raw.format === "factory-policy/v1");
     const { catalogues } = raw;
     ensure(Array.isArray(catalogues));
@@ -63,6 +86,7 @@ export function checkPayload(
     const { index, project } = prepareComposition(catalogues, plan,
       (kind, id, revision) => known.get(key(kind, id, revision)));
     ensure(index.usage === "proposal");
+    const display = hasDisplay ? readDisplay(raw.display, index.measures) : undefined;
     for (const { id, workItems } of plan.projects) {
       project({ project: id });
       for (const item of workItems) project({ project: id, workItem: item.id });
@@ -71,7 +95,7 @@ export function checkPayload(
     // Commit only after the whole plan passes, including every work item.
     for (const p of index.definitions.values()) known.set(key("profile", p.id, p.revision), p.digest);
     for (const { measure, digest } of index.measures.values()) known.set(key("measure", measure.id, measure.revision), digest);
-    return { catalogues, plan };
+    return { catalogues, plan, ...(display && { display }) };
   } catch {
     throw new Error("Invalid policy payload");
   }

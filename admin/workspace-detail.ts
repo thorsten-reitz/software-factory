@@ -172,6 +172,8 @@ export const DETAIL_JS = `
     field(facts, historical ? d.ended : d.age, age(item.since));
     card.append(context, title);
     const restoreActions = actionBar(card, selection, offers);
+    const stamp = offers?.find(offer => offer.kind === "continue")?.stamp;
+    if (stamp) window.workspaceSecurity?.mount(card, { project, repo:item.repo, ref:selection.ref, stamp }, lang, () => load());
     card.append(facts);
 
     appendSource(card, item);

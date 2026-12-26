@@ -68,6 +68,7 @@ export const PROJECTS_JS = `
         throw new Error("Invalid repository");
       const row = document.createElement("li");
       row.append(element("strong", repo.repo), counts("span", repo.counts), element("small", t[repo.reason]));
+      window.workspaceSecurity?.mount(row, { project:project.id, repo:repo.repo }, document.documentElement.lang);
       list.append(row);
     }
     return [heading, counts("p", project.counts), list];

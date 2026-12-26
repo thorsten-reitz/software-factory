@@ -133,3 +133,18 @@ test("#165 revision history covers TOMs, original profiles and unused extra defi
   checkPayload(bytes(payload), coverage, bindings, known);
   assert.equal(known.size, initial.size + 1);
 });
+
+test("#166 display text is optional, bilingual, plain and pinned to exactly one distributed measure", () => {
+  const { payload, coverage, bindings } = fixture();
+  const entry = { measure: pin("TOM-TRANSFER"), en: "Confirm the audience.", de: "Empfängerkreis prüfen." };
+  const read = (display: unknown) => checkPayload(bytes({ ...payload, display }), coverage, bindings, new Map());
+  assert.deepEqual(read([entry]).display, [entry]);
+  assert.ok(!("display" in read(undefined)));
+  for (const value of [
+    null, {}, [entry, entry], [{ ...entry, measure: pin("TOM-TRANSFER", 2) }],
+    [{ ...entry, measure: pin("BASE") }], [{ ...entry, measure: { ...entry.measure, source: randomUUID() } }],
+    [{ ...entry, de: undefined }], [{ ...entry, secret: randomUUID() }],
+    ...["", " ", "a".repeat(301), "a\nb", "<a>", "https://example.org", "test@example.org", "a\u202eb"]
+      .map(en => [{ ...entry, en }]),
+  ]) assert.throws(() => read(value), invalid);
+});

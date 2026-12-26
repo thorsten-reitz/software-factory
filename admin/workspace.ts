@@ -1,6 +1,7 @@
 import { escapeHtml as h, TOKENS, vars } from "./page.ts";
 import { ADMIN_TEXT } from "./strings.ts";
 import { historyScope } from "./workspace-links.ts";
+import { SECURITY_CSS } from "./workspace-security-view.ts";
 import { workHtml, WORK_CSS } from "./workspace-work.ts";
 import { PREFERENCES_CSS, preferenceLabels } from "./workspace-preference-view.ts";
 import type { preferenceState } from "./workspace-preference-api.ts";
@@ -133,6 +134,7 @@ export function workspaceHtml(login: string, operator: boolean, params: URLSearc
 <link rel="stylesheet" href="/workspace/style.css">
 <script src="/workspace/session.js" defer></script>
 <script src="/workspace/preferences.js" defer></script>
+${section === "work" || section === "projects" ? '<script src="/workspace/security.js" defer></script>' : ""}
 ${section === "work" ? '<script src="/workspace/work.js" defer></script>' : ""}
 ${section === "projects" && access.memberships.length ? '<script src="/workspace/projects.js" defer></script>' : ""}
 </head>
@@ -226,6 +228,7 @@ code { font: .9em ui-monospace,monospace; color:var(--muted) }
 .repositories li small { flex-basis:100%; font-size:.875rem }
 ${WORK_CSS}
 ${PREFERENCES_CSS}
+${SECURITY_CSS}
 @media (max-width:48rem) {
   .layout { grid-template-columns:minmax(0,1fr) }
   nav { display:flex; flex-wrap:wrap; gap:.5rem }
