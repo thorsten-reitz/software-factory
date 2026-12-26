@@ -291,10 +291,18 @@ test("#179 follow source restrictions through an item, branch and export at 200%
     assert.equal(await evaluate('document.documentElement.style.fontSize = "200%", getComputedStyle(document.documentElement).fontSize'), "32px");
     const en = language === "en", select = en ? click : enter;
     await select('li[data-key$="/issue/42"] .work-row');
+    // The item resolves its own account/project defaults (#152). View URL
+    // overrides never carry into a bookmark. Use the actual item shortcuts.
+    await wait("#work-detail[open] .item-card");
+    if (await evaluate('document.querySelector("#work-detail").lang') !== language)
+      await select('#work-detail button[data-action="temporary-language"]');
+    if (await evaluate('document.querySelector("#work-detail").dataset.theme') !== theme)
+      await select('#work-detail button[data-action="temporary-theme"]');
+    await wait('#work-detail[lang="' + language + '"][data-theme="' + theme + '"] .item-card');
     await select(".item-card .sec-toggle");
     await wait('.sec-agent[data-status="allow"] .sec-provenance');
     const bookmark = await evaluate("location.href");
-    assert.match(await evaluate('document.querySelector(".sec-provenance").innerText'), en ? /Internal/ : /Intern/);
+    assert.match(await evaluate('document.querySelector(".sec-provenance").innerText'), en ? /\bInternal\b/ : /\bIntern\b/);
     for (const scenario of ["combined", "branch", "export", "unknown"]) {
       const choice = 'button[data-key="agent-scenario-' + scenario + '"]';
       await select(choice);
