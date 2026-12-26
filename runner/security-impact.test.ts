@@ -6,8 +6,8 @@ import { compareImpact, projectImpact, replayImpact, type ImpactSample } from ".
 import { localPolicy } from "./security-local.ts";
 import { resolvePolicy, type PolicyScope } from "./security-policy.ts";
 
-async function scenario(t: TestContext) {
-  const { cfg, stage, now } = adoptionFixture(t);
+async function scenario(t: TestContext, allowedModels?: string[]) {
+  const { cfg, stage, now } = adoptionFixture(t, { allowedModels });
   const bindings = activeWorkspace(cfg);
   const settings = cfg.securityProfiles;
   const scope: PolicyScope = {
@@ -162,13 +162,14 @@ test("#167 hide unlocated assignments on a project with inaccessible shared reso
 });
 
 test("#167 missing concrete action inputs fail closed, while an entirely unchanged comparison has no affected projects", async t => {
-  const { bindings, settings, before, proposed, sample, compare } = await scenario(t);
+  const { bindings, settings, before, proposed, sample, compare } = await scenario(t, ["example-assistant/road-review"]);
+  sample.inputs.model = "road-review";
   const unchanged = compareImpact(bindings, settings, before, structuredClone(before), [a, b], [sample]);
   assert.ok(unchanged.complete);
   assert.deepEqual(unchanged.affected, []);
   assert.deepEqual(unchanged.unchanged, [a, b, c]);
   assert.ok(unchanged.rows.every(row => row.change === "unchanged" && !row.recheck));
-  for (const key of ["destination", "provider", "payloadDigest", "sourceRevision", "audience"]) {
+  for (const key of ["destination", "provider", "model", "payloadDigest", "sourceRevision", "audience"]) {
     const incomplete = { ...sample, inputs: { ...sample.inputs } };
     delete incomplete.inputs[key];
     assert.ok(!compare([a, b], [incomplete]).complete, key);

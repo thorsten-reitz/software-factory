@@ -1,0 +1,309 @@
+// The only untrusted input to inspection is a locator. The runner reconstructs
+// the request, capability, bytes, policy, evidence and acting identity locally.
+// An inspection is neither a dispatch ticket nor a reservation.
+import { randomUUID } from "node:crypto";
+import { permittedRepositories } from "../admin/workspace-map.ts";
+import { activeWorkspace } from "../admin/workspace-store.ts";
+import type { Config } from "./config.ts";
+import { readRunnerState } from "./control.ts";
+import { trustedByRunner } from "./issues.ts";
+import { policyWorkItem } from "./security-work-item.ts";
+import { digest } from "./security-manifest.ts";
+import { localPolicy } from "./security-local.ts";
+import { resolvePolicy, type PolicyAction, type PolicyScope } from "./security-policy.ts";
+import type { Evidence } from "./security-evidence.ts";
+import { actionJournal, fingerprint, type Result } from "./security-action-events.ts";
+
+const checks = {
+  "source-read": ["review-access"], "tool-read": ["review-access"],
+  "model": ["send"], "tool-write": ["send", "verify-change"],
+  "transfer": ["send"], "handover": ["send", "review-access"], "export": ["send"],
+  "continue": ["review-access", "send"], "edit-offline": ["edit-offline"],
+} satisfies Record<string, PolicyAction[]>;
+type Operation = keyof typeof checks;
+type Authority = { user: string; job?: never } | { job: string; user?: never };
+export type SourceAssessment = {
+  refs: { id: string; revision: string; fingerprint: string }[];
+  categories: string[]; obligations: string[]; audiences: string[]; destinations: string[];
+  status: "allow" | "deny" | "review"; reasons: string[];
+};
+type Limits = {
+  operations: Operation[]; models: string[]; tools: string[]; destinations: string[]; audiences: string[];
+};
+type Mandate = Limits & {
+  reviewed: true; job: string; service: string; repo: string; projects: string[]; expiresAt: number;
+};
+export type ActionRecord = {
+  request: string; correlation: string; attempt: string; session: string; service: string;
+  initiator: Authority; project: string; repo: string; issue: number; binding: string;
+  sourceRevision: string; operation: Operation; payload: Uint8Array;
+  provider?: string; model?: string; tool?: string; args?: Uint8Array;
+  destination?: string; audience?: string;
+};
+export type ActionFacts = {
+  record: ActionRecord; expiresAt: number; sources: SourceAssessment;
+  // Verified resource ACLs and workflow authority are separate from project roles.
+  resourceAccess: boolean; workflow: boolean; mandate?: Mandate;
+  inventory: Pick<Limits, "models" | "tools" | "destinations">;
+  limits: Limits[]; evidence: Evidence[];
+  // Absent for local operations. The target adapter supplies the real audience,
+  // including the whole repository readership for a draft or unmerged branch.
+  target?: { audience: string; routine: boolean; publication: boolean };
+};
+export type ActionHost = {
+  load: () => Config; now: () => number;
+  lookup: (key: string) => ActionFacts;
+  receive: (request: ActionRecord) => Promise<"observed" | "changed">;
+};
+const token = (v: string) => typeof v === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/.test(v);
+const list = (v: string[]) => Array.isArray(v) && v.every(token);
+const choices = (v: ActionFacts["inventory"]) =>
+  Array.isArray(v.models) && v.models.every(pair => typeof pair === "string" && pair.split("/").length === 2 &&
+    pair.split("/").every(token)) && list(v.destinations) && list(v.tools);
+const valid = (s: unknown): s is string => typeof s === "string" && !!s.trim();
+const time = (n: number) => Number.isSafeInteger(n) && n > 0 && n <= 8640000000000000;
+const sorted = (values: string[]) => [...new Set(values)].sort();
+const classes = ["public", "synthetic", "internal", "customer", "sensitive"];
+const sourceReasons = ["source-access", "source-changed", "source-review", "source-unavailable",
+  "source-session", "source-audience", "source-destination"];
+const next = (status: string, reasons: string[]) =>
+  status === "allow" ? "proceed" : status === "review" ? "review" :
+  reasons.some(r => ["claimed", "unknown"].includes(r)) ? "investigate" :
+  reasons.some(r => ["unavailable", "changed", "verification", "expired"].includes(r)) ? "retry" : "change";
+
+function scopeFor(cfg: Config, record: ActionRecord) {
+  const { map, revision } = activeWorkspace(cfg);
+  const { project, repo, issue, initiator, operation } = record;
+  const links = map.projects.filter(p => p.repositories.some(r => r.toLowerCase() === repo.toLowerCase()));
+  if (!cfg.admin?.workspace?.enabled || !cfg.repos.includes(repo) || !links.some(p => p.id === project) ||
+      revision !== record.binding || !Number.isSafeInteger(issue) || issue < 1) return;
+  if (valid(initiator.user)) {
+    const grant = permittedRepositories(map, initiator.user, cfg.repos).find(g => g.repo === repo);
+    const reading = operation === "source-read" || operation === "edit-offline";
+    if (initiator.job !== undefined || !grant || (!reading && (!grant.answer ||
+        !trustedByRunner(cfg, initiator.user, repo, readRunnerState(cfg).login)))) return;
+  } else if (initiator.user !== undefined || !valid(initiator.job)) return;
+  return {
+    revision, organisation: map.organisation.id, repo,
+    workItem: policyWorkItem(repo, "issue", issue),
+    projects: links.map(p => ({
+      id: p.id, offerings: p.offerings, repositories: p.repositories,
+      owners: map.memberships.filter(g => g.project === p.id && g.role === "owner").map(g => g.login),
+    })),
+  } satisfies PolicyScope;
+}
+
+function within(bounds: Limits, r: ActionRecord) {
+  return choices(bounds) && list(bounds.audiences) && list(bounds.operations) && bounds.operations.includes(r.operation) &&
+    (!r.model || bounds.models.includes(r.provider + "/" + r.model)) &&
+    (!r.tool || bounds.tools.includes(r.tool)) && (!r.destination || bounds.destinations.includes(r.destination)) &&
+    (!r.audience || bounds.audiences.includes(r.audience));
+}
+
+function assess(host: ActionHost, key: string) {
+  const cfg = host.load();
+  const facts = host.lookup(key);
+  const { record: r, inventory, target, sources, mandate } = facts;
+  const now = host.now();
+  const denied = new Set<string>(), review = new Set<string>();
+  let deadline = facts.expiresAt;
+  const cut = (end: number) => {
+    if (!time(end) || end <= now) denied.add("expired");
+    else deadline = Math.min(deadline, end);
+  };
+  cut(deadline);
+  const { operation, provider, model, tool, args, destination, audience, sourceRevision } = r;
+  if (!time(now) || ![r.request, r.attempt, r.correlation, r.session, r.service, sourceRevision].every(valid) ||
+      !(r.payload instanceof Uint8Array) || !r.payload.length) denied.add("unavailable");
+  const scope = scopeFor(cfg, r);
+  if (!scope || facts.resourceAccess !== true) denied.add("authority");
+  if (r.initiator.user !== undefined) {
+    if (facts.workflow !== true) denied.add("authority");
+  } else {
+    if (!mandate || mandate.reviewed !== true || mandate.job !== r.initiator.job ||
+        mandate.service !== r.service || mandate.repo !== r.repo ||
+        !list(mandate.projects) || !scope?.projects.every(p => mandate.projects.includes(p.id)) || !within(mandate, r)) denied.add("mandate");
+    if (mandate) cut(mandate.expiresAt);
+  }
+  if (!Array.isArray(facts.limits) || !facts.limits.every(limit => within(limit, r))) denied.add("session-limit");
+  const supported = typeof operation === "string" && Object.hasOwn(checks, operation);
+  const sends = supported && (checks[operation] as PolicyAction[]).includes("send");
+  const usesModel = operation === "model" || operation === "continue";
+  const usesTool = operation === "tool-read" || operation === "tool-write";
+  if (!supported || (usesModel ? !token(model!) || !token(provider!) : model !== undefined || provider !== undefined) ||
+      (usesTool ? !token(tool!) || !(args instanceof Uint8Array) || !args.length : tool !== undefined || args !== undefined) ||
+      (sends ? !token(destination!) || !token(audience!) : [provider, destination, audience, target].some(v => v !== undefined)))
+    denied.add("unsupported");
+
+  if (!choices(inventory) || (model && !inventory.models.includes(provider + "/" + model)) ||
+      (tool && !inventory.tools.includes(tool)) || (destination && !inventory.destinations.includes(destination)))
+    denied.add("inventory");
+  if (sends) {
+    if (!target || !valid(target.audience) || target.audience !== audience) denied.add("audience");
+    // No request path for exceptions or publication approvals in this slice.
+    if (operation === "export" || target?.routine !== true || target.publication !== false) review.add("publication");
+  }
+
+  if (!list(sources.audiences) || !list(sources.destinations) || !list(sources.obligations) ||
+      !Array.isArray(sources.refs) || !sources.refs.length || sources.refs.some(ref => !valid(ref.id) || !valid(ref.revision) ||
+      !/^[a-f0-9]{64}$/.test(ref.fingerprint)) || !sources.categories.length ||
+      !sources.categories.every(c => classes.includes(c))) review.add("source-review");
+  if (sources.status !== "allow" || sources.reasons.length) {
+    const bucket = sources.status === "review" ? review : denied;
+    if (!sources.reasons.length) bucket.add("source-unavailable");
+    for (const reason of sources.reasons) bucket.add(sourceReasons.includes(reason) ? reason : "source-unavailable");
+  } else if (sends) {
+    if (!sources.audiences.includes(audience!)) denied.add("source-audience");
+    if (!sources.destinations.includes(destination!)) denied.add("source-destination");
+  }
+
+  const payloadDigest = digest(r.payload);
+  const inputs: Record<string, string> = {
+    operation, sourceRevision, payloadDigest, artefactDigest: payloadDigest, resource: r.repo, grantRevision: r.binding,
+    ...(destination && { destination }), ...(audience && { audience }), ...(provider && { provider }),
+    ...(model && { model }), ...(tool && { tool }), ...(args && { argumentDigest: digest(args) }),
+  };
+  // A more specific record never grants a broader operation, even if
+  // the TOM only mandates a subset of its bindings.
+  const evidence = facts.evidence.filter(row =>
+    ["operation", "provider", "model", "tool", "argumentDigest", "audience"].every(name =>
+      !Object.hasOwn(row.inputs, name) || row.inputs[name] === inputs[name]));
+  const policies: ReturnType<typeof resolvePolicy>[] = [];
+  if (scope && supported) {
+    const data = localPolicy(cfg, { now: () => now })(scope, checks[operation][0]);
+    for (const row of data.revisions ?? []) {
+      cut(row.expiresAt);
+      if (row.withdrawnAt !== undefined) cut(row.withdrawnAt);
+    }
+    for (const notice of data.notices ?? []) if (notice.effectiveAt > now) cut(notice.effectiveAt);
+    const actions: PolicyAction[] = [...checks[operation]];
+    if (operation === "tool-read") actions.push("send");
+    for (const action of actions) {
+      const policy = resolvePolicy(scope, action, { ...data, inputs, evidence },
+        cfg.securityProfiles, false, { usesModel, usesTool });
+      policies.push(policy);
+      if (policy.mode === "off" && !policy.reasons.length) continue;
+      if (!policy.policyReady) denied.add(policy.reasons.some(reason =>
+        /^(missing-|invalid-|ambiguous-|unresolved-|incomplete-)/.test(reason)) ? "unavailable" : "policy");
+      // A local tool read must be on the signed tool list. It is not
+      // disclosing bytes to a remote destination. Remote tools use transfer.
+      if (operation === "tool-read" && action === "send") {
+        if (policy.reasons.includes("excluded-tool")) denied.add("excluded-tool");
+        continue;
+      }
+      for (const reason of policy.reasons) {
+        if (reason === "unverified") continue;
+        if (reason.startsWith("excluded-")) denied.add(reason);
+        else if (reason.startsWith("missing-")) denied.add("unavailable");
+        else if (policy.policyReady) denied.add("policy");
+      }
+      for (const check of policy.checks) {
+        if (!check.verified) {
+          if (check.kind === "manual-review") review.add("approval");
+          else denied.add("verification");
+        }
+        for (const record of check.records) if (record.expiresAt !== undefined) cut(record.expiresAt);
+      }
+    }
+  }
+  const descriptor = {
+    format: "factory-action/v1", operation, initiator: r.initiator, service: r.service,
+    request: r.request, attempt: r.attempt, correlation: r.correlation, session: r.session,
+    scope: { project: r.project, issue: r.issue, repo: r.repo, binding: r.binding,
+      workItem: scope?.workItem, projects: scope?.projects.map(p => p.id) },
+    sources, inputs, expiresAt: deadline, target,
+    authority: fingerprint([facts.workflow, facts.limits, mandate, inventory]),
+    policy: policies.map(p => ({ action: p.action, mode: p.mode, revision: p.policyRevision })),
+    evidence: fingerprint(evidence),
+  };
+  const status: "deny" | "review" | "allow" = denied.size ? "deny" : review.size ? "review" : "allow";
+  const reasons = denied.size ? [...denied] : review.size ? [...review] : ["allowed"];
+  const summary = {
+    status, reasons: reasons.sort(), next: next(status, reasons), evaluatedAt: now,
+    validUntil: new Date(time(deadline) ? deadline : now).toISOString(), pending: status === "review",
+    inherited: sorted(policies.flatMap(p => p.checks.flatMap(c => c.origins.map(o => o.level)))),
+    modes: sorted(policies.map(p => p.mode)),
+  };
+  return { cfg, descriptor, summary, record: r };
+}
+
+const stopped = (reason: string) => ({
+  status: "deny", reasons: [reason], next: next("deny", [reason]), pending: false,
+});
+
+export function actionService(host: ActionHost) {
+  function inspection(key: string) {
+    try {
+      const { cfg, descriptor, summary } = assess(host, key);
+      const activity = actionJournal(cfg.dataDir).activity(fingerprint(descriptor.scope.workItem ?? null));
+      return { view: { ...summary, ...activity }, descriptor };
+    } catch {
+      return { view: { ...stopped("unavailable"), inherited: [], modes: [], evaluatedAt: 0, validUntil: new Date(0).toISOString() } };
+    }
+  }
+
+  // An adapter supplies only reviewed display names and candidate locators
+  // for this item. Re-evaluate each alternative without selecting it.
+  function project(key: string, alternatives: string[], labels: ReadonlyMap<string, string>) {
+    const { view, descriptor: current } = inspection(key);
+    const label = (id?: string) => id && labels.get(id) || "—";
+    const visible = (values: (string | undefined)[]) =>
+      sorted(values.flatMap(id => id && labels.has(id) ? [labels.get(id)!] : []));
+    const allowed = [];
+    if (current) for (const candidate of new Set([key, ...alternatives])) {
+      const { view: result, descriptor } = candidate === key ? { view, descriptor: current } : inspection(candidate);
+      if (descriptor && result.status === "allow" &&
+          fingerprint([descriptor.scope, descriptor.initiator, descriptor.session, descriptor.service, descriptor.sources]) ===
+          fingerprint([current.scope, current.initiator, current.session, current.service, current.sources]))
+        allowed.push(descriptor);
+    }
+    return {
+      ...view, classification: current?.sources.categories.filter(c => classes.includes(c)) ?? [],
+      user: label(current?.initiator.user), service: label(current?.service),
+      provider: label(current?.inputs.provider), model: label(current?.inputs.model),
+      sources: visible(allowed.flatMap(d => d.sources.refs.map(r => r.id))),
+      models: visible(allowed.map(d => d.inputs.model)), tools: visible(allowed.map(d => d.inputs.tool)),
+      writes: visible(allowed.filter(d => d.operation === "tool-write").map(d => d.inputs.tool)),
+      destinations: visible(allowed.map(d => d.inputs.destination)),
+    };
+  }
+
+  // Host-only entry point. Rebuild synchronously after the durable claim, with
+  // no yield or caller-controlled step before handing over the exact bytes.
+  async function dispatch(key: string) {
+    let attempted = false;
+    try {
+      const { cfg, descriptor: d, summary } = assess(host, key);
+      const { append } = actionJournal(cfg.dataDir);
+      const references = {
+        format: "factory-action-event/v1" as const, request: fingerprint(d.request),
+        decision: randomUUID(), correlation: fingerprint(d.correlation),
+        descriptor: fingerprint(d), actor: fingerprint(d.initiator), service: fingerprint(d.service),
+        item: fingerprint(d.scope.workItem ?? null), scope: fingerprint(d.scope), policy: fingerprint(d.policy), evidence: d.evidence,
+      };
+      const at = summary.evaluatedAt;
+      const { status, reasons } = summary;
+      append({ ...references, at, type: "decision", status, reasons });
+      if (status === "review") append({ ...references, at, type: "review", status: "required" });
+      if (status !== "allow") return summary;
+      try { append({ ...references, at, type: "attempt" }); }
+      catch (error) {
+        return stopped((error as NodeJS.ErrnoException).code === "EEXIST" ? "claimed" : "unavailable");
+      }
+      const fresh = assess(host, key);
+      let result: Result = "stopped";
+      if (fresh.cfg.dataDir === cfg.dataDir && fresh.summary.status === "allow" &&
+          fingerprint(fresh.descriptor) === references.descriptor) {
+        attempted = true;
+        try {
+          const outcome = await host.receive(structuredClone(fresh.record));
+          result = outcome === "observed" || outcome === "changed" ? outcome : "unknown";
+        } catch { result = "unknown"; }
+      }
+      append({ ...references, at: host.now(), type: "outcome", result });
+      if (result === "unknown" || result === "stopped") return stopped(result === "unknown" ? "unknown" : "changed");
+      return { ...summary, outcome: result };
+    } catch { return stopped(attempted ? "unknown" : "unavailable"); }
+  }
+  return { inspect: (key: string) => inspection(key).view, project, dispatch };
+}

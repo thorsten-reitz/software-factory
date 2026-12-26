@@ -26,7 +26,9 @@ type Options = {
   notices?: Statement["notices"]; noticeOnly?: boolean;
 };
 
-export function adoptionFixture(t?: TestContext, { experiments = false } = {}) {
+export function adoptionFixture(t?: TestContext, { experiments = false, allowedModels }: {
+  experiments?: boolean; allowedModels?: string[];
+} = {}) {
   const root = mkdtempSync(join(tmpdir(), "sf-adoption-"));
   const cleanup = () => rmSync(root, { recursive: true, force: true });
   t?.after(cleanup);
@@ -76,6 +78,7 @@ export function adoptionFixture(t?: TestContext, { experiments = false } = {}) {
   const doc: Catalogue = JSON.parse(readFileSync(new URL("./security-catalogue/open-source.example.json", import.meta.url), "utf8"));
   doc.usage = "proposal";
   doc.measures[0].purpose = "private-purpose";
+  if (allowedModels) doc.measures[0].rule.parameters!.allowedModels = [...allowedModels];
   if (experiments) {
     for (const { applicability } of doc.measures) {
       if (!applicability.levels.includes("organisation")) applicability.levels.push("organisation");

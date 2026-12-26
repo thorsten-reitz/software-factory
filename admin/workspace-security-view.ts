@@ -1,3 +1,5 @@
+import { AGENT_SECURITY_CSS, AGENT_SECURITY_JS } from "./workspace-action-security-view.ts";
+
 // Only the server's inspection projection reaches this view. No catalogue,
 // evidence, eligibility rules or general-purpose Markdown renderer here.
 const copy = {
@@ -42,14 +44,17 @@ const copy = {
     owner: "Project owner", responsible: "Responsible", procedure: "Manual review", machine: "Automated check",
     approval: "Owner approval for these inputs", passed: "Passing result for these inputs",
     record: "Current record", missing: "No current passing record", bound: "Bound to", age: "Maximum age",
-    providers: "Allowed providers", tools: "Allowed tools", destinations: "Allowed destinations", maxAge: "Approval validity",
+    providers: "Allowed providers", models: "Allowed provider and model pairs",
+    tools: "Allowed tools", destinations: "Allowed destinations", maxAge: "Approval validity",
     none: "None", restrictions: "Restrictions", recordPreview: "Preview evidence", checked: "Verified", unverified: "Unverified",
     minute: "min", level: { organisation: "Organisation", offering: "Offering", project: "Project", "work-item": "Work item" },
     fields: { sourceRevision: "Source revision", artefactDigest: "Artefact fingerprint", payloadDigest: "Content fingerprint",
       destination: "Destination", audience: "Audience", grantRevision: "Grant revision", resource: "Resource",
-      changeVerification: "Change verification", provider: "Provider", tool: "Tool" },
+      changeVerification: "Change verification", provider: "Provider", model: "Model", tool: "Tool" },
     reasons: {
       "empty-provider-set": "The policies have no provider in common.",
+      "empty-model-set": "The policies have no provider and model pair in common.",
+      "excluded-model": "This provider and model pair is excluded.", "missing-model": "A model is required.",
       "empty-destination-set": "The policies have no destination in common.",
       "empty-tool-set": "The policies have no tool in common.",
       "missing-input": "Required inputs are missing.", "missing-provider": "A provider is required.",
@@ -108,14 +113,17 @@ const copy = {
     owner: "Projektleitung", responsible: "Verantwortlich", procedure: "Manuelle Prüfung", machine: "Automatische Prüfung",
     approval: "Freigabe dieser Eingaben durch die Projektleitung", passed: "Erfolgreiche Prüfung dieser Eingaben",
     record: "Aktueller Nachweis", missing: "Kein aktueller positiver Nachweis", bound: "Gebunden an", age: "Höchstalter",
-    providers: "Zulässige Anbieter", tools: "Zulässige Werkzeuge", destinations: "Zulässige Ziele", maxAge: "Gültigkeit der Freigabe",
+    providers: "Zulässige Anbieter", models: "Zulässige Kombinationen von Anbieter und Modell",
+    tools: "Zulässige Werkzeuge", destinations: "Zulässige Ziele", maxAge: "Gültigkeit der Freigabe",
     none: "Keine", restrictions: "Einschränkungen", recordPreview: "Nachweis in der Vorschau", checked: "Verifiziert", unverified: "Nicht verifiziert",
     minute: "Min.", level: { organisation: "Organisation", offering: "Angebot", project: "Projekt", "work-item": "Arbeitseintrag" },
     fields: { sourceRevision: "Quellrevision", artefactDigest: "Artefakt-Fingerabdruck", payloadDigest: "Inhalts-Fingerabdruck",
       destination: "Ziel", audience: "Empfängerkreis", grantRevision: "Berechtigungsrevision", resource: "Ressource",
-      changeVerification: "Änderungsprüfung", provider: "Anbieter", tool: "Werkzeug" },
+      changeVerification: "Änderungsprüfung", provider: "Anbieter", model: "Modell", tool: "Werkzeug" },
     reasons: {
       "empty-provider-set": "Die Richtlinien erlauben keinen gemeinsamen Anbieter.",
+      "empty-model-set": "Keine Kombination von Anbieter und Modell erfüllt alle Richtlinien.",
+      "excluded-model": "Diese Kombination von Anbieter und Modell ist ausgeschlossen.", "missing-model": "Ein Modell ist erforderlich.",
       "empty-destination-set": "Die Richtlinien erlauben kein gemeinsames Ziel.",
       "empty-tool-set": "Die Richtlinien erlauben kein gemeinsames Werkzeug.",
       "missing-input": "Erforderliche Eingaben fehlen.", "missing-provider": "Ein Anbieter ist erforderlich.",
@@ -159,6 +167,7 @@ window.workspaceSecurity = (() => {
     box.append(row);
   }
   function note(text) { return el("div", text, "sec-note"); }
+  ${AGENT_SECURITY_JS}
 
   // Shared by Projects and the owner's read-only detail. The status is a
   // host decision. Neither project labels nor the browser select a policy.
@@ -283,7 +292,7 @@ window.workspaceSecurity = (() => {
       }
       if (Object.keys(a.constraints).length) {
         detail.append(el("div", t.restrictions, "sec-caption"));
-        const names = { allowedProviders:t.providers, allowedTools:t.tools, allowedDestinations:t.destinations,
+        const names = { allowedProviders:t.providers, allowedModels:t.models, allowedTools:t.tools, allowedDestinations:t.destinations,
           maxApprovalMinutes:t.maxAge };
         for (const [key, value] of Object.entries(a.constraints)) {
           line(detail, names[key], Array.isArray(value) ? value.join(" · ") || t.none : value + " " + t.minute);
@@ -329,11 +338,13 @@ window.workspaceSecurity = (() => {
     parent.append(box);
 
     let preview = false, request, timer, checked = 0;
+    const choices = new Map();
     const expanded = () => new Set([...content.querySelectorAll("details[open] > summary")].map(n => n.dataset.key));
     function close(focus = false) {
       clearTimeout(timer);
       request?.abort();
       open.delete(key);
+      choices.clear();
       panel.hidden = true;
       content.replaceChildren();
       status.textContent = "";
@@ -377,6 +388,7 @@ window.workspaceSecurity = (() => {
       content.replaceChildren();
       const query = new URLSearchParams({ revision, scope, project, ...(ref ? {ref, stamp} : {repo}) });
       if (preview) query.set("preview", "1");
+      else choices.forEach((value, name) => query.set(name, value));
       const start = performance.now();
       try {
         const response = await fetch("/workspace/security?" + query, {
@@ -397,10 +409,16 @@ window.workspaceSecurity = (() => {
         if (data.project !== project || data.repo !== repo || data.stamp !== stamp || data.preview !== preview)
           throw new Error();
         const actions = render(data, lang, saved);
+        const agent = !preview && data.agent ? agentView(data.agent, lang, (name, value) => {
+          choices.set(name, value);
+          load(false);
+        }) : null;
+        if (agent) actions.prepend(agent.box);
         previewButton.hidden = !preview && !data.actions.some(a => a.projects.some(p => p.mode === "managed"));
         // Re-evaluate on the server at a known expiry, even on a quiet page.
         // A slow response never adds extra validity to a cached check.
-        const ttl = Math.min(...data.actions.filter(a => a.refreshAt != null).map(a => a.refreshAt - a.evaluatedAt));
+        const ttl = Math.min(agent?.ttl ?? Infinity,
+          ...data.actions.filter(a => a.refreshAt != null).map(a => a.refreshAt - a.evaluatedAt));
         if (Number.isFinite(ttl)) {
           const remaining = ttl - (performance.now() - start);
           if (remaining <= 0) throw new Error();
@@ -409,7 +427,7 @@ window.workspaceSecurity = (() => {
         status.textContent = "";
         content.replaceChildren(actions, button(t.close, () => close(true), "sec-close"));
         if (focusKey && document.activeElement === refresh)
-          [...content.querySelectorAll("summary")].find(n => n.dataset.key === focusKey)?.focus({preventScroll:true});
+          [...content.querySelectorAll("[data-key]")].find(n => n.dataset.key === focusKey)?.focus({preventScroll:true});
       } catch {
         if (!valid()) return;
         status.textContent = t.failed;
@@ -440,6 +458,7 @@ window.workspaceSecurity = (() => {
 `;
 
 export const SECURITY_CSS = `
+${AGENT_SECURITY_CSS}
 .sec { min-width:0; flex-basis:100%; max-width:100%; font-size:.9375rem; line-height:1.5 }
 .item-card > .sec { margin:.65rem 0 1rem }
 .sec button { display:inline-flex; align-items:center; gap:.55rem; min-height:2.6rem; max-width:100%; padding:.45rem .72rem; font:inherit; font-weight:600; color:var(--accent); background:var(--tile); border:1px solid var(--line); border-radius:.5rem; cursor:pointer; overflow-wrap:anywhere }

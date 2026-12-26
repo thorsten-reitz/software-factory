@@ -247,3 +247,38 @@ test("#174 experiment status, automatic policy and shared hold at 200% text size
     await wait(toggle + ":focus");
   }
 });
+
+test("#178 inspect a synthetic agent request without dispatch at 200% text size", options, async t => {
+  const { url, navigate, evaluate, wait, click, enter, key } = await walkthrough(t, "workspace-action-demo.ts");
+  const toggle = 'article[data-project="off-engine"] .sec-toggle[aria-label$="off-demo/engine"]';
+  for (const [language, theme] of [["en","light"], ["de","navy"]]) {
+    const page = url + "?view=projects&lang=" + language + "&theme=" + theme;
+    await navigate(page);
+    await wait(toggle);
+    assert.equal(await evaluate('document.documentElement.style.fontSize = "200%", getComputedStyle(document.documentElement).fontSize'), "32px");
+    assert.equal(await evaluate("document.documentElement.lang"), language);
+    assert.equal(await evaluate("document.documentElement.dataset.theme"), theme);
+    const en = language === "en", select = en ? enter : click;
+    await select(toggle);
+    await wait('.sec-agent[data-status="allow"]');
+    const text = await evaluate('document.querySelector(".sec-agent").innerText');
+    assert.match(text, en ? /Agent access/ : /Agentenrechte/);
+    assert.match(text, en ? /Observed calls/ : /Beobachtete Aufrufe/);
+    assert.match(text, en ? /Confirmed changes/ : /Bestätigte Änderungen/);
+    assert.equal(text.split(en ? "Activity data unavailable" : "Aktivitätsdaten nicht verfügbar").length, 3);
+    const denied = 'button[data-key="agent-model-other-model"]';
+    await select(denied);
+    await wait('.sec-agent[data-status="deny"]');
+    await wait(denied + '[aria-pressed="true"]:focus');
+    assert.match(await evaluate('document.querySelector(".sec-agent-result").innerText'), en ? /excluded/ : /ausgeschlossen/);
+    await click('button[data-key="agent-model-review-model"]');
+    await wait('.sec-agent[data-status="review"]');
+    assert.match(await evaluate('document.querySelector(".sec-agent-result").innerText'), en ? /Review required/ : /Prüfung erforderlich/);
+    assert.ok(await evaluate('Array.from(document.querySelectorAll(".sec-agent, .sec-panel")).every(p => p.scrollWidth <= p.clientWidth + 1)'));
+    assert.equal(await evaluate("location.href"), page);
+    await key("Escape");
+    await wait(toggle + ":focus");
+    await select(toggle);
+    await wait('.sec-agent[data-status="allow"] button[data-key="agent-model-example-model"][aria-pressed="true"]');
+  }
+});

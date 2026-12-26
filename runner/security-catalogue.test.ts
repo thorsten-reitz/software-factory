@@ -5,6 +5,7 @@ import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
+import { checkShape } from "./security-catalogue/shape.ts";
 import { CatalogueError, parseCatalogueJSON, validateCatalogue } from "./security-catalogue.ts";
 
 const dir = join(import.meta.dirname, "security-catalogue");
@@ -101,6 +102,24 @@ test("#162 four levels, with customer restrictions only on projects and work ite
   for (const level of ["organisation", "offering"])
     rejected(d => d.measures[0].applicability = {type:"customer-specific", levels:[level]},
       "bundle.measures[0].applicability.levels[0]");
+});
+
+test("#178 closed catalogue readers reject unsupported model rules and ambiguous pairs", () => {
+  const doc = example();
+  const before = validateCatalogue(doc);
+  // Simulate the pre-extension reader. Both TOMs and profile narrowing
+  // use this same closed parameter schema.
+  const legacy = JSON.parse(readFileSync(join(dir, "v1.schema.json"), "utf8"));
+  delete legacy.$defs.parameters.properties.allowedModels;
+  checkShape(legacy, doc, "bundle");
+  doc.measures[0].rule.parameters.allowedModels = ["example-assistant/model-A:1.2"];
+  assert.throws(() => checkShape(legacy, doc, "bundle"), /unexpected field/);
+  const current = validateCatalogue(doc);
+  assert.notEqual(current.digests.measures[0], before.digests.measures[0]);
+  const path = "bundle.measures[0].rule.parameters.allowedModels";
+  for (const pair of ["model", "/model", "provider/", "*/model", "a/*", "a/b/c", "a/ b", "a/b\n", "a/" + "b".repeat(101)])
+    rejected(d => d.measures[0].rule.parameters.allowedModels = [pair], path + "[0]");
+  rejected(d => d.measures[0].rule.parameters.allowedModels = ["a/b", "a/b"], path + "[1]");
 });
 
 test("#162 canonical revision digests ignore key order and bind changed content", () => {

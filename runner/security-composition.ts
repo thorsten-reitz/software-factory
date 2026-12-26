@@ -1,7 +1,7 @@
 // A private, offline projection for the resolver. The caller supplies a complete
 // candidate and a trusted target, never an access decision from a client.
 import {
-  CatalogueError, canonicalJSON, checkRevision, validateCatalogue,
+  CatalogueError, canonicalJSON, checkRevision, choiceSets, validateCatalogue,
   type Catalogue, type Level, type Measure, type Parameters, type Pin, type RevisionLookup,
 } from "./security-catalogue.ts";
 import { readPlan, type Plan, type Profile, type Requirement, type Target } from "./security-catalogue/composition.ts";
@@ -34,15 +34,13 @@ function uniquePins(refs: Pin[]) {
   return [...new Map(refs.map(p => [key(p), pin(p)])).values()].sort(byPin);
 }
 
-const lists = ["allowedProviders", "allowedTools", "allowedDestinations"] as const;
-
 function requirements(refs: Requirement[], profile: Pin) {
   const seen = new Map<string, Requirement>();
   for (const ref of refs) {
     const normalized: Requirement = pin(ref);
     if (ref.narrow) {
       const narrow: Parameters = {};
-      for (const k of lists) if (ref.narrow[k]) narrow[k] = [...ref.narrow[k]].sort();
+      for (const k of choiceSets) if (ref.narrow[k]) narrow[k] = [...ref.narrow[k]].sort();
       if (ref.narrow.maxApprovalMinutes !== undefined) narrow.maxApprovalMinutes = ref.narrow.maxApprovalMinutes;
       if (!Object.keys(narrow).length)
         throw new CompositionError("Empty restriction", { path: [pin(profile)], measure: pin(ref) });
@@ -57,7 +55,7 @@ function requirements(refs: Requirement[], profile: Pin) {
 }
 
 function checkNarrower(base: Parameters, next: Parameters, trace: Trace) {
-  for (const k of lists) {
+  for (const k of choiceSets) {
     const allowed = base[k];
     if (allowed && next[k]?.some(value => !allowed.includes(value)))
       throw new CompositionError("Restriction broadens " + k, trace);

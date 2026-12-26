@@ -9,9 +9,8 @@ const schema = JSON.parse(readFileSync(new URL("./security-catalogue/v1.schema.j
 
 export type Pin = { id: string; revision: number };
 export type Level = "organisation" | "offering" | "project" | "work-item";
-export type Parameters = {
-  allowedProviders?: string[]; allowedTools?: string[]; allowedDestinations?: string[]; maxApprovalMinutes?: number;
-};
+export const choiceSets = ["allowedProviders", "allowedModels", "allowedTools", "allowedDestinations"] as const;
+export type Parameters = Partial<Record<typeof choiceSets[number], string[]>> & { maxApprovalMinutes?: number };
 type Rule =
   | { type: "manual-review"; procedure: string; reviewerRole: "owner"; parameters?: Parameters }
   | { type: "machine-check"; check: string; parameters?: Parameters };

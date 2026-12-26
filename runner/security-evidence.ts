@@ -6,7 +6,7 @@ type Binding = {
 };
 
 export type EvidenceContext = Binding & {
-  owners: string[]; now: number; maxApprovalMinutes?: number; author?: string;
+  owners: string[]; now: number; maxApprovalMinutes?: number; author?: string; bindModel?: boolean;
 };
 
 export type Evidence = Binding & {
@@ -17,12 +17,15 @@ export type Evidence = Binding & {
 const present = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0;
 
 // These bindings remain mandatory even if a custom measure omits one.
-export function evidenceBindings(measure: Measure): string[] {
+export function evidenceBindings(measure: Measure, bindModel = !!measure.rule.parameters?.allowedModels): string[] {
   const keys = measure.verification.validity.boundTo;
   switch (measure.action) {
     case "verify-change":
     case "release": return [...new Set([...keys, "sourceRevision", "artefactDigest"])];
-    case "send": return [...new Set([...keys, "destination", "payloadDigest"])];
+    case "send": {
+      const pair = bindModel ? ["provider", "model"] : [];
+      return [...new Set([...keys, "destination", "payloadDigest", ...pair])];
+    }
     default: return keys;
   }
 }
@@ -63,7 +66,7 @@ function until(measure: Measure, context: EvidenceContext, record: Evidence) {
 // approval. Disagreements at the same instant fail closed in either input order.
 // Emit only the times of a matching, current record, never reviewer or content.
 export function verification(measure: Measure, context: EvidenceContext, records: Evidence[]) {
-  const keys = evidenceBindings(measure);
+  const keys = evidenceBindings(measure, context.bindModel);
   if (!Number.isSafeInteger(context.now) ||
       ![context.bindingRevision, context.projectRevision, context.repo, context.project].every(present) ||
       (context.workItem !== undefined && !present(context.workItem)) || !context.inputs ||

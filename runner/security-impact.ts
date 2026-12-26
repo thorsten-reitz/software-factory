@@ -186,7 +186,7 @@ export function compareImpact(bindings: Bindings, settings: Settings, before: Po
     if (next.projects.some(p => targets.includes(p.id) && (p.mode !== "managed" || !p.revision)) ||
         next.reasons.some(reason => missing.has(reason) && !(heldItem && reason === "invalid-profile")) ||
         (sample && [old, next].some(r => r.reasons.some(reason =>
-          ["missing-input", "missing-tool", "missing-destination", "missing-provider"].includes(reason))))) complete = false;
+          ["missing-input", "missing-tool", "missing-destination", "missing-provider", "missing-model"].includes(reason))))) complete = false;
     decisions.push({
       repo: scope.repo, projects, action, before: decision(old), proposed: decision(next),
       ...(scope.workItem && { itemRef: hash(scope.workItem) }), ...(sample?.queued && { queueRef: hash(sample.queued) }),

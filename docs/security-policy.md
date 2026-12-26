@@ -52,11 +52,16 @@ The host supplies `load(scope, action, preview)`. See [the input types](../runne
 
 [Private import](security-import.md) stages verified revisions on the host. [Project adoption](policy-adoption.md) supplies owner decisions and activation. Never copy approval flags, evidence or the selected policy source from a browser request or the imported policy itself.
 
+### Match the operation on the host
+
+The trusted action adapter passes `{ usesModel, usesTool }` as the sixth argument to `resolvePolicy` for a send. A plain transfer checks its destination without requiring a model or tool. A model call checks its provider and model. A tool call checks its tool. Each operation retains explicit TOM inputs, evidence bindings, destination restrictions, approval requirements and deadlines. If the adapter omits the operation, the resolver checks every choice list. Never infer these flags from missing inputs or accept them from a browser.
+
 ### Read the result
 
 - `security-policy/v1` identifies the action, resource, evaluation time, binding revision, policy revision and exact contributing project revisions. The policy digest covers the rule set separately from the evidence and clock.
 - `checks` lists each pinned measure with its type, required inputs, evidence bindings, origins and projects lacking verification. Each origin preserves the path from an assignment to a measure. Only display-safe IDs may be used for these references. Keep raw evidence, reviewer identities, procedures and private source references in their own systems.
-- `constraints` intersects providers, tools and destinations separately. An omitted set adds no restriction. An empty set blocks sending. The shorter maximum approval lifetime wins. `constraintOrigins`, `conflicts` and `reasons` identify the contributing scopes and gaps. No alternative provider is selected automatically. A send conflict leaves offline editing independent.
+- `constraints` intersects providers, exact [provider/model pairs](security-catalogue.md#restrict-a-model), tools and destinations across every linked project. An omitted set adds no restriction. An empty set blocks sending. The shorter maximum approval lifetime wins. `constraintOrigins`, `conflicts` and `reasons` identify the contributing scopes and gaps. A send conflict leaves offline editing independent.
+- For a model call, a model restriction requires both `inputs.provider` and `inputs.model`. Every send record must match that pair, including a record from another project sharing the repository. A missing selection yields `missing-provider` or `missing-model`. A disallowed pair yields `excluded-model`. A provider rule that eliminates the last pair causes `empty-model-set`. Workspace inspection shows aliases for private pairs. The host must still check availability in its reviewed inventory and must never substitute a provider or model.
 - `policyReady` requires a compatible active policy. `ready` additionally requires matching inputs and current evidence. Both are false for preview and for a wholly disabled policy. Check `mode` to distinguish disabled from unavailable. [Execution checks](https://github.com/thorsten-reitz/software-factory/issues/133) remain separate.
 - A revision is current from its effective instant up to, excluding, expiry. Trusted mandatory updates apply at their deadline even when the new payload or an approval is missing. Withdrawals take effect at their stated instant. A changed binding invalidates prior results and evidence.
 
@@ -66,8 +71,13 @@ From the repository root with Node.js 24, run the following tests without creden
 
 ```sh
 node --test runner/security-policy.test.ts runner/security-evidence.test.ts runner/workspace-security.test.ts
+node --test runner/security-catalogue.test.ts runner/security-import.test.ts
 ```
 
 Check both project views of the shared OFF scenario, access denial, deadline boundaries, incompatible revisions, the FOSS and Off modes, and independent release approval. Run the existing single-bundle command in [the catalogue guide](security-catalogue.md) to check compatibility.
 
-Review private owner mappings before connecting a host. The factory archive excludes these host-only settings. Restore the private mappings separately and recheck them after migration or recovery. The resolver itself has no activation, storage migration or execution hook. The workspace provides a separate read-only projection. To roll back, stop using the service and restore the previous code and reviewed settings. Preserve mandatory mappings. Browser interaction, write retries and operational receipts do not apply to this read-only service.
+Upgrade the catalogue schema, importer, runner and workspace together before enabling model restrictions. Change the affected TOM or profile revision and pins, then publish through the existing signed release and adoption process. Verify that prior releases still resolve and that selecting a different model requires fresh evidence.
+
+If a reader rejects a release, keep the verified cache and signed history intact. Restore a compatible reader before resuming affected work. A prior active pin remains usable only while valid and permitted by the signed notices. After a mandatory deadline or withdrawal, use an approved compatible successor. Never strip a field from a bundle or reset the trust anchor to restore service.
+
+Review private owner mappings before connecting a host. The factory archive excludes these host-only settings. Restore the private mappings separately and recheck them after migration or recovery. The resolver itself has no activation, storage migration or execution hook. The workspace provides a separate read-only projection. See [host action checks](security-actions.md) for the recording adapter and its independent effect journal. To roll back code, stop using the service and restore compatible code and reviewed settings. Preserve mandatory mappings. Browser interaction, write retries and operational receipts do not apply to this read-only service.

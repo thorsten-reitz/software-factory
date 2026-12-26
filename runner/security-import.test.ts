@@ -148,6 +148,43 @@ test("#165 a verified local dependency is idempotent and never supplies its own 
   assert.ok(!f.service(() => ({ ...choose(), digest: "f".repeat(64) })).resolve(request).policyReady);
 });
 
+test("#178 signed model narrowing survives migration, redaction and rollback checks", async t => {
+  const { first, service, request, statement, content, reader, refresh, start } = fixture(t);
+  await refresh(reader(first));
+  const use = (release: Statement) => service(() => selection(release));
+  const original = use(first).resolve(request);
+  assert.ok(original.policyReady && !original.constraints.allowedModels);
+
+  const second = statement(2, first);
+  const { profiles, organisation } = content.plan;
+  profiles[0].revision = 2;
+  organisation.profiles[0] = { id: profiles[0].id, revision: 2 };
+  second.bundle!.coverage.mandatoryBaseline = organisation.profiles[0];
+  const allowedModels = ["example-assistant/" + canary];
+  profiles[0].measures[0].narrow = { allowedModels };
+  const bytes = Buffer.from(JSON.stringify(content));
+  second.bundle!.sha256 = digest(bytes);
+  // The previous payload is still valid in isolation, but cannot satisfy
+  // this release even when the publisher and target scope are identical.
+  await assert.rejects(refresh(reader(second)), failed);
+  assert.deepEqual(use(first).resolve(request), original);
+  await refresh({ ...reader(second), payload: async () => bytes });
+  const resolved = use(second).resolve(request);
+  assert.deepEqual(resolved.constraints.allowedModels, allowedModels);
+  assert.ok(resolved.policyReady && resolved.reasons.includes("missing-model"));
+  const { action, ...target } = request;
+  const projected = use(second).inspect(target, false).actions.find(r => r.action === action)!;
+  assert.match(projected.constraints.allowedModels![0], /^ref-[a-f0-9]+$/);
+  assert.ok(!JSON.stringify(projected).includes(canary));
+  assert.deepEqual(use(first).resolve(request), original);
+  const mandatory = statement(3, second);
+  delete mandatory.bundle;
+  mandatory.notices.push({ type: "require", project: a, revision: second.commit, action: "send", effectiveAt: start });
+  await refresh(reader(mandatory));
+  assert.ok(use(first).resolve(request).reasons.includes("update-required"));
+  assert.ok(use(second).resolve(request).policyReady);
+});
+
 test("#165 updates and withdrawals persist independently of failed downloads, restarts and adoption", async t => {
   const { first, refresh, reader, statement, clock, start, service, list, request } = fixture(t);
   await refresh(reader(first));
