@@ -11,7 +11,7 @@ export type Result = "observed" | "changed" | "unknown" | "stopped";
 type Event = {
   format: "factory-action-event/v1"; at: number; request: string; decision: string;
   actor: string; service: string; item: string; scope: string; policy: string; evidence: string;
-  descriptor: string; correlation: string;
+  descriptor: string; correlation: string; sources: string[];
 } & (
   | { type: "decision"; status: "allow" | "review" | "deny"; reasons: string[] }
   | { type: "review"; status: "required" }

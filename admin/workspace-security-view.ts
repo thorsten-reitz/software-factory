@@ -338,7 +338,9 @@ window.workspaceSecurity = (() => {
     parent.append(box);
 
     let preview = false, request, timer, checked = 0;
-    const choices = new Map();
+    // A refresh can replace the entire item card. Keep only this exact
+    // binding's pending example choices, never browser history or defaults.
+    const choices = new Map(previous?.choices);
     const expanded = () => new Set([...content.querySelectorAll("details[open] > summary")].map(n => n.dataset.key));
     function close(focus = false) {
       clearTimeout(timer);
@@ -354,7 +356,7 @@ window.workspaceSecurity = (() => {
     function show(candidate = false, expandedKeys) {
       toggle.setAttribute("aria-expanded", "true");
       panel.hidden = false;
-      open.set(key, { box, close, expanded, preview:() => preview, recheck() {
+      open.set(key, { box, close, choices, expanded, preview:() => preview, recheck() {
         if (!request && Date.now() - checked >= 30000) load(preview);
       } });
       load(candidate, expandedKeys);
@@ -427,7 +429,8 @@ window.workspaceSecurity = (() => {
         status.textContent = "";
         content.replaceChildren(actions, button(t.close, () => close(true), "sec-close"));
         if (focusKey && document.activeElement === refresh)
-          [...content.querySelectorAll("[data-key]")].find(n => n.dataset.key === focusKey)?.focus({preventScroll:true});
+          [...content.querySelectorAll("[data-key]")].find(n => n.dataset.key === focusKey)
+            ?.focus({preventScroll:!focusKey.startsWith("agent-")});
       } catch {
         if (!valid()) return;
         status.textContent = t.failed;

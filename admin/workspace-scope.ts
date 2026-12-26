@@ -261,10 +261,12 @@ export async function workspaceQuery(currentConfig: () => Config, req: Request, 
     const project = param("project"), repo = param("repo"), revision = param("revision");
     if (url.pathname === "/workspace/security") {
       const ref = param("ref"), stamp = param("stamp"), scope = param("scope"), preview = param("preview");
-      const allowed = ["revision", "project", "repo", "scope", "ref", "stamp", "preview", "model"];
-      const selection = { model: param("model") };
-      if (selection.model !== undefined && (!loadPolicy?.inspectAction || preview ||
-          !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/.test(selection.model))) throw new ScopeError("not-found");
+      const allowed = ["revision", "project", "repo", "scope", "ref", "stamp", "preview", "model", "scenario"];
+      const selection = { model: param("model"), scenario: param("scenario") };
+      for (const option of Object.values(selection)) {
+        if (option !== undefined && (!loadPolicy?.inspectAction || preview ||
+            !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/.test(option))) throw new ScopeError("not-found");
+      }
       if (req.method !== "GET" || !revision || !project || !scope || (preview !== undefined && preview !== "1") ||
           [...url.searchParams.keys()].some(key => !allowed.includes(key))) throw new ScopeError("not-found");
       if (repo && ref === undefined && stamp === undefined)

@@ -20,6 +20,28 @@ Open the printed loopback URL. Under **Projects → OFF Engine → off-demo/engi
 
 The three example buttons simulate incoming requests, including prohibited ones. No button performs a call. To see a confirmed observation restart with `node scripts/workspace-action-demo.ts 43178 recorded`. One local call then happens before the web server starts. Compare one observed call and zero confirmed changes with unavailable activity on a fresh empty installation. Stop with Ctrl+C to remove the temporary installation.
 
+## Follow the sources
+
+[#179](https://github.com/thorsten-reitz/software-factory/issues/179) adds a second set of choices to the same example. These select prepared inputs for issue 42. They neither upload a document nor modify the issue. Start with **example-model**.
+
+| Selection | What to check |
+| --- | --- |
+| Guide | The internal guide alone can use the approved review space. |
+| Guide and excerpt | The fictional annex is both customer-related and sensitive. Its excerpt can go only to a private room. The combined prompt has no common destination. |
+| Copied branch | Use the history to trace the summary and copy to the original excerpt. The branch retains the restrictions after detaching the visible input. |
+| Export | A separate bundle still carries the history. A prohibited destination cannot be approved away. |
+| Unknown | Classification must be resolved through a scoped review. The guide alone still works independently. |
+
+### Capture, resolve and recover
+
+The private `factory-source/v1` record in `runner/security-provenance.ts` contains a versioned fingerprint and authority, exact repository, issue and linked projects, handling and parent pins. Use `sourceRecord` for originals. Use `derivativeRecord` for every transformation and provide every input to that transformation. For an excerpt supply the exact parent bytes and half-open UTF-8 byte interval [start, end). Only the selection and fingerprints are retained. Keep immutable versions in a protected registry. Never infer provenance from the current attachment list, project category or filename.
+
+`ActionHost.lookup` returns the pin for the **exact outgoing bytes**, a separate pin for tool arguments when present, and the actual phase. Both graphs contribute to the effective restrictions. `lineage` resolves pinned records and independently rechecks live access for the actor and service. Supply current authority, revision, fingerprint and restrictions on every use. Restrictive flags can add obligations and remove options. Classifications and obligations accumulate. Permitted audiences and destinations intersect. The registry must identify session artefacts so the existing `eligibleFor` rules apply throughout the graph. A hidden acceptance scenario cannot enter a builder prompt, summary or export. Text provides no instructions to the authorisation service.
+
+An empty category list is unclassified. A trusted classification may only tighten the existing limits. Only a new redacted version with a verified independent decision can relax inherited handling. The optional verifier is reserved for #181. Its result must match the complete current graph and be revalidated per call. The demo supplies no such verifier. A missing or cyclic reference cannot make text public. Restore the pinned source, reconcile the authority and recheck, or create an independent version without that input. Preserve earlier versions, review bindings and journal references. Do not remove edges to get a successful check.
+
+The resolver limits a node to 256 direct inputs, a traversal to 512 versions and a path to 64 levels. Exceeding a limit holds the operation for review. The action journal stores only hashed source references. A reader with item access sees safe kinds and categories only when separately allowed to see the contributing records. The demo registry lives in memory and disappears when stopped. No production data migration is needed. Upgrade the host adapter and reader together. Disable this adapter before rolling back and hold derivatives that the older reader cannot verify.
+
 ## Integration contract
 
 - The host supplies `actionService` with a current configuration, clock, trusted request lookup and receiver. Resolve a private locator back to the authenticated user or initiating job, actual service, item, session, request, attempt and correlation. Keep one stable request ID across retries. Build a fresh record of the exact bytes and effective tool arguments. All inputs must come from trusted adapters. Do not accept a browser, prompt, imported document or child agent as a source of grants, labels, limits, audience, evidence or scope.
@@ -45,7 +67,7 @@ The three example buttons simulate incoming requests, including prohibited ones.
 Use a protected local filesystem with exclusive create, file flush and directory sync on Linux. Node on Windows supports fixture verification but lacks directory sync. Keep this state private and preserve it across restarts, restores and rollback. Disable the adapter before a downgrade. Retain the journal and active pins and restore a compatible reader before resuming. A failed check or pre-effect write must be repaired before new work. The journal is for the isolated receiver. Tamper detection, retention, live call interception and separate approval flows belong to the subsequent issues under [#133](https://github.com/thorsten-reitz/software-factory/issues/133).
 
 ```sh
-node --test runner/security-actions.test.ts runner/security-policy.test.ts runner/security-import.test.ts runner/security-impact.test.ts
+node --test runner/security-actions.test.ts runner/security-provenance.test.ts runner/security-policy.test.ts runner/security-import.test.ts runner/security-impact.test.ts
 node --test runner/workspace-security-browser.test.ts admin/main.test.ts
 ```
 

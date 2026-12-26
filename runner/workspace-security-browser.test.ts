@@ -282,3 +282,48 @@ test("#178 inspect a synthetic agent request without dispatch at 200% text size"
     await wait('.sec-agent[data-status="allow"] button[data-key="agent-model-example-model"][aria-pressed="true"]');
   }
 });
+
+test("#179 follow source restrictions through an item, branch and export at 200% text size", options, async t => {
+  const { url, navigate, evaluate, wait, click, enter, key } = await walkthrough(t, "workspace-action-demo.ts");
+  for (const [language, theme] of [["de","light"], ["en","navy"]]) {
+    await navigate(url + "?view=work&project=off-engine&lang=" + language + "&theme=" + theme);
+    await wait('#app[data-view="work"]');
+    assert.equal(await evaluate('document.documentElement.style.fontSize = "200%", getComputedStyle(document.documentElement).fontSize'), "32px");
+    const en = language === "en", select = en ? click : enter;
+    await select('li[data-key$="/issue/42"] .work-row');
+    await select(".item-card .sec-toggle");
+    await wait('.sec-agent[data-status="allow"] .sec-provenance');
+    const bookmark = await evaluate("location.href");
+    assert.match(await evaluate('document.querySelector(".sec-provenance").innerText'), en ? /Internal/ : /Intern/);
+    for (const scenario of ["combined", "branch", "export", "unknown"]) {
+      const choice = 'button[data-key="agent-scenario-' + scenario + '"]';
+      await select(choice);
+      const unresolved = scenario === "unknown";
+      await wait('.sec-agent[data-status="' + (unresolved ? "review" : "deny") + '"] ' + choice + '[aria-pressed="true"]:focus');
+      const history = await evaluate('document.querySelector(".sec-provenance").innerText');
+      if (unresolved) {
+        assert.match(history, en ? /could not be verified/ : /nicht verifiziert/);
+        assert.match(history, en ? /Restricted pending review/ : /Bis zur Prüfung eingeschränkt/);
+        await wait('button[data-key="agent-model-example-model"][aria-pressed="true"]');
+      }
+      else {
+        assert.match(history, en ? /Customer/ : /Kundendaten/);
+        assert.match(history, en ? /Excerpt/ : /Auszug/);
+        if (scenario !== "combined") assert.match(history, en ? /Removing an attachment/ : /Entfernen eines Anhangs/);
+        if (scenario === "export") {
+          assert.match(await evaluate('document.querySelector(".sec-agent").innerText'), en ? /uses no model/ : /verwendet kein Modell/);
+          assert.equal(await evaluate('document.querySelectorAll(".sec-agent button[data-key^=agent-model-]").length'), 0);
+        }
+      }
+      if (scenario === "branch") {
+        await click(".item-card .sec-refresh");
+        await wait('.sec-agent[data-status="deny"] ' + choice + '[aria-pressed="true"]');
+      }
+      assert.equal(await evaluate("location.href"), bookmark);
+      assert.doesNotMatch(await evaluate("document.body.innerHTML + JSON.stringify(history.state)"), /OFF_CUSTOMER_SENTINEL/);
+      assert.ok(await evaluate('Array.from(document.querySelectorAll(".sec-agent, .sec-panel")).every(p => p.scrollWidth <= p.clientWidth + 1)'));
+    }
+    await key("Escape");
+    await wait('#work-detail[open] .sec-toggle:focus');
+  }
+});

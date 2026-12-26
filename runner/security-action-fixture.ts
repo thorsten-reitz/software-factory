@@ -5,6 +5,7 @@ import type { PolicyLoad } from "../admin/workspace-security.ts";
 import { ScopeError } from "../admin/workspace-scope-error.ts";
 import { adoption } from "./security-adoption.ts";
 import { adoptionFixture, a, b, ra } from "./security-adoption-fixture.ts";
+import { guide, scenarios, sourceFixture } from "./security-source-fixture.ts";
 import { actionService, type ActionHost, type ActionFacts, type ActionRecord } from "./security-actions.ts";
 import { digest } from "./security-manifest.ts";
 import { policyWorkItem } from "./security-work-item.ts";
@@ -14,7 +15,7 @@ const demoModels = ["example-model", "review-model", "other-model"];
 const provider = "example-assistant", destination = "example-review-space", audience = "engine-team";
 const sourceRevision = "2026-12-10T15:00:00.000Z";
 const workItem = policyWorkItem(ra, "issue", 42);
-const guide = "OFF road-network guide. Check connectivity at the end of each road segment.";
+export const sampleKey = (model: string, scenario: string) => scenario === "guide" ? model : model + ":" + scenario;
 
 export async function actionFixture(t?: TestContext) {
   const inventory = { models: demoModels.map(m => provider + "/" + m), destinations: [destination], tools: [] };
@@ -27,6 +28,7 @@ export async function actionFixture(t?: TestContext) {
   const inputs = {
     sourceRevision, payloadDigest: digest(guide), provider, model: demoModels[0], destination, audience,
   };
+  const documents = sourceFixture();
   const facts: ActionFacts = {
     record: {
       request: "request-1", attempt: "attempt-1", session: "session-42", correlation: "roads-42",
@@ -34,10 +36,7 @@ export async function actionFixture(t?: TestContext) {
       binding: f.revision, sourceRevision, operation: "model", payload: Buffer.from(guide),
       provider, model: demoModels[0], destination, audience,
     },
-    sources: {
-      refs: [{ id: "road-guide", revision: "1", fingerprint: digest(guide) }], categories: ["internal"],
-      obligations: ["team-only"], audiences: [audience], destinations: [destination], status: "allow", reasons: [],
-    },
+    root: documents.samples.get("guide")!.root, phase: "build",
     resourceAccess: true, workflow: true, inventory, limits: [], expiresAt: f.now() + 3600000,
     target: { audience, routine: true, publication: false },
     // Pre-existing, scoped disclosure evidence for exactly one request. This is
@@ -52,26 +51,53 @@ export async function actionFixture(t?: TestContext) {
   const host: ActionHost = {
     load, now: f.now,
     lookup(key) {
-      if (!demoModels.includes(key)) throw new ScopeError("not-found");
+      const [model, scenario = "guide", extra] = key.split(":");
+      const sample = documents.samples.get(scenario);
+      if (!demoModels.includes(model) || !sample || extra !== undefined) throw new ScopeError("not-found");
       const result = structuredClone(facts);
-      result.record.model = key;
+      result.record.model = model;
+      if (scenario !== "guide") {
+        result.record.payload = sample.payload;
+        result.root = sample.root;
+        if (scenario === "export") {
+          result.record.operation = "export";
+          delete result.record.provider;
+          delete result.record.model;
+        }
+      }
       return result;
     },
+    lineage: () => ({
+      lookup: ref => documents.registry.get(ref.id),
+      current: row => documents.live.get(row.id),
+    }),
+    visible: (_reader, ref) => documents.live.get(ref.id)?.access === true,
     async receive(record) { received.push(record); return "observed"; },
   };
   const service = actionService(host);
-  const policy: PolicyLoad = (scope, action, preview) => {
+  const policy: PolicyLoad = (scope, action, preview, selection) => {
     const data = localPolicy(load(), { now: host.now })(scope, action, preview);
     if (scope.workItem !== workItem || action !== "send" || preview) return data;
-    return { ...data, inputs, evidence: facts.evidence };
+    const scenario = selection?.scenario ?? "guide";
+    const sample = documents.samples.get(scenario);
+    if (!sample) throw new ScopeError("not-found");
+    const chosen = {
+      sourceRevision, payloadDigest: digest(sample.payload), destination, audience,
+      ...(scenario !== "export" && { provider, model: selection?.model ?? demoModels[0] }),
+    };
+    return { ...data, inputs: chosen, evidence: facts.evidence };
   };
-  policy.inspectAction = (scope, { model = demoModels[0] }, _reader, revision) => {
+  policy.inspectAction = (scope, { model = demoModels[0], scenario = "guide" }, reader, revision) => {
     if (scope.repo !== ra || (scope.workItem && scope.workItem !== workItem)) return;
     if (revision !== undefined && revision !== sourceRevision) throw new ScopeError("stale");
-    if (!demoModels.includes(model)) throw new ScopeError("not-found");
+    if (!demoModels.includes(model) || !scenarios.includes(scenario)) throw new ScopeError("not-found");
     const labels = new Map(["owner", "recording-assistant", provider, ...demoModels, destination].map(s => [s, s]));
     labels.set("road-guide", "OFF #42");
-    return { ...service.project(model, demoModels, labels), demoModels };
+    const alternatives = demoModels.map(m => sampleKey(m, scenario));
+    const view = service.project(sampleKey(model, scenario), alternatives, labels, reader,
+      { repo: scope.repo, workItem, revision: scope.revision });
+    if (!view) throw new ScopeError("not-found");
+    return { ...view, demoModels, scenario };
   };
   const handle = createHandler(load, undefined, async () => [], {
     read: async (_, repo) => repo !== ra ? [] : [{
@@ -80,5 +106,5 @@ export async function actionFixture(t?: TestContext) {
     }],
     historical: async () => null, clarification: async () => null,
   }, policy, { now: host.now });
-  return { ...f, cfg, facts, host, service, received, handle, pin };
+  return { ...f, cfg, facts, host, service, received, handle, pin, documents };
 }

@@ -8,15 +8,16 @@ import { activeWorkspace } from "./workspace-store.ts";
 import { localPolicy } from "../runner/security-local.ts";
 
 type Query = { revision: string; repo: string; project: string; workItem?: string; action: PolicyAction };
-export type ActionSelection = { model?: string };
+export type ActionSelection = { model?: string; scenario?: string };
 export type AgentView = {
+  scenario?: string; provenance?: import("../runner/security-provenance.ts").ProvenanceView;
   status: string; reasons: string[]; next: string; pending: boolean; inherited: string[];
   evaluatedAt: number; validUntil: string; user: string; service: string; classification: string[];
   provider: string; model: string; tools: string[]; writes: string[]; destinations: string[];
   sources: string[]; models: string[]; observed?: number; changes?: number; demoModels?: string[];
 };
 export type PolicyLoad = {
-  (scope: PolicyScope, action: PolicyAction, preview: boolean): PolicyInputs;
+  (scope: PolicyScope, action: PolicyAction, preview: boolean, selection?: ActionSelection): PolicyInputs;
   // Optional read-only host projection. Never expose the runner dispatch interface.
   inspectAction?: (scope: PolicyScope, selection: ActionSelection, reader: string, sourceRevision?: string)
     => AgentView | undefined;
@@ -90,13 +91,21 @@ export function workspaceSecurity(currentConfig: () => Config, login: string | n
       // evidence providers may need action-specific inputs and records.
       const snapshot = load ? undefined : read(structuredClone(scope), q.action, preview);
       const actions = policyActions.filter(action => action !== "edit-offline").map(action => {
-        const data = snapshot ?? read(structuredClone(scope), action, preview);
+        const data = snapshot ?? read(structuredClone(scope), action, preview, selection);
         if (sourceRevision && data.inputs?.sourceRevision !== undefined && data.inputs.sourceRevision !== sourceRevision)
           throw new ScopeError("stale");
         const bound = sourceRevision ? { ...data, inputs: { ...data.inputs, sourceRevision } } : data;
         return inspectPolicy(scope, action, bound, settings, preview);
       });
       const agent = !preview && login && load?.inspectAction?.(scope, selection, login, sourceRevision);
+      // Even an exact digest can disclose a short excerpt by comparison.
+      // Keep the result of the checks, but withhold private content bindings.
+      if (agent && agent.provenance?.status !== "allow") {
+        for (const row of actions) {
+          delete row.bindings.payloadDigest;
+          delete row.bindings.artefactDigest;
+        }
+      }
       if (Object.values(selection).some(v => v !== undefined) && !agent) throw new ScopeError("not-found");
       return { login, revision: q.revision, project: q.project, repo: q.repo, preview, actions, ...(agent && { agent }) };
     });
