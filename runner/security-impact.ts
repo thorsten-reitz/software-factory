@@ -99,7 +99,19 @@ export function compareImpact(bindings: Bindings, settings: Settings, before: Po
   const affected = new Set<string>();
   const rows: ImpactRow[] = [], projectRows: ImpactRow[] = [];
   const decisions: ImpactReplay["decisions"] = [];
-  let complete = targets.every(id => bindings.map.projects.some(p => p.id === id && p.repositories.length > 0));
+  // At setup a project may not yet have a repository. Resolve the full
+  // baseline without inventing a repository grant. A later attachment
+  // changes the binding revision and requires a new decision.
+  for (const id of targets) {
+    const project = bindings.map.projects.find(p => p.id === id);
+    if (project && !project.repositories.length && proposed.revisions?.some(r => r.project === id && r.automatic)) {
+      const repo = ":setup";
+      const owners = bindings.map.memberships.filter(m => m.project === id && m.role === "owner").map(m => m.login);
+      repos.set(repo, { revision: bindings.revision, organisation: bindings.map.organisation.id, repo,
+        projects: [{ id, offerings: project.offerings, repositories: [repo], owners }] });
+    }
+  }
+  let complete = targets.every(id => [...repos.values()].some(r => r.projects.some(p => p.id === id)));
   const located = new Map<string, string>();
   for (const sample of samples) {
     const key = sample.repo.toLowerCase();
@@ -119,6 +131,9 @@ export function compareImpact(bindings: Bindings, settings: Settings, before: Po
         const candidates = possible.get(item.id) ?? new Set<string>();
         const known = located.get(item.id);
         const names = project?.repositories.map(repo => repo.toLowerCase()) ?? [];
+        // A reusable template can also name an item in a different
+        // experiment. A trusted locator narrows it to its actual repository.
+        if (known && row.automatic && !names.includes(known)) continue;
         if (known) ensure(names.includes(known));
         for (const name of known ? [known] : names) candidates.add(name);
         possible.set(item.id, candidates);
@@ -158,13 +173,23 @@ export function compareImpact(bindings: Bindings, settings: Settings, before: Po
     });
     if (summary) return;
     if (change !== "unchanged") for (const id of projects) affected.add(id);
+    // An item known only to a reusable template is deliberately held on a
+    // shared repository if an explicit peer has no matching assignment.
+    // Keep that blocked result in the comparison. It does not invalidate
+    // the rest of either plan. Never ignore a missing concrete input.
+    const heldItem = scope.workItem && !sample && [before, proposed].some(data =>
+      data.revisions?.some(r => r.automatic && projects.includes(r.project) &&
+        r.plan.projects.some(p => p.id === r.project && p.workItems.some(item => item.id === scope.workItem)))) &&
+      next.projects.filter(p => p.reasons.includes("invalid-profile")).every(p =>
+        proposed.revisions?.some(r => !r.automatic && r.project === p.id &&
+          r.plan.projects.some(plan => plan.id === p.id && !plan.workItems.some(item => item.id === scope.workItem))));
     if (next.projects.some(p => targets.includes(p.id) && (p.mode !== "managed" || !p.revision)) ||
-        next.reasons.some(reason => missing.has(reason)) ||
+        next.reasons.some(reason => missing.has(reason) && !(heldItem && reason === "invalid-profile")) ||
         (sample && [old, next].some(r => r.reasons.some(reason =>
           ["missing-input", "missing-tool", "missing-destination", "missing-provider"].includes(reason))))) complete = false;
     decisions.push({
       repo: scope.repo, projects, action, before: decision(old), proposed: decision(next),
-      itemRef: scope.workItem && hash(scope.workItem), queueRef: sample?.queued && hash(sample.queued),
+      ...(scope.workItem && { itemRef: hash(scope.workItem) }), ...(sample?.queued && { queueRef: hash(sample.queued) }),
       inputRef: hash({ inputs, author, evidence: evidence?.map(hash).sort() }),
     });
   };

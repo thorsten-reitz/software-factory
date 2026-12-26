@@ -5,15 +5,16 @@ import { lstatSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } 
 import { join } from "node:path";
 import { regular } from "./archive-files.ts";
 import type { Config } from "./config.ts";
-import { canonicalJSON } from "./security-catalogue.ts";
+import { canonicalJSON, type Pin } from "./security-catalogue.ts";
 import type { ImpactReplay } from "./security-impact.ts";
 import type { PolicyPin } from "./security-local.ts";
 import { digest, ensure } from "./security-manifest.ts";
 
 export type Baseline = {
   settings: Config["securityProfiles"];
+  managedProjects?: string[];
   pins: (PolicyPin & { project: string })[];
-  heads: { source: string; digest: string; staging: string }[];
+  heads: { source: string; digest: string; staging: string; experiments?: string[] }[];
 };
 export type Decision = {
   project: string; binding: string; candidate: PolicyPin; predecessor: PolicyPin | null;
@@ -25,14 +26,25 @@ export type Decision = {
 export type Resolution = Pick<Decision,
   "project" | "binding" | "candidate" | "predecessor" | "actor" | "correlation" | "at" | "reason"
 > & { outcome: "active" | "invalidated" };
-export type Event = Decision | Resolution;
+// One atomic application with the independent release reference, never a
+// synthetic approval request or an owner signature.
+export type Automatic = Omit<Decision, "review" | "outcome" | "reason" | "actor"> & {
+  actor: "factory"; outcome: "automatic"; reason: "organisation-rule";
+  rule: Pin; mandatoryBaseline: Pin;
+};
+export type Event = Decision | Resolution | Automatic;
 export type Journal = { events: Event[]; head: string };
 export function activeDecisions(journal: Journal, binding: string) {
-  const active = new Map<string, Resolution>();
+  const active = new Map<string, Resolution | Automatic>();
   for (const event of journal.events) {
-    if (event.binding === binding && event.outcome === "active") active.set(event.project, event as Resolution);
+    if (event.binding === binding && (event.outcome === "active" || event.outcome === "automatic"))
+      active.set(event.project, event);
   }
   return active;
+}
+
+export function previouslyAutomatic(journal: Journal) {
+  return new Set(journal.events.filter(e => e.outcome === "automatic").map(e => e.project));
 }
 
 function privateDirectory(path: string) {
@@ -58,7 +70,13 @@ export function readJournal(cfg: Config): Journal {
     const { previous, event, hash } = JSON.parse(bytes.toString()) as { previous: string; event: Event; hash: string };
     ensure(previous === head && hash === digest(canonicalJSON({ previous, event })) &&
       event.project && event.binding && event.actor && event.correlation && event.candidate.digest);
-    if (event.outcome === "approved" || event.outcome === "refused") {
+    if (event.outcome === "automatic") {
+      ensure(event.actor === "factory" && event.reason === "organisation-rule" && !("review" in event) &&
+        event.rule.id && event.rule.revision > 0 && event.mandatoryBaseline.id && event.mandatoryBaseline.revision > 0 &&
+        event.author && event.reviewer && event.author !== event.reviewer && event.impact.bindingRevision === event.binding &&
+        event.impact.targets.length === 1 && event.impact.targets[0] === event.project &&
+        event.at >= event.effectiveAt && event.at < event.expiresAt);
+    } else if (event.outcome === "approved" || event.outcome === "refused") {
       ensure(!pending.has(event.correlation) && event.impact.bindingRevision === event.binding);
       if (event.outcome === "approved") pending.set(event.correlation, event);
     } else {

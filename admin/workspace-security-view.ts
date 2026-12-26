@@ -27,6 +27,15 @@ const copy = {
     nextInput: "Supply the required inputs before proceeding.",
     offline: "Offline editing remains available.", waiting: "Shared repository on hold until every linked project has a compatible active policy.",
     project: "Selected project", linked: "Linked project", active: "Active", inactive: "Not active",
+    baseline: "Organisation baseline", applied: "Applied", checkedAt: "Checked",
+    automaticRule: "Automatic adoption under the approved experiment rule",
+    baselines: {
+      automatic: ["Applied automatically", "The host checked the owner, intended use and data against the approved experiment rule. Repositories can have additional restrictions."],
+      "automatic-pending": ["Automatic adoption pending", "The runner checks eligibility before applying the effective baseline. No owner sign-off is needed."],
+      "automatic-blocked": ["Automatic adoption on hold", "The host could not verify a valid baseline. Ask a maintainer to check the policy and project facts."],
+      "owner-required": ["Project review required", "Automatic adoption does not apply. Follow the project’s usual policy review."],
+      unavailable: ["Status unavailable", "The host could not check the baseline."],
+    },
     managed: "Managed", foss: "Open source", revision: "Effective revision", candidate: "Candidate revision",
     require: "Mandatory update", withdraw: "Withdrawal", from: "Effective", until: "Expires",
     inputs: "Inputs", origins: "Applies through", result: "Expected evidence", checkAt: "Checked",
@@ -84,6 +93,15 @@ const copy = {
     nextInput: "Ergänze zuerst die erforderlichen Eingaben.",
     offline: "Offline-Bearbeitung bleibt möglich.", waiting: "Das gemeinsame Repository wartet auf kompatible aktive Richtlinien aller verknüpften Projekte.",
     project: "Ausgewähltes Projekt", linked: "Verknüpftes Projekt", active: "Aktiv", inactive: "Nicht aktiv",
+    baseline: "Sicherheitsstandard der Organisation", applied: "Angewendet", checkedAt: "Geprüft",
+    automaticRule: "Automatische Übernahme nach der freigegebenen Regel für Experimente",
+    baselines: {
+      automatic: ["Automatisch angewendet", "Der Host hat Projektleitung, Nutzung und Daten anhand der freigegebenen Regel für Experimente geprüft. Für Repositorys können weitere Einschränkungen gelten."],
+      "automatic-pending": ["Automatische Übernahme steht aus", "Der Runner prüft die Voraussetzungen vor der Übernahme. Die Projektleitung muss den Standard nicht freigeben."],
+      "automatic-blocked": ["Automatische Übernahme gesperrt", "Der Host konnte keinen gültigen Standard bestätigen. Bitte die Administration, Richtlinie und Projektdaten zu prüfen."],
+      "owner-required": ["Projektprüfung erforderlich", "Die automatische Übernahme entfällt. Die Projektleitung muss die Richtlinie wie üblich prüfen."],
+      unavailable: ["Status nicht verfügbar", "Der Host konnte den Standard nicht prüfen."],
+    },
     managed: "Verwaltet", foss: "Open Source", revision: "Wirksame Revision", candidate: "Revision des Entwurfs",
     require: "Pflichtaktualisierung", withdraw: "Rücknahme", from: "Wirksam", until: "Läuft ab",
     inputs: "Eingaben", origins: "Gilt über", result: "Erwarteter Nachweis", checkAt: "Prüfzeitpunkt",
@@ -141,6 +159,25 @@ window.workspaceSecurity = (() => {
     box.append(row);
   }
   function note(text) { return el("div", text, "sec-note"); }
+
+  // Shared by Projects and the owner's read-only detail. The status is a
+  // host decision. Neither project labels nor the browser select a policy.
+  function baseline(data, lang) {
+    const t = labels[lang];
+    if (!Object.hasOwn(t.baselines, data.status)) throw new Error();
+    const [title, why] = t.baselines[data.status];
+    const box = el("div", null, "sec-baseline");
+    box.dataset.baseline = data.status;
+    box.append(el("strong", t.baseline + " · " + title), el("p", why));
+    const dates = [];
+    for (const [key, label] of [["at", t.applied], ["effectiveAt", t.from], ["expiresAt", t.until], ["checkedAt", t.checkedAt]]) {
+      if ((key === "at" && data.status !== "automatic") || (key === "effectiveAt" && data.status === "automatic")) continue;
+      if (Number.isSafeInteger(data[key]) && data[key] >= 0 && data[key] <= 8.64e15)
+        dates.push(label + " " + new Date(data[key]).toLocaleString(lang, {dateStyle:"medium", timeStyle:"medium"}));
+    }
+    if (dates.length) box.append(el("div", dates.join(" · "), "sec-caption"));
+    return box;
+  }
 
   function actionLabel(lang, name) {
     const t = labels[lang];
@@ -235,6 +272,10 @@ window.workspaceSecurity = (() => {
           !p.revision ? t.status.unavailable : preview ? t.preview : t.inactive;
         line(detail, p.id === project ? t.project : t.linked,
           [p.id, p.mode === "managed" ? t.managed : p.mode === "foss" ? t.foss : "", adoption].filter(Boolean).join(" · "));
+        if (p.automatic) {
+          const applied = p.current && !proposed ? t.baselines.automatic[0] : t.automaticRule;
+          line(detail, t.baseline, applied + " · " + t.checkedAt + " " + date(a.evaluatedAt));
+        }
         if (p.mode === "managed" && p.revision) detail.append(el("code", p.revision));
         if (p.effectiveAt != null || p.expiresAt != null)
           detail.append(el("div", [p.effectiveAt != null && t.from + " " + date(p.effectiveAt),
@@ -394,7 +435,7 @@ window.workspaceSecurity = (() => {
   function comparison(project, lang, action, inspection, proposed) {
     return render({project, actions:[inspection], preview:false}, lang, null, {action, proposed});
   }
-  return { mount, comparison, actionLabel };
+  return { mount, comparison, actionLabel, baseline };
 })();
 `;
 
@@ -415,6 +456,9 @@ export const SECURITY_CSS = `
 .sec-switch button[aria-pressed=true] { color:var(--accent); border-color:var(--selLine); background:var(--sel) }
 .sec .sec-refresh,.sec .sec-close { font-size:.875rem; font-weight:500 }
 .sec-status:not(:empty),.sec-actions,.sec-note { margin-block:.75rem }
+.repositories .sec-baseline { background:var(--soft); padding:.85rem; border-radius:.5rem; margin-bottom:1rem }
+.sec-baseline[data-baseline="automatic"] strong { color:var(--accent) }
+.sec-baseline:is([data-baseline="automatic-blocked"],[data-baseline="unavailable"]) strong { color:var(--warnText) }
 .sec-note { border-left:.2rem solid var(--warnText); background:var(--urgent); padding:.65rem .75rem; border-radius:.2rem .5rem .5rem .2rem }
 .sec-action { border-top:1px solid var(--line); padding:.15rem 0 }
 .sec-action:last-of-type { border-bottom:1px solid var(--line) }

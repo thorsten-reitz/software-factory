@@ -1,5 +1,7 @@
 # Review and activate a security policy
 
+For [eligible experiments](experiment-baselines.md), the host applies the signed organisation baseline and records the reason automatically. For projects with explicit assignments, use the review flow below.
+
 In **Projects**, select **Review security policy** on a project you own. The review compares the current requirements with the effect of adopting the candidate. The [repository and work-item Security panels](workspace-security.md) remain read-only for all scoped readers.
 
 1. Check the project, previous and candidate commits, effective date and expiry. Expand a repository action to compare requirements, binding, restrictions and evidence. A proposed result describes what would happen after adoption. It grants no approval to execute.

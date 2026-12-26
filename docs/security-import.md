@@ -2,6 +2,8 @@
 
 A host maintainer can stage a reviewed policy dependency from a dedicated private GitHub repository. Keep the ISMS, customer annexes, evidence and signing key with the publisher. Distribute only the scoped profiles, TOMs, assignments and approval statement. **Staging grants no access and activates nothing.** [Project adoption](policy-adoption.md) is a separate decision for every affected project.
 
+This page describes explicit project releases (v1). For the reusable organisation rule, see [experiment releases (v2)](experiment-baselines.md). Both formats use the same trust anchor, approval checks and release chain.
+
 ## Configure the host
 
 Start with a reviewed [active workspace map](workspace-map.md). Add a source to the private `/etc/software-factory/config.json`. This fragment uses fictional identifiers and a placeholder public key. Verify the repository ID, initial tag and full commit, issuer, audience and public key independently of the release.

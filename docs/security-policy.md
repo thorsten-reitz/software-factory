@@ -26,7 +26,7 @@ Set `securityProfiles` in the private host `config.json`. The following example 
 
 **Required sources take priority over every mode.** If a project includes `example-org/core`, that entire project needs a profile from `company-isms`, including work in its other repositories. The host compares exact GitHub owner names case-insensitively. This applies even to public repositories. Two different required sources in one project put it on hold. The source ID names a trusted distribution channel configured separately on the host. Keep real owner mappings and source details private.
 
-An organisation baseline is optional. If a managed revision requires one, the organisation assignment must include its exact pin. A project always needs an assigned profile when profiles apply. For a shared repository, each linked project contributes its own rules. Missing or incompatible required revisions hold the affected operation. Neither the FOSS default nor the [unapproved OFF example](../runner/security-catalogue/open-source.example.json) can substitute for a missing private revision.
+An organisation baseline is optional. If a managed revision requires one, the organisation assignment must include its exact pin. An [eligible experiment](experiment-baselines.md) can inherit a signed organisation baseline without duplicating the pin at project level. Explicit assignments still require a project profile. For a shared repository, each linked project contributes its own rules. Missing or incompatible required revisions hold the affected operation. Neither the FOSS default nor the [unapproved OFF example](../runner/security-catalogue/open-source.example.json) can substitute for a missing private revision.
 
 ## Built-in FOSS profile
 

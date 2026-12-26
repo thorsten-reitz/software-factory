@@ -222,3 +222,28 @@ test("#167 owner compares, confirms and checks a lost reply at 200% text size", 
     await wait(trigger + ":focus");
   }
 });
+
+test("#174 experiment status, automatic policy and shared hold at 200% text size", options, async t => {
+  const { url, navigate, evaluate, wait, click, enter, key } = await walkthrough(
+    t, "workspace-adoption-demo.ts", "0", "owner", "experiment");
+  const card = 'article[data-project="off-engine"] ';
+  for (const [language, theme] of [["en","light"], ["de","navy"]]) {
+    await navigate(url + "?view=projects&lang=" + language + "&theme=" + theme);
+    await wait(card + '[data-baseline="automatic"]');
+    assert.equal(await evaluate('document.documentElement.style.fontSize = "200%", getComputedStyle(document.documentElement).fontSize'), "32px");
+    const text = language === "en" ? "Applied automatically" : "Automatisch angewendet";
+    assert.equal(await evaluate('document.querySelectorAll(\'[data-baseline="automatic"]\').length'), 2);
+    assert.ok(await evaluate('document.querySelector(".sec-baseline[data-baseline=automatic]").textContent.includes(' + JSON.stringify(text) + ')'));
+    assert.equal(await evaluate('document.querySelectorAll(".adoption-open").length'), 1);
+    await wait('article[data-project="off-portal"] .adoption-open');
+    const select = language === "en" ? enter : click;
+    const toggle = card + '.sec-toggle[aria-label$="off-demo/shared"]';
+    await select(toggle);
+    await select(card + 'summary[data-key="send"]');
+    await wait('.sec-action[open] .sec-note');
+    assert.ok(await evaluate('document.querySelector(".sec-action[open]").innerText.includes(' + JSON.stringify(text) + ')'));
+    assert.ok(await evaluate('Array.from(document.querySelectorAll(".sec-baseline, .sec-panel")).every(p => p.scrollWidth <= p.clientWidth + 1)'));
+    await key("Escape");
+    await wait(toggle + ":focus");
+  }
+});

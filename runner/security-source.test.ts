@@ -104,3 +104,14 @@ test("#165 shell enrolment refuses policy repositories before contacting GitHub"
   }
   assert.equal(check("sample/tool").status, 73);
 });
+
+test("#174 one reviewed source per organisation can distribute a baseline before project registration", t => {
+  const { load } = fixture(t);
+  const channel = { ...source, projects: [], experimentOrganisation: "example" };
+  assert.deepEqual(load(channel).policySources?.channel, channel);
+  for (const value of [true, "", "*", "other/org", "EXAMPLE"])
+    assert.throws(() => load({ ...channel, experimentOrganisation: value }), /Invalid policySources/);
+  const other = { ...channel, repoId: 456, repo: "sample/other",
+    app: { appId: 44, installationId: 55, slug: "other", keyRef: "other" } };
+  assert.throws(() => load(source, { policySources: { channel, other } }), /Invalid policySources/);
+});

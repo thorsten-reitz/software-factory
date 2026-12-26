@@ -17,6 +17,7 @@ export type PolicyScope = {
 // forward together on shared resources, even within one compatibility series.
 export type ProjectRevision = {
   project: string; revision: string; bindingRevision: string; source: string;
+  automatic?: boolean;
   ismsApproved: boolean; ownerApproved: boolean; active: boolean;
   effectiveAt: number; expiresAt: number; withdrawnAt?: number;
   mandatoryBaseline?: Pin; compatibility?: string;
@@ -29,6 +30,8 @@ type Notice = {
   type: "require" | "withdraw"; revision: string;
 };
 export type PolicyInputs = {
+  /** Hosted scopes remain managed even if their required signed row is absent. */
+  managedProjects?: string[];
   now: number; revisions?: ProjectRevision[]; notices?: Notice[];
   inputs?: Record<string, string>; author?: string; evidence?: Evidence[];
 };
@@ -48,7 +51,11 @@ export const relevant = (action: PolicyAction, check: PolicyAction) =>
 function adoption(row: ProjectRevision, action: PolicyAction, scope: PolicyScope, data: PolicyInputs) {
   const reasons: string[] = [];
   if (row.ismsApproved !== true) reasons.push("isms-approval-required");
-  if (row.ownerApproved !== true) reasons.push("owner-approval-required");
+  if (row.automatic === true) {
+    const pin = row.plan.projects.find(p => p.id === row.project)?.automaticBaseline;
+    if (row.ownerApproved !== false || !pin || row.mandatoryBaseline?.id !== pin.id ||
+        row.mandatoryBaseline.revision !== pin.revision) reasons.push("invalid-profile");
+  } else if (row.ownerApproved !== true) reasons.push("owner-approval-required");
   if (row.active !== true) reasons.push("inactive");
   if (!time(row.effectiveAt) || !time(row.expiresAt) || row.expiresAt <= row.effectiveAt)
     reasons.push("invalid-validity");
@@ -108,7 +115,7 @@ function select(scope: PolicyScope, project: PolicyScope["projects"][number], ac
     if (settings.requiredSources && Object.hasOwn(settings.requiredSources, owner))
       required.add(settings.requiredSources[owner]);
   }
-  const mode = required.size ? "managed" : settings.mode;
+  const mode = required.size || data.managedProjects?.includes(id) ? "managed" : settings.mode;
   const missing = (reason: string): Selection => ({ id, mode, revision: null, reasons: [reason] });
   if (!repositories.some(repo => repo.toLowerCase() === scope.repo.toLowerCase())) return missing("unresolved-binding");
   if (mode === "off") return { id, mode, revision: null, reasons: [] };
@@ -136,6 +143,8 @@ function select(scope: PolicyScope, project: PolicyScope["projects"][number], ac
     const { plan, catalogues } = candidate;
     const graph = composeProfiles(catalogues, plan, { project: id, ...(scope.workItem && { workItem: scope.workItem }) });
     const assigned = plan.projects.find(p => p.id === id)!;
+    if (mode === "managed" && !!assigned.automaticBaseline !== ("automatic" in candidate && candidate.automatic === true))
+      return missing("invalid-profile");
     if (plan.organisation.id !== scope.organisation ||
         JSON.stringify([...new Set(assigned.offerings)].sort()) !== JSON.stringify([...offerings].sort()))
       return missing("incomplete-scope");

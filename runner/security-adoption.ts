@@ -6,9 +6,10 @@ import { workspacePrincipal } from "../admin/workspace-access.ts";
 import { activeWorkspace, inspectWorkspace } from "../admin/workspace-store.ts";
 import type { Config } from "./config.ts";
 import { ends, readCache } from "./security-cache.ts";
+import { eligibleExperiment, managedAssignments, scopedNotices, sourceFor } from "./security-experiments.ts";
 import { canonicalJSON } from "./security-catalogue.ts";
 import {
-  activeDecisions, publishEvent, readJournal, type Baseline, type Decision, type Journal, type Resolution,
+  activeDecisions, previouslyAutomatic, publishEvent, readJournal, type Automatic, type Baseline, type Decision, type Journal, type Resolution,
 } from "./security-history.ts";
 import { compareImpact, projectImpact, replayImpact, type ImpactReport, type ImpactReplay, type ImpactSample } from "./security-impact.ts";
 import { verifiedRevision, type PolicyPin } from "./security-local.ts";
@@ -21,9 +22,13 @@ export type AdoptionOptions = {
   samples?: () => ImpactSample[];
   originals?: (references: ImpactReplay) => ImpactSample[];
 };
-type Status = "none" | "review" | "pending" | "active" | "refused" | "identity-required" | "incomplete" | "ineligible";
+export type BaselineStatus = {
+  status: "automatic" | "automatic-pending" | "automatic-blocked" | "owner-required";
+  at?: number; effectiveAt?: number; expiresAt?: number;
+};
+type Status = BaselineStatus["status"] | "none" | "review" | "pending" | "active" | "refused" | "identity-required" | "incomplete" | "ineligible";
 type Review = {
-  status: Status; previous?: string; candidate?: string; effectiveAt?: number; expiresAt?: number;
+  status: Status; at?: number; previous?: string; candidate?: string; effectiveAt?: number; expiresAt?: number;
   impact?: ReturnType<typeof projectImpact>; review?: string; correlation?: string;
 };
 const fingerprint = (value: unknown) => digest(canonicalJSON(value));
@@ -53,7 +58,12 @@ function baseline(cfg: Config, bindings: Bindings, journal: Journal, row: Verifi
   }
   return {
     settings: cfg.securityProfiles, pins,
-    heads: [...caches].map(([source, cache]) => ({ source, digest: cache.chain.at(-1)!.digest, staging: cache.staging })),
+    managedProjects: managedAssignments(cfg, bindings, previouslyAutomatic(journal)).filter(id => relevant.includes(id)),
+    heads: [...caches].map(([source, cache]) => {
+      const experiments = relevant.filter(p => !sourceFor(cfg, p) && sourceFor(cfg, p, bindings)?.[0] === source);
+      return { source, digest: cache.chain.at(-1)!.digest, staging: cache.staging,
+        ...(experiments.length && { experiments }) };
+    }),
   };
 }
 
@@ -61,13 +71,13 @@ function materials(bindings: Bindings, caches: Caches, base: Baseline, candidate
                    originalTargets?: string[]) {
   const notices: NonNullable<PolicyInputs["notices"]> = [];
   const sources = new Map<string, Verified[]>();
-  for (const { source, digest } of base.heads) {
+  for (const { source, digest, experiments } of base.heads) {
     const cache = caches.get(source)!;
     const last = cache.chain.findIndex(r => r.digest === digest);
     ensure(last >= 0);
     const chain = cache.chain.slice(0, last + 1);
     sources.set(source, chain);
-    for (const row of chain) notices.push(...row.statement.notices);
+    for (const row of chain) notices.push(...scopedNotices(row, experiments ?? []));
   }
   function locate(ref: PolicyPin) {
     const row = sources.get(ref.source)?.find(r => r.header.commit === ref.commit && r.digest === ref.digest);
@@ -81,10 +91,23 @@ function materials(bindings: Bindings, caches: Caches, base: Baseline, candidate
   const cache = caches.get(candidate.source)!;
   const targets = originalTargets ?? row.statement.bundle!.approval.projects.filter(project =>
     cache.latestStaged(project, bindings.revision)?.digest === row.digest);
-  const current = base.pins.map(ref => verifiedRevision(caches.get(ref.source)!, locate(ref), bindings, ref.project));
+  const current = base.pins.flatMap(ref => {
+    const release = locate(ref);
+    // Use the signed rule at this comparison's original cutoff. A peer
+    // losing eligibility stops contributing an active baseline immediately.
+    if (release.statement.bundle!.coverage.experimentRule) {
+      const head = base.heads.find(h => h.source === ref.source);
+      const latest = sources.get(ref.source)!.findLast(r => r.statement.bundle?.coverage.experimentRule &&
+        r.statement.bundle.effectiveAt <= now);
+      if (!head?.experiments?.includes(ref.project) || !latest ||
+          !eligibleExperiment(bindings, ref.project, latest.statement.bundle!.coverage.experimentRule)) return [];
+    }
+    return [verifiedRevision(caches.get(ref.source)!, release, bindings, ref.project)];
+  });
   const changed = targets.map(id => verifiedRevision(caches.get(candidate.source)!, row, bindings, id));
-  const before = { revisions: current, notices, now };
-  const proposed = { revisions: [...current.filter(r => !targets.includes(r.project)), ...changed], notices, now };
+  const managedProjects = base.managedProjects;
+  const before = { revisions: current, notices, now, managedProjects };
+  const proposed = { managedProjects, revisions: [...current.filter(r => !targets.includes(r.project)), ...changed], notices, now };
   return { before, proposed, targets };
 }
 
@@ -94,55 +117,61 @@ function owner(cfg: Config, login: string, project: string, revision: string) {
   return member;
 }
 
-function sourceFor(cfg: Config, project: string) {
-  return Object.entries(cfg.policySources ?? {}).find(([, source]) => source.projects.includes(project));
+function eligible(report: ImpactReport, project: string, row: Verified, cache: Cache, at: number, bindings: Bindings) {
+  if (!report.complete || !report.affected.includes(project) || at >= ends(row)) return false;
+  if (!allowedReplacement(project, row, cache, at, bindings)) return false;
+  return !report.rows.some(r => r.projects.includes(project) && r.proposed.projects.some(p =>
+    p.id === project && p.reasons.some(reason =>
+      ["expired", "withdrawn", "update-required", "conflicting-notices", "invalid-notice"].includes(reason))));
 }
 
-function eligible(report: ImpactReport, project: string, row: Verified, cache: Cache, at: number) {
+function allowedReplacement(project: string, row: Verified, cache: Cache, at: number, bindings: Bindings) {
   const bundle = row.statement.bundle!;
-  if (!report.complete || !report.affected.includes(project) || at >= ends(row)) return false;
+  const automatic = !!bundle.coverage.experimentRule;
   // A fresh commit cannot resurrect an expressly withdrawn payload or
   // downgrade a mandatory baseline by reissuing an earlier version.
   for (const item of cache.chain) {
     for (const n of item.statement.notices) {
-      if (n.project !== project || n.effectiveAt > at) continue;
+      if (n.project !== (automatic ? "*" : project) || n.effectiveAt > at) continue;
       const prior = cache.chain.find(r => r.header.commit === n.revision);
       const old = prior?.statement.bundle;
-      if (n.type === "withdraw" && prior && old?.approval.projects.includes(project) &&
+      if (n.type === "withdraw" && prior && old && (automatic ? old.coverage.experimentRule : old.approval.projects.includes(project)) &&
           (old.sha256 === bundle.sha256 ||
-           cache.ruleDigest(prior, project, n.action) === cache.ruleDigest(row, project, n.action))) return false;
+           cache.ruleDigest(prior, project, n.action, bindings) === cache.ruleDigest(row, project, n.action, bindings))) return false;
       const required = old?.coverage.mandatoryBaseline;
       const candidate = bundle.coverage.mandatoryBaseline;
       if (n.type === "require" && required && (!candidate ||
           candidate.id !== required.id || candidate.revision < required.revision)) return false;
     }
   }
-  return !report.rows.some(r => r.projects.includes(project) && r.proposed.projects.some(p =>
-    p.id === project && p.reasons.some(reason =>
-      ["expired", "withdrawn", "update-required", "conflicting-notices", "invalid-notice"].includes(reason))));
+  return true;
 }
 
 export function adoption(load: () => Config, options: AdoptionOptions = {}) {
   const clock = options.now ?? Date.now;
   const samples = options.samples ?? (() => []);
 
-  function comparison(cfg: Config, journal: Journal, project: string, binding: string, now: number) {
-    const source = sourceFor(cfg, project);
+  function comparison(cfg: Config, journal: Journal, project: string, binding: string, now: number, automatic = false) {
+    const bindings = activeWorkspace(cfg);
+    ensure(bindings.revision === binding);
+    const source = sourceFor(cfg, project, automatic ? bindings : undefined);
     if (!source) return;
     const [name, settings] = source;
     const cache = readCache(cfg, name, now);
-    const row = cache.latestStaged(project, binding);
+    const row = automatic ? cache.experiment(now) : cache.latestStaged(project, binding);
     if (!row) return;
-    const bindings = activeWorkspace(cfg);
-    ensure(bindings.revision === binding);
+    if (automatic) ensure(!settings.projects.includes(project) &&
+      eligibleExperiment(bindings, project, row.statement.bundle!.coverage.experimentRule));
     const bundle = row.statement.bundle!;
-    const affected = bundle.approval.projects;
-    const repos = new Set(bundle.coverage.targets.flatMap(p => p.repositories.map(r => r.toLowerCase())));
+    const affected = automatic ? [project] : bundle.approval.projects;
+    const repos = new Set(bindings.map.projects.filter(p => affected.includes(p.id))
+      .flatMap(p => p.repositories.map(r => r.toLowerCase())));
     const related = bindings.map.projects.filter(p => p.repositories.some(r => repos.has(r.toLowerCase())) ||
       affected.includes(p.id)).map(p => p.id);
     const caches: Caches = new Map([[name, cache]]);
-    for (const [id, other] of Object.entries(cfg.policySources ?? {})) {
-      if (id !== name && other.projects.some(p => related.includes(p))) caches.set(id, readCache(cfg, id, now));
+    for (const p of related) {
+      const other = sourceFor(cfg, p, bindings)?.[0];
+      if (other && !caches.has(other)) caches.set(other, readCache(cfg, other, now));
     }
     const candidate = pin(row);
     const active = activeDecisions(journal, binding).get(project);
@@ -154,11 +183,12 @@ export function adoption(load: () => Config, options: AdoptionOptions = {}) {
     const original = request ?? (applied && approved(journal).find(e => e.correlation === applied.correlation));
     const base = baseline(cfg, bindings, journal, row, caches, related, original);
     const time = Math.max(now, bundle.effectiveAt);
-    const { before, proposed, targets } = materials(bindings, caches, base, candidate, time);
+    const { before, proposed, targets } = materials(bindings, caches, base, candidate, time, automatic ? [project] : undefined);
     const report = compareImpact(bindings, cfg.securityProfiles, before, proposed, targets, samples());
-    const exempt = settings.allowAuthorSignoff?.includes(project) === true;
-    const canSign = exempt && eligible(report, project, row, cache, time);
-    return { candidate, predecessor, base, report, bundle, exempt, canSign, refusal, request, applied, expiresAt: ends(row) };
+    const exempt = !automatic && settings.allowAuthorSignoff?.includes(project) === true;
+    const canAdopt = eligible(report, project, row, cache, time, bindings);
+    const canSign = exempt && canAdopt;
+    return { candidate, predecessor, base, report, bundle, exempt, canAdopt, canSign, refusal, request, applied, expiresAt: ends(row) };
   }
 
   function prepare(cfg: Config, journal: Journal, login: string, project: string, binding: string, now: number) {
@@ -194,9 +224,111 @@ export function adoption(load: () => Config, options: AdoptionOptions = {}) {
     }
   }
 
+  // A status read never adopts a candidate. Expose only outcome and times,
+  // never the eligibility facts, publisher IDs or private assignment names.
+  function baselines(binding: string, projectIds: string[]) {
+    const cfg = load();
+    const bindings = activeWorkspace(cfg);
+    ensure(bindings.revision === binding);
+    const result = new Map<string, BaselineStatus>();
+    const now = clock();
+    const journal = readJournal(cfg);
+    const active = activeDecisions(journal, binding);
+    const past = previouslyAutomatic(journal);
+    const managed = managedAssignments(cfg, bindings, past);
+    const caches: Caches = new Map();
+    for (const project of projectIds) {
+      const previous = past.has(project);
+      const facts = bindings.map.projects.find(p => p.id === project)?.policyFacts;
+      if (sourceFor(cfg, project) || (!facts && !previous) || !managed.includes(project)) continue;
+      if (!eligibleExperiment(bindings, project)) {
+        result.set(project, { status: "owner-required" });
+        continue;
+      }
+      const source = sourceFor(cfg, project, bindings);
+      result.set(project, { status: "automatic-blocked" });
+      if (!source) continue;
+      try {
+        const [name] = source;
+        const cache = caches.get(name) ?? readCache(cfg, name, now);
+        caches.set(name, cache);
+        const row = cache.experiment(now) ?? cache.experiment();
+        if (!row) continue;
+        const { coverage, effectiveAt } = row.statement.bundle!;
+        if (!eligibleExperiment(bindings, project, coverage.experimentRule)) {
+          result.set(project, { status: "owner-required" });
+          continue;
+        }
+        const expiresAt = ends(row);
+        cache.payload(row, bindings, project);
+        const event = active.get(project);
+        const applied = event?.outcome === "automatic" && event.candidate.digest === row.digest;
+        const general = cache.chain.flatMap(r => scopedNotices(r, [project]))
+          .filter(n => n.project === project && !n.repo && !n.action && n.effectiveAt <= now);
+        const deadline = Math.max(-1, ...general.filter(n => n.type === "require").map(n => n.effectiveAt));
+        const held = general.some(n => n.type === "withdraw" ? n.revision === row.header.commit :
+          n.effectiveAt === deadline && n.revision !== row.header.commit) ||
+          (!applied && !allowedReplacement(project, row, cache, now, bindings));
+        const status = held || expiresAt <= now ? "automatic-blocked" : applied ? "automatic" : "automatic-pending";
+        result.set(project, { status, effectiveAt, expiresAt, ...(applied && { at: event.at }) });
+      } catch { /* Keep the unavailable state. Never report a successful application on an unreadable cache. */ }
+    }
+    ensure(activeWorkspace(load()).revision === binding);
+    return result;
+  }
+
+  function applyExperiments(cfg: Config, counts: { activated: number; pending: number; failed: number }) {
+    if (!Object.values(cfg.policySources ?? {}).some(s => s.experimentOrganisation)) return;
+    const bindings = activeWorkspace(cfg);
+    const binding = bindings.revision;
+    // Reuse verified snapshots on the common no-change path. A write
+    // still rebuilds the comparison and checks the live head before commit.
+    const caches: Caches = new Map();
+    const active = activeDecisions(readJournal(cfg), binding);
+    for (const { id: project } of bindings.map.projects) {
+      if (sourceFor(cfg, project) || !eligibleExperiment(bindings, project)) continue;
+      const source = sourceFor(cfg, project, bindings);
+      if (!source) continue;
+      try {
+        const now = clock();
+        const cache = caches.get(source[0]) ?? readCache(cfg, source[0], now);
+        caches.set(source[0], cache);
+        const row = cache.experiment(now);
+        if (!row) {
+          if (cache.experiment()) counts.pending++;
+          continue;
+        }
+        const { coverage, effectiveAt, approval } = row.statement.bundle!;
+        const rule = coverage.experimentRule!;
+        if (!eligibleExperiment(bindings, project, rule) || now >= ends(row)) continue;
+        const current = active.get(project);
+        if (current?.outcome === "automatic" && current.candidate.digest === row.digest) continue;
+
+        const journal = readJournal(cfg);
+        const change = comparison(cfg, journal, project, binding, now, true);
+        ensure(change && change.candidate.digest === row.digest);
+        if (!change.canAdopt) continue;
+        const { report, base, candidate, predecessor, expiresAt } = change;
+        const event: Automatic = {
+          outcome: "automatic", reason: "organisation-rule", actor: "factory", at: now, correlation: randomUUID(),
+          project, binding, candidate, predecessor, effectiveAt, expiresAt, rule: { id: rule.id, revision: rule.revision },
+          mandatoryBaseline: coverage.mandatoryBaseline!, author: approval.author, reviewer: approval.reviewer,
+          approvedAt: approval.approvedAt, baseline: base, impact: report.replay,
+          affected: report.affected, unchanged: report.unchanged,
+        };
+        unchanged(cfg, binding, base.heads);
+        const at = clock();
+        ensure(at >= effectiveAt && at < expiresAt && cache.experiment(at)?.digest === row.digest);
+        publishEvent(cfg, journal, event);
+        counts.activated++;
+      } catch { counts.failed++; } // one unavailable experiment must not prevent independent decisions
+    }
+  }
+
   function review(login: string, project: string, binding: string): Review {
     const cfg = load();
     owner(cfg, login, project, binding);
+    if (!sourceFor(cfg, project)) return baselines(binding, [project]).get(project) ?? { status: "none" };
     const journal = readJournal(cfg);
     const result = prepare(cfg, journal, login, project, binding, clock());
     unchanged(cfg, binding, result?.base.heads ?? []);
@@ -266,6 +398,7 @@ export function adoption(load: () => Config, options: AdoptionOptions = {}) {
         else counts.invalidated++;
       } catch { counts.failed++; } // retry only unresolved events on the next cycle
     }
+    applyExperiments(cfg, counts);
     return counts;
   }
 
@@ -277,7 +410,7 @@ export function adoption(load: () => Config, options: AdoptionOptions = {}) {
   // external input references fail closed instead of altering the old answer.
   function replay(correlation: string) {
     const cfg = load();
-    const entry = readJournal(cfg).events.find((e): e is Decision =>
+    const entry = readJournal(cfg).events.find((e): e is Decision | Automatic =>
       "impact" in e && e.correlation === correlation);
     ensure(entry);
     const { binding, baseline: base, candidate, impact } = entry;
@@ -293,7 +426,7 @@ export function adoption(load: () => Config, options: AdoptionOptions = {}) {
   function impact(project: string) {
     const cfg = load();
     const { revision } = activeWorkspace(cfg);
-    const result = comparison(cfg, readJournal(cfg), project, revision, clock());
+    const result = comparison(cfg, readJournal(cfg), project, revision, clock(), !sourceFor(cfg, project));
     ensure(result);
     unchanged(cfg, revision, result.base.heads);
     return result.report;
@@ -306,8 +439,8 @@ export function adoption(load: () => Config, options: AdoptionOptions = {}) {
     const requests = new Map(entries.filter((e): e is Decision => e.outcome === "approved")
       .map(e => [e.correlation, e]));
     return entries.flatMap(e => {
-      if (e.outcome !== "active") return [];
-      const report = requests.get(e.correlation)!.impact;
+      if (e.outcome !== "active" && e.outcome !== "automatic") return [];
+      const report = e.outcome === "automatic" ? e.impact : requests.get(e.correlation)!.impact;
       return report.decisions.filter(d => d.projects.includes(project) && d.queueRef &&
           d.before.result !== d.proposed.result).map(d => ({
         correlation: e.correlation, at: e.at, binding: e.binding, repo: d.repo, action: d.action,
@@ -316,7 +449,7 @@ export function adoption(load: () => Config, options: AdoptionOptions = {}) {
       }));
     });
   }
-  return { review, decide, apply, history, replay, impact, rechecks };
+  return { review, decide, apply, history, replay, impact, rechecks, baselines };
 }
 
 // The normal host cycle checks only local decisions, before starting any

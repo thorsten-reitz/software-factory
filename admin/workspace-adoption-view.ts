@@ -68,7 +68,8 @@ export const ADOPTION_JS = `
   const lang = document.documentElement.lang;
   const t = ${JSON.stringify(labels)}[lang];
   const { login, revision, history:scope } = document.body.dataset;
-  const { actionLabel, comparison } = window.workspaceSecurity;
+  const { actionLabel, comparison, baseline } = window.workspaceSecurity;
+  const baselineStates = new Set(["automatic", "automatic-pending", "automatic-blocked", "owner-required"]);
   function el(tag, text, cls) {
     const node = document.createElement(tag);
     if (text != null) node.textContent = text;
@@ -126,7 +127,7 @@ export const ADOPTION_JS = `
     const refresh = button(t.check, () => request(), "adoption-refresh");
     const close = button(t.close, () => dialog.close());
     controls.append(title, refresh, close);
-    const status = el("p"), content = el("div");
+    const status = el("div"), content = el("div");
     status.setAttribute("role", "status");
     dialog.append(controls, status, content);
     document.getElementById("app").append(dialog);
@@ -173,11 +174,14 @@ export const ADOPTION_JS = `
     }
 
     function render(data) {
-      if (!Object.hasOwn(t.status, data.status) || data.project !== project || (data.impact && data.impact.project !== project))
+      if ((!Object.hasOwn(t.status, data.status) && !baselineStates.has(data.status)) ||
+          data.project !== project || (data.impact && data.impact.project !== project))
         throw new Error();
       const part = el("div");
       const facts = el("dl");
-      for (const field of ["previous","candidate","effectiveAt","expiresAt","correlation"]) {
+      const fields = baselineStates.has(data.status) ? ["previous","candidate","correlation"] :
+        ["previous","candidate","effectiveAt","expiresAt","correlation"];
+      for (const field of fields) {
         if (field === "previous" && !data.previous && data.candidate) {
           facts.append(el("dt", t.previous), el("dd", t.initial));
           continue;
@@ -225,7 +229,7 @@ export const ADOPTION_JS = `
         if (!live()) return;
         if (data.login !== login || data.revision !== revision) return sessionGuard.restart();
         render(data);
-        status.replaceChildren(el("strong", t.status[data.status]));
+        status.replaceChildren(baselineStates.has(data.status) ? baseline(data, lang) : el("strong", t.status[data.status]));
         if (message) status.prepend(el("span", message === t.checking ? t.reconciled : message));
       } catch {
         if (!live()) return;

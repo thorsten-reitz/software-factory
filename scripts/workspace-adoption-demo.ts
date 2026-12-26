@@ -10,28 +10,37 @@ if (import.meta.main) {
   const [port = "0", login = "owner", scenario = "normal", extra] = process.argv.slice(2);
   const accounts = ["owner", "partial", "author", "auditor", "contributor"];
   if (!/^\d{1,5}$/.test(port) || Number(port) > 65535 || !accounts.includes(login) ||
-      !["normal", "lost-response"].includes(scenario) || extra)
-    throw new Error("Expected [port] [" + accounts.join("|") + "] [normal|lost-response]");
+      !["normal", "lost-response", "experiment"].includes(scenario) || extra)
+    throw new Error("Expected [port] [" + accounts.join("|") + "] [normal|lost-response|experiment]");
 
-  const f = adoptionFixture();
+  const experiments = scenario === "experiment";
+  const f = adoptionFixture(undefined, { experiments });
   process.on("exit", f.cleanup);
-  const sample = disclosure(await f.stage());
-  const options = { samples: () => [sample] };
+  const sample = experiments ? undefined : disclosure(await f.stage());
+  const options = { samples: () => sample ? [sample] : [] };
   const host = adoption(f.load, options);
-  // Seed the previous revision using the same independent project decisions.
-  for (const project of [a, b]) {
-    const { review } = host.review("owner", project, f.revision);
-    if (!review) throw new Error("Missing initial review");
-    host.decide("owner", project, f.revision, review, "approve");
-    if (host.apply().activated !== 1) throw new Error("Initial adoption failed");
+  if (experiments) {
+    // Portal retains the normal decision. Its shared repository must wait
+    // while both eligible experiments can use their own resources.
+    await f.stage({ projects: [b] });
+    await f.stage({ automatic: true, restricted: true });
+    if (host.apply().activated !== 2) throw new Error("Automatic adoption failed");
+  } else {
+    // Seed the previous revision using the same independent project decisions.
+    for (const project of [a, b]) {
+      const { review } = host.review("owner", project, f.revision);
+      if (!review) throw new Error("Missing initial review");
+      host.decide("owner", project, f.revision, review, "approve");
+      if (host.apply().activated !== 1) throw new Error("Initial adoption failed");
+    }
+    await f.stage({ restricted: true, compatibility: "v2" });
   }
-  await f.stage({ restricted: true, compatibility: "v2" });
 
   const policy = localPolicy(f.cfg);
   const handle = createHandler(f.load, undefined, async () => [], { read: async () => [], historical: async () => null },
     (scope, action, preview) => {
       const data = policy(scope, action, preview);
-      return scope.repo === sample.repo && action === sample.action
+      return sample && scope.repo === sample.repo && action === sample.action
         ? { ...data, inputs: sample.inputs, evidence: sample.evidence } : data;
     }, options);
 

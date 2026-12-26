@@ -222,6 +222,16 @@ function assignments(plan: Plan, paths: Map<string, Contribution[]>) {
   const organisation = scope("organisation", plan.organisation);
   const offerings = new Map(plan.offerings.map(o => [o.id, scope("offering", o)]));
   const projects = plan.projects.map(project => {
+    // An automatic assignment references a direct organisation pin. Keep
+    // its measures at that level, even when a TOM allows both levels.
+    const baseline = project.automaticBaseline;
+    if (baseline) {
+      const matches = plan.organisation.profiles.filter(p => p.id === baseline.id && p.revision === baseline.revision);
+      if (project.profiles.length || matches.length !== 1)
+        throw new CompositionError("Invalid automatic baseline", { level: "project", id: project.id });
+    } else if (!project.profiles.length) {
+      throw new CompositionError("Missing project profile", { level: "project", id: project.id });
+    }
     const assignment = scope("project", project);
     const linked = [...new Set(project.offerings)].sort().map(id => {
       const offering = offerings.get(id);
@@ -233,7 +243,7 @@ function assignments(plan: Plan, paths: Map<string, Contribution[]>) {
       if (items.has(item.id)) throw new CompositionError("Duplicate work item", { level: "work-item", id: item.id });
       items.set(item.id, scope("work-item", item));
     }
-    return { assignment, linked, items, ownerRef: project.ownerRef };
+    return { assignment, linked, items, ownerRef: project.ownerRef, inheritItems: !!project.automaticBaseline };
   });
   return { organisation, projects };
 }
@@ -244,8 +254,11 @@ function scopesFor({ organisation, projects }: ReturnType<typeof assignments>, t
   const scopes = [organisation, ...project.linked, project.assignment];
   if (target.workItem !== undefined) {
     const item = project.items.get(target.workItem);
-    if (!item) throw new CompositionError("Unknown work-item binding", { level: "work-item", id: target.workItem });
-    scopes.push(item);
+    // A signed organisation rule covers new items by inheritance. Ordinary
+    // explicit plans still require an assignment, even when it is empty.
+    if (item) scopes.push(item);
+    else if (!project.inheritItems)
+      throw new CompositionError("Unknown work-item binding", { level: "work-item", id: target.workItem });
   }
   return { scopes, ownerRef: project.ownerRef };
 }

@@ -148,3 +148,11 @@ test("#166 display text is optional, bilingual, plain and pinned to exactly one 
       .map(en => [{ ...entry, en }]),
   ]) assert.throws(() => read(value), invalid);
 });
+
+test("#174 an automatic assignment cannot be smuggled into an existing v1 release", () => {
+  const { payload, bindings, plan, coverage } = fixture();
+  plan.projects[0].profiles = [];
+  plan.projects[0].automaticBaseline = pin("BASE");
+  assert.throws(() => checkPayload(bytes(payload), coverage, bindings, new Map()), invalid);
+  assert.throws(() => checkPayload(bytes({ ...payload, format: "factory-policy/v2" }), coverage, bindings, new Map()), invalid);
+});

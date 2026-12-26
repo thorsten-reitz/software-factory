@@ -13,24 +13,28 @@ import { canonicalJSON, type Catalogue } from "./security-catalogue.ts";
 import type { Plan } from "./security-catalogue/composition.ts";
 import type { ImpactSample } from "./security-impact.ts";
 import { digest, type Statement } from "./security-manifest.ts";
+import type { Coverage } from "./security-payload.ts";
 
 export const a = "off-engine", b = "off-portal", c = "unrelated";
 export const repo = "off-demo/shared", ra = "off-demo/engine", rb = "off-demo/portal", rc = "public-demo/unrelated";
 const pin = (n: number) => ({ tag: "v" + n + ".0.0", commit: n.toString(16).padStart(40, "0") });
 type Options = {
+  automatic?: boolean; ruleRevision?: number; workItem?: string;
+  allowedData?: NonNullable<Coverage["experimentRule"]>["allowedData"];
   restricted?: boolean; compatibility?: string; projects?: string[]; baselineRevision?: number;
   effectiveAt?: number; expiresAt?: number; author?: string; reviewer?: string;
   notices?: Statement["notices"]; noticeOnly?: boolean;
 };
 
-export function adoptionFixture(t?: TestContext) {
+export function adoptionFixture(t?: TestContext, { experiments = false } = {}) {
   const root = mkdtempSync(join(tmpdir(), "sf-adoption-"));
   const cleanup = () => rmSync(root, { recursive: true, force: true });
   t?.after(cleanup);
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   const source = {
-    repo: "fictional/distribution", repoId: 33, anchor: pin(1), issuer: "publisher", audience: "demo", projects: [a, b],
-    allowAuthorSignoff: [a, b],
+    repo: "fictional/distribution", repoId: 33, anchor: pin(1), issuer: "publisher", audience: "demo",
+    ...(experiments ? { experimentOrganisation: "example", projects: [b], allowAuthorSignoff: [b] }
+      : { projects: [a, b], allowAuthorSignoff: [a, b] }),
     publicKey: publicKey.export({ format: "pem", type: "spki" }),
     app: { appId: 11, installationId: 22, slug: "reader", keyRef: "fictional-reader" },
   };
@@ -56,6 +60,13 @@ export function adoptionFixture(t?: TestContext) {
     ]),
   };
   draft.memberships.push({ login: "partial", project: a, role: "owner" }, { login: "owner", project: c, role: "owner" });
+  if (experiments) {
+    for (const project of draft.projects.filter(p => p.id === a || p.id === c)) {
+      project.policyFacts = {
+        kind: "experiment", data: "internal", customerObligations: false, production: false, requiresProfile: false,
+      };
+    }
+  }
   const publish = () => activateWorkspace(cfg, { draft }, previewWorkspace(cfg, { draft }).approval, "TEST-1", "demo").revision;
   const revision = publish();
   const bindings = () => activeWorkspace(cfg);
@@ -65,39 +76,56 @@ export function adoptionFixture(t?: TestContext) {
   const doc: Catalogue = JSON.parse(readFileSync(new URL("./security-catalogue/open-source.example.json", import.meta.url), "utf8"));
   doc.usage = "proposal";
   doc.measures[0].purpose = "private-purpose";
+  if (experiments) {
+    for (const { applicability } of doc.measures) {
+      if (!applicability.levels.includes("organisation")) applicability.levels.push("organisation");
+    }
+  }
   const limit = { id: "PRIVATE-ROAD-RULE", revision: 1 };
   const transfer = { id: "TOM-TRANSFER", revision: 1 };
   let previous: Statement | undefined, number = 0;
   async function stage(opts: Options = {}) {
     const { map, revision: bindingRevision } = bindings();
-    const projects = opts.projects ?? [a, b];
+    const projects = opts.automatic ? [] : opts.projects ?? source.projects;
     const targets = map.projects.filter(p => projects.includes(p.id))
       .map(({ id, repositories, offerings }) => ({ project: id, repositories, offerings }));
     const baseline = { id: "BASE", revision: opts.baselineRevision ?? 1 };
+    const offerings = opts.automatic ? map.offerings.map(o => o.id) : [...new Set(targets.flatMap(t => t.offerings))];
     const plan: Plan = {
       organisation: { id: map.organisation.id, profiles: [baseline] },
       profiles: [
-        { ...baseline, name: "Base", description: "Test", requires: [], measures: [transfer] },
+        { ...baseline, name: "Base", description: "Test", requires: [], measures: experiments ? doc.profile.measures : [transfer] },
         { ...limit, name: "Private", description: "Test", requires: [], measures: [
           { ...transfer, narrow: { allowedDestinations: ["example-review-space"], maxApprovalMinutes: 30 } },
         ] },
       ],
-      offerings: [...new Set(targets.flatMap(t => t.offerings))].map(id => ({
+      offerings: offerings.map(id => ({
         id, profiles: opts.restricted && id === "roads" ? [limit] : [],
       })),
       projects: targets.map(({ project: id, offerings }) => ({
         id, ownerRef: "project.owner", offerings, profiles: [{ id: "OPEN-SOURCE", revision: 1 }], workItems: [],
       })),
     };
-    const bytes = Buffer.from(JSON.stringify({ format: "factory-policy/v1", catalogues: [doc], plan }));
+    const { profiles, organisation } = plan;
+    const workItems = opts.workItem ? [{ id: opts.workItem, profiles: [limit] }] : [];
+    const bytes = Buffer.from(JSON.stringify(opts.automatic
+      ? { format: "factory-policy/v2", catalogues: [doc], plan: { profiles, organisation, offerings: plan.offerings, workItems } }
+      : { format: "factory-policy/v1", catalogues: [doc], plan }));
+    const coverage: Coverage = {
+      mandatoryBaseline: baseline, compatibility: opts.compatibility ?? "v1", targets,
+      ...(opts.automatic ? { experimentRule: {
+        id: "internal", revision: opts.ruleRevision ?? 1, organisation: map.organisation.id,
+        allowedData: opts.allowedData ?? ["internal", "synthetic", "public"],
+      } } : { bindingRevision }),
+    };
     const expiresAt = opts.expiresAt ?? now() + 86_400_000;
     const statement: Statement = {
-      ...pin(++number), format: "factory-policy-release/v1", source: "service", issuer: source.issuer,
+      ...pin(++number), format: opts.automatic ? "factory-policy-release/v2" : "factory-policy-release/v1",
+      source: "service", issuer: source.issuer,
       audience: source.audience, repo: source.repo, repoId: source.repoId, issuedAt: now(), notices: opts.notices ?? [],
       ...(previous && { previous: { tag: previous.tag, commit: previous.commit, digest: digest(canonicalJSON(previous)) } }),
       ...(!opts.noticeOnly && { bundle: {
-        sha256: digest(bytes), effectiveAt: opts.effectiveAt ?? now(), expiresAt,
-        coverage: { bindingRevision, mandatoryBaseline: baseline, compatibility: opts.compatibility ?? "v1", targets },
+        sha256: digest(bytes), effectiveAt: opts.effectiveAt ?? now(), expiresAt, coverage,
         approval: { author: opts.author ?? "person-1", reviewer: opts.reviewer ?? "person-2",
           approvedAt: now(), projects, expiresAt },
       } }),
@@ -115,6 +143,8 @@ export function adoptionFixture(t?: TestContext) {
 }
 
 export function disclosure(first: Statement): ImpactSample {
+  const bindingRevision = first.bundle?.coverage.bindingRevision;
+  if (!bindingRevision) throw new Error("Expected an explicitly bound release");
   const inputs = {
     sourceRevision: "c".repeat(40), payloadDigest: "d".repeat(64), provider: "example-assistant",
     destination: "example-public-forum", audience: "private-audience",
@@ -122,7 +152,7 @@ export function disclosure(first: Statement): ImpactSample {
   return {
     repo, action: "send", queued: "private-queue-reference", inputs,
     evidence: [a, b].map(project => ({
-      project, projectRevision: first.commit, bindingRevision: first.bundle!.coverage.bindingRevision, repo, inputs,
+      project, projectRevision: first.commit, bindingRevision, repo, inputs,
       kind: "manual-review", measure: { id: "TOM-TRANSFER", revision: 1 }, source: "example:disclosure-decisions",
       at: first.issuedAt, reviewer: "owner", result: "passed",
     })),
