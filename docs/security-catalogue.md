@@ -46,12 +46,40 @@ Exit code 0 means valid input, 1 means invalid or unreadable input and 2 means i
 
 For local callers, `parseCatalogueJSON(bytes)` rejects malformed UTF-8, malformed JSON and duplicate keys. `validateCatalogue(input, lookup?)` returns a snapshot of the validated catalogue, resolved measures in profile order and `digests` with a `profile` digest and a `measures` array in catalogue order. Treat these in-memory records as private. Use only safe diagnostics or the summary in general logs.
 
+## Compose pinned profiles offline
+
+For a worked example run the [composition tests](../runner/security-composition.test.ts) with Node.js 24.
+
+```sh
+node --test runner/security-composition.test.ts
+```
+
+The tests build extra profiles in memory. In one case a private repository is the only allowed destination for the design excerpt. The Open Source profile still requires disclosure review. The result contains one copy of `TOM-TRANSFER`, both assignment paths and the additional destination constraint. No other installable profile is distributed.
+
+### Inputs for the host
+
+Import `composeProfiles(catalogues, plan, target, lookup?)` from [the composition library](../runner/security-composition.ts). Pass parsed JSON and keep the result private. For files use `parseCatalogueJSON` first. The single-bundle command above is unchanged.
+
+- `catalogues` is a nonempty array of v1 documents. Each passes the same validation as the standalone command. They provide the available TOMs and their own profiles. All documents must share the same usage. The example remains `example-only`.
+- `plan.profiles` contains additional profile definitions with `id`, `revision`, `name`, `description`, `requires` and `measures`. Pin dependencies in `requires` and TOMs in `measures`. Either list can be empty. At least one entry is required across the two. Apply an extra check by pinning its TOM. No field can remove a check or waive a review.
+- `plan.organisation`, each entry in `plan.offerings` and each entry in `plan.projects` have a workspace `id` and an explicit `profiles` list of pins. The organisation and every project require at least one profile. Each project also supplies `ownerRef` equal to `project.owner`, all linked offering IDs in `offerings` and a `workItems` array of project-local IDs with their own `profiles` lists.
+- `target` identifies a project via `project` and optionally an item via `workItem`. An offering or work item with no extra policy has an explicit empty list. An unknown binding is an error. The host must supply the complete trusted bindings. [#164](https://github.com/thorsten-reitz/software-factory/issues/164) will check all linked projects and access rights.
+- `lookup` uses the same private revision history as the catalogue validator. Additional profile digests use `security-composition/v1` and cover their metadata, dependencies, direct requirements and restrictions. Dependency lists, direct requirements and allowed sets in these profiles are sorted and identical references collapse. The original v1 records keep their original digests and array semantics.
+
+### Restrictions and origins
+
+An additional profile may attach `narrow` to a send requirement. For example, `{ "id": "TOM-TRANSFER", "revision": 1, "narrow": { "maxApprovalMinutes": 30 } }` shortens the example's one-hour limit. Allowed sets can only shrink and the maximum lifetime can only decrease along a dependency path. An omitted parameter preserves inherited requirements. An empty allowed set rules out every choice in that set. Independently assigned profiles may disagree. Composition keeps both contributions so the action resolver can explain an empty intersection without invalidating unrelated work.
+
+The result includes the target and owner reference, the reachable `profiles` with exact pins and digests, and `measures` ordered by ID and revision. Each entry contains the complete `measure`, its `digest` and its `origins`. An origin gives the assignment level and ID, the full path of profile pins and any additional restriction. Paths start at the assigned profile. The order is organisation, all linked offerings by ID, project, then the selected work item. Every reachable measure must support the assignment level. For example, the full OFF profile includes a project-only release check, so a baseline at organisation level can reuse its disclosure TOM separately.
+
+Missing references, cycles, incompatible mandatory revisions or invalid restrictions throw `CompositionError` without returning a partial graph. Its message is safe for diagnostics. Keep `reviewerTrace()` behind the same access check as the source profiles. Expansion fails if a path exceeds 128 profiles, cached paths exceed 100,000 profile references or assignments expand to more than 100,000 contributions. No path is truncated. The result carries no approval, access grant or execution decision.
+
 ## Verification and rollback
 
 ```sh
-node --test runner/security-catalogue.test.ts runner/security-schema.test.ts
+node --test runner/security-catalogue.test.ts runner/security-schema.test.ts runner/security-composition.test.ts
 ```
 
 The tests use a clean temporary copy and synthetic data. They check pinned revisions, missing metadata, all four scope levels, reviewer and evidence requirements, reproducible diagnostics, comparison against known content and a runtime-only disclosure canary. A separate test guards the supported subset of JSON Schema. The validator reads only the bundled schema and resolves local definitions.
 
-This release adds an offline tool without changing the runner, workspace, operator APIs or stored state. No migration or activation is required. To roll back, stop invoking it and keep the matching schema and input bundle for reproducibility. Browser interaction, project access decisions and execution receipts from [the shared roadmap](https://github.com/thorsten-reitz/software-factory/issues/130) do not apply to this slice because it has no UI, service route or protected execution path.
+Run these tests before adopting the library. There is no migration or activation step. Stop invoking the library to roll back and keep the exact input documents and matching code for reproducibility. The workspace, operator APIs and stored state stay unchanged. Browser interaction, project access decisions and execution receipts from [the shared roadmap](https://github.com/thorsten-reitz/software-factory/issues/130) do not apply to this slice because it has no UI, service route or protected execution path.

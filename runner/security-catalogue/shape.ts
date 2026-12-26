@@ -8,7 +8,7 @@ export class CatalogueError extends Error {
   }
 }
 
-type Schema = {
+export type Schema = {
   $defs?: Record<string, Schema>; $ref?: string; type?: string;
   const?: string; enum?: string[]; pattern?: string; maxLength?: number;
   minimum?: number; maximum?: number;
