@@ -25,6 +25,7 @@ import { ensureBoard, syncBoard } from "./board.ts";
 import { waitingFor, type DependencyState, dependencyStates } from "./dependencies.ts";
 import { syncIndex } from "./feature-index.ts";
 import { pipelinesPass } from "./pipelines.ts";
+import { pollPolicy } from "./security-poll.ts";
 import { branchRules, isOwnRebase, reviewUpdateReason } from "./build-check.ts";
 import { capture } from "./session-history.ts";
 import { containerWork, quarantine, sessions } from "./session-work.ts";
@@ -613,6 +614,7 @@ async function runTick(cfg: Config) {
   }
 
   if (draining(cfg, false)) return;
+  pollPolicy(cfg, () => log("policy:refresh-unavailable", {}));
   // Bump-PRs für neue Veröffentlichungen von factory-pipelines (#68): höchstens einmal pro Stunde, ohne Lauf und ohne Platz
   await pipelinesPass(cfg).catch((e) => log("pipelines:error", { error: String(e).slice(0, 500) }));
 

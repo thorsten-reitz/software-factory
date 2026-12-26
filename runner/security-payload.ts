@@ -1,0 +1,78 @@
+// Only the host reads this private payload. Approval, integrity and coverage
+// come from the verified release statement, never from the payload itself.
+import type { WorkspaceMap } from "../admin/workspace-map.ts";
+import { parseCatalogueJSON, type Catalogue, type Pin } from "./security-catalogue.ts";
+import { readPlan, type Plan } from "./security-catalogue/composition.ts";
+import { prepareComposition } from "./security-composition.ts";
+import { ensure } from "./security-manifest.ts";
+
+export type Coverage = {
+  bindingRevision: string;
+  targets: { project: string; repositories: string[]; offerings: string[] }[];
+  mandatoryBaseline?: Pin;
+  compatibility: string;
+};
+export type Bindings = { revision: string; map: WorkspaceMap };
+
+function exact(actual: string[], expected: string[]) {
+  const ids = new Set(actual);
+  ensure(ids.size === actual.length && ids.size === expected.length && expected.every(id => ids.delete(id)));
+}
+
+function checkCoverage(plan: Plan, { targets, bindingRevision, mandatoryBaseline }: Coverage, bindings?: Bindings) {
+  if (bindings) {
+    ensure(bindings.revision === bindingRevision);
+    ensure(plan.organisation.id === bindings.map.organisation.id);
+  }
+  if (mandatoryBaseline) {
+    const { id, revision } = mandatoryBaseline;
+    ensure(plan.organisation.profiles.some(pin => pin.id === id && pin.revision === revision));
+  }
+  exact(plan.projects.map(p => p.id), targets.map(t => t.project));
+  exact(plan.offerings.map(o => o.id), [...new Set(targets.flatMap(t => t.offerings))]);
+  for (const { project, repositories, offerings } of targets) {
+    const assignment = plan.projects.find(p => p.id === project)!;
+    exact(assignment.offerings, offerings);
+    const repos = repositories.map(r => r.toLowerCase());
+    ensure(new Set(repos).size === repos.length);
+    // Historical entries still pin revisions even after the workspace changes.
+    if (bindings) {
+      const current = bindings.map.projects.find(p => p.id === project);
+      ensure(current);
+      exact(current.offerings, offerings);
+      exact(current.repositories.map(r => r.toLowerCase()), repos);
+    }
+  }
+}
+
+const key = (kind: string, id: string, revision: number) => JSON.stringify([kind, id, revision]);
+
+export function checkPayload(
+  bytes: Uint8Array, coverage: Coverage, bindings: Bindings | undefined, known: Map<string, string>,
+): { catalogues: Catalogue[]; plan: Plan } {
+  try {
+    const raw = parseCatalogueJSON(bytes) as Record<string, unknown>;
+    exact(Object.keys(raw), ["format", "catalogues", "plan"]);
+    ensure(raw.format === "factory-policy/v1");
+    const { catalogues } = raw;
+    ensure(Array.isArray(catalogues));
+    const { plan } = readPlan(raw.plan, { project: coverage.targets[0].project });
+    checkCoverage(plan, coverage, bindings);
+    // Bound repeated projection work separately from the graph expansion limits.
+    ensure(plan.projects.reduce((n, p) => n + 1 + p.workItems.length, 0) <= 128);
+    const { index, project } = prepareComposition(catalogues, plan,
+      (kind, id, revision) => known.get(key(kind, id, revision)));
+    ensure(index.usage === "proposal");
+    for (const { id, workItems } of plan.projects) {
+      project({ project: id });
+      for (const item of workItems) project({ project: id, workItem: item.id });
+    }
+
+    // Commit only after the whole plan passes, including every work item.
+    for (const p of index.definitions.values()) known.set(key("profile", p.id, p.revision), p.digest);
+    for (const { measure, digest } of index.measures.values()) known.set(key("measure", measure.id, measure.revision), digest);
+    return { catalogues, plan };
+  } catch {
+    throw new Error("Invalid policy payload");
+  }
+}

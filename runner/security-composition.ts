@@ -196,7 +196,7 @@ function expandGraph({ definitions, measures }: Index) {
   return paths;
 }
 
-function scopesFor(plan: Plan, target: Target, paths: Map<string, Contribution[]>) {
+function assignments(plan: Plan, paths: Map<string, Contribution[]>) {
   const ids = new Set<string>();
   let remaining = 100_000;
   function scope(level: Level, assignment: { id: string; profiles: Pin[] }) {
@@ -235,6 +235,10 @@ function scopesFor(plan: Plan, target: Target, paths: Map<string, Contribution[]
     }
     return { assignment, linked, items, ownerRef: project.ownerRef };
   });
+  return { organisation, projects };
+}
+
+function scopesFor({ organisation, projects }: ReturnType<typeof assignments>, target: Target) {
   const project = projects.find(p => p.assignment.id === target.project);
   if (!project) throw new CompositionError("Unknown project binding", { level: "project", id: target.project });
   const scopes = [organisation, ...project.linked, project.assignment];
@@ -246,9 +250,8 @@ function scopesFor(plan: Plan, target: Target, paths: Map<string, Contribution[]
   return { scopes, ownerRef: project.ownerRef };
 }
 
-function projectGraph(index: Index, plan: Plan, target: Target) {
-  const paths = expandGraph(index);
-  const { scopes, ownerRef } = scopesFor(plan, target, paths);
+function projectGraph(index: Index, paths: Map<string, Contribution[]>, bindings: ReturnType<typeof assignments>, target: Target) {
+  const { scopes, ownerRef } = scopesFor(bindings, target);
   const profiles = new Map<string, Node>();
   const measures = new Map<string, Entry & { origins: Origin[] }>();
   const check = versionCheck();
@@ -273,12 +276,20 @@ function projectGraph(index: Index, plan: Plan, target: Target) {
   };
 }
 
+// A host import checks all scopes against one validated plan and keeps even
+// unassigned definitions in the immutable revision history.
+export function prepareComposition(catalogues: unknown[], plan: Plan, lookup?: RevisionLookup) {
+  const index = indexDefinitions(catalogues, plan.profiles, lookup);
+  const paths = expandGraph(index);
+  const bindings = assignments(plan, paths);
+  return { index, project: (target: Target) => projectGraph(index, paths, bindings, target) };
+}
+
 export function composeProfiles(catalogues: unknown[], input: unknown, target: unknown, lookup?: RevisionLookup) {
   try {
     if (!Array.isArray(catalogues)) throw new CompositionError("Expected catalogue array");
     const checked = readPlan(input, target);
-    const index = indexDefinitions(catalogues, checked.plan.profiles, lookup);
-    return projectGraph(index, checked.plan, checked.target);
+    return prepareComposition(catalogues, checked.plan, lookup).project(checked.target);
   } catch (error) {
     if (error instanceof CatalogueError) throw new CompositionError(error.message);
     throw error;
