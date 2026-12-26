@@ -5,6 +5,8 @@ import { readRunnerState } from "../runner/control.ts";
 import { trustedByRunner } from "../runner/issues.ts";
 import { appFor } from "../runner/github-app.ts";
 import { describeActions, kinds, reachable } from "./workspace-actions.ts";
+import { answerTarget } from "../runner/answer-request.ts";
+import { answerForm, answerRequest, type Submit } from "./workspace-answer.ts";
 import { readClarification } from "./workspace-clarification.ts";
 import { historyScope, selectionFor, workLinks } from "./workspace-links.ts";
 import { workspacePrincipal } from "./workspace-access.ts";
@@ -16,7 +18,7 @@ type Member = NonNullable<ReturnType<typeof workspacePrincipal>>;
 type Repository = Member["repositories"][number];
 type Action = "read" | "answer";
 type Target = { project: string; repo: string; issue: number };
-type Inspection = { kind: string; stamp: string; scope: string };
+type Inspection = { kind: string; stamp: string; scope: string; submit?: Submit };
 type Filter = { project?: string; repo?: string; q?: string; revision?: string };
 
 export class ScopeError extends Error {
@@ -152,7 +154,8 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
     }, authority: typeof fresh) => {
       const binding = repository(authority.member, lookup);
       const trusted = answerReason(authority.cfg, authority.runnerLogin, login, binding, true) === "allowed";
-      const actions = describeActions(selected, { login, revision: active, contributor: binding.answer, trusted }, sources.destinations);
+      const destinations = sources.destinations ?? { reply: { reachable: true, accepts: ["issue"] as const } };
+      const actions = describeActions(selected, { login, revision: active, contributor: binding.answer, trusted }, destinations);
       if (!inspection) return { ...response, selection: selected, actions };
       const action = actions.find(a => a.kind === inspection.kind);
       if (!action || inspection.stamp !== action.stamp) throw new ScopeError("stale");
@@ -161,7 +164,7 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
 
       const trust = (state: typeof fresh) => JSON.stringify([
         state.runnerLogin, state.cfg.allowedUsers, appFor(state.cfg, binding.repo),
-        trusted && reachable(sources.destinations ?? {}, "reply", "issue"),
+        trusted && reachable(destinations, "reply", "issue"),
       ]);
       const before = trust(authority);
       const readQuestion = sources.clarification ?? readClarification;
@@ -174,8 +177,14 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
       };
       if (question.sourceId !== target.id || question.sourceRevision !== action.sourceRevision) throw new ScopeError("stale");
       const { text, comment } = question;
-      const reply = trusted && reachable(sources.destinations ?? {}, "reply", "issue");
-      return { ...result, question: { text, comment, reply } };
+      const reply = trusted && reachable(destinations, "reply", "issue");
+      const context = reply && answerTarget(after.cfg, after.member, lookup.project, binding.repo, target.number, question);
+      let answer;
+      if (context && question.details) {
+        if (inspection.submit) inspection.submit(after.cfg, context, question.details);
+        else answer = answerForm(after.cfg, secret(after.cfg), context, question.details);
+      }
+      return { ...result, question: { text, comment, reply }, answer };
     };
     if (selection) return present(selection, fresh);
 
@@ -208,6 +217,12 @@ export async function workspaceQuery(currentConfig: () => Config, req: Request, 
     return values[0] as string | undefined;
   };
   try {
+    if (url.pathname.startsWith("/workspace/answer/")) {
+      return await answerRequest(currentConfig, req, url, secret, (input, submit) =>
+        reader.work(secret, input.revision, queue, input.ref, {
+          kind: "continue", stamp: input.stamp, scope: input.scope, submit,
+        }));
+    }
     const project = param("project"), repo = param("repo"), revision = param("revision");
     if (url.pathname === "/workspace/action") {
       const ref = param("ref"), kind = param("kind"), stamp = param("stamp"), scope = param("scope");

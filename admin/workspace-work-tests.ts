@@ -90,7 +90,7 @@ function tab(initial = "https://factory.example.org/workspace", saved: unknown =
   const urls: string[] = [];
   const fetch = (url: string) => {
     urls.push(url);
-    assert.match(url, /^\/workspace\/(?:work\?revision=v1(?:&ref=[a-zA-Z0-9_-]+)?|action\?revision=v1&ref=[a-zA-Z0-9_-]+&kind=\w+&stamp=[a-zA-Z0-9_-]+&scope=alice-v1)$/);
+    assert.match(url, /^\/workspace\/(?:work\?revision=v1(?:&ref=[a-zA-Z0-9_-]+)?|answer\/(?:preview|confirm)|action\?revision=v1&ref=[a-zA-Z0-9_-]+&kind=\w+&stamp=[a-zA-Z0-9_-]+&scope=alice-v1)$/);
     return new Promise<Response>(resolve => requests.push(resolve));
   };
   new Function("document","window","sessionGuard","fetch","Option","location","navigator", WORK_JS)(
@@ -319,4 +319,54 @@ test("a failed check is retryable, but an obsolete offer requires reselection an
   assert.match(panel.querySelector("h1").textContent, /geändert/);
   assert.equal(panel.querySelectorAll("a").length, 0);
   assert.equal(w.requests.length, 0);
+});
+
+test("Continue previews, edits and cancels locally, then confirms only the new attributed preview", async () => {
+  for (const lang of ["en", "de"]) {
+    const w = tab("https://factory.example.org/workspace?item=" + a.ref, null, lang);
+    await w.show([], {selection:selected, actions});
+    const panel = w.get("detail");
+    const click = (pattern: RegExp) => panel.querySelectorAll("button").find(n => pattern.test(n.textContent))!.fire("click");
+    const preview = () => click(/^(Preview answer|Antwort prüfen)$/);
+    const open = async () => {
+      panel.querySelectorAll("button").find(n => n.dataset.action === "continue")!.fire("click");
+      await w.show([], {action:offer("continue"), question:{...question, reply:true},
+        answer:{ticket:"private-ticket", token:"private-token", visibility:"PUBLIC", options:["CSV", "JSON"], recommend:1}});
+      assert.match(panel.querySelector("strong").textContent, /recommendation|Empfehlung/);
+      assert.ok(panel.querySelectorAll("p").some(p => /Public on GitHub|Öffentlich auf GitHub/.test(p.textContent)));
+    };
+    await open();
+    preview();
+    assert.equal(w.requests.length, 0);
+    const field = panel.querySelector("textarea");
+    field.value = "Private draft";
+    field.fire("input");
+    panel.querySelector("input").fire("change");
+    preview();
+    assert.equal(w.urls.at(-1), "/workspace/answer/preview");
+    const prepared = {id:"0123456789abcdef", proof:"proof", slot:"slot", body:"**A** – CSV\n\nPrivate draft"};
+    await w.show([], prepared);
+    assert.equal(panel.querySelector("pre").textContent, prepared.body);
+    assert.ok(panel.querySelectorAll("p").some(p => /resume|fortsetzen/.test(p.textContent)));
+    click(/^Edit$|^Bearbeiten$/);
+    assert.equal(panel.querySelector("textarea").value, "Private draft");
+    assert.equal(panel.querySelectorAll("pre").length, 0);
+    assert.equal(panel.querySelector("input").checked, true);
+    preview();
+    await w.show([], prepared);
+    click(/^Cancel$|^Abbrechen$/);
+    await w.show([], {selection:selected, actions});
+    assert.ok(!w.urls.some(u => u.includes("/confirm")));
+    await open();
+    assert.equal(panel.querySelector("textarea").value, "");
+    panel.querySelector("input").fire("change");
+    preview();
+    await w.show([], {...prepared, body:"**A** – CSV"});
+    click(/^Confirm and|^Bestätigen und/);
+    assert.equal(w.urls.at(-1), "/workspace/answer/confirm");
+    const link = first.url + "#issuecomment-88";
+    await w.show([], {receipt:{id:prepared.id, slot:"slot", status:"posted", url:link}});
+    assert.ok(panel.querySelectorAll("a").some(n => n.href === link));
+    assert.doesNotMatch(JSON.stringify([w.history.state,w.urls]), /private|proof|0123456789abcdef/i);
+  }
 });

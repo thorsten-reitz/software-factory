@@ -84,6 +84,11 @@ export function cleanText(s: unknown, max = MAX_TEXT): string {
   return redact(t).trim().slice(0, max).trim();
 }
 
+/** Format the visible choice and optional note identically on both surfaces. */
+export function answerChoice(letter: string, option: string, text: string) {
+  return `**${letter}** – ${cleanText(option, 300).replace(/\s+/g, " ")}${text ? `\n\n${text}` : ""}`;
+}
+
 /** Eintrag des Boards, zu dem eine Anfrage gehört (Name der Ergebnis-Datei) */
 export function itemKey(r: Pick<ActionRequest, "action" | "issue" | "spec" | "item">): string {
   if (r.action === "handover") return `spec-${r.spec}`;
@@ -237,7 +242,7 @@ async function commentAction(cfg: Config, r: ActionRequest, language: string): P
     const q = questionOptions(cfg, r.repo, issue.number);
     const i = OPTION_LETTERS.indexOf(r.option as (typeof OPTION_LETTERS)[number]);
     if (!q || i < 0 || i >= q.options.length) return refuse("options");
-    content = `**${r.option}** – ${cleanText(q.options[i], 300).replace(/\s+/g, " ")}${text ? `\n\n${text}` : ""}`;
+    content = answerChoice(r.option, q.options[i], text);
   } else if (r.action === "confirm") {
     content = t.boardConfirmed(cleanText(r.item, MAX_ITEM).replace(/\s+/g, " "));
   } else if (r.action === "retry") {

@@ -18,7 +18,7 @@ const fact = (number: number, extra: Partial<WorkFact> = {}): WorkFact => ({
 const pr = (number: number, extra: Partial<WorkFact> = {}): WorkFact =>
   fact(number, { type: "pr", title: "Review " + number, stage: undefined, ...extra });
 
-function host(t: TestContext, repos = [ra, rb, shared]) {
+export function host(t: TestContext, repos = [ra, rb, shared]) {
   const root = mkdtempSync(join(tmpdir(), "sf-queue-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const file = join(root, "config.json");
@@ -51,7 +51,7 @@ function host(t: TestContext, repos = [ra, rb, shared]) {
     assert.equal(res.headers.get("cache-control"), "no-store");
     return await res.json() as ReturnType<typeof projectWork>;
   }
-  return { cfg, sources, draft, publish, revision, request, queue };
+  return { cfg, sources, draft, publish, revision, request, queue, serve };
 }
 
 test("My Work is the workspace default and the scoped queue is a read-only member route", async t => {

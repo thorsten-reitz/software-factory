@@ -3286,3 +3286,4 @@ test("Repos: einklappbar; Kopfzeile bleibt; gewählte Zeile oder Treffer der Suc
   assert.match(pageHtml(ADMIN_TEXT.en as any, "u", "c", "en"), /<button id="fold-all" type="button" class="fold-all" data-k="fold-all"><\/button>/);
 });
 await import("./workspace-work-tests.ts");
+await import("./workspace-answer-tests.ts");

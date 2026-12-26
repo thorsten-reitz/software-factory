@@ -68,7 +68,7 @@ Keep the JSON draft, review output and history private. Copy the reviewed draft 
 
 Open `/workspace` as a project member. Operators still land in the console at `/` and need their own project grant to switch to the workspace.
 
-**Decisions** combines eligible work across every permitted project. The default order is incidents and critical failures, clarifications, failed or interrupted work, reviews, then routine dependency updates. Older decisions come first within each priority. My Work cannot submit replies, change assignments or start jobs.
+**Decisions** combines eligible work across every permitted project. The default order is incidents and critical failures, clarifications, failed or interrupted work, reviews, then routine dependency updates. Older decisions come first within each priority. A confirmed clarification answer can resume work. My Work cannot change assignments.
 
 - **Assignment** filters the list using explicit issue assignees and PR review requests. A direct match takes precedence over co-assignees. Team requests appear under Others with a team label. Unknown assignments are separate from confirmed unassigned work. Assignment never grants access.
 - **Waiting** includes dependencies, CI, queued jobs and decisions requiring someone else. Missing wait times stay unknown. A hidden dependency is described generically. Clarifications require contributor or owner rights in every linked project and current runner trust.
@@ -95,14 +95,37 @@ Select an item in **My Work** and choose an action in the panel. The information
 
 | Action | What opens |
 | --- | --- |
-| Continue | Current item details or a verified factory question with a link to the exact GitHub comment. Answer controls are planned in #151. A draft needs a reachable provider as well as a listing. |
+| Continue | Current item details or a verified factory question with a link to the exact GitHub comment. Eligible members can preview and confirm one reply. A draft needs a reachable provider as well as a listing. |
 | Ask | The selected reference and revision, with an explanation when the assistant is unavailable. No model receives content. |
 | New | The selected project and source reference. Creation tools are not connected yet. |
 | Hand over | The destination repository and the need for review and confirmation when permitted. This cannot submit work or start the factory. |
 
-A completed item can provide context for a future **Ask** or **New**. It cannot be handed over. Read-only members can inspect current work and verified questions. The service checks contributor or owner roles across every linked project for other destinations. Runner trust also applies to handover and future replies.
+A completed item can provide context for a future **Ask** or **New**. It cannot be handed over. Read-only members can inspect current work and verified questions. The service checks contributor or owner roles across every linked project for other destinations. Runner trust also applies to handover and replies.
 
 The read-only `/workspace/action` endpoint checks the account, map revision, selected source and current destination again. A changed item or incompatible destination requires reopening the item. A temporary source error offers a retry. The workspace withholds a question if it cannot verify the current factory comment, its author and the absence of a later authorised answer. The check looks back at most 500 relevant timeline entries. Use the issue link to check GitHub when the question is unavailable.
+
+### Answer a clarification
+
+Choose **Continue** on an open factory question. Contributors and owners need permission in **every** linked project and existing runner trust. The assignee can be someone else. An auditor in any linked project can only read. If the question, audience or offered options cannot be verified, check GitHub directly.
+
+1. Check the repository, issue and audience. Choose an option and optionally add a note, or write your own answer. The recommendation is a suggestion. Text is limited to 2,000 characters after trimming and normalising line endings.
+2. Choose **Preview answer**. Review the complete comment including the correlation marker, cleaned text and attribution. The attribution uses the host language. Editing requires a new preview. **Cancel** queues nothing.
+3. **Confirm and request posting** can resume the existing factory workflow. Keep the panel open for updates or choose **Check status**. Each person gets a separate request. The runner checks current permissions, trust, target, audience, hold, open state, question and options before publishing the first valid answer. Duplicate clicks reuse the same request.
+
+| Status | Meaning and next step |
+| --- | --- |
+| Requested | Waiting for the runner. If another answer is uncertain, later requests wait for verification. |
+| Posted | The runner observed the exact comment under its GitHub identity, including the actor, request ID and full body. Follow the link to the response. |
+| Refused | The item or permissions changed, or another answer was verified. Return to the item and check its current state. |
+| Unknown | Publication may have succeeded. Give the reference to an operator. The runner keeps checking without sending again. |
+
+The workspace service accepts only a scoped preview or confirmation. It checks the signed-in account, origin and a separate request token. Only the runner can post. Deploy both services together. Neither workflow changes the operator allowlist, project grants or runner trust.
+
+**Operator investigation.** Inspect the protected decision history in `dataDir/workspace-answers/records/<id>.json` and compare the issue, publisher, actor and marker with the original GitHub comment. Observation checks up to 1,000 recent comments. A timeout, an edited comment or the absence of a match cannot establish that nothing was posted. Keep the claim in place while investigating. There is no automatic retry or manual release control. Resolve the original question on GitHub only after ruling out a prior answer.
+
+Restrict the entire `workspace-answers` directory and its backups to the host services and authorised operators. A pending request contains the sanitised reply until refusal or publication starts. Decision records and publication claims retain references, digests and decisions without the reply or question text. Keep the directory and `dataDir/admin/secret` together across upgrades and restores. Do not replay an older snapshot of pending requests without reviewing possible GitHub activity since the backup.
+
+To suspend workspace answers, disable workspace entry. On the next pass the updated runner refuses unattempted requests and pauses observation while disabled. Earlier runners ignore the separate queue. Check outstanding requests and preserve decisions before a rollback. Operator requests remain independent.
 
 ### Check the queue after an upgrade
 
