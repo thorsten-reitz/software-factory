@@ -170,6 +170,8 @@ The factory runs the **unmodified, official Claude Code CLI** on your own server
 
 ## Security and limits
 
+[Validate a security catalogue offline](docs/security-catalogue.md) with the illustrative Open Source profile for the Open Fitness Framework. This check requires only Node.js 24 and does not activate policy.
+
 - Every run has its own container with memory and process limits. Default: two agent runs at the same time (`maxParallel: 2`), suited to 8 GB RAM.
 - In App mode, only `allowedUsers` can answer or request changes. The legacy login also counts for unmigrated repos. The agent sees the bodies of authorized comments.
 - A build counts only if `factory-verify` is green on exactly the pushed commit and the spec stays unchanged. If acceptance does not pass after two rounds, the PR reaches you marked "Acceptance failed" (or "Abnahme nicht bestanden"), never as passed.

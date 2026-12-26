@@ -1,0 +1,202 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "urn:software-factory:security-catalogue:v1",
+  "title": "Software Factory security catalogue v1",
+  "description": "One candidate profile and its baseline measures. Local reference resolution, evidence bindings and revision comparisons also require the offline validator. Validation cannot establish approval.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["format", "usage", "measures", "profile"],
+  "properties": {
+    "format": { "type": "string", "const": "security-catalogue/v1" },
+    "usage": { "type": "string", "enum": ["example-only", "proposal"] },
+    "measures": { "type": "array", "minItems": 1, "maxItems": 4096, "items": { "$ref": "#/$defs/measure" } },
+    "profile": { "$ref": "#/$defs/profile" }
+  },
+  "$defs": {
+    "identifier": { "type": "string", "maxLength": 100, "pattern": "^[A-Za-z0-9][A-Za-z0-9._:-]*$" },
+    "text": { "type": "string", "maxLength": 1200, "pattern": "\\S" },
+    "revision": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+    "minutes": { "type": "integer", "minimum": 1, "maximum": 2147483647 },
+    "pin": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "revision"],
+      "properties": { "id": { "$ref": "#/$defs/identifier" }, "revision": { "$ref": "#/$defs/revision" } }
+    },
+    "applicability": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "levels"],
+          "properties": {
+            "type": { "type": "string", "const": "general" },
+            "levels": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 4,
+              "uniqueItems": true,
+              "items": { "type": "string", "enum": ["organisation", "offering", "project", "work-item"] }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "levels"],
+          "properties": {
+            "type": { "type": "string", "const": "customer-specific" },
+            "levels": {
+              "type": "array",
+              "minItems": 1,
+              "maxItems": 2,
+              "uniqueItems": true,
+              "items": { "type": "string", "enum": ["project", "work-item"] }
+            }
+          }
+        }
+      ]
+    },
+    "inputs": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 64,
+      "uniqueItems": true,
+      "items": { "$ref": "#/$defs/identifier" }
+    },
+    "parameters": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [],
+      "properties": {
+        "allowedProviders": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/identifier" }
+        },
+        "allowedTools": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/identifier" }
+        },
+        "allowedDestinations": {
+          "type": "array",
+          "minItems": 0,
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/identifier" }
+        },
+        "maxApprovalMinutes": { "$ref": "#/$defs/minutes" }
+      }
+    },
+    "rule": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "procedure", "reviewerRole"],
+          "properties": {
+            "type": { "type": "string", "const": "manual-review" },
+            "procedure": { "$ref": "#/$defs/text" },
+            "reviewerRole": {
+              "type": "string",
+              "const": "owner",
+              "description": "The existing owner role of the applicable project. Identify the reviewing account from current project grants at review time."
+            },
+            "parameters": { "$ref": "#/$defs/parameters" }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["type", "check"],
+          "properties": {
+            "type": { "type": "string", "const": "machine-check" },
+            "check": { "$ref": "#/$defs/text" },
+            "parameters": { "$ref": "#/$defs/parameters" }
+          }
+        }
+      ]
+    },
+    "verification": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["method", "evidenceSource", "validity"],
+      "properties": {
+        "method": { "$ref": "#/$defs/text" },
+        "evidenceSource": { "$ref": "#/$defs/identifier" },
+        "validity": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["boundTo"],
+          "properties": { "boundTo": { "$ref": "#/$defs/inputs" }, "maxAgeMinutes": { "$ref": "#/$defs/minutes" } }
+        }
+      }
+    },
+    "measure": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "id",
+        "revision",
+        "ownerRef",
+        "purpose",
+        "source",
+        "applicability",
+        "riskRefs",
+        "exceptionsPermitted",
+        "action",
+        "inputs",
+        "rule",
+        "expectedResult",
+        "verification",
+        "enforcementPoint"
+      ],
+      "properties": {
+        "id": { "$ref": "#/$defs/identifier" },
+        "revision": { "$ref": "#/$defs/revision" },
+        "ownerRef": { "$ref": "#/$defs/identifier" },
+        "purpose": { "$ref": "#/$defs/text" },
+        "source": { "$ref": "#/$defs/pin" },
+        "applicability": { "$ref": "#/$defs/applicability" },
+        "riskRefs": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/identifier" }
+        },
+        "soaRefs": {
+          "type": "array",
+          "minItems": 1,
+          "maxItems": 64,
+          "uniqueItems": true,
+          "items": { "$ref": "#/$defs/identifier" }
+        },
+        "exceptionsPermitted": { "type": "boolean" },
+        "action": { "type": "string", "enum": ["send", "review-access", "verify-change", "release"] },
+        "inputs": { "$ref": "#/$defs/inputs" },
+        "rule": { "$ref": "#/$defs/rule" },
+        "expectedResult": { "$ref": "#/$defs/text" },
+        "verification": { "$ref": "#/$defs/verification" },
+        "enforcementPoint": { "$ref": "#/$defs/text" }
+      }
+    },
+    "profile": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["id", "revision", "name", "description", "measures"],
+      "properties": {
+        "id": { "$ref": "#/$defs/identifier" },
+        "revision": { "$ref": "#/$defs/revision" },
+        "name": { "$ref": "#/$defs/text" },
+        "description": { "$ref": "#/$defs/text" },
+        "measures": { "type": "array", "minItems": 1, "maxItems": 4096, "items": { "$ref": "#/$defs/pin" } }
+      }
+    }
+  }
+}
