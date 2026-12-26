@@ -202,7 +202,10 @@ test("#163 fail closed for incomplete, unknown, duplicate or inapplicable assign
     edit(plan);
     assert.throws(() => composeProfiles([example()], plan, target), CompositionError);
   };
-  reject(p => p.organisation.profiles = []);
+  const withoutBaseline = scopedPlan();
+  withoutBaseline.organisation.profiles = [];
+  assert.doesNotThrow(() => composeProfiles([example()], withoutBaseline, target));
+  reject(p => Reflect.deleteProperty(p.organisation, "profiles"));
   reject(p => p.projects[0].profiles = []);
   reject(p => p.projects[0].ownerRef = "other");
   reject(p => p.projects[0].offerings.push("unknown"));

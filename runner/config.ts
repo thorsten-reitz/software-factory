@@ -6,7 +6,43 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+export type SecurityProfiles = {
+  mode: "off" | "foss" | "managed";
+  /** GitHub repository owner -> trusted host source identifier. */
+  requiredSources?: Record<string, string>;
+  /** FOSS destinations eligible for a verified public transfer. */
+  publicDestinations?: string[];
+};
+
+// Only the host controls the default and mandatory private sources. A
+// malformed setting must never silently turn a mandate into a FOSS default.
+export function securitySettings(value: unknown): SecurityProfiles {
+  if (value === undefined) return { mode: "foss" };
+  const invalid = () => { throw new Error("Invalid securityProfiles configuration"); };
+  if (!value || typeof value !== "object" || Array.isArray(value) ||
+      Object.keys(value).some(k => k !== "mode" && k !== "requiredSources" && k !== "publicDestinations")) return invalid();
+  const { mode, requiredSources, publicDestinations } = value as SecurityProfiles;
+  if (!["foss", "managed", "off"].includes(mode)) return invalid();
+  const settings: SecurityProfiles = { mode };
+  if (publicDestinations !== undefined) {
+    if (!Array.isArray(publicDestinations) || publicDestinations.some(d =>
+      typeof d !== "string" || !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/.test(d))) return invalid();
+    settings.publicDestinations = [...new Set(publicDestinations)].sort();
+  }
+  if (requiredSources === undefined) return settings;
+  if (!requiredSources || typeof requiredSources !== "object" || Array.isArray(requiredSources)) return invalid();
+  const sources: Record<string, string> = {};
+  for (const [owner, source] of Object.entries(requiredSources)) {
+    const id = owner.toLowerCase();
+    if (!/^[a-z0-9][a-z0-9_-]{0,38}$/.test(id) || Object.hasOwn(sources, id) ||
+        typeof source !== "string" || !/^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,99}$/.test(source)) return invalid();
+    sources[id] = source;
+  }
+  return { ...settings, requiredSources: sources };
+}
+
 export type Config = {
+  securityProfiles?: SecurityProfiles;
   /** Host-owned authentication policy, indexed by GitHub owner. */
   githubApps?: Record<string, GitHubAppConfig>;
   infisical?: InfisicalConfig;
@@ -172,6 +208,7 @@ export const FACTORY_DIR = join(dirname(fileURLToPath(import.meta.url)), "..");
 
 export function loadConfig(path = CONFIG_PATH): Config {
   const c = JSON.parse(readFileSync(path, "utf8"));
+  if (c.securityProfiles !== undefined) c.securityProfiles = securitySettings(c.securityProfiles);
   if (c.githubApps !== undefined) {
     if (!c.githubApps || typeof c.githubApps !== "object" || Array.isArray(c.githubApps)) {
       throw new Error("githubApps must map GitHub owners to app settings");
