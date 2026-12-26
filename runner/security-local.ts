@@ -4,8 +4,10 @@ import { ends, readCache } from "./security-cache.ts";
 import { ensure, type Verified } from "./security-manifest.ts";
 import type { PolicyAction, PolicyInputs, PolicyScope, ProjectRevision } from "./security-revisions.ts";
 
-// Only trusted host code supplies these selections. #167 will provide the
-// adoption lookup. The importer has no method to create or update approvals.
+import { activeDecisions, readJournal } from "./security-history.ts";
+import type { Bindings } from "./security-payload.ts";
+
+// Trusted host selections only. The importer has no approval or activation API.
 export type PolicyPin = { source: string; commit: string; digest: string };
 type Selection = (project: string, bindingRevision: string) => PolicyPin | undefined;
 type Options = { adopted?: Selection; candidate?: Selection; now?: () => number };
@@ -39,6 +41,22 @@ export function inspectStaging(cfg: Config, name: string, now: number, commit?: 
   return result;
 }
 
+// Shared by current reads, impact assessment and historical replay. The
+// production caller always resolves a specific signed pin under its own map.
+export function verifiedRevision(cache: ReturnType<typeof readCache>, row: Verified, bindings: Bindings,
+                                 project: string, preview = false): ProjectRevision {
+  const bundle = row.statement.bundle;
+  ensure(bundle && bundle.approval.projects.includes(project));
+  const { bindingRevision, mandatoryBaseline, compatibility } = bundle.coverage;
+  return {
+    project, revision: row.header.commit, source: row.statement.source, bindingRevision, mandatoryBaseline, compatibility,
+    ismsApproved: true, ownerApproved: !preview, active: !preview,
+    effectiveAt: bundle.effectiveAt, expiresAt: ends(row),
+    rollout: { sequence: cache.chain.indexOf(row), projects: bundle.approval.projects },
+    ...cache.payload(row, bindings),
+  };
+}
+
 // A request can select a visible item, never a cache path, release, signer,
 // source, adoption state or verification record. No network on this path.
 export function localPolicy(cfg: Config, options: Options = {}) {
@@ -46,11 +64,13 @@ export function localPolicy(cfg: Config, options: Options = {}) {
     const now = (options.now ?? Date.now)();
     const bindings = activeWorkspace(cfg);
     ensure(bindings.revision === scope.revision);
+    let active: ReturnType<typeof activeDecisions> | undefined;
     const revisions: ProjectRevision[] = [];
     const notices: NonNullable<PolicyInputs["notices"]> = [];
     for (const [name, source] of Object.entries(cfg.policySources ?? {})) {
       const projects = scope.projects.filter(p => source.projects.includes(p.id));
       if (!projects.length) continue;
+      if (!preview && !options.adopted) active ??= activeDecisions(readJournal(cfg), bindings.revision);
       let cache;
       try { cache = readCache(cfg, name, now); }
       catch { continue; } // No row means missing-revision, never the public example.
@@ -58,19 +78,13 @@ export function localPolicy(cfg: Config, options: Options = {}) {
         notices.push(...row.statement.notices.filter(n => projects.some(p => p.id === n.project)));
       for (const { id } of projects) {
         const selection = preview ? options.candidate : options.adopted;
-        const pin = selection?.(id, scope.revision);
+        const pin = selection ? selection(id, scope.revision) : active?.get(id)?.candidate;
         const row = preview && !selection ? cache.latestStaged(id, scope.revision) :
           pin?.source === name ? cache.chain.find(r => r.header.commit === pin.commit && r.digest === pin.digest) : undefined;
         const bundle = row?.statement.bundle;
         if (!row || !bundle || !bundle.coverage.targets.some(t => t.project === id)) continue;
         try {
-          const { bindingRevision, mandatoryBaseline, compatibility } = bundle.coverage;
-          const payload = cache.payload(row, bindings);
-          revisions.push({
-            project: id, revision: row.header.commit, source: name, bindingRevision, mandatoryBaseline, compatibility,
-            ismsApproved: true, ownerApproved: !preview, active: !preview,
-            effectiveAt: bundle.effectiveAt, expiresAt: ends(row), ...payload,
-          });
+          revisions.push(verifiedRevision(cache, row, bindings, id, preview));
         } catch { /* Missing, damaged or differently bound payload. Omit the complete row. */ }
       }
     }

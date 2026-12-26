@@ -229,7 +229,7 @@ function checkPolicySources(cfg: Config) {
   const excluded = [...(cfg.repos ?? []), cfg.factoryRepo ?? "", pipelines].map(r => String(r).trim().toLowerCase());
   check(object(cfg.policySources));
   for (const [name, source] of Object.entries(cfg.policySources!)) {
-    check(id(name) && object(source, ["repo", "repoId", "app", "anchor", "issuer", "audience", "publicKey", "projects"]));
+    check(id(name) && object(source, ["repo", "repoId", "app", "anchor", "issuer", "audience", "publicKey", "projects", "allowAuthorSignoff"]));
     reserve("source", name);
     const { repo, repoId, app, anchor, issuer, audience, publicKey, projects } = source;
     check(typeof repo === "string" && REPO_NAME.test(repo) && !excluded.includes(repo.toLowerCase()));
@@ -243,6 +243,9 @@ function checkPolicySources(cfg: Config) {
       check(typeof project === "string" && /^[a-z0-9][a-z0-9._-]{0,127}$/.test(project));
       reserve("project", project);
     }
+    const exemptions = source.allowAuthorSignoff;
+    if (exemptions !== undefined) check(Array.isArray(exemptions) && new Set(exemptions).size === exemptions.length &&
+      exemptions.every(project => projects.includes(project)));
     // createPublicKey also accepts private keys. Require exactly one public PEM.
     check(typeof publicKey === "string" && publicKey.length <= 256 && publicKey.startsWith("-----BEGIN PUBLIC KEY-----"));
     try {

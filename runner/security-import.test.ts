@@ -168,7 +168,10 @@ test("#165 updates and withdrawals persist independently of failed downloads, re
   assert.equal((await refresh(reader(second))).staged, 1);
   assert.ok(resolve().reasons.includes("update-required"));
   const both = service(id => selection(id === a ? second : first)).resolve(request);
-  assert.ok(both.policyReady);
+  // #167 requires each target of this release to sign separately, even
+  // when the publisher retained the previous compatibility identifier.
+  assert.ok(!both.policyReady && both.reasons.includes("shared-approval-required"));
+  assert.ok(service(() => selection(second)).resolve(request).policyReady);
   assert.deepEqual(both.projects.map(p => p.revision), [second.commit, first.commit]);
   const third = statement(3, second);
   delete third.bundle;
@@ -303,7 +306,7 @@ test("#165 interrupted publication resumes exactly once and a missing journal ca
   assert.ok(!current().policyReady);
 });
 
-test("#165 host operations are closed, aggregated and scrubbed, with no writable adoption command", async t => {
+test("#165 host import operations are closed, aggregated and scrubbed, with no direct activation command", async t => {
   const { first, load, reader } = fixture(t);
   let connected = 0;
   const connect = async () => { connected++; return reader(first); };
@@ -312,7 +315,7 @@ test("#165 host operations are closed, aggregated and scrubbed, with no writable
     await assert.rejects(cli(command, 1001), /maintainer/);
   for (const command of [["refresh", canary], ["list", ".."], ["list", "constructor"], ["inspect", "service", "../"],
     ["inspect", "service", first.commit, canary], ["activate", "service", first.commit]])
-    await assert.rejects(cli(command), /^Error: (Expected refresh, list SOURCE or inspect SOURCE COMMIT|Policy data unavailable)$/);
+    await assert.rejects(cli(command), /^Error: (Invalid policy command|Policy data unavailable)$/);
   assert.equal(connected, 0);
   const report = await cli(["refresh"]);
   assert.deepEqual(report, { staged: 1, pending: 0, failed: 0 });
@@ -364,6 +367,7 @@ test("#165 a scoped successor leaves the second project intact and cannot supply
   assert.deepEqual(service(adopted).resolve(other), prior);
   const adoptA = (id: string) => id === a ? selection(second) : adopted();
   assert.ok(service(adoptA).resolve(request).policyReady);
+  assert.ok(service(adoptA).resolve({ ...request, repo: "example/ra" }).policyReady);
   assert.ok(service(() => selection(second)).resolve(other).reasons.includes("missing-revision"));
   const notice = statement(3, second);
   delete notice.bundle;
@@ -372,6 +376,7 @@ test("#165 a scoped successor leaves the second project intact and cannot supply
   assert.ok(service(adopted).resolve(request).reasons.includes("update-required"));
   assert.deepEqual(service(adopted).resolve(other), prior);
   assert.ok(service(adoptA).resolve(request).policyReady);
+  assert.ok(service(adoptA).resolve({ ...request, repo: "example/ra" }).policyReady);
 });
 
 test("#166 a scoped preview selects the latest staged pin per project and only the signed wording", async t => {

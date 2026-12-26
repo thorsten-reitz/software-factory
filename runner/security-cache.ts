@@ -4,6 +4,9 @@ import { lstatSync, mkdirSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { regular } from "./archive-files.ts";
 import { atomic } from "./sessions.ts";
+import { canonicalJSON } from "./security-catalogue.ts";
+import { prepareComposition } from "./security-composition.ts";
+import { relevant, type PolicyAction } from "./security-revisions.ts";
 import type { Config } from "./config.ts";
 import { digest, ensure, follows, verifyRelease, type PolicySource, type Verified } from "./security-manifest.ts";
 import { checkPayload, type Bindings } from "./security-payload.ts";
@@ -109,7 +112,23 @@ export function readCache(cfg: Config, name: string, now: number) {
       staged.has(header.commit) && bundle?.coverage.bindingRevision === revision &&
       bundle.coverage.targets.some(t => t.project === project));
   }
-  return { chain, payload, latestStaged };
+  // Historical comparison only. Repackaging a withdrawn project alongside
+  // different peers or changing its display text cannot restore its rules.
+  function ruleDigest(row: Verified, project: string, action?: PolicyAction) {
+    ensure(chain.includes(row) && row.statement.bundle && staged.has(row.header.commit));
+    const { catalogues, plan } = checked(regular(file(root, row), maxBytes, true).data, row);
+    const compiled = prepareComposition(catalogues, plan);
+    const assignment = plan.projects.find(p => p.id === project);
+    ensure(assignment);
+    const items = assignment.workItems.map(i => i.id).sort();
+    return digest(canonicalJSON([undefined, ...items].map(workItem => {
+      const graph = compiled.project({ project, workItem });
+      const rules = graph.measures.filter(m => !action || relevant(action, m.measure.action));
+      return { workItem, rules: rules.map(({ digest, origins }) => ({ digest, origins })) };
+    })));
+  }
+  const staging = digest(canonicalJSON([...staged].sort()));
+  return { chain, payload, latestStaged, ruleDigest, staging };
 }
 
 export async function refreshSource(cfg: Config, name: string, reader: ReleaseReader,

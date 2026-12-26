@@ -31,10 +31,13 @@ function fixture(t: TestContext) {
 test("#165 accept host-owned trust pins and references, refuse secret material and malformed settings", t => {
   const { load } = fixture(t);
   assert.deepEqual(load(source).policySources, { channel: source });
+  assert.deepEqual(load({ ...source, allowAuthorSignoff: ["alpha"] }).policySources?.channel.allowAuthorSignoff, ["alpha"]);
   const file = { ...source.app, keyFile: "/etc/software-factory/reader.pem", keyRef: undefined };
   assert(load({ ...source, app: file }).policySources);
   const invalid = { message: "Invalid policySources configuration" };
   for (const change of [
+    { allowAuthorSignoff: true }, { allowAuthorSignoff: "alpha" }, { allowAuthorSignoff: ["*"] },
+    { allowAuthorSignoff: ["alpha", "alpha"] }, { allowAuthorSignoff: ["unbound"] },
     { repo: "bad" }, { repoId: 0 }, { issuer: "bad name" }, { audience: "" },
     { anchor: { ...source.anchor, tag: "main" } }, { anchor: { ...source.anchor, commit: "HEAD" } },
     { projects: [] }, { projects: ["A"] }, { projects: ["alpha", "alpha"] },

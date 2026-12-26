@@ -11,7 +11,7 @@ In **Projects**, open **Security** beside a repository. In **My Work**, open an 
 
 The effective revision identifies the resolved requirements. It differs from the signed manifest fingerprint and from a particular project's release commit. A check can show the exact source commit or artefact or content digest it binds. Changing the source can invalidate a result without changing the policy. Reload the item if its revision has changed.
 
-[Private import](security-import.md) stages candidates. Managed projects need the separate [owner adoption workflow](https://github.com/thorsten-reitz/software-factory/issues/167) to establish active pins. The built-in FOSS policy is available without adoption where configured. Live evidence collection and protected execution are separate work. The local demo supplies synthetic approvals and records.
+[Private import](security-import.md) stages candidates. Managed projects need the separate [owner adoption workflow](policy-adoption.md) to establish active pins. The built-in FOSS policy is available without adoption where configured. Live evidence collection and protected execution are separate work. The local demo supplies synthetic approvals and records.
 
 ## What crosses the workspace boundary
 

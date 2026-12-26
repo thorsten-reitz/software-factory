@@ -13,7 +13,8 @@ export type PolicyScope = {
 };
 
 // Supplied by the trusted host adapter, never taken from the catalogue or a
-// workspace request. #165 verifies the import. #167 supplies adoption.
+// workspace request. The verified release records which projects must roll
+// forward together on shared resources, even within one compatibility series.
 export type ProjectRevision = {
   project: string; revision: string; bindingRevision: string; source: string;
   ismsApproved: boolean; ownerApproved: boolean; active: boolean;
@@ -21,6 +22,7 @@ export type ProjectRevision = {
   mandatoryBaseline?: Pin; compatibility?: string;
   catalogues: unknown[]; plan: Plan;
   display?: { measure: Pin; en: string; de: string }[];
+  rollout?: { sequence: number; projects: string[] };
 };
 type Notice = {
   project: string; repo?: string; action?: PolicyAction; effectiveAt: number;
@@ -35,7 +37,7 @@ type Mode = SecurityProfiles["mode"];
 type Graph = ReturnType<typeof composeProfiles>;
 type Selection = {
   id: string; mode: Mode; revision: string | null; reasons: string[];
-  graph?: Graph; baseline?: Pin; compatibility?: string;
+  graph?: Graph; baseline?: Pin; compatibility?: string; rollout?: ProjectRevision["rollout"];
 };
 
 const time = (n: number) => Number.isSafeInteger(n) && n >= 0;
@@ -126,6 +128,7 @@ function select(scope: PolicyScope, project: PolicyScope["projects"][number], ac
     result.reasons = adoption(row, action, scope, data);
     result.baseline = row.mandatoryBaseline;
     result.compatibility = row.compatibility;
+    result.rollout = row.rollout;
     candidate = row;
   }
   result.revision = candidate.revision;

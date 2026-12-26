@@ -139,6 +139,12 @@ export function resolvePolicy(scope: PolicyScope, action: PolicyAction, data: Po
   const { constraints, constraintOrigins, conflicts, requirements } = combine(rows, action, publicTransfers);
   const projects = rows.map(({ id, mode, revision, reasons }) => ({ id, mode, revision, reasons: sorted(reasons) }));
   const blockers = [...projects.flatMap(p => p.reasons), ...conflicts.map(c => c.reason)];
+  // A scoped successor may coexist with a peer's compatible active pin.
+  // A release that explicitly changes both projects still needs both owners.
+  for (const { rollout } of rows) {
+    if (rollout && rows.some(p => p.mode === "managed" && rollout.projects.includes(p.id) &&
+        (!p.rollout || p.rollout.sequence < rollout.sequence))) blockers.push("shared-approval-required");
+  }
   const reasons: string[] = [];
   for (const name of sets) {
     const allowed = constraints[name];
