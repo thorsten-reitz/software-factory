@@ -187,6 +187,7 @@ test("draft provider offers only the current user's editable records and never d
   const { sources, queue } = host(t);
   assert.equal((await queue()).draftsAvailable, false);
   sources.read = async (_, repo) => repo === ra ? [fact(1), fact(2, { stage: "checking", run: { startedAt: later } })] : [];
+  sources.destinations = { draft: { reachable: true, accepts: ["draft"] } };
   const sample = { id: "plan", title: "Private idea", login: "alice", repo: ra, editable: true, updatedAt: earlier };
   sources.drafts = async () => [
     sample, { ...sample, id: "gone", editable: false }, { ...sample, id: "inaccessible", repo: rb },
@@ -548,4 +549,201 @@ test("a factory PR replaces its issue in My Work without breaking the issue book
   assert.equal(original.item.stage, "review");
   assert.equal(original.related[0].number, 9);
   assert.equal((await open(pull)).related[0].number, 4);
+});
+
+type Offer = ReturnType<typeof import("./workspace-actions.ts").describeActions>[number];
+
+async function actionHost(t: TestContext) {
+  const { historyScope } = await import("./workspace-links.ts");
+  const h = host(t);
+  const { request, sources, revision } = h;
+  const issue = fact(7, { title: "Sensitive title", sourceId: "private-node", sourceRevision: earlier, assignment: ["someone-else"] });
+  const question = { sourceId: "private-node", sourceRevision: earlier, text: "Current question?",
+    comment: "https://github.com/" + shared + "/issues/7#issuecomment-123" };
+  sources.read = async (_, repo) => repo === shared ? [issue] : [];
+  sources.clarification = async () => question;
+  const destination = { accepts: ["issue"] as const, reachable: true };
+  sources.destinations = { assistant: destination, creation: destination, handover: destination, reply: destination };
+  const [a, b] = (await h.queue()).items[0].contexts;
+  const get = async (login: string, path: string, status = 200) => {
+    const res = await request(login, path);
+    assert.equal(res.status, status);
+    assert.equal(res.headers.get("cache-control"), "no-store");
+    const body = await res.json();
+    if (status !== 200) {
+      assert.deepEqual(Object.keys(body), ["error"]);
+      assert.doesNotMatch(JSON.stringify(body), /Sensitive|private|Current question|shared|sample-|both|mixed|issuecomment/);
+    }
+    return body;
+  };
+  async function offers(login = "both", context = a) {
+    const { actions } = await get(login, "/workspace/work?ref=" + context.ref);
+    assert.deepEqual(actions.map((x: Offer) => x.kind).sort(), ["ask", "continue", "handover", "new"]);
+    for (const x of actions as Offer[]) {
+      assert.deepEqual([x.principal, x.project, x.ref, x.revision], [login, context.project, context.ref, revision]);
+      assert.ok(x.stamp && x.reason);
+    }
+    return Object.fromEntries(actions.map((x: Offer) => [x.kind, x])) as Record<Offer["kind"], Offer>;
+  }
+  const path = ({ kind, ref, stamp, principal }: Offer) => "/workspace/action?" +
+    new URLSearchParams({ revision, ref, kind, stamp, scope: historyScope(principal, revision) });
+  const inspect = (x: Offer, status = 200) => get(x.principal, path(x), status);
+  return { ...h, a, b, issue, question, get, offers, path, inspect };
+}
+
+test("contextual actions carry the chosen project and current source to controlled destinations without submitting work", async t => {
+  const { cfg, b, question, offers, inspect } = await actionHost(t);
+  const targets = { ask: "assistant", new: "creation", continue: "clarification", handover: "handover" };
+  const before = readdirSync(cfg.dataDir, { recursive: true });
+  for (const x of Object.values(await offers("both", b))) {
+    assert.equal(x.sourceRevision, earlier);
+    assert.ok(x.eligible);
+    assert.equal(x.target, targets[x.kind]);
+    const body = await inspect(x);
+    assert.equal(body.login, "both");
+    assert.equal(body.revision, x.revision);
+    assert.equal(body.action.kind, x.kind);
+    assert.equal(body.action.target, x.target);
+    assert.equal(body.action.ref, b.ref);
+    assert.doesNotMatch(JSON.stringify(body), /private-node|Sensitive title|someone-else/);
+    if (x.kind === "continue") {
+      assert.equal(body.question.text, question.text);
+      assert.equal(body.question.comment, question.comment);
+      assert.equal(body.question.reply, true);
+    } else assert.equal(body.question, undefined);
+  }
+  assert.deepEqual(readdirSync(cfg.dataDir, { recursive: true }), before);
+});
+
+test("missing providers, incomplete revisions and missing questions explain unavailability without forwarding content", async t => {
+  const { sources, issue, offers, inspect } = await actionHost(t);
+  const registered = sources.destinations;
+  sources.destinations = {};
+  const actions = await offers();
+  for (const x of [actions.ask, actions.new, actions.handover]) {
+    assert.equal(x.eligible, false);
+    assert.equal((await inspect(x)).action.eligible, false);
+  }
+  assert.equal((await inspect(actions.continue)).question.reply, false);
+  sources.clarification = async () => null;
+  const absent = await inspect(actions.continue);
+  assert.equal(absent.action.eligible, false);
+  assert.equal(absent.question, undefined);
+  sources.destinations = registered;
+  issue.sourceRevision = undefined;
+  const unknown = await offers();
+  assert.ok([unknown.ask, unknown.new, unknown.handover].every(x => !x.eligible && x.sourceRevision === null));
+});
+
+test("an item link is portable but action checks bind the current principal, all roles and runner trust", async t => {
+  const { sources, cfg, get, path, request, offers, inspect } = await actionHost(t);
+  const writable = await offers();
+  let reads = 0;
+  const read = sources.clarification!;
+  sources.clarification = async (...args) => { ++reads; return read(...args); };
+  await get("mixed", path(writable.continue), 404);
+  await inspect({ ...writable.continue, principal: "alice" }, 404);
+  await get("operator", path(writable.continue), 403);
+  assert.equal((await request("mixed", path(writable.continue), "POST")).status, 403);
+  assert.equal(reads, 0);
+  const mixed = await offers("mixed");
+  assert.ok([mixed.ask, mixed.new, mixed.handover].every(x => !x.eligible));
+  assert.equal((await inspect(mixed.continue)).question.reply, false);
+  sources.clarification = async (...args) => { cfg.allowedUsers = []; return read(...args); };
+  await inspect(writable.continue, 412);
+  await inspect(writable.handover, 412);
+  const untrusted = await offers();
+  assert.equal(untrusted.handover.eligible, false);
+  assert.equal((await inspect(untrusted.continue)).question.reply, false);
+});
+
+test("a stale tab cannot substitute a different context, action, provider contract or source revision", async t => {
+  const { a, b, get, path, issue, sources, offers, inspect } = await actionHost(t);
+  const first = await offers(), second = await offers();
+  for (const extra of ["&ref=" + a.ref, "&login=alice", "&target=release", "&project=sample-b"])
+    await get("both", path(first.ask) + extra, 404);
+  await get("both", path(first.ask).replace("kind=ask", "kind=deploy"), 404);
+  await inspect({ ...first.ask, kind: "new" }, 412);
+  await inspect({ ...first.ask, ref: b.ref }, 412);
+  sources.destinations!.assistant = { accepts: ["pr"], reachable: true };
+  await inspect(first.ask, 412);
+  assert.equal((await offers()).ask.eligible, false);
+  issue.hold = true;
+  await inspect(first.handover, 412);
+  assert.equal((await offers()).handover.eligible, false);
+  issue.hold = false;
+  issue.sourceRevision = later;
+  await inspect(second.continue, 412);
+  assert.equal((await offers()).continue.sourceRevision, later);
+});
+
+test("Continue checks a replacement question, provider interruptions and grant changes during a read", async t => {
+  const { sources, draft, publish, question, offers, inspect } = await actionHost(t);
+  const action = (await offers()).continue;
+  sources.clarification = async () => ({ ...question, sourceId: "replacement" });
+  await inspect(action, 412);
+  sources.clarification = async () => ({ ...question, sourceRevision: later });
+  await inspect(action, 412);
+  sources.clarification = async () => { throw new Error("private failure"); };
+  await inspect(action, 503);
+  sources.clarification = async () => {
+    draft.memberships = draft.memberships.filter(m => m.login !== "both" || m.project !== "sample-b");
+    publish();
+    return question;
+  };
+  await inspect(action, 409);
+  await inspect(action, 409);
+});
+
+test("history stays read-only and draft continuation needs an independently reachable destination", async t => {
+  const { issue, sources, offers, inspect, queue } = await actionHost(t);
+  sources.read = async () => [];
+  sources.historical = async () => ({ ...issue, terminal: "closed" });
+  const history = await offers();
+  assert.ok(history.ask.eligible && history.new.eligible);
+  assert.equal(history.handover.eligible, false);
+  assert.equal((await inspect(history.continue)).action.target, "detail");
+  sources.drafts = async login => [{ login, id: "draft-one", repo: ra, title: "Private", editable: true, updatedAt: earlier }];
+  const row = (await queue()).items[0];
+  assert.deepEqual(row.actions, []);
+  assert.ok(!row.url);
+  const context = row.contexts[0];
+  const draft = async () => (await offers("both", context)).continue;
+  assert.equal((await draft()).eligible, false);
+  sources.destinations!.draft = { accepts: ["draft"], reachable: true };
+  const ready = await draft();
+  assert.equal((await inspect(ready)).action.target, "draft");
+  sources.destinations!.draft = { accepts: ["draft"], reachable: false };
+  await inspect(ready, 412);
+  assert.equal((await draft()).eligible, false);
+});
+
+test("inspection reads just the selected repository, refuses caller-supplied destinations and rechecks trust after a question read", async t => {
+  const { sources, cfg, question, request, get, inspect, offers, path } = await actionHost(t);
+  const { continue: action } = await offers();
+  const reads: string[] = [];
+  const read = sources.read!;
+  sources.read = async (config, repo) => { reads.push(repo); return read(config, repo); };
+  await get("operator", path(action), 403);
+  await get("both", path(action) + "&target=assistant", 404);
+  await get("both", path(action) + "&principal=alice", 404);
+  assert.equal((await request("mixed", path(action), "POST")).status, 403);
+  assert.deepEqual(reads, []);
+  sources.clarification = async () => { cfg.allowedUsers = []; return question; };
+  await inspect(action, 412);
+  assert.deepEqual(reads, [shared]);
+  const current = (await offers()).continue;
+  assert.equal((await inspect(current)).question.reply, false);
+});
+
+test("a hold invalidates an offer even when the source revision has not changed", async t => {
+  const { issue, offers, inspect } = await actionHost(t);
+  const original = await offers();
+  issue.hold = true;
+  await inspect(original.handover, 412);
+  await inspect(original.continue, 412);
+  const held = await offers();
+  assert.equal(held.handover.eligible, false);
+  assert.equal(held.continue.target, "detail");
+  assert.equal((await inspect(held.continue)).question, undefined);
 });

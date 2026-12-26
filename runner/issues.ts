@@ -116,13 +116,13 @@ export function sameLogin(actual: string | undefined | null, expected: string | 
   return bot(a) === bot(e);
 }
 /** A migrated repository trusts its bot and pre-cutover status comments from its previous login. */
-export function factoryLoginFor(cfg: Config | undefined, repo: string | undefined) {
+export function factoryLoginFor(cfg: Config | undefined, repo: string | undefined, runnerLogin = FACTORY_LOGIN) {
   const app = cfg && repo ? appFor(cfg, repo) : undefined;
-  return app ? (app.slug ? `${app.slug}[bot]` : "") : FACTORY_LOGIN;
+  return app ? (app.slug ? `${app.slug}[bot]` : "") : runnerLogin;
 }
-export function isFactoryComment(c: Comment, cfg?: Config, repo?: string) {
+export function isFactoryComment(c: Comment, cfg?: Config, repo?: string, runnerLogin = FACTORY_LOGIN) {
   if (!c.body.includes(MARK)) return false;
-  const login = factoryLoginFor(cfg, repo);
+  const login = factoryLoginFor(cfg, repo, runnerLogin);
   if (sameLogin(loginOf(c), login)) return true;
   return isLegacyFactoryComment(c, cfg, repo);
 }
@@ -157,15 +157,16 @@ export const REQUEST_ID = /^[0-9a-f]{16}$/;
 export const boardMarker = (login: string, id: string) => `${BOARD_MARK} ${login} ${id} -->`;
 const BOARD_MARKER_RE = /^<!-- software-factory-board: ([A-Za-z0-9][A-Za-z0-9-]{0,38}) ([0-9a-f]{16}) -->/;
 /** Login und Anfrage eines Board-Kommentars, nur wenn der Runner ihn geschrieben hat (Login der Factory, Marker vorn) */
-export function boardComment(c: Comment, cfg?: Config, repo?: string): { login: string; id: string } | null {
-  const login = factoryLoginFor(cfg, repo);
+export function boardComment(c: Comment, cfg?: Config, repo?: string, runnerLogin = FACTORY_LOGIN): { login: string; id: string } | null {
+  const login = factoryLoginFor(cfg, repo, runnerLogin);
   const current = sameLogin(loginOf(c), login);
   if (!current && !isLegacyFactoryComment(c, cfg, repo)) return null;
   const m = c.body.match(BOARD_MARKER_RE);
   return m ? { login: m[1], id: m[2] } : null;
 }
 /** Für wen ein Kommentar spricht: bei einem Board-Kommentar der Login, der ihn geschickt hat, sonst der Autor */
-export const speakerOf = (c: Comment, cfg?: Config, repo?: string) => boardComment(c, cfg, repo)?.login ?? loginOf(c);
+export const speakerOf = (c: Comment, cfg?: Config, repo?: string, runnerLogin = FACTORY_LOGIN) =>
+  boardComment(c, cfg, repo, runnerLogin)?.login ?? loginOf(c);
 
 /** Kommentar des Incident-Intakes (Alarm vorbei, doppelt): kein Status der Factory und keine Antwort eines Menschen. */
 export const isIntakeComment = (c: Comment) => c.body.includes(`${MARK}incident:`);

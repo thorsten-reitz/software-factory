@@ -1,10 +1,12 @@
 // Scoped queue (#148). Only labels and empty controls are server-rendered.
 // Rows, assignment filters and selection belong to the current tab.
+import { ACTION_CSS, ACTION_JS } from "./workspace-action-view.ts";
 import { DETAIL_CSS, DETAIL_JS } from "./workspace-detail.ts";
 import { NAVIGATION_JS } from "./workspace-navigation.ts";
 
 const copy = {
   en: {
+    hint: "Select an item to view details and available actions.",
     choose: "Choose a project", back: "Back to My Work", missingId: "A stable source link is unavailable.",
     moved: "The selected item is no longer in these results.", gone: "This item is unavailable.",
     refresh: "Refresh", reset: "Reset", retry: "Try again", loading: "Loading your work…",
@@ -17,7 +19,7 @@ const copy = {
     unavailable: "Your work could not be loaded.", incomplete: "Some data is missing. Results may be incomplete.",
     noData: "No confirmed results.", updated: "Updated", shown: "Items shown", ageUnknown: "Age unknown",
     next: "Next", stage: "Stage", blockedBy: "Blocked by", source: "Open in GitHub", resume: "Continue draft",
-    answer: "Eligible to answer. GitHub checks access when you open the issue.", cannotAnswer: "You cannot answer this clarification.",
+    answer: "Choose Continue to check the current factory question.", cannotAnswer: "You cannot answer this clarification.",
     assignees: "Issue assignment", reviewRequests: "Review request", since: "Since",
     actor: { you: "You", team: "Team", reviewer: "Reviewer", factory: "Factory", ci: "CI", operator: "Operator", other: "Someone else", unknown: "Unknown" },
     reason: {
@@ -27,6 +29,7 @@ const copy = {
     },
   },
   de: {
+    hint: "Wähle eine Aufgabe aus, um Details und verfügbare Aktionen anzuzeigen.",
     choose: "Projekt auswählen", back: "Zurück zu „Meine Arbeit“", missingId: "Kein dauerhafter Link zur Quelle verfügbar.",
     moved: "Die ausgewählte Aufgabe ist nicht mehr in diesen Ergebnissen.", gone: "Diese Aufgabe ist nicht verfügbar.",
     refresh: "Aktualisieren", reset: "Zurücksetzen", retry: "Erneut versuchen", loading: "Aufgaben werden geladen…",
@@ -39,7 +42,7 @@ const copy = {
     unavailable: "Aufgaben konnten nicht geladen werden.", incomplete: "Einige Daten fehlen. Die Ergebnisse können unvollständig sein.",
     noData: "Keine bestätigten Ergebnisse.", updated: "Stand", shown: "Angezeigte Aufgaben", ageUnknown: "Alter unbekannt",
     next: "Als Nächstes", stage: "Phase", blockedBy: "Blockiert durch", source: "Auf GitHub öffnen", resume: "Entwurf fortsetzen",
-    answer: "Du darfst antworten. GitHub prüft den Zugriff beim Öffnen des Issues.", cannotAnswer: "Du kannst diese Rückfrage nicht beantworten.",
+    answer: "Mit „Fortsetzen“ prüfst du die aktuelle Rückfrage der Factory.", cannotAnswer: "Du kannst diese Rückfrage nicht beantworten.",
     assignees: "Issue-Zuweisung", reviewRequests: "Review-Anfrage", since: "Seit",
     actor: { you: "Du", team: "Team", reviewer: "Reviewer", factory: "Factory", ci: "CI", operator: "Betreiber", other: "Jemand anderes", unknown: "Unbekannt" },
     reason: {
@@ -56,6 +59,7 @@ export function workHtml(lang: keyof typeof copy, title: string) {
   return `<div id="work-list"><div class="work-head"><h1>${title}</h1>
     <button id="work-refresh" type="button" disabled>${t.refresh}</button>
   </div>
+  <p class="work-hint">${t.hint}</p>
   <fieldset id="work-filters" disabled>
     <label>${t.search}<input id="work-search" type="search" autocomplete="off" spellcheck="false" placeholder="${t.placeholder}"></label>
     <label>${t.project}<select id="work-project" autocomplete="off"><option value="">${t.allProjects}</option></select></label>
@@ -78,6 +82,7 @@ export function workHtml(lang: keyof typeof copy, title: string) {
 
 export const WORK_CSS = `
 ${DETAIL_CSS}
+${ACTION_CSS}
 .work-head { display:flex; align-items:center; justify-content:space-between; flex-wrap:wrap; gap:.75rem; margin-bottom:1rem }
 .work-head h1 { margin:0 }
 #work-filters { display:flex; flex-wrap:wrap; align-items:end; gap:.75rem; margin:0; padding:0; border:0; min-width:0 }
@@ -146,6 +151,7 @@ export const WORK_JS = `
     return time;
   }
   const ref = item => item.repo + (item.number ? "#" + item.number : "");
+  ${ACTION_JS}
   ${DETAIL_JS}
   ${NAVIGATION_JS}
   function row(item) {

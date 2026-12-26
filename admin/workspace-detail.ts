@@ -62,24 +62,24 @@ body:has(#work-detail[open]) { overflow:hidden }
 `;
 
 export const DETAIL_JS = `
-  function appendSource(card, item) {
+  function appendSource(card, item, verifiedDraft = false) {
     const draft = item.type === "draft";
     const kind = draft ? t.reason.draft : item.type === "pr" ? "GitHub Pull Request" : "GitHub Issue";
     const source = el("div", null, "item-source");
     source.append(el("strong", kind + " · " + ref(item)));
     const github = "https://github.com/" + item.repo + (item.type === "pr" ? "/pull/" : "/issues/") + item.number;
-    const validDraft = item.actions.includes("continue") && /^\\/workspace\\/drafts\\/[\\w-]+$/.test(item.url);
+    const validDraft = verifiedDraft && item.actions.includes("continue") && /^\\/workspace\\/drafts\\/[\\w-]+$/.test(item.url);
     if (draft ? validDraft : item.url === github) {
       const link = el("a", draft ? t.resume : t.source);
       link.href = item.url;
       link.target = "_blank";
       link.rel = "noopener noreferrer";
       source.append(link);
-    } else source.append(el("span", t.missingId));
+    } else if (!draft || verifiedDraft) source.append(el("span", t.missingId));
     card.append(source);
   }
 
-  function renderDetail(root, selection, controls) {
+  function renderDetail(root, selection, controls, offers) {
     const { item, project } = selection;
     const historical = item.group === "history";
     const d = lang === "de" ? {
@@ -170,7 +170,9 @@ export const DETAIL_JS = `
     field(facts, t.next, historical ? d.none : t.actor[item.actor]);
     field(facts, t.assignment, t[item.assignment]);
     field(facts, historical ? d.ended : d.age, age(item.since));
-    card.append(context, title, facts);
+    card.append(context, title);
+    const restoreActions = actionBar(card, selection, offers);
+    card.append(facts);
 
     appendSource(card, item);
     if (historical) card.append(el("p", d.readOnly, "item-note"));
@@ -209,5 +211,6 @@ export const DETAIL_JS = `
       card.append(related);
     }
     root.replaceChildren(tools, result, card);
+    return restoreActions;
   }
 `;

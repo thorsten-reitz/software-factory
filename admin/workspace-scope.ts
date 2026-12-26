@@ -3,7 +3,10 @@
 import type { Config } from "../runner/config.ts";
 import { readRunnerState } from "../runner/control.ts";
 import { trustedByRunner } from "../runner/issues.ts";
-import { selectionFor, workLinks } from "./workspace-links.ts";
+import { appFor } from "../runner/github-app.ts";
+import { describeActions, kinds, reachable } from "./workspace-actions.ts";
+import { readClarification } from "./workspace-clarification.ts";
+import { historyScope, selectionFor, workLinks } from "./workspace-links.ts";
 import { workspacePrincipal } from "./workspace-access.ts";
 import { historicalFact } from "./workspace-work-facts.ts";
 import { collectWork, historicalItem, projectWork, type QueueSources } from "./workspace-queue.ts";
@@ -13,13 +16,15 @@ type Member = NonNullable<ReturnType<typeof workspacePrincipal>>;
 type Repository = Member["repositories"][number];
 type Action = "read" | "answer";
 type Target = { project: string; repo: string; issue: number };
+type Inspection = { kind: string; stamp: string; scope: string };
 type Filter = { project?: string; repo?: string; q?: string; revision?: string };
 
 export class ScopeError extends Error {
-  constructor(reason: "denied" | "not-found" | "scope-changed" | "unavailable") {
+  constructor(reason: "denied" | "not-found" | "scope-changed" | "stale" | "unavailable") {
     super(reason);
   }
   get status() {
+    if (this.message === "stale") return 412;
     return this.message === "denied" ? 403 : this.message === "not-found" ? 404 : this.message === "scope-changed" ? 409 : 503;
   }
 }
@@ -118,8 +123,11 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
     };
   }
 
-  async function work(secret: (cfg: Config) => string, revision?: string, sources: QueueSources = {}, ref?: string) {
+  async function work(secret: (cfg: Config) => string, revision?: string, sources: QueueSources = {}, ref?: string,
+                      inspection?: Inspection) {
     const { cfg, member } = current(revision);
+    if (inspection && (!ref || !revision || inspection.scope !== historyScope(member.login, member.revision)))
+      throw new ScopeError("not-found");
     const links = workLinks(() => secret(cfg));
     const target = ref === undefined ? null : links.resolve(ref);
     if (ref !== undefined && !target) throw new ScopeError("not-found");
@@ -127,8 +135,8 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
     const lookup = target && {
       project: target.project, repo: member.repositories.find(r => r.repo.toLowerCase() === target.repo)?.repo ?? "",
     };
-    if (lookup) repository(member, lookup);
-    const inputs = await collectWork(cfg, member, sources);
+    const selectedRepo = lookup ? repository(member, lookup) : undefined;
+    const inputs = await collectWork(cfg, member, sources, inspection ? selectedRepo : undefined);
     const fresh = refresh(member.revision, cfg.label);
     const queue = projectWork(fresh.member, scope =>
       answerReason(fresh.cfg, fresh.runnerLogin, fresh.member.login, scope, true) === "allowed", inputs, links.linksFor, !!target);
@@ -137,7 +145,39 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
     const selection = selectionFor(queue.items, inputs.facts, target, ref);
     const { login, revision: active, projects, incomplete } = queue;
     const response = { login, revision: active, projects, incomplete };
-    if (selection) return { ...response, selection };
+    // The same projection drives presentation and a separate inspection.
+    // Nothing from the browser can supply a destination, principal or role.
+    const present = async (selected: NonNullable<typeof selection> | {
+      ref: string; project: string; source: "github"; item: ReturnType<typeof historicalItem>; related: never[];
+    }, authority: typeof fresh) => {
+      const binding = repository(authority.member, lookup);
+      const trusted = answerReason(authority.cfg, authority.runnerLogin, login, binding, true) === "allowed";
+      const actions = describeActions(selected, { login, revision: active, contributor: binding.answer, trusted }, sources.destinations);
+      if (!inspection) return { ...response, selection: selected, actions };
+      const action = actions.find(a => a.kind === inspection.kind);
+      if (!action || inspection.stamp !== action.stamp) throw new ScopeError("stale");
+      const result = { login, revision: active, action };
+      if (action.target !== "clarification" || !target.number) return result;
+
+      const trust = (state: typeof fresh) => JSON.stringify([
+        state.runnerLogin, state.cfg.allowedUsers, appFor(state.cfg, binding.repo),
+        trusted && reachable(sources.destinations ?? {}, "reply", "issue"),
+      ]);
+      const before = trust(authority);
+      const readQuestion = sources.clarification ?? readClarification;
+      const question = await readQuestion(authority.cfg, binding.repo, target.number);
+      const after = refresh(active, cfg.label);
+      repository(after.member, lookup);
+      if (before !== trust(after)) throw new ScopeError("stale");
+      if (!question) return {
+        ...result, action: { ...action, target: null, eligible: false, reason: "question-unavailable" },
+      };
+      if (question.sourceId !== target.id || question.sourceRevision !== action.sourceRevision) throw new ScopeError("stale");
+      const { text, comment } = question;
+      const reply = trusted && reachable(sources.destinations ?? {}, "reply", "issue");
+      return { ...result, question: { text, comment, reply } };
+    };
+    if (selection) return present(selection, fresh);
 
     // At most one additional read, only for a previously issued GitHub link
     // in an eligible repository. Never turn a partial result into a deletion.
@@ -145,11 +185,12 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
     if (target.type !== "draft" && target.number) {
       const readHistory = sources.historical ?? historicalFact;
       const record = await readHistory(fresh.cfg, scope.repo, target.type, target.number);
-      const currentScope = repository(refresh(active, cfg.label).member, lookup);
+      const checked = refresh(active, cfg.label);
+      const currentScope = repository(checked.member, lookup);
       if (record?.terminal && record.sourceId === target.id && record.number === target.number && record.type === target.type) {
         const item = historicalItem(currentScope, record, links.linksFor);
         item.contexts.find(c => c.project === target.project)!.ref = ref;
-        return { ...response, selection: { ref, project: target.project, source: "github", item, related: [] } };
+        return present({ ref, project: target.project, source: "github", item, related: [] }, checked);
       }
     }
     throw new ScopeError(incomplete ? "unavailable" : "not-found");
@@ -168,6 +209,14 @@ export async function workspaceQuery(currentConfig: () => Config, req: Request, 
   };
   try {
     const project = param("project"), repo = param("repo"), revision = param("revision");
+    if (url.pathname === "/workspace/action") {
+      const ref = param("ref"), kind = param("kind"), stamp = param("stamp"), scope = param("scope");
+      if (!revision || !ref || !kind || !kinds.some(k => k === kind) || !stamp || !scope ||
+          [...url.searchParams.keys()].some(key => !["revision", "ref", "kind", "stamp", "scope"].includes(key)))
+        throw new ScopeError("not-found");
+      const body = await reader.work(secret, revision, queue, ref, { kind, stamp, scope });
+      return { status: 200, body };
+    }
     if (url.pathname === "/workspace/work") {
       return { status: 200, body: await reader.work(secret, revision, queue, param("ref")) };
     }
