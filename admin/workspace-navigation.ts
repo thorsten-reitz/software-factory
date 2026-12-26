@@ -4,7 +4,6 @@ export const NAVIGATION_JS = `
   // The only part sent to a recipient is the server-issued item reference.
   const history = window.history, scope = document.body.dataset.history;
   const page = get("detail");
-  const preferences = document.querySelectorAll("[data-work-preference]");
   const navigation = document.querySelectorAll("nav a");
   const sharedUrl = id => location.origin + "/workspace?item=" + encodeURIComponent(id);
   const rows = () => [...results.querySelectorAll("li[data-key]")];
@@ -17,19 +16,13 @@ export const NAVIGATION_JS = `
       else url.searchParams.delete("project");
       link.href = url.href;
     }
-    for (const link of preferences) {
-      const url = new URL(link.href);
-      url.searchParams.delete("project");
-      if (itemRef == null) url.searchParams.delete("item");
-      else url.searchParams.set("item", itemRef);
-      link.href = url.href;
-    }
   }
   function remember() {
     if (!queue || itemRef !== null || sessionGuard.closed) return;
     const current = queue.items.find(i => i.key === selected);
     const list = {
       search:search.value, project:project.value, assignment:assignment.value, sort:sort.value, mine:mine.checked,
+      orderVersion:settings?.app.orderVersion, defaultsProject:settings?.app.project,
       open:groups.filter(group => get(group).open), scroll:window.scrollY,
       identity:current?.contexts.find(c => c.project === selectedProject)?.identity,
       index:rows().findIndex(li => li.dataset.key === selected)
@@ -40,7 +33,8 @@ export const NAVIGATION_JS = `
     search.value = saved.search;
     project.value = projects.has(saved.project) ? saved.project : "";
     assignment.value = saved.assignment;
-    sort.value = saved.sort;
+    sort.value = saved.orderVersion === settings?.app.orderVersion &&
+      saved.defaultsProject === settings?.app.project ? saved.sort : defaultOrder;
     mine.checked = saved.mine;
     for (const group of groups.slice(1)) get(group).open = saved.open.includes(group);
     const row = saved.identity && queue.items.find(i => i.contexts.some(c => c.identity === saved.identity));
@@ -62,18 +56,30 @@ export const NAVIGATION_JS = `
     // Translation and reordering may move focus outside the old viewport.
     control?.scrollIntoView({block:"nearest"});
   }
+  function leaveItem(ref) {
+    settings?.leave(ref);
+    useLanguage(document.documentElement.lang);
+    page.lang = lang;
+    page.dataset.theme = document.documentElement.dataset.theme;
+  }
   function closePanel() {
+    leaveItem();
     if (page.open) page.close();
     page.classList.remove("maximized");
     page.replaceChildren();
   }
   function route() {
+    const leavingItem = itemRef != null;
     const refs = new URL(location.href).searchParams.getAll("item");
     itemRef = refs.length > 1 ? "" : refs[0] ?? null;
     if (history.state && history.state.scope !== scope) history.replaceState(null, "");
     pending = history.state?.list;
     activeProject = undefined;
+    leaveItem(itemRef);
     if (itemRef === null) {
+      const requested = new URL(location.href).searchParams.get("project");
+      const filter = pending?.project ?? (projects.has(requested) ? requested : settings?.app.project);
+      if (leavingItem && settings && (settings.changed || filter !== settings.app.project)) return settings.reload(filter);
       purge();
     } else {
       page.replaceChildren();
@@ -86,9 +92,12 @@ export const NAVIGATION_JS = `
   function navigate(ref, replace = false) {
     const url = new URL(location.href);
     url.hash = "";
-    url.search = new URLSearchParams({view:"work", lang, theme:document.documentElement.dataset.theme});
+    url.search = new URLSearchParams({view:"work"});
     if (ref !== null) url.searchParams.set("item", ref);
-    else if (!history.state?.list && activeProject) url.searchParams.set("project", activeProject);
+    else {
+      const filter = history.state?.list?.project ?? activeProject;
+      if (filter) url.searchParams.set("project", filter);
+    }
     remember();
     const state = {scope, list:history.state?.list};
     if (replace) history.replaceState(state, "", url);
@@ -101,6 +110,7 @@ export const NAVIGATION_JS = `
   }
   const controls = {back, open:id => navigate(id), switchProject:id => navigate(id, true), url:sharedUrl};
   function detailMessage(message, retry) {
+    leaveItem();
     activeProject = undefined;
     const button = el("button", t.back);
     button.type = "button";
@@ -143,29 +153,32 @@ export const NAVIGATION_JS = `
     }
     page.append(el("p", ref(item)), choices);
   }
-  function preference(e) {
-    if (e.button || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
-    e.preventDefault();
-    remember();
-    history.replaceState(history.state, "", e.currentTarget.href);
-    location.reload();
-  }
   function showDetail(body) {
     const selection = body.selection;
     if (selection?.ref !== itemRef || !projects.has(selection.project) ||
         !selection.item.contexts.some(c => c.ref === itemRef && c.project === selection.project))
       return detailMessage(t.gone, false);
+    const mode = settings?.item(body, () => showDetail(body));
+    if (mode) {
+      useLanguage(mode.language);
+      page.lang = lang;
+      page.dataset.theme = mode.theme;
+    }
     const action = document.activeElement.dataset.action;
     const restoreActions = renderDetail(page, selection, controls, body.actions);
     activeProject = selection.project;
     updateLinks(activeProject);
     // The workspace header is inert while the modal is open.
     const links = el("div", null, "item-links");
-    for (const link of navigation) if (!link.hasAttribute("aria-current")) links.append(link.cloneNode(true));
-    for (const link of preferences) {
+    for (const link of navigation) if (!link.hasAttribute("aria-current")) {
       const copy = link.cloneNode(true);
-      copy.addEventListener("click", preference);
+      if (mode) copy.textContent = mode.labels[new URL(link.href).searchParams.get("view")];
       links.append(copy);
+    }
+    if (mode) {
+      page.querySelector(".item-tools").append(mode.control);
+      links.append(...mode.shortcuts);
+      if (mode.warning) links.append(el("p", mode.warning, "settings-warning"));
     }
     page.append(links);
     if (body.incomplete) {
@@ -194,5 +207,4 @@ export const NAVIGATION_JS = `
   });
   window.addEventListener("popstate", route);
   window.addEventListener("pagehide", remember, {capture:true});
-  for (const link of preferences) link.addEventListener("click", preference);
 `;

@@ -72,7 +72,7 @@ export function pageHtml(t: AdminText, login: string, csrf: string, lang: string
   <div class="cell prefs">
     <button type="button" id="theme" aria-label="${h(t.themeToggle)}" data-k="theme"></button>
     <button type="button" id="lang" data-lang="${h(other)}" aria-label="${h(t.langToggle)}" data-k="lang"><span${lang === "de" ? ' class="on"' : ""}>DE</span> · <span${lang === "en" ? ' class="on"' : ""}>EN</span></button>
-    ${workspace ? `<a href="/workspace?lang=${h(lang)}">${lang === "de" ? "Arbeitsbereich" : "Workspace"}</a>` : ""}
+    ${workspace ? `<a href="/workspace">${lang === "de" ? "Arbeitsbereich" : "Workspace"}</a>` : ""}
     <span class="s muted who">${h(login)} · <a href="/oauth2/sign_out">${h(t.logout)}</a></span>
   </div>
 </header>

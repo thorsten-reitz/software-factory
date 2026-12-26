@@ -157,6 +157,7 @@ const {
 const { ADMIN_TEXT } = await import("./strings.ts");
 const { PAGE_JS, pageHtml } = await import("./page.ts");
 // Include the workspace contract in the same entry point used by PR and release CI.
+await import("./workspace-preference-api-tests.ts");
 await import("./workspace-tests.ts");
 await import("./workspace-map-tests.ts");
 await import("./workspace-store-tests.ts");

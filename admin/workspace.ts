@@ -2,6 +2,8 @@ import { escapeHtml as h, TOKENS, vars } from "./page.ts";
 import { ADMIN_TEXT } from "./strings.ts";
 import { historyScope } from "./workspace-links.ts";
 import { workHtml, WORK_CSS } from "./workspace-work.ts";
+import { PREFERENCES_CSS, preferenceLabels } from "./workspace-preference-view.ts";
+import type { preferenceState } from "./workspace-preference-api.ts";
 import type { MembershipView } from "./workspace-map.ts";
 
 const copy = {
@@ -99,19 +101,25 @@ function projectsHtml(lang: Language, access: Access, active?: MembershipView): 
     ${ordered.map(p => membershipCard(lang, p, p === active)).join("\n")}` : `<p>${t.noGrants}</p>`}`;
 }
 
-export function workspaceHtml(lang: Language, login: string, operator: boolean, params: URLSearchParams, access: Access): string {
-  const t = copy[lang];
-  const section = sections.find(s => params.get("view") === s) ?? "work";
-  const theme = params.get("theme") === "navy" ? "navy" : "light";
-  const otherTheme = theme === "light" ? "navy" : "light";
-  const otherLang = lang === "de" ? "en" : "de";
+export function workspaceHtml(login: string, operator: boolean, params: URLSearchParams, access: Access,
+                              settings: (project?: string) => ReturnType<typeof preferenceState>): string {
   const requested = params.getAll("project");
   const active = requested.length === 1 ? access.memberships.find(p => p.id === requested[0]) : undefined;
+  const { preferences: prefs, preferencesUnavailable } = settings(active?.id);
+  // Honour permitted legacy links on this page only. Never copy display
+  // choices to the URL of another destination or an item bookmark.
+  const asked = params.get("lang"), mode = params.get("theme");
+  const lang = (asked === "de" || asked === "en") && prefs.language.choices.includes(asked) ? asked : prefs.language.value;
+  const theme = (mode === "navy" || mode === "light") && prefs.theme.choices.includes(mode) ? mode : prefs.theme.value;
+  const t = copy[lang], labels = preferenceLabels[lang];
+  const ignored = Object.values(prefs).some(p => p.ignored) || !!(asked && lang !== asked || mode && theme !== mode);
+  const section = sections.find(s => params.get("view") === s) ?? (params.has("item") ? "work" : prefs.view.value);
+  const otherTheme = theme === "light" ? "navy" : "light";
+  const otherLang = lang === "de" ? "en" : "de";
   const projectParam = active ? "&amp;project=" + encodeURIComponent(active.id) : "";
-  const link = (view: Section, language = lang, mode = theme) =>
-    `/workspace?view=${view}&amp;lang=${language}&amp;theme=${mode}${projectParam}`;
+  const link = (view: Section) => `/workspace?view=${view}${projectParam}`;
   const label = t[section][0];
-  const content = section === "work" ? workHtml(lang, label) :
+  const content = section === "work" ? workHtml(lang, label, prefs.order) :
     `<h1>${label}</h1>` + (section === "projects" ? projectsHtml(lang, access, active) :
       (active ? `<p class="context-project"><strong class="active-project">${t.activeProject}</strong> ${h(active.name)} <code>${h(active.id)}</code></p>` : "") +
       `<div class="empty">${icon(section)}<h2>${t.context[1]}</h2><p>${t.context[2]}</p></div>`);
@@ -124,18 +132,20 @@ export function workspaceHtml(lang: Language, login: string, operator: boolean, 
 <title>${label} · ${t.title} · Software Factory</title>
 <link rel="stylesheet" href="/workspace/style.css">
 <script src="/workspace/session.js" defer></script>
+<script src="/workspace/preferences.js" defer></script>
 ${section === "work" ? '<script src="/workspace/work.js" defer></script>' : ""}
 ${section === "projects" && access.memberships.length ? '<script src="/workspace/projects.js" defer></script>' : ""}
 </head>
 <body data-login="${h(login)}" data-session="/workspace/session" data-operator="${operator}" data-revision="${h(access.revision)}" data-history="${historyScope(login, access.revision)}">
-<div id="app">
+<div id="app" data-view="${section}" data-project="${h(active?.id ?? "")}" data-order="${prefs.order.value}" data-order-version="${h(prefs.order.version)}">
 <a class="skip" href="#content">${t.skip}</a>
 <header><div class="wrap">
   <div class="brand"><svg aria-hidden="true" viewBox="0 0 24 24"><path d="M3 20V5h4v8l7-5v5l7-5v12H3zM7 17h1m4 0h1m4 0h1"/></svg> Software Factory</div>
   <div class="tools">
     ${operator ? `<a href="/?lang=${lang}">${t.console}</a>` : ""}
-    <a data-work-preference href="${link(section, otherLang)}" lang="${otherLang}" hreflang="${otherLang}">${otherLang === "en" ? "English" : "Deutsch"}</a>
-    <a data-work-preference href="${link(section, lang, otherTheme)}" aria-label="${ADMIN_TEXT[lang].themeToggle}">${t[otherTheme]}</a>
+    ${prefs.language.choices.includes(otherLang) ? `<a data-work-preference="language" href="${link(section)}&amp;lang=${otherLang}&amp;theme=${theme}" lang="${otherLang}" hreflang="${otherLang}">${otherLang === "en" ? "English" : "Deutsch"}</a>` : ""}
+    ${prefs.theme.choices.includes(otherTheme) ? `<a data-work-preference="theme" href="${link(section)}&amp;lang=${lang}&amp;theme=${otherTheme}" aria-label="${ADMIN_TEXT[lang].themeToggle}">${t[otherTheme]}</a>` : ""}
+    <button type="button" aria-haspopup="dialog" id="open-preferences">${labels.title}</button>
     <strong>@${h(login)}</strong>
     <a href="/oauth2/sign_out">${ADMIN_TEXT[lang].logout}</a>
   </div>
@@ -145,16 +155,18 @@ ${section === "projects" && access.memberships.length ? '<script src="/workspace
     ${sections.map(s => `<a href="${link(s)}"${section === s ? ' aria-current="page"' : ""}>${icon(s)}${t[s][0]}</a>`).join("\n    ")}
   </nav>
   <main id="content" tabindex="-1">
+    ${preferencesUnavailable || ignored ? `<p class="settings-warning" role="status">${preferencesUnavailable ? labels.unavailable : labels.ignored}</p>` : ""}
     ${content}
   </main>
 </div>
+<dialog id="preferences" aria-labelledby="preferences-title"></dialog>
 </div>
 </body></html>`;
 }
 
 export const WORKSPACE_CSS = `
-:root { color-scheme: light; ${vars(TOKENS.light)} }
-:root[data-theme=navy] { color-scheme: dark; ${vars(TOKENS.navy)} }
+:root,dialog[data-theme=light] { color-scheme: light; ${vars(TOKENS.light)} }
+:root[data-theme=navy],dialog[data-theme=navy] { color-scheme: dark; ${vars(TOKENS.navy)} }
 * { box-sizing:border-box }
 body { margin:0; font:1rem/1.55 system-ui,sans-serif; background:var(--ground); color:var(--fg); overflow-wrap:anywhere }
 a { color:var(--accent); text-underline-offset:.22em; padding:.45rem .2rem }
@@ -213,6 +225,7 @@ code { font: .9em ui-monospace,monospace; color:var(--muted) }
 .repositories li span { color:var(--muted); font-size:.875rem }
 .repositories li small { flex-basis:100%; font-size:.875rem }
 ${WORK_CSS}
+${PREFERENCES_CSS}
 @media (max-width:48rem) {
   .layout { grid-template-columns:minmax(0,1fr) }
   nav { display:flex; flex-wrap:wrap; gap:.5rem }

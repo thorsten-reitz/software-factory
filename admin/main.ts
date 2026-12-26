@@ -29,6 +29,8 @@ import { workspaceFacts } from "./workspace-facts.ts";
 import { PROJECTS_JS } from "./workspace-projects.ts";
 import type { QueueSources } from "./workspace-queue.ts";
 import { WORK_JS } from "./workspace-work.ts";
+import { preferenceRequest, preferenceState } from "./workspace-preference-api.ts";
+import { PREFERENCES_JS } from "./workspace-preference-view.ts";
 import { workspaceQuery } from "./workspace-scope.ts";
 import { WORKSPACE_CSS, deniedHtml, workspaceHtml } from "./workspace.ts";
 import { SESSION_JS } from "./session-guard.ts";
@@ -823,8 +825,14 @@ export function createHandler(getConfig: (strict?: boolean) => Config, github = 
       const result = await workspaceQuery(() => getConfig(true), req, url, readIssues, adminSecret, queue);
       return json(result.status, result.body);
     }
+    if (url.pathname === "/workspace/preferences") {
+      const out = await preferenceRequest(() => getConfig(true), req, url.searchParams, {
+        secret: adminSecret, token: csrfToken, allowed: postAllowed,
+      });
+      return json(out.status, out.body);
+    }
     const home = req.method === "GET" && url.pathname === "/";
-    const workspace = req.method === "GET" && ["/workspace", "/workspace/session", "/workspace/session.js", "/workspace/projects.js", "/workspace/work.js", "/workspace/style.css"].includes(url.pathname);
+    const workspace = req.method === "GET" && ["/workspace", "/workspace/session", "/workspace/session.js", "/workspace/projects.js", "/workspace/work.js", "/workspace/preferences.js", "/workspace/style.css"].includes(url.pathname);
     const asked = url.searchParams.get("lang");
     let cfg: Config;
     let current = true;
@@ -854,7 +862,12 @@ export function createHandler(getConfig: (strict?: boolean) => Config, github = 
     }
     if (workspace && member) {
       switch (url.pathname) {
-        case "/workspace": return text(200, workspaceHtml(lang, member.login, !!login, url.searchParams, member), "text/html");
+        case "/workspace": {
+          const active = member;
+          const html = workspaceHtml(active.login, !!login, url.searchParams, active, id => preferenceState(cfg, active, id));
+          return text(200, html, "text/html");
+        }
+        case "/workspace/preferences.js": return text(200, PREFERENCES_JS, "text/javascript");
         case "/workspace/session": return json(200, { login: member.login, operator: !!login, revision: member.revision });
         case "/workspace/session.js": return text(200, SESSION_JS, "text/javascript");
         case "/workspace/work.js": return text(200, WORK_JS, "text/javascript");
@@ -863,7 +876,7 @@ export function createHandler(getConfig: (strict?: boolean) => Config, github = 
       }
     }
     if (home && member && !login) {
-      return new Response(null, { status: 303, headers: { ...SECURITY_HEADERS, location: "/workspace?lang=" + lang } });
+      return new Response(null, { status: 303, headers: { ...SECURITY_HEADERS, location: asked === lang ? "/workspace?lang=" + lang : "/workspace" } });
     }
     if (!login || workspace) {
       log("admin:denied", { user: (req.headers.get("x-forwarded-user") ?? "").slice(0, 60), path: url.pathname });

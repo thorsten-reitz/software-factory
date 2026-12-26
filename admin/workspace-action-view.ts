@@ -82,7 +82,8 @@ const copy = {
 };
 
 export const ACTION_JS = `
-  const actionText = ${JSON.stringify(copy)}[lang];
+  const actionLabels = ${JSON.stringify(copy)};
+  let actionText = actionLabels[lang];
 
   function actionResult(root, selection, result) {
     const { item } = selection;

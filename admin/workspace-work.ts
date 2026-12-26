@@ -3,6 +3,7 @@
 import { ACTION_CSS, ACTION_JS } from "./workspace-action-view.ts";
 import { DETAIL_CSS, DETAIL_JS } from "./workspace-detail.ts";
 import { NAVIGATION_JS } from "./workspace-navigation.ts";
+import type { ResolvedPreferences } from "./workspace-preferences.ts";
 
 const copy = {
   en: {
@@ -53,7 +54,7 @@ const copy = {
   },
 };
 
-export function workHtml(lang: keyof typeof copy, title: string) {
+export function workHtml(lang: keyof typeof copy, title: string, order: ResolvedPreferences["order"]) {
   const t = copy[lang];
   const options = (keys: (keyof typeof t)[]) => keys.map(k => `<option value="${k}">${t[k]}</option>`).join("");
   return `<div id="work-list"><div class="work-head"><h1>${title}</h1>
@@ -64,7 +65,7 @@ export function workHtml(lang: keyof typeof copy, title: string) {
     <label>${t.search}<input id="work-search" type="search" autocomplete="off" spellcheck="false" placeholder="${t.placeholder}"></label>
     <label>${t.project}<select id="work-project" autocomplete="off"><option value="">${t.allProjects}</option></select></label>
     <label>${t.assignment}<select id="work-assignment" autocomplete="off">${options(["all","mine","others","unassigned","unknown"])}</select></label>
-    <label>${t.sort}<select id="work-sort" autocomplete="off">${options(["priority","oldest","newest"])}</select></label>
+    <label>${t.sort}<select id="work-sort" autocomplete="off">${order.choices.map(k => `<option value="${k}"${k === order.value ? " selected" : ""}>${t[k as keyof typeof t]}</option>`).join("")}</select></label>
     <button id="work-reset" type="button">${t.reset}</button>
   </fieldset>
   <div id="work-status" role="status"><h2>${t.decisions}</h2><p>${t.loading}</p></div>
@@ -124,15 +125,26 @@ ${ACTION_CSS}
 
 export const WORK_JS = `
 (() => {
-  const lang = document.documentElement.lang;
-  const t = ${JSON.stringify(copy)}[lang];
+  const workLabels = ${JSON.stringify(copy)};
+  const settings = window.workspacePreferences;
+  let lang = document.documentElement.lang;
+  let t = workLabels[lang];
   const {login, revision} = document.body.dataset;
   const get = id => document.getElementById("work-" + id);
   const filters = get("filters"), search = get("search"), project = get("project");
   const assignment = get("assignment"), sort = get("sort"), mine = get("mine");
   const results = get("results"), status = get("status"), refresh = get("refresh");
   const groups = ["decisions", "waiting", "delegated", "drafts"];
-  const relative = new Intl.RelativeTimeFormat(lang, { style:"short", numeric:"auto" });
+  let relative = new Intl.RelativeTimeFormat(lang, { style:"short", numeric:"auto" });
+  const defaultOrder = settings?.app.order || "priority";
+  const projectNames = new Intl.Collator(lang, { numeric:true, sensitivity:"base" });
+  function useLanguage(language) {
+    if (lang === language) return;
+    lang = language;
+    t = workLabels[lang];
+    actionText = actionLabels[lang];
+    relative = new Intl.RelativeTimeFormat(lang, { style:"short", numeric:"auto" });
+  }
   const projects = new Map();
   let queue, selected, generation = 0, nextRefresh = 0, updated;
   function el(tag, text, className) {
@@ -183,7 +195,12 @@ export const WORK_JS = `
     const query = search.value.trim().toLowerCase();
     const visible = queue.items.filter(item => matches(item, query));
     // Server order is priority, then oldest. Unknown dates stay last in either direction.
-    if (sort.value !== "priority") visible.sort((a, b) => {
+    if (sort.value === "project") {
+      // A shared item remains a single row. The earliest project name breaks
+      // the ambiguity in All projects. Equal keys retain server priority.
+      const first = i => project.value || i.projects.map(id => projects.get(id)).sort(projectNames.compare)[0];
+      visible.sort((a,b) => projectNames.compare(first(a), first(b)));
+    } else if (sort.value !== "priority") visible.sort((a, b) => {
       const x = Date.parse(a.since), y = Date.parse(b.since);
       if (!Number.isFinite(x) || !Number.isFinite(y)) return Number.isFinite(y) - Number.isFinite(x);
       return sort.value === "oldest" ? x - y : y - x;
@@ -219,7 +236,7 @@ export const WORK_JS = `
     selected = selectedProject = undefined;
     project.value = search.value = "";
     assignment.value = "all";
-    sort.value = "priority";
+    sort.value = defaultOrder;
     mine.checked = false;
     render();
   }
@@ -310,12 +327,17 @@ export const WORK_JS = `
     refresh.setAttribute("aria-disabled", "false");
   }
   refresh.addEventListener("click", () => { if (refresh.getAttribute("aria-disabled") !== "true") load(); });
-  get("reset").addEventListener("click", reset);
-  search.addEventListener("input", () => render());
-  project.addEventListener("change", () => {
+  function changeProject() {
     selected = selectedProject = undefined;
+    if (settings && project.value !== settings.app.project) {
+      remember();
+      return settings.reload(project.value);
+    }
     render();
-  });
+  }
+  get("reset").addEventListener("click", () => { reset(); changeProject(); });
+  search.addEventListener("input", () => render());
+  project.addEventListener("change", changeProject);
   for (const input of [assignment, sort, mine]) input.addEventListener("change", () => render());
   window.addEventListener("session-ended", purge);
   window.addEventListener("session-unavailable", purge);
