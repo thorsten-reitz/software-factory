@@ -13,9 +13,11 @@ export type PolicySource = ReleaseSource & {
   anchor: Pin; issuer: string; audience: string; publicKey: string; projects: string[];
   /** Reviewed host exception only. Never read this list from a signed payload. */
   allowAuthorSignoff?: string[];
+  /** One trusted source for reusable rules per organisation. Explicit projects take precedence. */
+  experimentOrganisation?: string;
 };
 export type Statement = Pin & {
-  format: "factory-policy-release/v1"; issuer: string; audience: string; source: string;
+  format: "factory-policy-release/v1" | "factory-policy-release/v2"; issuer: string; audience: string; source: string;
   repo: string; repoId: number; issuedAt: number;
   previous?: Pin & { digest: string };
   notices: NonNullable<PolicyInputs["notices"]>;
@@ -50,19 +52,27 @@ const coverage = object({
   mandatoryBaseline: object({ id, revision: positive }),
   targets: array(object({ project, repositories: array(repo, 0, true), offerings: array(project, 0, true) }), 1),
 }, ["mandatoryBaseline"]);
-const envelope = object({
+const empty: Schema = { type: "array", minItems: 0, maxItems: 0, items: project };
+const experiments = object({
+  compatibility: id, mandatoryBaseline: object({ id, revision: positive }), targets: empty,
+  experimentRule: object({
+    id, revision: positive, organisation: project,
+    allowedData: array({ type: "string", enum: ["public", "synthetic", "internal"] }, 1, true),
+  }),
+});
+const envelope = (automatic: boolean) => object({
   signature: string("^[A-Za-z0-9_-]{86}$"),
   manifest: object({
-    format: { type: "string", const: "factory-policy-release/v1" },
+    format: { type: "string", const: automatic ? "factory-policy-release/v2" : "factory-policy-release/v1" },
     source: id, issuer: id, audience: id, repo, repoId: positive, issuedAt: time,
     ...release, previous: object({ ...release, digest: hash }),
     notices: array(object({
       type: { type: "string", enum: ["withdraw", "require"] }, revision: release.commit,
-      project, repo, action: { type: "string", enum: [...policyActions] }, effectiveAt: time,
+      project: automatic ? { type: "string", const: "*" } : project, repo, action: { type: "string", enum: [...policyActions] }, effectiveAt: time,
     }, ["repo", "action"])),
     bundle: object({
-      sha256: hash, coverage, effectiveAt: time, expiresAt: positive,
-      approval: object({ author: id, reviewer: id, projects, approvedAt: time, expiresAt: positive }),
+      sha256: hash, coverage: automatic ? experiments : coverage, effectiveAt: time, expiresAt: positive,
+      approval: object({ author: id, reviewer: id, projects: automatic ? empty : projects, approvedAt: time, expiresAt: positive }),
     }),
   }, ["bundle", "previous"]),
 });
@@ -70,7 +80,8 @@ const envelope = object({
 export function verifyRelease(source: PolicySource, name: string, header: ReleaseHeader, now: number): Verified {
   ensure(typeof header.body === "string" && Buffer.byteLength(header.body) <= 128 * 1024);
   const parsed = parseCatalogueJSON(Buffer.from(header.body));
-  checkShape(envelope, parsed, "release");
+  const automatic = (parsed as { manifest?: Statement })?.manifest?.format === "factory-policy-release/v2";
+  checkShape(envelope(automatic), parsed, "release");
   const { signature, manifest: m } = parsed as { signature: string; manifest: Statement };
   const key = createPublicKey(source.publicKey);
   const message = canonicalJSON(m);
@@ -81,7 +92,10 @@ export function verifyRelease(source: PolicySource, name: string, header: Releas
     m.repo.toLowerCase() === source.repo.toLowerCase() && m.repoId === source.repoId &&
     m.tag === header.tag && m.commit === header.commit && m.issuedAt <= now);
   ensure(m.bundle || m.notices.length);
-  for (const notice of m.notices) ensure(source.projects.includes(notice.project));
+  if (automatic) {
+    ensure(source.experimentOrganisation && (!m.bundle ||
+      m.bundle.coverage.experimentRule?.organisation === source.experimentOrganisation));
+  } else for (const notice of m.notices) ensure(source.projects.includes(notice.project));
   if (m.bundle) {
     const { approval, coverage, effectiveAt, expiresAt } = m.bundle;
     const ids = coverage.targets.map(t => t.project);

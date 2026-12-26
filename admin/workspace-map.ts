@@ -12,7 +12,12 @@ export type Defaults = Pick<PreferenceValues, "language" | "theme">;
 type Choices = { [K in PreferenceKey]?: PreferenceValues[K][] };
 type Named = { id: string; name: string };
 type Offering = Named & { defaults?: Partial<PreferenceValues> };
-type Project = Named & { offerings: string[]; primary?: string; repositories: string[]; defaults?: Partial<PreferenceValues> };
+export type PolicyFacts = {
+  kind: "experiment" | "standard";
+  data: "public" | "synthetic" | "internal" | "sensitive" | "customer";
+  production: boolean; customerObligations: boolean; requiresProfile: boolean;
+};
+type Project = Named & { policyFacts?: PolicyFacts; offerings: string[]; primary?: string; repositories: string[]; defaults?: Partial<PreferenceValues> };
 type Grant = { login: string; project: string; role: Role };
 export type WorkspaceMap = {
   organisation: Named & { defaults: Defaults & Partial<PreferenceValues>; choices?: Choices };
@@ -67,6 +72,18 @@ function choices(value: unknown, defaults: Partial<PreferenceValues>): Choices {
   return result;
 }
 
+// Only facts from the reviewed, revision-bound map can qualify a project.
+// Never turn an absent declaration into a set of permissive defaults.
+function policyFacts(value: unknown, path: string): PolicyFacts {
+  const facts = fields(value, path, ["kind", "data", "production", "customerObligations", "requiresProfile"]);
+  const { kind, data, production, customerObligations, requiresProfile } = facts;
+  check((kind === "standard" || kind === "experiment") &&
+    (data === "public" || data === "synthetic" || data === "internal" || data === "sensitive" || data === "customer") &&
+    typeof production === "boolean" && typeof customerObligations === "boolean" && typeof requiresProfile === "boolean",
+    path + " requires a project kind, data classification and explicit production, customer and profile declarations");
+  return { kind, data, production, customerObligations, requiresProfile };
+}
+
 function references(input: unknown, path: string, resolve: (key: string) => string | undefined) {
   const seen = new Set<string>();
   return rows(input, path, (item, at) => {
@@ -115,13 +132,14 @@ export function validateMap(raw: unknown, repos: string[]): WorkspaceMap {
     repositories.set(repo.toLowerCase(), repo);
   }
   const projects = rows(map.projects, "projects", (item, path) => {
-    const row = fields(item, path, ["id", "name", "defaults", "offerings", "primary", "repositories"]);
+    const row = fields(item, path, ["id", "name", "defaults", "offerings", "primary", "repositories", "policyFacts"]);
     const linked = references(row.offerings, path + ".offerings", id => offeringIds.has(id) ? id : undefined);
     const primary = row.primary === undefined && linked.length === 1 ? linked[0] : row.primary;
     check(linked.length ? typeof primary === "string" && linked.includes(primary) : primary === undefined,
       path + ".primary must identify one linked offering when offerings are assigned");
     return {
       ...named(row, path), ...overrides(row, path), offerings: linked,
+      ...(row.policyFacts === undefined ? {} : { policyFacts: policyFacts(row.policyFacts, path + ".policyFacts") }),
       ...(typeof primary === "string" ? { primary } : {}),
       repositories: references(row.repositories, path + ".repositories", repo => repositories.get(repo.toLowerCase())),
     };

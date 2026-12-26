@@ -146,6 +146,7 @@ export function inspectResolved(scope: PolicyScope, data: PolicyInputs, result: 
     return {
       id, mode, reasons,
       current: !preview && revision !== null && !reasons.length,
+      ...(row?.automatic === true && row.ismsApproved === true && { automatic: true }),
       revision: !revision || mode === "foss" || sha.test(revision) ? revision : ref("revision", revision),
       ...(instant(row?.effectiveAt) && { effectiveAt: row.effectiveAt }),
       ...(instant(row?.expiresAt) && { expiresAt: row.expiresAt }),

@@ -149,6 +149,49 @@ function scopedPlan() {
   };
 }
 
+function automaticPlan() {
+  const plan = scopedPlan();
+  const project = { ...plan.projects[0], profiles: [] as Pin[], automaticBaseline: pin("BASE") };
+  const projects = [project, { ...plan.projects[0], id: "strict", profiles: [pin("PROJECT-LIMIT")] }];
+  return { ...plan, projects };
+}
+
+test("#174 inherit organisation-only measures once while retaining offering and work-item requirements", () => {
+  const doc = example(), plan = automaticPlan();
+  doc.measures.find(m => m.id === "TOM-ACCESS-REVIEW")!.applicability.levels = ["organisation"];
+  plan.profiles.push(profile("REVIEW", [], [pin("TOM-ACCESS-REVIEW")]));
+  plan.organisation.profiles = [pin("REVIEW")];
+  Object.assign(plan.projects[0], { automaticBaseline: pin("REVIEW") });
+  const result = composeProfiles([doc], plan, { ...target, workItem: "one" });
+  assert.equal(result.ownerRef, "project.owner");
+  assert.deepEqual(result.measures.find(m => m.measure.id === "TOM-ACCESS-REVIEW")!.origins, [
+    { level: "organisation", id: "org", path: [pin("REVIEW")] },
+  ]);
+  const transfer = result.measures.find(m => m.measure.id === "TOM-TRANSFER")!;
+  assert.deepEqual(transfer.origins.map(o => o.id), ["first", "second", "one"]);
+  assert.deepEqual(transfer.origins.at(-1)?.narrow, { allowedDestinations: ["example-review-space"] });
+  const strict = composeProfiles([doc], plan, { project: "strict" });
+  assert.ok(strict.profiles.some(p => p.id === "PROJECT-LIMIT"));
+  assert.ok(!result.profiles.some(p => p.id === "PROJECT-LIMIT"));
+});
+
+test("#174 require an exact organisation baseline pin and an unambiguous project assignment", () => {
+  const reject = (mutate: (plan: ReturnType<typeof automaticPlan>) => void) => {
+    const plan = automaticPlan();
+    mutate(plan);
+    // Reject even when the caller selects another project in the same plan.
+    assert.throws(() => composeProfiles([example()], plan, { project: "strict" }), CompositionError);
+  };
+  reject(p => p.organisation.profiles = []);
+  reject(p => p.organisation.profiles.push(pin("BASE")));
+  reject(p => Reflect.deleteProperty(p.projects[0], "automaticBaseline"));
+  reject(p => Reflect.deleteProperty(p.projects[0], "profiles"));
+  reject(p => Reflect.deleteProperty(p.projects[0], "ownerRef"));
+  reject(p => p.projects[0].profiles.push(pin("PROJECT-LIMIT")));
+  for (const automaticBaseline of [true, null, { id: "BASE" }, pin("BASE", 2), pin("CUSTOMER")])
+    reject(p => Object.assign(p.projects[0], { automaticBaseline }));
+});
+
 test("#163 keep review and private destination contributions on one unchanged TOM", () => {
   const doc = example();
   // In this test the example review space is a private repository.

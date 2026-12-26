@@ -59,9 +59,11 @@ export const PROJECTS_JS = `
     return line;
   }
   function overview(project) {
-    const heading = element("h3", t.heading);
+    const summary = [];
+    if (project.baseline) summary.push(window.workspaceSecurity.baseline(project.baseline, document.documentElement.lang));
+    summary.push(element("h3", t.heading));
     if (!Array.isArray(project.repositories)) throw new Error("Missing repositories");
-    if (!project.repositories.length) return [heading, element("p", t.empty)];
+    if (!project.repositories.length) return [...summary, element("p", t.empty)];
     const list = document.createElement("ul");
     for (const repo of project.repositories) {
       if (typeof repo.repo !== "string" || !["allowed", "read-only", "runner-trust", "no-clarification"].includes(repo.reason))
@@ -71,7 +73,7 @@ export const PROJECTS_JS = `
       window.workspaceSecurity?.mount(row, { project:project.id, repo:repo.repo }, document.documentElement.lang);
       list.append(row);
     }
-    return [heading, counts("p", project.counts), list];
+    return [...summary, counts("p", project.counts), list];
   }
   async function load() {
     if (sessionGuard.closed) return;

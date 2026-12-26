@@ -11,6 +11,7 @@ export type Profile = Omit<Catalogue["profile"], "measures"> & {
 type Assignment = { id: string; profiles: Pin[] };
 type Project = Assignment & {
   ownerRef: "project.owner"; offerings: string[]; workItems: Assignment[];
+  automaticBaseline?: Pin;
 };
 export type Plan = {
   profiles: Profile[]; organisation: Assignment; offerings: Assignment[]; projects: Project[];
@@ -28,16 +29,15 @@ const profile = object({
   measures: array(object({ ...$defs.pin.properties, narrow: $defs.parameters }, ["id", "revision"])),
 });
 const optional = array($defs.pin);
-const mandatory = array($defs.pin, 1);
 const planShape = {
   $defs, ...object({
     profiles: array(profile),
     organisation: object({ id: workspaceId, profiles: optional }),
     offerings: array(object({ id: workspaceId, profiles: optional })),
     projects: array(object({
-      id: workspaceId, profiles: mandatory, ownerRef: { type: "string", const: "project.owner" },
+      id: workspaceId, profiles: optional, automaticBaseline: $defs.pin, ownerRef: { type: "string", const: "project.owner" },
       offerings: array(workspaceId), workItems: array(object({ id: $defs.identifier, profiles: optional })),
-    }), 1),
+    }, ["id", "profiles", "ownerRef", "offerings", "workItems"]), 1),
   }),
 };
 const targetShape = object({ project: workspaceId, workItem: $defs.identifier }, ["project"]);

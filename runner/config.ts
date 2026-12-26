@@ -229,7 +229,7 @@ function checkPolicySources(cfg: Config) {
   const excluded = [...(cfg.repos ?? []), cfg.factoryRepo ?? "", pipelines].map(r => String(r).trim().toLowerCase());
   check(object(cfg.policySources));
   for (const [name, source] of Object.entries(cfg.policySources!)) {
-    check(id(name) && object(source, ["repo", "repoId", "app", "anchor", "issuer", "audience", "publicKey", "projects", "allowAuthorSignoff"]));
+    check(id(name) && object(source, ["repo", "repoId", "app", "anchor", "issuer", "audience", "publicKey", "projects", "allowAuthorSignoff", "experimentOrganisation"]));
     reserve("source", name);
     const { repo, repoId, app, anchor, issuer, audience, publicKey, projects } = source;
     check(typeof repo === "string" && REPO_NAME.test(repo) && !excluded.includes(repo.toLowerCase()));
@@ -238,7 +238,11 @@ function checkPolicySources(cfg: Config) {
     reserve("repoId", repoId);
     check(object(anchor, ["tag", "commit"]) && typeof anchor.tag === "string" && anchor.tag.length <= 64 &&
       /^v[0-9]+\.[0-9]+\.[0-9]+$/.test(anchor.tag) && typeof anchor.commit === "string" && /^[a-f0-9]{40}$/.test(anchor.commit));
-    check(Array.isArray(projects) && projects.length && projects.length <= 4096);
+    if (source.experimentOrganisation !== undefined) {
+      check(typeof source.experimentOrganisation === "string" && /^[a-z0-9][a-z0-9._-]{0,127}$/.test(source.experimentOrganisation));
+      reserve("experimentOrganisation", source.experimentOrganisation);
+    }
+    check(Array.isArray(projects) && (projects.length || source.experimentOrganisation) && projects.length <= 4096);
     for (const project of projects) {
       check(typeof project === "string" && /^[a-z0-9][a-z0-9._-]{0,127}$/.test(project));
       reserve("project", project);

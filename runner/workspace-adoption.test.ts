@@ -161,3 +161,56 @@ test("#167 after an uncertain response read the confirmed decision and never dou
   await stage({ restricted: true });
   assert.equal((await review("author", b)).status, "review");
 });
+
+test("#174 scoped project setup, Security and My Work agree on the automatic decision", async t => {
+  const f = adoptionFixture(t, { experiments: true });
+  await f.stage({ projects: [b] });
+  await f.stage({ automatic: true, restricted: true });
+  const host = adoption(f.load);
+  const handle = createHandler(f.load, undefined, async () => [], { read: async () => [], historical: async () => null });
+  const get = async (login: string, route: string, expected = 200) => {
+    const response = await handle(new Request(origin + "/workspace/" + route, { headers: { "x-forwarded-user": login } }));
+    assert.equal(response.status, expected);
+    assert.equal(response.headers.get("cache-control"), "no-store");
+    const raw = await response.text();
+    assert.doesNotMatch(raw, privateData);
+    assert.doesNotMatch(raw, /policyFacts|customerObligations|allowedData|experimentRule|requiresProfile/);
+    if (login === "partial") for (const hidden of [repo, rb, b, c]) assert.ok(!raw.includes(hidden));
+    return JSON.parse(raw);
+  };
+  const path = (login: string) => new URLSearchParams({
+    project: a, revision: f.revision, scope: historyScope(login, f.revision),
+  });
+  const project = async (login: string) => (await get(login, "projects?project=" + a)).projects[0].baseline;
+  assert.equal((await project("partial")).status, "automatic-pending");
+  assert.equal(host.history(a).length, 0);
+  assert.equal(host.apply().activated, 2);
+  for (const login of ["owner", "contributor", "auditor", "partial"]) {
+    const summary = await project(login);
+    assert.equal(summary.status, "automatic");
+    assert.ok(Number.isSafeInteger(summary.at) && summary.checkedAt >= summary.at);
+    assert.doesNotMatch(JSON.stringify(summary), /author|reviewer|correlation|token|review|commit|digest/);
+    const inspect = "security?" + path(login) + "&repo=";
+    const personal = await get(login, inspect + ra);
+    assert.ok(personal.actions[0].projects[0].automatic && personal.actions[0].projects[0].current);
+    assert.equal(personal.actions[0].sharedHold, false);
+    const preview = await get(login, inspect + ra + "&preview=1");
+    assert.ok(preview.actions[0].projects[0].automatic && !preview.actions[0].projects[0].current);
+    assert.ok(!preview.actions[0].reasons.includes("owner-approval-required"));
+    const shared = await get(login, inspect + repo, login === "partial" ? 404 : 200);
+    if (login !== "partial") {
+      assert.equal(shared.actions[0].sharedHold, true);
+      assert.deepEqual(shared.actions[0].projects.map((p: { automatic?: boolean }) => !!p.automatic), [true, false]);
+    }
+  }
+  const automatic = await get("owner", "adoption?" + path("owner"));
+  assert.equal(automatic.status, "automatic");
+  assert.ok(!automatic.review && !automatic.token);
+  await get("auditor", "adoption?" + path("auditor"), 403);
+  assert.deepEqual((await get("owner", "work")).items, []);
+  f.draft.projects.find(p => p.id === a)!.policyFacts!.customerObligations = true;
+  f.publish();
+  await get("owner", "projects?revision=" + f.revision, 409);
+  assert.equal((await project("partial")).status, "owner-required");
+  assert.equal(host.history(a).length, 1);
+});

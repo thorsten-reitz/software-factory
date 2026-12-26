@@ -2,6 +2,8 @@
 
 The factory host holds the authoritative copy of project memberships. The authoring repository can be offline. Only a host maintainer can inspect the complete map or activate a change. The browser has no grant editor or activation endpoint.
 
+For experiments, include [reviewed project facts](experiment-baselines.md) in the host map. These facts do not grant access.
+
 ## Try the synthetic example
 
 The [example map](../workspace-map.example.json) uses two projects with the same display name, a shared repository and a third project without an offering. Use a disposable host configuration for the walkthrough. **Never enable the example accounts on a live host.** This exercise uses the same entry point as `factory-admin workspace` and makes no GitHub calls. Run it from the checkout on a host with Bun and jq.

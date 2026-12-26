@@ -2,6 +2,7 @@
 // the authenticated login and data sources, never a grant or a previous result.
 import { createHash } from "node:crypto";
 import type { Config } from "../runner/config.ts";
+import { adoption, type BaselineStatus } from "../runner/security-adoption.ts";
 import { readRunnerState } from "../runner/control.ts";
 import { trustedByRunner } from "../runner/issues.ts";
 import { appFor } from "../runner/github-app.ts";
@@ -86,6 +87,16 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
       }));
     }
     const fresh = refresh(member.revision, cfg.label);
+    // Read the signed-in member's projects only, including experiments with
+    // no visible repository yet. A failed status check grants no authority
+    // and does not break the existing repository and issue overview.
+    let baselines: Map<string, BaselineStatus> | undefined;
+    if (selected.length) {
+      try { baselines = adoption(currentConfig).baselines(member.revision, selected.map(p => p.id)); }
+      catch { /* No private validation errors in the workspace. */ }
+      current(member.revision);
+    }
+    const checkedAt = Date.now();
     const projects = selected.map(({ id, name, visible }) => {
       const total = { open: 0, clarifications: 0 };
       const repositories = visible.map(({ repo }) => {
@@ -97,7 +108,12 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
         return { repo, counts: work, actions: reason === "allowed" ? ["read", "answer"] : ["read"], reason };
       });
       const actions = repositories.some(r => r.reason === "allowed") ? ["read", "answer"] : ["read"];
-      return { id, name, counts: total, actions, repositories };
+      const card = { id, name, counts: total, actions, repositories };
+      if (!baselines) return { ...card, baseline: { status: "unavailable", checkedAt } };
+      const baseline = baselines.get(id);
+      if (!baseline) return card;
+      const { status, at, effectiveAt, expiresAt } = baseline;
+      return { ...card, baseline: { status, at, effectiveAt, expiresAt, checkedAt } };
     });
     return { login: member.login, revision: member.revision, projects };
   }

@@ -38,6 +38,7 @@ function validateChain(chain: Verified[], source: PolicySource) {
     else follows(chain[i - 1], row);
     ensure(!commits.has(row.header.commit));
     commits.add(row.header.commit);
+    if (row.statement.bundle?.coverage.experimentRule) latest.set("*", row.header.commit);
     for (const target of row.statement.bundle?.coverage.targets ?? [])
       latest.set(target.project, row.header.commit);
     // Requiring the latest applicable release later is valid. A new notice
@@ -93,17 +94,17 @@ async function discover(source: PolicySource, name: string, known: Verified[], r
 }
 
 const file = (root: string, row: Verified) => join(root, row.header.commit + ".json");
-function checked(bytes: Uint8Array, row: Verified, bindings?: Bindings, known = new Map<string, string>()) {
+function checked(bytes: Uint8Array, row: Verified, bindings?: Bindings, known = new Map<string, string>(), project?: string) {
   const bundle = row.statement.bundle!;
   ensure(bytes.length <= maxBytes && digest(bytes) === bundle.sha256);
-  return checkPayload(bytes, bundle.coverage, bindings, known);
+  return checkPayload(bytes, bundle.coverage, bindings, known, project);
 }
 
 export function readCache(cfg: Config, name: string, now: number) {
   const { root, chain, staged } = journal(cfg, name, now);
-  function payload(row: Verified, bindings: Bindings) {
+  function payload(row: Verified, bindings: Bindings, project?: string) {
     ensure(chain.includes(row) && row.statement.bundle && staged.has(row.header.commit));
-    return checked(regular(file(root, row), maxBytes, true).data, row, bindings);
+    return checked(regular(file(root, row), maxBytes, true).data, row, bindings, undefined, project);
   }
   // The client cannot nominate a pin. A more recent pending download is
   // never a preview, but its authenticated notices still apply.
@@ -112,23 +113,30 @@ export function readCache(cfg: Config, name: string, now: number) {
       staged.has(header.commit) && bundle?.coverage.bindingRevision === revision &&
       bundle.coverage.targets.some(t => t.project === project));
   }
+  // A future release does not pre-empt the rule in force. The signed rule
+  // can stop eligibility immediately, but activation still needs staged bytes.
+  function experiment(at?: number) {
+    return chain.findLast(({ header, statement: { bundle } }) => bundle?.coverage.experimentRule &&
+      (at === undefined ? staged.has(header.commit) : bundle.effectiveAt <= at));
+  }
   // Historical comparison only. Repackaging a withdrawn project alongside
   // different peers or changing its display text cannot restore its rules.
-  function ruleDigest(row: Verified, project: string, action?: PolicyAction) {
+  function ruleDigest(row: Verified, project: string, action?: PolicyAction, bindings?: Bindings) {
     ensure(chain.includes(row) && row.statement.bundle && staged.has(row.header.commit));
-    const { catalogues, plan } = checked(regular(file(root, row), maxBytes, true).data, row);
+    const { catalogues, plan } = row.statement.bundle.coverage.experimentRule && bindings
+      ? payload(row, bindings, project) : checked(regular(file(root, row), maxBytes, true).data, row);
     const compiled = prepareComposition(catalogues, plan);
-    const assignment = plan.projects.find(p => p.id === project);
+    const assignment = row.statement.bundle.coverage.experimentRule ? plan.projects[0] : plan.projects.find(p => p.id === project);
     ensure(assignment);
     const items = assignment.workItems.map(i => i.id).sort();
     return digest(canonicalJSON([undefined, ...items].map(workItem => {
-      const graph = compiled.project({ project, workItem });
+      const graph = compiled.project({ project: assignment.id, workItem });
       const rules = graph.measures.filter(m => !action || relevant(action, m.measure.action));
       return { workItem, rules: rules.map(({ digest, origins }) => ({ digest, origins })) };
     })));
   }
   const staging = digest(canonicalJSON([...staged].sort()));
-  return { chain, payload, latestStaged, ruleDigest, staging };
+  return { chain, payload, latestStaged, experiment, ruleDigest, staging };
 }
 
 export async function refreshSource(cfg: Config, name: string, reader: ReleaseReader,
