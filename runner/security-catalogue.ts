@@ -7,9 +7,9 @@ import { CatalogueError, checkShape } from "./security-catalogue/shape.ts";
 export { CatalogueError };
 const schema = JSON.parse(readFileSync(new URL("./security-catalogue/v1.schema.json", import.meta.url), "utf8"));
 
-type Pin = { id: string; revision: number };
-type Level = "organisation" | "offering" | "project" | "work-item";
-type Parameters = {
+export type Pin = { id: string; revision: number };
+export type Level = "organisation" | "offering" | "project" | "work-item";
+export type Parameters = {
   allowedProviders?: string[]; allowedTools?: string[]; allowedDestinations?: string[]; maxApprovalMinutes?: number;
 };
 type Rule =
@@ -34,13 +34,19 @@ export type Catalogue = {
   profile: Pin & { name: string; description: string; measures: Pin[] };
 };
 
+type RevisionContext = { format: Catalogue["format"] | "security-composition/v1"; usage: Catalogue["usage"] };
+
 // For these closed records (strings, booleans and bounded integers), sorting
 // object keys recursively is sufficient. List order is part of a revision.
-function digest(doc: Catalogue, kind: "measure" | "profile", record: Pin) {
-  const canonical = JSON.stringify([doc.format, doc.usage, kind, record], (_, value) =>
+export function canonicalJSON(input: unknown) {
+  return JSON.stringify(input, (_, value) =>
     value && typeof value === "object" && !Array.isArray(value)
       ? Object.fromEntries(Object.keys(value).sort().map(key => [key, value[key]]))
       : value);
+}
+
+function digest(doc: RevisionContext, kind: "measure" | "profile", record: Pin) {
+  const canonical = canonicalJSON([doc.format, doc.usage, kind, record]);
   return createHash("sha256").update(canonical, "utf8").digest("hex");
 }
 
@@ -64,21 +70,23 @@ function validateBindings(m: Measure, path: string) {
 // An absent entry means the revision is new. A failed lookup is not absence.
 export type RevisionLookup = (kind: "measure" | "profile", id: string, revision: number) => string | undefined;
 
+export function checkRevision(
+  catalogue: RevisionContext, kind: "measure" | "profile", record: Pin, at: string, lookup?: RevisionLookup,
+) {
+  const current = digest(catalogue, kind, record);
+  let known: string | undefined;
+  try { known = lookup?.(kind, record.id, record.revision); }
+  catch { throw new CatalogueError(at + ".revision", "revision history unavailable"); }
+  if (known !== undefined && known !== current)
+    throw new CatalogueError(at + ".revision", "known " + kind + " revision changed");
+  return current;
+}
+
 export function validateCatalogue(raw: unknown, lookup?: RevisionLookup) {
   const path = "bundle";
   checkShape(schema, raw, path);
   // Keep resolved references and digests independent of later draft edits.
   const catalogue = structuredClone(raw) as Catalogue;
-  function checkRevision(kind: "measure" | "profile", record: Pin, at: string) {
-    const current = digest(catalogue, kind, record);
-    let known: string | undefined;
-    try { known = lookup?.(kind, record.id, record.revision); }
-    catch { throw new CatalogueError(at + ".revision", "revision history unavailable"); }
-    if (known !== undefined && known !== current)
-      throw new CatalogueError(at + ".revision", "known " + kind + " revision changed");
-    return current;
-  }
-
   const byId = new Map<string, Measure>();
   const measures = catalogue.measures.map((m, i) => {
     const at = path + ".measures[" + i + "]";
@@ -87,7 +95,7 @@ export function validateCatalogue(raw: unknown, lookup?: RevisionLookup) {
       ? "duplicate measure revision" : "conflicting measure revisions");
     validateBindings(m, at);
     byId.set(m.id, m);
-    return checkRevision("measure", m, at);
+    return checkRevision(catalogue, "measure", m, at, lookup);
   });
   const seen = new Set<string>();
   const resolved = catalogue.profile.measures.map((pin, i) => {
@@ -99,7 +107,7 @@ export function validateCatalogue(raw: unknown, lookup?: RevisionLookup) {
     seen.add(pin.id);
     return target;
   });
-  const profile = checkRevision("profile", catalogue.profile, path + ".profile");
+  const profile = checkRevision(catalogue, "profile", catalogue.profile, path + ".profile", lookup);
   return { catalogue, resolved, digests: { profile, measures } };
 }
 
