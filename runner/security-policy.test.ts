@@ -127,6 +127,100 @@ test("#164 intersect choices, distinguish omissions from empty sets, preserve of
   assert.deepEqual(send().conflicts[0].projects, ["b"]);
 });
 
+test("#178 a model is bound to its provider, every linked project and the evidence for that call", () => {
+  const data = fixture();
+  const [a, b] = data.revisions.map(r => r.plan.profiles[3].measures[0].narrow!);
+  const pair = "example-assistant/small", other = "second-provider/large";
+  const inputs = { ...data.inputs, model: "small" };
+  const send = () => resolvePolicy(scope, "send", { ...data, inputs }, managed);
+  const previous = send();
+  assert.ok(previous.ready && !previous.constraints.allowedModels);
+  a.allowedModels = [other, pair, "example-assistant/large"];
+  b.allowedModels = [pair, other];
+  const result = send();
+  assert.notEqual(result.policyRevision, previous.policyRevision);
+  assert.deepEqual(result.constraints.allowedModels, [pair]);
+  assert.deepEqual(result.reasons, ["unverified"]);
+  assert.deepEqual(result.checks[0].validity.boundTo.slice(-2), ["provider", "model"]);
+  for (const record of data.evidence) record.inputs.model = "small";
+  assert.ok(send().ready);
+  inputs.model = "Small";
+  assert.ok(send().reasons.includes("excluded-model"));
+  inputs.model = "large";
+  assert.ok(send().reasons.includes("excluded-model"));
+  delete a.allowedProviders;
+  delete b.allowedProviders;
+  assert.deepEqual(send().constraints.allowedModels, [pair, other]);
+  assert.ok(send().reasons.includes("excluded-model"), "cannot mix pairs");
+  inputs.provider = "second-provider";
+  assert.deepEqual(send().reasons, ["unverified"], "another permitted pair needs its own evidence");
+  inputs.model = "";
+  assert.ok(send().reasons.includes("missing-model"));
+  inputs.model = "large";
+  inputs.provider = "";
+  for (const row of data.revisions)
+    delete (row.catalogues[0] as Catalogue).measures[0].rule.parameters!.allowedProviders;
+  assert.ok(send().reasons.includes("missing-provider"));
+});
+
+test("#178 trusted operation mapping scopes only choice lists, never declared inputs or evidence", () => {
+  const data: PolicyInputs = fixture();
+  const measures = data.revisions!.map(r => (r.catalogues[0] as Catalogue).measures[0]);
+  for (const measure of measures)
+    measure.rule.parameters!.allowedModels = ["example-assistant/small"];
+  const send = (usesModel: boolean, usesTool: boolean) =>
+    resolvePolicy(scope, "send", data, managed, false, { usesModel, usesTool });
+  const inputs = data.inputs!;
+  delete inputs.provider;
+  delete inputs.tool;
+  const full = resolvePolicy(scope, "send", data, managed);
+  assert.ok(full.reasons.includes("missing-provider") && full.reasons.includes("missing-model"));
+  assert.ok(full.reasons.includes("missing-tool"));
+  assert.ok(send(false, false).ready);
+  assert.deepEqual(send(false, true).reasons, ["missing-tool"]);
+  inputs.tool = "build";
+  assert.deepEqual(send(false, true).reasons, ["excluded-tool"]);
+  inputs.tool = "review";
+  assert.ok(send(false, true).ready);
+  delete inputs.tool;
+  inputs.provider = "example-assistant";
+  inputs.model = "small";
+  for (const record of data.evidence!) record.inputs.model = "small";
+  assert.ok(send(true, false).ready);
+  inputs.model = "large";
+  assert.ok(send(true, false).reasons.includes("excluded-model"));
+  delete inputs.provider;
+  delete inputs.model;
+  for (const measure of measures) {
+    measure.inputs.push("model");
+    measure.verification.validity.boundTo.push("model");
+  }
+  assert.deepEqual(send(false, false).reasons, ["missing-input", "unverified"]);
+  inputs.destination = "example-public-forum";
+  assert.ok(send(false, false).reasons.includes("excluded-destination"));
+});
+
+test("#178 incompatible providers and models block sending but leave offline work independent", () => {
+  const data = fixture();
+  const [a, b] = data.revisions.map(r => r.plan.profiles[3].measures[0].narrow!);
+  const send = () => resolvePolicy(scope, "send", data, managed);
+  delete b.allowedProviders;
+  b.allowedModels = ["second-provider/large"];
+  const result = send();
+  assert.ok(!result.policyReady);
+  assert.deepEqual(result.constraints.allowedModels, []);
+  assert.equal(result.conflicts[0].reason, "empty-model-set");
+  assert.deepEqual(result.conflicts[0].projects, ["a", "b"]);
+  assert.ok(resolvePolicy(scope, "edit-offline", data, managed).ready);
+  a.allowedModels = ["example-assistant/small"];
+  assert.ok(send().reasons.includes("empty-model-set"));
+  b.allowedModels = [];
+  assert.ok(send().reasons.includes("empty-model-set"));
+  for (const row of data.revisions)
+    (row.catalogues[0] as Catalogue).measures[0].rule.parameters!.allowedModels = ["example-assistant/large"];
+  assert.ok(send().reasons.includes("invalid-profile"), "narrowing cannot add a model");
+});
+
 test("#164 missing or incompatible mandatory inputs hold shared work without choosing a winner", () => {
   for (const [reason, edit] of [
     ["missing-revision", (r) => r.pop()],
@@ -290,6 +384,32 @@ test("#164 FOSS has a distinct public-content check and keeps manual reviews for
     { ...host, requiredSources: { acme: "private-source" } });
   assert(!mixed.ready && mixed.checks.some(c => c.measure.id === "TOM-TRANSFER" && !c.verified));
   assert.equal(mixed.mode, "mixed");
+});
+
+test("#178 a public check for another model cannot displace a current FOSS review on shared work", () => {
+  const data = fixture();
+  const host: SecurityProfiles = {
+    mode: "foss", publicDestinations: [inputs.destination], requiredSources: { acme: "private-source" },
+  };
+  const selected = { ...inputs, model: "small" };
+  data.revisions[0].plan.profiles[3].measures[0].narrow!.allowedModels = ["example-assistant/small"];
+  const managedReview = { ...data.evidence[0], inputs: selected };
+  const review: Evidence = {
+    ...managedReview, project: "b", reviewer: "second", projectRevision: "FOSS:1",
+    measure: pin("FOSS-DISCLOSURE"), source: "disclosure-review",
+  };
+  const published: Evidence = {
+    ...review, kind: "machine-check", measure: pin("FOSS-PUBLIC"), source: "public-content-check",
+    inputs: { ...inputs, model: "other" },
+  };
+  const run = () => resolvePolicy(scope, "send", {
+    ...data, inputs: selected, evidence: [managedReview, review, published],
+  }, host);
+  const before = run();
+  assert.ok(before.ready && before.checks.some(c => c.measure.id === "FOSS-DISCLOSURE"));
+  published.inputs = selected;
+  const after = run();
+  assert.ok(after.ready && after.checks.some(c => c.measure.id === "FOSS-PUBLIC"));
 });
 
 test("#164 built-in access, CI and release checks are separate and never use the example as policy", () => {

@@ -1,7 +1,7 @@
 import { createHash } from "node:crypto";
 import { securitySettings, type SecurityProfiles } from "./config.ts";
 import { publicCheck } from "./security-foss.ts";
-import { canonicalJSON, type Level, type Measure, type Parameters, type Pin } from "./security-catalogue.ts";
+import { canonicalJSON, choiceSets, type Level, type Measure, type Parameters, type Pin } from "./security-catalogue.ts";
 import { evidenceBindings, verification, verified } from "./security-evidence.ts";
 import {
   relevant, selectRevisions, type PolicyAction, type PolicyInputs, type PolicyScope,
@@ -14,15 +14,18 @@ type Origin = { project: string; level: Level; id: string; path: Pin[] };
 type Requirement = { measure: Measure; digest: string; origins: Origin[] };
 type Conflict = { reason: string; projects: string[]; origins: Origin[] };
 const levels: Level[] = ["organisation", "offering", "project", "work-item"];
-const sets = ["allowedProviders", "allowedTools", "allowedDestinations"] as const;
-const fields = { allowedProviders: "provider", allowedTools: "tool", allowedDestinations: "destination" } as const;
+const fields = {
+  allowedProviders: "provider", allowedModels: "model", allowedTools: "tool", allowedDestinations: "destination",
+} as const;
 const sorted = (ids: string[]) => [...new Set(ids)].sort();
 const compare = (a: string, b: string) => a < b ? -1 : a > b ? 1 : 0;
 const order = (a: Origin, b: Origin) => levels.indexOf(a.level) - levels.indexOf(b.level)
   || compare(a.id, b.id) || compare(a.project, b.project) || compare(canonicalJSON(a.path), canonicalJSON(b.path));
 const pin = ({ id, revision }: Pin) => ({ id, revision });
 
-function combine(rows: Selections, action: PolicyAction, publicTransfers: Set<string>) {
+type SendOperation = { usesModel: boolean; usesTool: boolean };
+
+function combine(rows: Selections, action: PolicyAction, publicTransfers: Set<string>, operation?: SendOperation) {
   const requirements = new Map<string, Requirement>();
   const constraints: Parameters = {};
   const sources = new Map<keyof Parameters, Set<Origin>>();
@@ -37,7 +40,11 @@ function combine(rows: Selections, action: PolicyAction, publicTransfers: Set<st
 
   function restrict(parameters: Parameters | undefined, origin: Origin) {
     if (!parameters) return;
-    for (const name of sets) {
+    for (const name of choiceSets) {
+      // Only the trusted operation adapter can establish non-applicability.
+      // Never infer it from a missing input, including for a partial preview.
+      if (name === "allowedTools" && operation?.usesTool === false) continue;
+      if ((name === "allowedModels" || name === "allowedProviders") && operation?.usesModel === false) continue;
       const values = parameters[name];
       if (!values) continue;
       const prior = constraints[name];
@@ -89,7 +96,15 @@ function combine(rows: Selections, action: PolicyAction, publicTransfers: Set<st
       else if (!prior) profiles.set(profile.id, { digest: profile.digest, project: row.id });
     }
   }
-  for (const name of sets) {
+  // A provider rule may exclude every otherwise permitted model. Preserve
+  // both sets of origins in that case, even when the rules came from peers.
+  const { allowedModels, allowedProviders } = constraints;
+  if (allowedModels && allowedProviders) {
+    constraints.allowedModels = allowedModels.filter(pair => allowedProviders.includes(pair.split("/")[0]));
+    if (constraints.allowedModels.length !== allowedModels.length)
+      for (const origin of sources.get("allowedProviders")!) sources.get("allowedModels")!.add(origin);
+  }
+  for (const name of choiceSets) {
     if (constraints[name]?.length === 0) {
       const origins = [...sources.get(name)!].sort(order);
       conflicts.push({ reason: "empty-" + fields[name] + "-set", projects: sorted(origins.map(o => o.project)), origins });
@@ -116,7 +131,7 @@ function policyRevision(scope: PolicyScope, action: PolicyAction, rows: Selectio
 // Both preview and the service use this projection. An active policy and
 // current evidence are prerequisites, never a substitute for authorisation.
 export function resolvePolicy(scope: PolicyScope, action: PolicyAction, data: PolicyInputs,
-                              host?: SecurityProfiles, preview = false) {
+                              host?: SecurityProfiles, preview = false, operation?: SendOperation) {
   const settings = securitySettings(host);
   const rows = selectRevisions(scope, action, data, settings);
   const mode = rows.every(r => r.mode === rows[0].mode) ? rows[0].mode : "mixed";
@@ -127,16 +142,22 @@ export function resolvePolicy(scope: PolicyScope, action: PolicyAction, data: Po
     bindingRevision: scope.revision, repo: scope.repo, workItem: scope.workItem,
     now: data.now, author: data.author, inputs,
   });
+  const send = action === "send" && typeof operation?.usesModel === "boolean" &&
+    typeof operation?.usesTool === "boolean" ? operation : undefined;
   const publicTransfers = new Set<string>();
-  // A trusted classification can select the FOSS public check only for the
-  // specific projects it covers. It cannot replace a managed requirement.
+  let effective = combine(rows, action, publicTransfers, send);
+  // Select the public check only with evidence that meets any model
+  // restrictions imposed by a managed peer. Otherwise retain manual review.
   if (action === "send" && settings.publicDestinations?.includes(inputs.destination)) {
+    const bindModel = effective.constraints.allowedModels !== undefined;
     for (const row of rows) {
-      if (row.mode === "foss" && row.graph && verified(publicCheck, contextFor(row.id), data.evidence ?? []))
+      if (row.mode === "foss" && row.graph &&
+          verified(publicCheck, { ...contextFor(row.id), bindModel }, data.evidence ?? []))
         publicTransfers.add(row.id);
     }
+    if (publicTransfers.size) effective = combine(rows, action, publicTransfers, send);
   }
-  const { constraints, constraintOrigins, conflicts, requirements } = combine(rows, action, publicTransfers);
+  const { constraints, constraintOrigins, conflicts, requirements } = effective;
   const projects = rows.map(({ id, mode, revision, reasons }) => ({ id, mode, revision, reasons: sorted(reasons) }));
   const blockers = [...projects.flatMap(p => p.reasons), ...conflicts.map(c => c.reason)];
   // A scoped successor may coexist with a peer's compatible active pin.
@@ -146,19 +167,27 @@ export function resolvePolicy(scope: PolicyScope, action: PolicyAction, data: Po
         (!p.rollout || p.rollout.sequence < rollout.sequence))) blockers.push("shared-approval-required");
   }
   const reasons: string[] = [];
-  for (const name of sets) {
+  const present = (field: string) => Object.hasOwn(inputs, field) &&
+    typeof inputs[field] === "string" && !!inputs[field].trim();
+  for (const name of choiceSets) {
     const allowed = constraints[name];
     if (!allowed?.length) continue;
-    const value = inputs[fields[name]];
-    if (!value) reasons.push("missing-" + fields[name]);
-    else if (!allowed.includes(value)) reasons.push("excluded-" + fields[name]);
+    const field = fields[name];
+    if (name === "allowedModels" && !present("provider")) reasons.push("missing-provider");
+    if (!present(field)) reasons.push("missing-" + field);
+    else if (name === "allowedModels") {
+      if (present("provider") && !allowed.includes(inputs.provider + "/" + inputs.model)) reasons.push("excluded-model");
+    } else if (!allowed.includes(inputs[field])) reasons.push("excluded-" + field);
   }
 
+  // Even a constraint contributed by another project binds the complete
+  // send. A record for one allowed pair is not proof for another pair.
+  const bindModel = constraints.allowedModels !== undefined;
   const checks = requirements.map(({ measure, origins }) => {
     const unverified: string[] = [];
     const records = [];
     for (const project of sorted(origins.map(o => o.project))) {
-      const context = { ...contextFor(project), maxApprovalMinutes: constraints.maxApprovalMinutes };
+      const context = { ...contextFor(project), bindModel, maxApprovalMinutes: constraints.maxApprovalMinutes };
       const record = verification(measure, context, data.evidence ?? []);
       if (record) records.push({ project, ...record });
       else unverified.push(project);
@@ -169,7 +198,7 @@ export function resolvePolicy(scope: PolicyScope, action: PolicyAction, data: Po
     return {
       measure: pin(measure), action: measure.action, kind: measure.rule.type,
       ...(measure.rule.type === "manual-review" && { reviewerRole: measure.rule.reviewerRole }),
-      inputs: measure.inputs, validity: { ...measure.verification.validity, boundTo: evidenceBindings(measure) },
+      inputs: measure.inputs, validity: { ...measure.verification.validity, boundTo: evidenceBindings(measure, bindModel) },
       origins: origins.sort(order), verified: !unverified.length, unverified, records,
     };
   });

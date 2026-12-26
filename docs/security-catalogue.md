@@ -30,7 +30,19 @@ The [v1 JSON Schema](../runner/security-catalogue/v1.schema.json) is the structu
 - Describe purpose, accountable owner, risks and applicability. The four levels are `organisation`, `offering`, `project` and `work-item`. An applicability type of `customer-specific` permits only project and work-item levels. It does not create a fifth level. `exceptionsPermitted` describes eligibility only.
 - Declare the action, inputs, rule, expected result, verification method, evidence source and enforcement point. A `manual-review` must name the existing project `owner` as its `reviewerRole`. The profile contains no personal details or reviewer roster. At review time a decision must identify an individual with a current owner grant for the affected project. A role declaration alone cannot satisfy a review. A `machine-check` needs a check description. These descriptions are data and are never executed.
 - List the inputs an evidence record must match in `verification.validity.boundTo`. Each must be a declared input. A change check must bind `sourceRevision` and release approval must bind `artefactDigest`. Set `maxAgeMinutes` for a time limit in addition to those bindings. An omitted age leaves validity tied to the inputs.
-- Only `send` supports rule parameters in v1. Allowed providers, tools and destinations are lists of unique references. An omitted list adds no constraint. An explicit empty list represents no allowed choices. `maxApprovalMinutes` is a positive integer. Combining or enforcing these constraints belongs to later work.
+- Only `send` supports rule parameters in v1. Use lists of up to 64 unique references for `allowedProviders`, `allowedModels`, `allowedTools` and `allowedDestinations`. An omitted list adds no constraint. An explicit empty list represents no allowed choices. `maxApprovalMinutes` is a positive integer.
+
+### Restrict a model
+
+Use the same syntax in a TOM’s `rule.parameters` or a profile’s `narrow` field. This fictional restriction permits one model on one provider.
+
+```json
+{ "allowedModels": ["example-assistant/road-review-v1"] }
+```
+
+Each entry has one slash separating two case-sensitive identifiers. Each identifier matches `[A-Za-z0-9][A-Za-z0-9._:-]{0,99}`. Use reviewed host IDs for names outside this alphabet. Wildcards, bare model names and partial matches are invalid. A provider restriction can exclude a listed pair. Listing a pair never enables an unavailable provider or tool.
+
+Upgrade readers before publishing the first restricted profile. The same closed parameter schema applies to both explicit project bundles and automatic experiment baselines. Previous bundles remain readable without edits. Earlier readers reject the unknown field. The [policy guide](security-policy.md#verify-and-roll-back) covers recovery.
 
 ## Revision checks during private import
 

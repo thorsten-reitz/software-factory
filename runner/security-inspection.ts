@@ -3,7 +3,7 @@
 // host string. The workspace translates the fixed action and check vocabulary.
 import { createHmac, randomBytes } from "node:crypto";
 import type { SecurityProfiles } from "./config.ts";
-import type { Level, Parameters } from "./security-catalogue.ts";
+import { choiceSets, type Level, type Parameters } from "./security-catalogue.ts";
 import { safeWording } from "./security-payload.ts";
 import { noticeStatus } from "./security-revisions.ts";
 import { resolvePolicy, type PolicyAction, type PolicyInputs, type PolicyScope } from "./security-policy.ts";
@@ -17,7 +17,7 @@ const publicMeasures = new Set([
 ]);
 const standardInputs = new Set([
   "sourceRevision", "artefactDigest", "payloadDigest", "destination", "audience",
-  "resource", "grantRevision", "changeVerification", "provider", "tool",
+  "resource", "grantRevision", "changeVerification", "provider", "model", "tool",
 ]);
 const examples = new Set([
   "example-assistant", "example-review-space", "example-public-forum", "review", "build", "publish",
@@ -94,7 +94,7 @@ export function inspectResolved(scope: PolicyScope, data: PolicyInputs, result: 
 
   const constraints: Parameters = {};
   const constraintOrigins: Partial<Record<keyof Parameters, Origin[]>> = {};
-  for (const key of ["allowedProviders", "allowedTools", "allowedDestinations", "maxApprovalMinutes"] as const) {
+  for (const key of [...choiceSets, "maxApprovalMinutes"] as const) {
     if (result.constraints[key] === undefined) continue;
     if (key === "maxApprovalMinutes") constraints[key] = result.constraints[key];
     else constraints[key] = result.constraints[key]!.map(value => examples.has(value) ? value : ref("ref", value));
