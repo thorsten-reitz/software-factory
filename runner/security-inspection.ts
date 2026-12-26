@@ -78,7 +78,14 @@ function wording(result: Result, check: Result["checks"][number], data: PolicyIn
 export function inspectPolicy(scope: PolicyScope, action: PolicyAction, data: PolicyInputs,
                               host?: SecurityProfiles, preview = false) {
   const result = resolvePolicy(scope, action, data, host, preview);
-  const { mode, evaluatedAt, policyRevision, policyReady, ready, reasons } = result;
+  const alternative = !preview && action !== "edit-offline" && resolvePolicy(scope, "edit-offline", data, host).ready;
+  return inspectResolved(scope, data, result, alternative);
+}
+
+// For host callers that have already resolved the same scope and inputs.
+// A comparison can project its exact answers without evaluating them again.
+export function inspectResolved(scope: PolicyScope, data: PolicyInputs, result: Result, alternative: boolean) {
+  const { mode, evaluatedAt, policyRevision, policyReady, ready, reasons, action, preview } = result;
   // Scope private display references to the effective policy. They convey no
   // lookup, browsing or mutation authority.
   const ref = (kind: string, value: string) => kind + "-" + createHmac("sha256", displayKey)
@@ -156,8 +163,8 @@ export function inspectPolicy(scope: PolicyScope, action: PolicyAction, data: Po
   }
   // An alternative needs its own policy decision, including action-specific
   // notices. A preview never conveys permission to proceed.
-  const offline = !preview && action !== "edit-offline" && resolvePolicy(scope, "edit-offline", data, host).ready;
-  const sharedHold = projects.length > 1 && (projects.some(p => p.mode === "managed" && p.reasons.length) ||
+  const offline = !preview && action !== "edit-offline" && alternative;
+  const sharedHold = projects.length > 1 && (reasons.includes("shared-approval-required") || projects.some(p => p.mode === "managed" && p.reasons.length) ||
     conflicts.some(c => c.reason.startsWith("incompatible-")));
   return {
     status: summary(result), sharedHold, mode, preview, action, evaluatedAt, policyRevision, policyReady, ready, reasons, projects, checks,

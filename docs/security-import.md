@@ -1,6 +1,6 @@
 # Import a private policy release
 
-A host maintainer can stage a reviewed policy dependency from a dedicated private GitHub repository. Keep the ISMS, customer annexes, evidence and signing key with the publisher. Distribute only the scoped profiles, TOMs, assignments and approval statement. **Staging grants no access and activates nothing.** [Project adoption](https://github.com/thorsten-reitz/software-factory/issues/167) is a separate decision for every affected project.
+A host maintainer can stage a reviewed policy dependency from a dedicated private GitHub repository. Keep the ISMS, customer annexes, evidence and signing key with the publisher. Distribute only the scoped profiles, TOMs, assignments and approval statement. **Staging grants no access and activates nothing.** [Project adoption](policy-adoption.md) is a separate decision for every affected project.
 
 ## Configure the host
 
@@ -23,6 +23,7 @@ Start with a reviewed [active workspace map](workspace-map.md). Add a source to 
 
 - Give each source its own GitHub App and installation. Select only the distribution repository and grant Contents read and implicit Metadata read. Each refresh obtains a fresh, single-repository token and checks the installation, effective permissions, repository name, ID and private visibility. Never enrol this repository in the factory or share a job App.
 - Use a dedicated Infisical GitHub `keyRef` or replace it with `"keyFile": "/etc/software-factory/policy-reader.pem"` (root-owned, mode 0600). The App key authenticates the reader. The Ed25519 public key verifies the publisher.
+- Factory owner sign-off defaults to requiring a person distinct from the opaque author. Until the identity integration exists, strict projects can inspect the comparison and cannot sign. See [reviewed project exemptions](policy-adoption.md#configure-owner-sign-off) before rollout.
 - Assign a project to at most one source. Configure [required sources](security-policy.md) separately to enforce the mapping even in FOSS or Off mode. With no `policySources` the runner makes no policy pulls.
 
 ## Publish a dependency from the private approval process

@@ -50,7 +50,7 @@ The service checks read access across all linked projects before loading policy 
 
 The host supplies `load(scope, action, preview)`. See [the input types](../runner/security-revisions.ts) and [synthetic integration cases](../runner/security-policy.test.ts). Use one fixed evaluation time in UTC epoch milliseconds. Supply trusted action inputs and [verification records](../runner/security-evidence.ts), never raw documents or prompts. For each managed project supply exactly one revision for the binding, its verified source, approval and activation states, validity, catalogue and assignments. A preview can use a pending candidate. It cannot be ready for execution.
 
-[Private import](security-import.md) stages verified revisions on the host. [Project adoption](https://github.com/thorsten-reitz/software-factory/issues/167) will supply owner decisions and activation. Never copy approval flags, evidence or the selected policy source from a browser request or the imported policy itself.
+[Private import](security-import.md) stages verified revisions on the host. [Project adoption](policy-adoption.md) supplies owner decisions and activation. Never copy approval flags, evidence or the selected policy source from a browser request or the imported policy itself.
 
 ### Read the result
 

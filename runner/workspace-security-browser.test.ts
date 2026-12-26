@@ -7,7 +7,7 @@ import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import { fileURLToPath } from "node:url";
 
 const chrome = ["/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium"].find(existsSync);
@@ -112,12 +112,12 @@ async function stop(child: ChildProcess) {
   await exited;
 }
 
-test("#166 OFF workspace security by mouse and keyboard at 200% text size", {
-  skip: process.platform !== "linux" || !chrome, timeout: 90_000,
-}, async t => {
+const options = { skip: process.platform !== "linux" || !chrome, timeout: 90_000 };
+
+async function walkthrough(t: TestContext, source: string, ...args: string[]) {
   const home = mkdtempSync(join(tmpdir(), "sf-security-browser-"));
-  const script = fileURLToPath(new URL("../scripts/workspace-security-demo.ts", import.meta.url));
-  const demo = spawn(process.execPath, [script], { env: { PATH: process.env.PATH, TMPDIR: home } });
+  const script = fileURLToPath(new URL("../scripts/" + source, import.meta.url));
+  const demo = spawn(process.execPath, [script, ...args], { env: { PATH: process.env.PATH, TMPDIR: home } });
   const children: ChildProcess[] = [demo];
   t.after(async () => {
     for (const child of children.reverse()) await stop(child);
@@ -126,7 +126,11 @@ test("#166 OFF workspace security by mouse and keyboard at 200% text size", {
   const [line] = await once(demo.stdout, "data");
   const url = String(line).match(/http:\/\/127\.0\.0\.1:\d+\/workspace/)?.[0];
   assert.ok(url);
-  const { navigate, evaluate, wait, click, enter, key } = await browser(chrome!, home, children);
+  return { url, ...await browser(chrome!, home, children) };
+}
+
+test("#166 OFF workspace security by mouse and keyboard at 200% text size", options, async t => {
+  const { url, navigate, evaluate, wait, click, enter, key } = await walkthrough(t, "workspace-security-demo.ts");
   for (const [view, language, theme] of [["projects", "de", "navy"], ["work", "en", "light"]]) {
     await navigate(url + "?view=" + view + "&lang=" + language + "&theme=" + theme);
     await wait('#app[data-view="' + view + '"]');
@@ -160,5 +164,61 @@ test("#166 OFF workspace security by mouse and keyboard at 200% text size", {
     await key("Escape");
     await wait('.sec-toggle[aria-expanded="false"]:focus');
     if (work) await wait("#work-detail[open]");
+  }
+});
+
+test("#167 owner compares, confirms and checks a lost reply at 200% text size", options, async t => {
+  const { url, navigate, evaluate, wait, click, enter, key } = await walkthrough(
+    t, "workspace-adoption-demo.ts", "0", "owner", "lost-response");
+  for (const [project, language, theme] of [["off-engine","en","light"], ["off-portal","de","navy"]]) {
+    const page = url + "?view=projects&lang=" + language + "&theme=" + theme;
+    await navigate(page);
+    const trigger = 'article[data-project="' + project + '"] .adoption-open';
+    await wait(trigger);
+    assert.equal(await evaluate('document.documentElement.style.fontSize = "200%", getComputedStyle(document.documentElement).fontSize'), "32px");
+    assert.equal(await evaluate("document.documentElement.lang"), language);
+    assert.equal(await evaluate("document.documentElement.dataset.theme"), theme);
+    assert.equal(await evaluate('document.querySelectorAll(".adoption-open").length'), 2);
+    const approve = project === "off-engine";
+    const select = approve ? enter : click;
+    await select(trigger);
+    await wait('.adoption[data-status="review"]');
+    const summary = approve ? ".adoption summary:has(.adoption-recheck)" : ".adoption summary";
+    await select(summary);
+    await wait(".adoption details[open] .adoption-pair");
+    assert.equal(await evaluate('document.querySelectorAll(".adoption details[open] h5").length'), 2);
+    if (approve) {
+      await wait(".adoption details[open] .adoption-blocked");
+      await wait(".adoption details[open] .sec-badge.verified");
+      await wait(".adoption details[open] .sec-badge.blocked");
+    }
+    assert.ok(await evaluate('Array.from(document.querySelectorAll(".adoption, .adoption-pair")).every(p => p.scrollWidth <= p.clientWidth + 1)'));
+    const choice = approve ? ".adoption-approve" : ".adoption-refuse";
+    await select(choice);
+    await wait(".adoption-confirm");
+    assert.equal(await evaluate('document.querySelector(".adoption-decision code").textContent'), "2".padStart(40, "0"));
+    await key("Escape");
+    await wait(choice + ":focus");
+    await select(choice);
+    await select(".adoption-confirm");
+    if (approve) {
+      const recorded = '.adoption[data-status="pending"], .adoption[data-status="active"]';
+      await wait(recorded);
+      // The first response is deliberately lost. Only a status read can
+      // confirm it. Let the host cycle finish before opening the next review.
+      assert.match(await evaluate('document.querySelector(".adoption [role=status]").textContent'), /Response unavailable/);
+      for (let i = 0; i < 10 && await evaluate('document.querySelector(".adoption").dataset.status === "pending"'); i++) {
+        await new Promise(resolve => setTimeout(resolve, 700));
+        await click(".adoption-refresh:enabled");
+        await wait(recorded);
+      }
+      await wait('.adoption[data-status="active"]');
+    } else await wait('.adoption[data-status="refused"]');
+    assert.equal(await evaluate('document.querySelectorAll(".adoption-decision").length'), 0);
+    assert.equal(await evaluate("location.href"), page);
+    assert.doesNotMatch(await evaluate('document.body.innerHTML + JSON.stringify(history.state)'),
+      /private-purpose|private-queue-reference|private-audience|PRIVATE-ROAD-RULE|example:disclosure-decisions/);
+    await key("Escape");
+    await wait(trigger + ":focus");
   }
 });

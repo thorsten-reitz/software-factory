@@ -11,6 +11,8 @@ const copy = {
     summary: "Checks apply to this scope only. They do not grant permission or prove compliance.",
     status: { verified: "Checks passed", blocked: "Blocked", unavailable: "Unavailable", preview: "Preview",
       unverified: "Unverified", off: "Off" },
+    offlineTitle: "Offline editing", permitted: "Permitted", wouldPass: "Would pass", wouldApply: "Would apply",
+    wouldPermit: "Would be permitted", hypotheticalOffline: "Offline editing would remain available.",
     actions: { send: "External disclosure", "review-access": "Access review", "verify-change": "Change verification", release: "Release" },
     checks: { send: "Review the exact content, audience and destination before sharing.",
       "review-access": "Check the current permissions against project responsibilities.",
@@ -44,6 +46,7 @@ const copy = {
       "missing-input": "Required inputs are missing.", "missing-provider": "A provider is required.",
       "missing-tool": "A tool is required.", "missing-destination": "A destination is required.",
       "excluded-destination": "This destination is excluded.", "excluded-provider": "This provider is excluded.",
+      "shared-approval-required": "A shared repository is waiting for approval from other linked projects.",
       "excluded-tool": "This tool is excluded.", "owner-approval-required": "Project owner approval is outstanding.",
       "isms-approval-required": "ISMS approval is outstanding.", "missing-revision": "No applicable revision is available.",
       "update-required": "The mandatory update has not been adopted.", "not-yet-effective": "The revision is not yet effective.",
@@ -65,6 +68,8 @@ const copy = {
     summary: "Die Prüfungen gelten nur für diesen Bereich. Sie erteilen keine Berechtigung und belegen keine allgemeine Konformität.",
     status: { verified: "Prüfungen bestanden", blocked: "Blockiert", unavailable: "Nicht verfügbar", preview: "Vorschau",
       unverified: "Nicht verifiziert", off: "Aus" },
+    offlineTitle: "Offline-Bearbeitung", permitted: "Zulässig", wouldPass: "Wäre erfüllt", wouldApply: "Würde gelten",
+    wouldPermit: "Wäre zulässig", hypotheticalOffline: "Offline-Bearbeitung wäre weiterhin möglich.",
     actions: { send: "Externe Weitergabe", "review-access": "Zugriffsprüfung", "verify-change": "Änderungsprüfung", release: "Veröffentlichung" },
     checks: { send: "Prüfe vor der Weitergabe den genauen Inhalt, den Empfängerkreis und das Ziel.",
       "review-access": "Vergleiche die aktuellen Berechtigungen mit den Zuständigkeiten im Projekt.",
@@ -98,6 +103,7 @@ const copy = {
       "missing-input": "Erforderliche Eingaben fehlen.", "missing-provider": "Ein Anbieter ist erforderlich.",
       "missing-tool": "Ein Werkzeug ist erforderlich.", "missing-destination": "Ein Ziel ist erforderlich.",
       "excluded-destination": "Dieses Ziel ist ausgeschlossen.", "excluded-provider": "Dieser Anbieter ist ausgeschlossen.",
+      "shared-approval-required": "Ein gemeinsames Repository wartet auf die Freigabe weiterer verknüpfter Projekte.",
       "excluded-tool": "Dieses Werkzeug ist ausgeschlossen.", "owner-approval-required": "Die Freigabe der Projektleitung steht aus.",
       "isms-approval-required": "Die ISMS-Freigabe steht aus.", "missing-revision": "Es liegt keine passende Revision vor.",
       "update-required": "Die Pflichtaktualisierung ist noch nicht aktiv.", "not-yet-effective": "Die Revision ist noch nicht wirksam.",
@@ -136,20 +142,29 @@ window.workspaceSecurity = (() => {
   }
   function note(text) { return el("div", text, "sec-note"); }
 
-  function render(result, lang, active) {
+  function actionLabel(lang, name) {
+    const t = labels[lang];
+    if (name === "edit-offline") return t.offlineTitle;
+    if (!Object.hasOwn(t.actions, name)) throw new Error();
+    return t.actions[name];
+  }
+
+  // An owner compares individual actions under the same presentation rules.
+  // The proposed side describes a hypothetical result, never a live decision.
+  function render(result, lang, active, comparison) {
     const t = labels[lang];
     const { preview, project, actions } = result;
     const date = n => new Date(n).toLocaleString(lang, { dateStyle:"medium", timeStyle:"medium" });
     const fields = names => names.map(k => t.fields[k] || k).join(" · ");
     const via = rows => rows.map(o => t.level[o.level] + " (" + o.project + ")").join(" · ");
     const group = el("div", null, "sec-actions");
-    const order = Object.keys(t.actions);
+    const order = comparison ? [comparison.action] : Object.keys(t.actions);
     if (!Array.isArray(actions) || actions.length !== order.length ||
       order.some((name, i) => actions[i].action !== name || actions[i].preview !== preview ||
         !Object.hasOwn(t.status, actions[i].status) || !actions[i].projects.some(p => p.id === project) ||
         !/^[a-f0-9]{64}$/.test(actions[i].policyRevision) || !Number.isSafeInteger(actions[i].evaluatedAt)))
       throw new Error();
-    if (preview && !actions.some(a => a.projects.some(p => p.mode === "managed"))) {
+    if (!comparison && preview && !actions.some(a => a.projects.some(p => p.mode === "managed"))) {
       group.append(note(t.noCandidate));
       return group;
     }
@@ -157,7 +172,7 @@ window.workspaceSecurity = (() => {
       group.append(note(t.disabled));
       return group;
     }
-    if (preview) group.append(note(actions.every(a => !a.checks.length) ? t.noCandidate : t.previewNote));
+    if (preview && !comparison) group.append(note(actions.every(a => !a.checks.length) ? t.noCandidate : t.previewNote));
 
     function measure(check) {
       const box = el("div", null, "sec-check");
@@ -186,11 +201,17 @@ window.workspaceSecurity = (() => {
     }
 
     for (const a of actions) {
-      const item = el("details", null, "sec-action");
-      item.open = active.has(a.action);
-      const head = el("summary");
+      const proposed = comparison?.proposed;
+      const item = el(comparison ? "div" : "details", null, "sec-action");
+      if (!comparison) item.open = active.has(a.action);
+      const head = el(comparison ? "div" : "summary");
       head.dataset.key = a.action;
-      head.append(el("div", t.actions[a.action]), el("div", t.status[a.status], "sec-badge " + a.status));
+      const offline = a.action === "edit-offline" && a.ready;
+      const status = offline ? (proposed ? t.wouldPermit : t.permitted) :
+        proposed && a.status === "verified" ? t.wouldPass : t.status[a.status];
+      const tone = proposed && a.ready ? "preview" : offline ? "verified" : a.status;
+      if (!comparison) head.append(el("div", actionLabel(lang, a.action)));
+      head.append(el("div", status, "sec-badge " + tone));
       item.append(head);
       for (const n of a.notices)
         head.append(el("div", [t[n.type], n.project, date(n.effectiveAt)].join(" · "), "sec-notice"));
@@ -202,15 +223,15 @@ window.workspaceSecurity = (() => {
         if (c.origins.length || c.projects.length)
           line(detail, t.origins, via(c.origins) || c.projects.join(" · "));
       }
-      if (a.status === "unavailable" || a.status === "blocked") line(detail, t.next, t.resolve);
+      if (!offline && (a.status === "unavailable" || a.status === "blocked")) line(detail, t.next, t.resolve);
       if (a.status === "unverified") {
         const missing = a.checks.find(c => !c.verified);
         line(detail, t.next, !missing ? t.nextInput : a.action === "release" ? t.nextRelease :
           missing.kind === "machine-check" ? t.nextChange : t.nextManual);
       }
-      if (a.offline && !a.ready) detail.append(el("div", t.offline, "sec-alternative"));
+      if (a.offline && !a.ready) detail.append(el("div", proposed ? t.hypotheticalOffline : t.offline, "sec-alternative"));
       for (const p of a.projects) {
-        const adoption = p.mode === "off" ? t.status.off : p.current ? t.active :
+        const adoption = p.mode === "off" ? t.status.off : p.current ? (proposed ? t.wouldApply : t.active) :
           !p.revision ? t.status.unavailable : preview ? t.preview : t.inactive;
         line(detail, p.id === project ? t.project : t.linked,
           [p.id, p.mode === "managed" ? t.managed : p.mode === "foss" ? t.foss : "", adoption].filter(Boolean).join(" · "));
@@ -230,11 +251,11 @@ window.workspaceSecurity = (() => {
       }
       for (const c of a.checks) detail.append(measure(c));
       for (const [key, value] of Object.entries(a.bindings)) line(detail, t.fields[key], value, true);
-      line(detail, preview ? t.candidate : t.revision, a.policyRevision, true);
+      line(detail, preview || proposed ? t.candidate : t.revision, a.policyRevision, true);
       item.append(detail);
       group.append(item);
     }
-    group.append(el("div", t.summary, "sec-foot"));
+    if (!comparison) group.append(el("div", t.summary, "sec-foot"));
     return group;
   }
 
@@ -370,7 +391,10 @@ window.workspaceSecurity = (() => {
   for (const event of ["session-ended", "session-unavailable"])
     window.addEventListener(event, () => { for (const entry of open.values()) entry.close(); });
   window.addEventListener("session-validated", () => { for (const entry of open.values()) entry.recheck(); });
-  return { mount };
+  function comparison(project, lang, action, inspection, proposed) {
+    return render({project, actions:[inspection], preview:false}, lang, null, {action, proposed});
+  }
+  return { mount, comparison, actionLabel };
 })();
 `;
 

@@ -11,6 +11,8 @@ import type { ReleaseHeader, ReleaseSource } from "./security-release.ts";
 type Pin = { tag: string; commit: string };
 export type PolicySource = ReleaseSource & {
   anchor: Pin; issuer: string; audience: string; publicKey: string; projects: string[];
+  /** Reviewed host exception only. Never read this list from a signed payload. */
+  allowAuthorSignoff?: string[];
 };
 export type Statement = Pin & {
   format: "factory-policy-release/v1"; issuer: string; audience: string; source: string;
