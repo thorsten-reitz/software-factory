@@ -64,6 +64,36 @@ Keep the JSON draft, review output and history private. Copy the reviewed draft 
 5. Set `admin.workspace` to `{ "enabled": true }` in `/etc/software-factory/config.json` for first enablement. Run `sudo factory-admin install` after enablement, membership changes or rollback to refresh the proxy's login list. Revocations apply at the service on the next request even before the proxy refresh.
 6. Verify the [access table](server-setup.md#enable-the-optional-workspace) in separate browser profiles. Compare **Projects** with the active revision. Check that each account sees only its own roles, project IDs, offerings and default sources. A workspace-only account must receive 403 at `/api/status`. Compare visible repositories, work counts and reply eligibility with the preview and current runner trust.
 
+## Choose workspace defaults
+
+**Preferences** shows each effective setting and its source. The account editor lists the organisation, primary offering, project and personal values that apply. A project can use any number of offerings. Only its primary offering supplies defaults. The service still checks every linked project for access to a shared repository.
+
+- **Save** applies one personal choice across devices. **Reset** removes that choice, so future changes to inherited values take effect. Close with **Done** to refresh the current view. An explicit destination or item link takes precedence over the saved opening view.
+- The language and theme shortcuts in the workspace header change the current view only. In the item panel, the shortcuts and **Preferences → This item** apply only to that open item in that tab. The choice ends on a project switch, closing or leaving the item, reload, sign-out or closing the tab. A copied link contains no preferences. Use **My account** inside the panel to change an account default.
+- **Queue order** initially uses **Priority**. **Oldest first** and **Newest first** keep unknown dates last. **Project** orders by display name and ID, using the first alphabetically for a shared item. Ties retain server priority. The list's **Sort by** control changes only the current list. Save a new default in Preferences.
+- Concurrent saves to different settings merge. If another device changes the same setting, inspect the confirmed value and choose **Reapply** to try again. After an uncertain save, **Check again** reads the current account before another attempt.
+
+A reviewed map can add optional defaults to the organisation, offerings or projects. Use `order` with `priority`, `oldest`, `newest` or `project` and `view` with `work`, `context` or `projects`. Existing maps retain Priority and My Work. The following example restricts the available queue orders and themes while leaving language and opening view unrestricted.
+
+```json
+{
+  "id": "example",
+  "name": "Example",
+  "defaults": { "language": "en", "theme": "light", "order": "priority", "view": "work" },
+  "choices": { "order": ["priority", "project"], "theme": ["light"] }
+}
+```
+
+Replace only the `organisation` object in a disposable map to try the example. Each supplied choice list must contain distinct supported values including its organisation default. An invalid or newly disallowed choice is skipped with a visible explanation. A failed account read leaves inherited settings usable and disables saving until recovery.
+
+The signed-in member reads `GET /workspace/preferences?revision=<current>&project=<selected>`. Omit `project` for organisation defaults. A same-origin POST to that path changes one `field` using its confirmed `version`, the desired `value` or `null` for reset, and the account-bound request token. The host keeps these display settings under `dataDir/workspace-preferences` using the case-insensitive GitHub login, separate from the reviewed map. The single admin service serialises each read, comparison and atomic update. No operator or runner request is created.
+
+### Verify preferences after an upgrade
+
+No map change is required. Run `node --test admin/main.test.ts` with Node 24. The synthetic tests cover alternate principals, shared-project contexts, conflicts, failure recovery, independent tabs and temporary changes. On a test host use two browser profiles with the same account. Save defaults in one, reload the other and open a shared bookmark under both project contexts. Try the item shortcuts, then copy the link into another tab. Verify the saved defaults remain intact. Sign in as the contributor and confirm the shared item remains unavailable. Check both languages and themes by keyboard at 200% text zoom.
+
+Before rolling back to a version that predates these optional map fields, activate a reviewed compatible map using the rollback procedure below. The older service ignores the account files. Retain the files for the next upgrade or remove them through your normal account-retention process.
+
 ## Use My Work
 
 Open `/workspace` as a project member. Operators still land in the console at `/` and need their own project grant to switch to the workspace.
@@ -131,7 +161,7 @@ To suspend workspace answers, disable workspace entry. On the next pass the upda
 
 No extra grants, configuration or migration are required. On a test installation, compare a member of both projects with a member of one. Open a shared item as the member of both projects, copy its link and check that the restricted member can neither find it in search nor see its details through the link. Inspect **Continue** on a current clarification and verify the repository, issue number and comment. Check that **Hand over** offers no submission. Change the selection, then use Escape and Back to verify that the earlier filters return. Confirm the operator console still opens independently.
 
-For a repeatable local check, run `node --test admin/main.test.ts` with Node 24. The fixtures exercise scope changes, GitHub pagination, assignment and recovery, a 1,000-item overview and all four action contracts with synthetic destinations. The preceding admin release can use the same map if you roll back.
+For a repeatable local check, run `node --test admin/main.test.ts` with Node 24. The fixtures exercise scope changes, GitHub pagination, assignment and recovery, a 1,000-item overview and all four action contracts with synthetic destinations. Check the optional defaults and choices before rolling back to a release with an older map schema.
 
 ## Verify a scoped read
 

@@ -1,9 +1,11 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { WORK_JS } from "./workspace-work.ts";
+import { PREFERENCES_JS } from "./workspace-preference-view.ts";
+import { resolvePreferences } from "./workspace-preferences.ts";
 
 // Exercise the served script against a small DOM and independent history entries.
-function tab(initial = "https://factory.example.org/workspace", saved: unknown = null, lang = "en") {
+function tab(initial = "https://factory.example.org/workspace", saved: unknown = null, lang = "en", order?: string) {
   let y = 0, restarts = 0, active: Node;
   class Node extends EventTarget {
     tagName: string;
@@ -17,15 +19,19 @@ function tab(initial = "https://factory.example.org/workspace", saved: unknown =
       add: (name: string) => this.classes.add(name),
     };
     href = "";
+    id = "";
+    className = "";
+    lang = "";
     open = false;
     showModal() { this.open = true; }
-    close() { this.open = false; }
+    close() { this.open = false; this.fire("close"); }
     scrollIntoView() {}
     hasAttribute(key: string) { return this.attributes.has(key); }
     cloneNode() { return Object.assign(new Node(this.tagName), { href:this.href }); }
     children: Node[] = [];
     parent?: Node;
     hidden = false;
+    disabled = false;
     checked = false;
     textContent = "";
     value = "";
@@ -38,6 +44,8 @@ function tab(initial = "https://factory.example.org/workspace", saved: unknown =
     setAttribute(key: string, value: string) { this.attributes.set(key, value); }
     getAttribute(key: string) { return this.attributes.get(key); }
     matches(key: string) {
+      if (key.startsWith(".")) return this.className === key.slice(1);
+      if (key === '[aria-pressed="true"]') return this.getAttribute("aria-pressed") === "true";
       if (key === "[data-action]") return !!this.dataset.action;
       if (key === "li[data-key]") return !!this.dataset.key;
       if (key === '[aria-expanded="true"]') return this.getAttribute("aria-expanded") === "true";
@@ -84,7 +92,10 @@ function tab(initial = "https://factory.example.org/workspace", saved: unknown =
   const projects = Object.assign(new Node("a"), {href:location.origin + "/workspace?view=projects"});
   const doc = {
     querySelectorAll: (selector: string) => selector === "nav a" ? [projects] : [], documentElement: { lang, dataset: { theme: "navy" } }, body: { dataset: identity }, get activeElement() { return active; },
-    getElementById: (id: string) => get(id.slice(5)), createElement: (tag: string) => new Node(tag),
+    getElementById: (id: string) => id.startsWith("work-") ? get(id.slice(5)) :
+      get("preferences").querySelectorAll("select").find(node => node.id === id) ?? get(id),
+    querySelector: () => get("detail").querySelectorAll("button").find(n => n.dataset.action === "preferences"),
+    createElement: (tag: string) => new Node(tag),
   };
   const requests: ((r: Response) => void)[] = [];
   const urls: string[] = [];
@@ -93,24 +104,181 @@ function tab(initial = "https://factory.example.org/workspace", saved: unknown =
     assert.match(url, /^\/workspace\/(?:work\?revision=v1(?:&ref=[a-zA-Z0-9_-]+)?|answer\/(?:preview|confirm)|action\?revision=v1&ref=[a-zA-Z0-9_-]+&kind=\w+&stamp=[a-zA-Z0-9_-]+&scope=alice-v1)$/);
     return new Promise<Response>(resolve => requests.push(resolve));
   };
+  const preferenceCalls: {url: string; body?: string}[] = [];
+  if (order) {
+    Object.assign(get("app").dataset, { order, view:"work", project:"", orderVersion:"0" });
+    const preferenceFetch = (url: string, options: RequestInit) => {
+      preferenceCalls.push({url, body:options.body as string | undefined});
+      return new Promise<Response>(resolve => requests.push(resolve));
+    };
+    new Function("document","window","sessionGuard","fetch","Option","location", PREFERENCES_JS)(
+      doc, win, { restart() { ++restarts; } }, preferenceFetch, Node, location,
+    );
+  }
   new Function("document","window","sessionGuard","fetch","Option","location","navigator", WORK_JS)(
     doc, win, { restart() { ++restarts; } }, fetch, Node, location, { clipboard:{ writeText:async (value: string) => { clipboard = value; } } },
   );
   return {
     get, requests, urls, history, location, projects, copied: () => clipboard, state: () => ({ active, y, restarts }),
-    back: history.back,
+    back: history.back, preferenceCalls,
     event: (name: string) => win.dispatchEvent(new Event("session-" + name)),
     rows: (id = "decisions") => get(id).querySelectorAll("li[data-key]"),
     async fail(status: number) {
       requests.shift()!(new Response("", {status}));
       await new Promise(resolve => setImmediate(resolve));
     },
-    async show(items: unknown[], extra = {}) {
-      requests.shift()!(Response.json({ ...identity, projects: [{ id: "a", name: "Alpha" }, { id: "b", name: "Beta" }], items, ...extra }));
+    async show(items: unknown[], extra = {}, status = 200) {
+      requests.shift()!(Response.json({ ...identity, projects: [{ id: "a", name: "Alpha" }, { id: "b", name: "Beta" }], items, ...extra }, {status}));
       await new Promise(resolve => setImmediate(resolve));
     },
   };
 }
+
+test("temporary shortcuts and resets apply to one open item, never its copied link, another tab or the account", async () => {
+  const initial = "https://factory.example.org/workspace?item=" + b.ref;
+  const original = tab(initial, null, "en", "priority");
+  const preferences = resolvePreferences(null, undefined, {});
+  await original.show([], { selection, preferences });
+  const panel = original.get("detail");
+  const control = (key: string) => panel.querySelectorAll("button").find(n => n.dataset.action === key)!;
+  control("temporary-language").fire("click");
+  control("temporary-theme").fire("click");
+  assert.equal(panel.lang, "de");
+  assert.equal(panel.dataset.theme, "navy");
+  assert.equal(control("copy").textContent, "Link kopieren");
+  control("copy").fire("click");
+  assert.equal(original.copied(), initial);
+  assert.equal(original.location.href, initial);
+  assert.equal(original.preferenceCalls.length, 0);
+  const recipient = tab(original.copied(), original.history.state, "en", "priority");
+  await recipient.show([], {selection, preferences});
+  assert.equal(recipient.get("detail").lang, "en");
+  assert.equal(recipient.get("detail").dataset.theme, "light");
+  control("preferences").fire("click");
+  assert.equal(original.preferenceCalls[0].url, "/workspace/preferences?revision=v1&project=b");
+  await original.show([], {preferences, token:"only-this-account"});
+  const dialog = original.get("preferences");
+  assert.equal(dialog.querySelectorAll("select").length, 2);
+  assert.equal(dialog.querySelector("select").value, "de");
+  dialog.querySelectorAll("button").find(n => n.textContent === "Zurücksetzen")!.fire("click");
+  dialog.close();
+  assert.equal(panel.lang, "en");
+  assert.equal(panel.dataset.theme, "navy");
+  assert.equal(original.preferenceCalls.length, 1);
+  panel.querySelectorAll("a").find(n => n.dataset.action === "related")!.fire("click");
+  await original.show([], { selection:{...selection, item:second, ref:other.ref, related:[]}, preferences });
+  assert.equal(panel.dataset.theme, "light");
+  original.back();
+  await original.show([], { selection, preferences });
+  assert.equal(panel.dataset.theme, "light");
+  control("temporary-theme").fire("click");
+  original.event("ended");
+  assert.equal(panel.open, false);
+  assert.equal(panel.children.length, 0);
+  assert.equal(original.preferenceCalls.length, 1);
+});
+
+test("the account editor checks unknown outcomes, shows the current value on conflict and reapplies one field", async () => {
+  const w = tab(undefined, null, "en", "project");
+  await w.show([second,first]);
+  assert.equal(w.get("sort").value, "project");
+  assert.deepEqual(w.rows("waiting").map(row => row.dataset.key), [first.key,second.key]);
+  const dialog = w.get("preferences");
+  const button = (text: string) => dialog.querySelectorAll("button").find(n => n.textContent === text)!;
+  const language = () => dialog.querySelector("select");
+  w.get("open-preferences").fire("click");
+  await w.show([], {token:"csrf",preferences:resolvePreferences(null, undefined, {})});
+  const theme = () => dialog.querySelectorAll("select")[1];
+  theme().value = "navy";
+  theme().fire("change");
+  language().value = "de";
+  language().fire("change");
+  button("Save").fire("click");
+  assert.deepEqual(JSON.parse(w.preferenceCalls.at(-1)!.body!), {field:"language",value:"de",version:"0"});
+  await w.fail(503);
+  button("Check again").fire("click");
+  assert.equal(w.preferenceCalls.at(-1)?.body, undefined);
+  const server = (value: string, version: string) => ({
+    preferences:resolvePreferences(null, undefined, {language:{value,version}}), token:"csrf",
+  });
+  await w.show([], server("en","v1"));
+  button("Reapply · Deutsch").fire("click");
+  await w.show([], server("en","v2"), 412);
+  assert.equal(language().value, "en");
+  assert.ok(dialog.querySelectorAll("p").some(n => /confirmed value/.test(n.textContent)));
+  button("Reapply · Deutsch").fire("click");
+  assert.deepEqual(JSON.parse(w.preferenceCalls.at(-1)!.body!), {field:"language",value:"de",version:"v2"});
+  await w.show([], server("de","v3"));
+  assert.equal(language().value, "de");
+  assert.ok(dialog.querySelectorAll("p").some(n => /Saved for your account/.test(n.textContent)));
+  assert.equal(theme().value, "navy");
+  language().value = "en";
+  button("Save").fire("click");
+  await w.fail(503);
+  button("Check again").fire("click");
+  await w.show([], server("en","v4"));
+  assert.ok(dialog.querySelectorAll("p").some(n => /Saved for your account/.test(n.textContent)));
+  assert.ok(!button("Reapply · English"));
+  assert.equal(w.preferenceCalls.at(-1)?.body, undefined);
+});
+
+test("a pending account save blocks Done and Escape only until success, conflict or failure", async () => {
+  const w = tab(undefined, null, "en", "priority");
+  const dialog = w.get("preferences");
+  const button = (text: string) => dialog.querySelectorAll("button").find(n => n.textContent === text)!;
+  const escapeAllowed = () => dialog.dispatchEvent(new Event("cancel", {cancelable:true}));
+  const snapshot = { token:"token", preferences:resolvePreferences(null, undefined, {}) };
+  await w.show([]);
+  w.get("open-preferences").fire("click");
+  await w.show([], snapshot);
+  for (const status of [200,412,503]) {
+    button("Save").fire("click");
+    assert.equal(button("Done").disabled, true);
+    assert.equal(escapeAllowed(), false);
+    assert.ok(dialog.open);
+    if (status === 503) await w.fail(status);
+    else await w.show([], snapshot, status);
+    assert.ok(dialog.open);
+    assert.equal(button("Done").disabled, false);
+    assert.equal(escapeAllowed(), true);
+    if (status === 200) assert.ok(dialog.querySelectorAll("p").some(n => /Saved for your account/.test(n.textContent)));
+    if (status === 412) assert.ok(button("Reapply · English"));
+    if (status === 503) assert.ok(button("Check again"));
+  }
+});
+
+test("two independent conflicts survive other saves until their own reapplication", async () => {
+  const w = tab(undefined, null, "en", "priority");
+  const dialog = w.get("preferences");
+  const retry = (text: string) => dialog.querySelectorAll("button").find(n => n.textContent === "Reapply · " + text);
+  const save = (index: number, value: string) => {
+    dialog.querySelectorAll("select")[index].value = value;
+    dialog.querySelectorAll("button").filter(n => n.textContent === "Save")[index].fire("click");
+  };
+  const snapshot = (account = {}) => ({ token:"token", preferences:resolvePreferences(null, undefined, account) });
+  await w.show([]);
+  w.get("open-preferences").fire("click");
+  await w.show([], snapshot());
+  save(0, "de");
+  const language = {value:"en",version:"v1"}, theme = {value:"light",version:"v2"};
+  await w.show([], snapshot({language}), 412);
+  save(1, "navy");
+  await w.show([], snapshot({language,theme}), 412);
+  save(2, "oldest");
+  const order = {value:"oldest",version:"v3"};
+  await w.show([], snapshot({language,theme,order}));
+  assert.ok(retry("Deutsch"));
+  assert.ok(retry("Navy"));
+  retry("Deutsch")!.fire("click");
+  assert.deepEqual(JSON.parse(w.preferenceCalls.at(-1)!.body!), {field:"language", value:"de", version:"v1"});
+  await w.show([], snapshot({language:{value:"de",version:"v4"},theme,order}));
+  assert.equal(retry("Deutsch"), undefined);
+  assert.ok(retry("Navy"));
+  retry("Navy")!.fire("click");
+  assert.deepEqual(JSON.parse(w.preferenceCalls.at(-1)!.body!), {field:"theme", value:"navy", version:"v2"});
+  await w.show([], snapshot({language:{value:"de",version:"v4"},theme:{value:"navy",version:"v5"},order}));
+  assert.equal(retry("Navy"), undefined);
+});
 
 test("My Work filters one shared row, restores focus and selection on refresh, then forgets stale results", async () => {
   const { get, requests, state, event, rows, show, projects } = tab();

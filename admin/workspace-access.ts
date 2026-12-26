@@ -4,6 +4,7 @@ import { loadConfig, type Config } from "../runner/config.ts";
 import { GITHUB_LOGIN } from "../runner/issues.ts";
 import { membershipsFor, permittedRepositories } from "./workspace-map.ts";
 import { activeWorkspace } from "./workspace-store.ts";
+import { resolvePreferences, type AccountPreferences } from "./workspace-preferences.ts";
 
 export function workspaceAccess(cfg: Config, req: Request) {
   return workspacePrincipal(cfg, req.headers.get("x-forwarded-user"));
@@ -19,6 +20,11 @@ export function workspacePrincipal(cfg: Config, login: string | null) {
   return {
     login, revision, memberships, organisation: map.organisation.id,
     repositories: permittedRepositories(map, login, cfg.repos),
+    // Keep the full map private. Settings use the same revision as the grants.
+    preferences(project: string | undefined, account: AccountPreferences) {
+      if (project !== undefined && !memberships.some(p => p.id === project)) throw new Error("Unknown project");
+      return resolvePreferences(map, project, account);
+    },
   };
 }
 

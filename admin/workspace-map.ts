@@ -1,17 +1,21 @@
-// The host validates the whole map before publication. Only membershipsFor is a
-// user-facing projection. Diagnostics and access previews belong on the host.
+// The host validates the whole map before publication. Diagnostics and access
+// previews belong on the host. Browser views use scoped projections only.
 import { isDeepStrictEqual } from "node:util";
 import { REPO_NAME } from "../runner/config.ts";
 import { GITHUB_LOGIN } from "../runner/issues.ts";
+import {
+  baseline, preferenceKeys, projectPreferences, validChoice, type PreferenceKey, type PreferenceValues,
+} from "./workspace-preferences.ts";
 
 export type Role = "contributor" | "owner" | "auditor";
-export type Defaults = { language: "en" | "de"; theme: "light" | "navy" };
+export type Defaults = Pick<PreferenceValues, "language" | "theme">;
+type Choices = { [K in PreferenceKey]?: PreferenceValues[K][] };
 type Named = { id: string; name: string };
-type Offering = Named & { defaults?: Partial<Defaults> };
-type Project = Named & { offerings: string[]; primary?: string; repositories: string[]; defaults?: Partial<Defaults> };
+type Offering = Named & { defaults?: Partial<PreferenceValues> };
+type Project = Named & { offerings: string[]; primary?: string; repositories: string[]; defaults?: Partial<PreferenceValues> };
 type Grant = { login: string; project: string; role: Role };
 export type WorkspaceMap = {
-  organisation: Named & { defaults: Defaults };
+  organisation: Named & { defaults: Defaults & Partial<PreferenceValues>; choices?: Choices };
   offerings: Offering[];
   projects: Project[];
   memberships: Grant[];
@@ -35,16 +39,30 @@ function rows<T>(value: unknown, path: string, read: (item: unknown, at: string)
   return Array.from(value, (item, i) => read(item, path + "[" + i + "]"));
 }
 
-function defaults(value: unknown, path: string): Partial<Defaults> {
-  const { language, theme } = fields(value, path, ["language", "theme"]);
-  const result: Partial<Defaults> = {};
-  if (language !== undefined) {
-    check(language === "en" || language === "de", path + ".language must be en or de");
-    result.language = language;
+function defaults(value: unknown, path: string): Partial<PreferenceValues> {
+  const input = fields(value, path, preferenceKeys);
+  const result: Partial<PreferenceValues> = {};
+  for (const key of preferenceKeys) {
+    if (input[key] === undefined) continue;
+    check(validChoice(key, input[key]), path + "." + key + " is unknown");
+    Object.assign(result, { [key]: input[key] });
   }
-  if (theme !== undefined) {
-    check(theme === "light" || theme === "navy", path + ".theme must be light or navy");
-    result.theme = theme;
+  return result;
+}
+
+function choices(value: unknown, defaults: Partial<PreferenceValues>): Choices {
+  const input = fields(value, "organisation.choices", preferenceKeys);
+  const result: Choices = {};
+  for (const key of preferenceKeys) {
+    if (input[key] === undefined) continue;
+    const options = rows(input[key], "organisation.choices." + key, (option, path) => {
+      check(validChoice(key, option), path + " is unknown");
+      return option;
+    });
+    check(options.length && new Set(options).size === options.length,
+      "organisation.choices." + key + " must be nonempty and unique");
+    check(options.includes(defaults[key] ?? baseline[key]), "organisation.choices." + key + " must include the default");
+    Object.assign(result, { [key]: options });
   }
   return result;
 }
@@ -76,10 +94,15 @@ export function validateMap(raw: unknown, repos: string[]): WorkspaceMap {
   const overrides = (item: Record<string, unknown>, path: string) =>
     item.defaults === undefined ? {} : { defaults: defaults(item.defaults, path + ".defaults") };
 
-  const org = fields(map.organisation, "organisation", ["id", "name", "defaults"]);
-  const { language, theme } = defaults(org.defaults, "organisation.defaults");
+  const org = fields(map.organisation, "organisation", ["id", "name", "defaults", "choices"]);
+  const { language, theme, ...optional } = defaults(org.defaults, "organisation.defaults");
   check(language && theme, "organisation.defaults requires language and theme");
-  const organisation = { ...named(org, "organisation"), defaults: { language, theme } };
+  // Do not materialise optional fields in an existing reviewed document.
+  const initial = { language, theme, ...optional };
+  const organisation = {
+    ...named(org, "organisation"), defaults: initial,
+    ...(org.choices === undefined ? {} : { choices: choices(org.choices, initial) }),
+  };
   const offerings = rows(map.offerings, "offerings", (item, path) => {
     const row = fields(item, path, ["id", "name", "defaults"]);
     return { ...named(row, path), ...overrides(row, path) };
@@ -131,13 +154,11 @@ export function membershipsFor(map: WorkspaceMap, login: string): MembershipView
     if (!role) continue;
     const { id, name, primary } = project;
     const offerings = map.offerings.filter(o => project.offerings.includes(o.id));
-    const preferred = offerings.find(o => o.id === primary);
-    const source = (key: keyof Defaults) => project.defaults?.[key] ? id :
-      preferred?.defaults?.[key] ? preferred.id : map.organisation.id;
+    const { language, theme } = projectPreferences(map, project, {});
     result.push({
       id, name, role, offerings: offerings.map(o => ({ id: o.id, name: o.name })), ...(primary ? { primary } : {}),
-      defaults: { ...map.organisation.defaults, ...preferred?.defaults, ...project.defaults },
-      sources: { language: source("language"), theme: source("theme") },
+      defaults: { language: language.value, theme: theme.value },
+      sources: { language: language.sources.at(-1)!.id!, theme: theme.sources.at(-1)!.id! },
     });
   }
   return result;

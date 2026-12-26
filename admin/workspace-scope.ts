@@ -10,6 +10,7 @@ import { answerForm, answerRequest, type Submit } from "./workspace-answer.ts";
 import { readClarification } from "./workspace-clarification.ts";
 import { historyScope, selectionFor, workLinks } from "./workspace-links.ts";
 import { workspacePrincipal } from "./workspace-access.ts";
+import { preferenceState } from "./workspace-preference-api.ts";
 import { historicalFact } from "./workspace-work-facts.ts";
 import { collectWork, historicalItem, projectWork, type QueueSources } from "./workspace-queue.ts";
 import { workspaceFacts, type WorkspaceFacts } from "./workspace-facts.ts";
@@ -146,7 +147,8 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
     const scope = repository(fresh.member, lookup);
     const selection = selectionFor(queue.items, inputs.facts, target, ref);
     const { login, revision: active, projects, incomplete } = queue;
-    const response = { login, revision: active, projects, incomplete };
+    const response = { login, revision: active, projects, incomplete,
+      ...(!inspection && preferenceState(fresh.cfg, fresh.member, lookup.project)) };
     // The same projection drives presentation and a separate inspection.
     // Nothing from the browser can supply a destination, principal or role.
     const present = async (selected: NonNullable<typeof selection> | {

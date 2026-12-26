@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import "./workspace-preferences-tests.ts";
 import { inspectMap, membershipsFor, previewChanges, repositoryProjects, validateMap, type WorkspaceMap } from "./workspace-map.ts";
 
 const repos = ["org/ra", "org/rb", "org/shared", "org/unlinked"];
@@ -38,6 +39,28 @@ test("map validation is idempotent, canonicalises repository identities and insp
   assert.deepEqual(inspection.repositories[2], { repo: "org/shared", projects: ["a", "b"], offerings: ["north", "south"] });
   assert.equal(active.projects[1].primary, "south");
   assert.equal(active.projects[2].primary, undefined);
+});
+
+test("old maps retain their reviewed shape and new defaults and permitted choices are strictly checked", () => {
+  const draft = fixture();
+  const { organisation, offerings, projects } = draft;
+  assert.equal(JSON.stringify(validateMap(draft, repos).organisation), JSON.stringify(organisation));
+  const withChoices = (choices: unknown) => validateMap({ ...draft, organisation: { ...organisation, choices } }, repos);
+  for (const invalid of [
+    null, [], { language: "en" }, { language: ["en", "fr"] }, { language: ["de"] },
+    { view: ["projects"] }, { theme: [] }, { theme: ["light", "light"] }, { order: [null] }, { role: ["auditor"] },
+  ]) assert.throws(() => withChoices(invalid), /organisation.choices/);
+  assert.throws(() => validateMap({ ...draft, offerings: [{ ...offerings[0], choices: {} }] }, repos), /unknown field/);
+  assert.throws(() => validateMap({ ...draft, projects: [{ ...projects[0], choices: {} }] }, repos), /unknown field/);
+  for (const invalid of [{ order: "other" }, { view: "admin" }, { theme: "red" }, { language: [] }, { trust: true }]) {
+    assert.throws(() => validateMap({ ...draft, projects: [{ ...projects[0], defaults: invalid }] }, repos), /defaults/);
+  }
+  const limited = withChoices({ language: ["en"] });
+  assert.deepEqual(validateMap(limited, repos), limited);
+  const [project] = membershipsFor(limited, "alice");
+  assert.equal(project.defaults.language, "en");
+  assert.equal(project.sources.language, "org");
+  assert.deepEqual(previewChanges(validateMap(draft, repos), limited, repos).repositories, []);
 });
 
 test("explicit membership only, stable IDs across renames, all offering sources and per-field display defaults", () => {
