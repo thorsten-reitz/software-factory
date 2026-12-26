@@ -1,0 +1,125 @@
+{
+  "format": "security-catalogue/v1",
+  "usage": "example-only",
+  "measures": [
+    {
+      "id": "TOM-TRANSFER",
+      "revision": 1,
+      "ownerRef": "project.owner",
+      "purpose": "Review a road-network design excerpt before sending it to an assistant or external destination.",
+      "source": { "id": "EXAMPLE-DISCLOSURE", "revision": 1 },
+      "applicability": { "type": "general", "levels": ["organisation", "offering", "project", "work-item"] },
+      "riskRefs": ["RISK-EXAMPLE-DISCLOSURE"],
+      "soaRefs": ["SOA-EXAMPLE-TRANSFER"],
+      "exceptionsPermitted": false,
+      "action": "send",
+      "inputs": ["sourceRevision", "payloadDigest", "destination", "audience"],
+      "rule": {
+        "type": "manual-review",
+        "procedure": "Check the exact excerpt for restricted content and confirm the intended destination and audience.",
+        "reviewerRole": "owner",
+        "parameters": {
+          "allowedProviders": ["example-assistant"],
+          "allowedDestinations": ["example-review-space", "example-public-forum"],
+          "maxApprovalMinutes": 60
+        }
+      },
+      "expectedResult": "A reviewer has approved disclosure of exactly these bytes to this audience.",
+      "verification": {
+        "method": "Match a recorded disclosure decision to the source, payload, destination and audience.",
+        "evidenceSource": "example:disclosure-decisions",
+        "validity": {
+          "boundTo": ["sourceRevision", "payloadDigest", "destination", "audience"],
+          "maxAgeMinutes": 60
+        }
+      },
+      "enforcementPoint": "Before sending the excerpt"
+    },
+    {
+      "id": "TOM-ACCESS-REVIEW",
+      "revision": 1,
+      "ownerRef": "project.owner",
+      "purpose": "Check who can modify the proposed road-network check and its release settings.",
+      "source": { "id": "EXAMPLE-ACCESS", "revision": 1 },
+      "applicability": { "type": "general", "levels": ["offering", "project"] },
+      "riskRefs": ["RISK-EXAMPLE-EXCESS-ACCESS"],
+      "exceptionsPermitted": true,
+      "action": "review-access",
+      "inputs": ["resource", "grantRevision"],
+      "rule": {
+        "type": "manual-review",
+        "procedure": "Compare the current grants with the approved project responsibilities. Record the decision and any removals.",
+        "reviewerRole": "owner"
+      },
+      "expectedResult": "The access review covers the current grants. In the absence of a review record the check remains unverified.",
+      "verification": {
+        "method": "Require a dated review decision for this resource and grant revision.",
+        "evidenceSource": "example:access-reviews",
+        "validity": { "boundTo": ["resource", "grantRevision"], "maxAgeMinutes": 43200 }
+      },
+      "enforcementPoint": "When reviewing privileged project access"
+    },
+    {
+      "id": "TOM-CHANGE",
+      "revision": 1,
+      "ownerRef": "project.owner",
+      "purpose": "Verify the proposed off-engine change against a synthetic road network.",
+      "source": { "id": "EXAMPLE-DELIVERY", "revision": 1 },
+      "applicability": { "type": "general", "levels": ["project", "work-item"] },
+      "riskRefs": ["RISK-EXAMPLE-REGRESSION"],
+      "exceptionsPermitted": false,
+      "action": "verify-change",
+      "inputs": ["sourceRevision", "artefactDigest"],
+      "rule": {
+        "type": "machine-check",
+        "check": "Run the road-network tests for the proposed commit. Record the test result and the digest of the tested artefact."
+      },
+      "expectedResult": "All required tests pass for this exact source revision and artefact.",
+      "verification": {
+        "method": "Match successful test results to both the proposed commit and the tested artefact.",
+        "evidenceSource": "example:ci-results",
+        "validity": { "boundTo": ["sourceRevision", "artefactDigest"] }
+      },
+      "enforcementPoint": "Before submitting a release candidate for review"
+    },
+    {
+      "id": "TOM-RELEASE",
+      "revision": 1,
+      "ownerRef": "project.owner",
+      "purpose": "Obtain independent release approval for the tested off-engine artefact.",
+      "source": { "id": "EXAMPLE-DELIVERY", "revision": 1 },
+      "applicability": { "type": "general", "levels": ["project"] },
+      "riskRefs": ["RISK-EXAMPLE-WRONG-ARTEFACT"],
+      "exceptionsPermitted": false,
+      "action": "release",
+      "inputs": ["sourceRevision", "artefactDigest", "destination", "changeVerification"],
+      "rule": {
+        "type": "manual-review",
+        "procedure": "An independent reviewer inspects the change verification and approves the exact tested artefact for its destination.",
+        "reviewerRole": "owner"
+      },
+      "expectedResult": "An explicit release decision covers this artefact and destination. Passing tests alone cannot approve a release.",
+      "verification": {
+        "method": "Match an independent approval to the tested digest, revision, destination and change verification.",
+        "evidenceSource": "example:release-decisions",
+        "validity": {
+          "boundTo": ["sourceRevision", "artefactDigest", "destination", "changeVerification"],
+          "maxAgeMinutes": 1440
+        }
+      },
+      "enforcementPoint": "Immediately before publication"
+    }
+  ],
+  "profile": {
+    "id": "OPEN-SOURCE",
+    "revision": 1,
+    "name": "Open Source",
+    "description": "Illustrative, unapproved security profile for a hypothetical road-network check in the Open Fitness Framework (OFF) Engine. All rules, responsibilities, evidence references and expected outcomes are fictional. It cannot be used for live work.",
+    "measures": [
+      { "id": "TOM-TRANSFER", "revision": 1 },
+      { "id": "TOM-ACCESS-REVIEW", "revision": 1 },
+      { "id": "TOM-CHANGE", "revision": 1 },
+      { "id": "TOM-RELEASE", "revision": 1 }
+    ]
+  }
+}
