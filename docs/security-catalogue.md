@@ -54,7 +54,7 @@ For a worked example run the [composition tests](../runner/security-composition.
 node --test runner/security-composition.test.ts
 ```
 
-The tests build extra profiles in memory. In one case a private repository is the only allowed destination for the design excerpt. The Open Source profile still requires disclosure review. The result contains one copy of `TOM-TRANSFER`, both assignment paths and the additional destination constraint. No other installable profile is distributed.
+The tests build extra profiles in memory. In one case a private repository is the only allowed destination for the design excerpt. The Open Source profile still requires disclosure review. The result contains one copy of `TOM-TRANSFER`, both assignment paths and the additional destination constraint. The separate [built-in FOSS policy](security-policy.md) is available to the host. The OFF walkthrough remains example-only.
 
 ### Inputs for the host
 
@@ -62,8 +62,8 @@ Import `composeProfiles(catalogues, plan, target, lookup?)` from [the compositio
 
 - `catalogues` is a nonempty array of v1 documents. Each passes the same validation as the standalone command. They provide the available TOMs and their own profiles. All documents must share the same usage. The example remains `example-only`.
 - `plan.profiles` contains additional profile definitions with `id`, `revision`, `name`, `description`, `requires` and `measures`. Pin dependencies in `requires` and TOMs in `measures`. Either list can be empty. At least one entry is required across the two. Apply an extra check by pinning its TOM. No field can remove a check or waive a review.
-- `plan.organisation`, each entry in `plan.offerings` and each entry in `plan.projects` have a workspace `id` and an explicit `profiles` list of pins. The organisation and every project require at least one profile. Each project also supplies `ownerRef` equal to `project.owner`, all linked offering IDs in `offerings` and a `workItems` array of project-local IDs with their own `profiles` lists.
-- `target` identifies a project via `project` and optionally an item via `workItem`. An offering or work item with no extra policy has an explicit empty list. An unknown binding is an error. The host must supply the complete trusted bindings. [#164](https://github.com/thorsten-reitz/software-factory/issues/164) will check all linked projects and access rights.
+- `plan.organisation`, each entry in `plan.offerings` and each entry in `plan.projects` have a workspace `id` and an explicit `profiles` list of pins. Each project needs at least one profile. The organisation may use an explicit empty list unless its baseline is mandatory. Each project also supplies `ownerRef` equal to `project.owner`, all linked offering IDs in `offerings` and a `workItems` array of project-local IDs with their own `profiles` lists.
+- `target` identifies a project via `project` and optionally an item via `workItem`. An offering or work item with no extra policy has an explicit empty list. An unknown binding is an error. The host must supply the complete trusted bindings. The [policy service](security-policy.md) checks all linked projects and access rights.
 - `lookup` uses the same private revision history as the catalogue validator. Additional profile digests use `security-composition/v1` and cover their metadata, dependencies, direct requirements and restrictions. Dependency lists, direct requirements and allowed sets in these profiles are sorted and identical references collapse. The original v1 records keep their original digests and array semantics.
 
 ### Restrictions and origins

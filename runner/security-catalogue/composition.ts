@@ -32,7 +32,7 @@ const mandatory = array($defs.pin, 1);
 const planShape = {
   $defs, ...object({
     profiles: array(profile),
-    organisation: object({ id: workspaceId, profiles: mandatory }),
+    organisation: object({ id: workspaceId, profiles: optional }),
     offerings: array(object({ id: workspaceId, profiles: optional })),
     projects: array(object({
       id: workspaceId, profiles: mandatory, ownerRef: { type: "string", const: "project.owner" },

@@ -1,5 +1,6 @@
 {
   "githubApps": {},
+  "securityProfiles": { "mode": "foss", "requiredSources": {}, "publicDestinations": [] },
   "repos": [
     "DEIN-GITHUB-NAME/dein-repo"
   ],
