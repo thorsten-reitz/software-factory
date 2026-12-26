@@ -9,6 +9,7 @@
 #   ops/admin/admin.sh refresh   Befehle factory-* erneuern. Nur wenn die Seite schon eingerichtet ist: Dienst, Proxy
 #                                und Site auf den aktuellen Stand bringen und neu starten (ruft factory-rollout auf)
 #   ops/admin/admin.sh status    Zustand von Dienst, Proxy und Site
+#   ops/admin/admin.sh policy    Private Richtlinien abrufen und prüfen (refresh, list, inspect)
 #   ops/admin/admin.sh workspace Private Projektzuordnung prüfen, vergleichen und aktivieren
 #
 # Aufbau: Browser → Caddy (sf-caddy, HTTPS, admin.domain) → oauth2-proxy (127.0.0.1:4180, GitHub-Login,
@@ -202,6 +203,12 @@ case "${1:-}" in
   configure)
     configure
     install_all
+    ;;
+  policy)
+    shift
+    umask 077
+    export FACTORY_CONFIG="${FACTORY_CONFIG:-$CONFIG}"
+    exec flock -F -w 60 /run/software-factory-policy.lock /root/.bun/bin/bun run "$FACTORY_DIR/admin/policy-cli.ts" "$@"
     ;;
   workspace)
     shift

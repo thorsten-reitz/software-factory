@@ -67,6 +67,7 @@ export type AttachList = { owners: string[]; repos: Attachable[]; errors: { owne
 /** Aus der Antwort von `gh repo list`: nicht archiviert, gültiger Name, bekannter Besitzer, noch nicht angebunden */
 export function attachableFrom(cfg: Config, owners: string[], listed: any[]): Attachable[] {
   const watched = new Set(cfg.repos.map((r) => r.toLowerCase()));
+  for (const { repo } of Object.values(cfg.policySources ?? {})) watched.add(repo.toLowerCase());
   const out = new Map<string, Attachable>();
   for (const r of listed) {
     const name = String(r?.nameWithOwner ?? "");
@@ -78,13 +79,14 @@ export function attachableFrom(cfg: Config, owners: string[], listed: any[]): At
   return [...out.values()].sort((a, b) => a.repo.localeCompare(b.repo));
 }
 
-let attachCache: (AttachList & { key: string }) | null = null;
+let attachCache: { key: string; list: AttachList } | null = null;
 
 /** Repos, die die Seite zum Anbinden anbietet. Lesbar heißt: der gh-Login des Servers (= der Factory) sieht sie. */
 export async function attachableRepos(cfg: Config, factoryLogin: string | undefined | null, now = Date.now()): Promise<AttachList> {
   const owners = knownOwners(cfg, factoryLogin);
-  const key = JSON.stringify([owners, cfg.repos, cfg.githubApps]);
-  if (attachCache && attachCache.key === key && now - attachCache.at < ATTACH_TTL_MS) return attachCache;
+  const excluded = Object.values(cfg.policySources ?? {}).map(s => s.repo.toLowerCase()).sort();
+  const key = JSON.stringify([owners, cfg.repos, cfg.githubApps, excluded]);
+  if (attachCache && attachCache.key === key && now - attachCache.list.at < ATTACH_TTL_MS) return attachCache.list;
   const listed: any[] = [];
   const errors: { owner: string; error: string }[] = [];
   await Promise.all(owners.map(async (owner) => {
@@ -99,8 +101,9 @@ export async function attachableRepos(cfg: Config, factoryLogin: string | undefi
       }
     } catch (e) { errors.push({ owner, error: redact(String(e)).slice(0, 300) }); }
   }));
-  attachCache = { key, owners, repos: attachableFrom(cfg, owners, listed), errors, at: now };
-  return attachCache;
+  const list = { owners, repos: attachableFrom(cfg, owners, listed), errors, at: now };
+  attachCache = { key, list };
+  return list;
 }
 
 // ---------- Checkliste der Einrichtung ----------

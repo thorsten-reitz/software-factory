@@ -29,6 +29,8 @@ function combine(rows: Selections, action: PolicyAction, publicTransfers: Set<st
   const conflicts: Conflict[] = [];
   const profiles = new Map<string, { digest: string; project: string }>();
   const managed = rows.filter(r => r.mode === "managed" && r.graph);
+  if (new Set(managed.map(r => r.compatibility)).size > 1)
+    conflicts.push({ reason: "incompatible-revisions", projects: managed.map(r => r.id), origins: [] });
   const baselines = new Set(managed.map(r => canonicalJSON(r.baseline ? pin(r.baseline) : null)));
   if (baselines.size > 1)
     conflicts.push({ reason: "incompatible-baselines", projects: managed.map(r => r.id), origins: [] });
@@ -100,8 +102,8 @@ function combine(rows: Selections, action: PolicyAction, publicTransfers: Set<st
 // Identify the exact rule set separately from the evaluation time, evidence,
 // adoption state and currently selected project. Never hash the user's content.
 function policyRevision(scope: PolicyScope, action: PolicyAction, rows: Selections, settings: SecurityProfiles) {
-  const projects = rows.map(({ id, mode, revision, graph, baseline }) => ({
-    id, mode, revision, baseline,
+  const projects = rows.map(({ id, mode, revision, graph, baseline, compatibility }) => ({
+    id, mode, revision, baseline, compatibility,
     profiles: graph?.profiles.map(p => p.digest),
     measures: graph?.measures.map(m => [m.digest, m.origins]),
   }));

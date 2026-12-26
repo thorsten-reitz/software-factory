@@ -1,3 +1,5 @@
+import type { PolicySource } from "./security-manifest.ts";
+import { createPublicKey } from "node:crypto";
 import type { GitHubAppConfig } from "./github-app.ts";
 import type { InfisicalConfig } from "./credentials.ts";
 // Software Factory – Runner: Konfiguration (config.json), gemeinsame Typen und Pfade
@@ -43,6 +45,7 @@ export function securitySettings(value: unknown): SecurityProfiles {
 
 export type Config = {
   securityProfiles?: SecurityProfiles;
+  policySources?: Record<string, PolicySource>;
   /** Host-owned authentication policy, indexed by GitHub owner. */
   githubApps?: Record<string, GitHubAppConfig>;
   infisical?: InfisicalConfig;
@@ -206,6 +209,65 @@ export const CONFIG_PATH = process.env.FACTORY_CONFIG ?? "/etc/software-factory/
 /** Ordner des Factory-Repos auf dem Server (z. B. /opt/software-factory) */
 export const FACTORY_DIR = join(dirname(fileURLToPath(import.meta.url)), "..");
 
+// Validate only the local trust configuration. A missing required source
+// remains unavailable to the policy resolver, never a fallback to job access.
+function checkPolicySources(cfg: Config) {
+  const check = (ok: unknown) => { if (!ok) throw new Error("Invalid policySources configuration"); };
+  const object = (v: unknown, fields?: string[]) => v && typeof v === "object" && !Array.isArray(v) &&
+    (!fields || Object.keys(v).every(key => fields.includes(key)));
+  const id = (v: string) => typeof v === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,99}$/.test(v);
+  const positive = (v: number) => Number.isSafeInteger(v) && v > 0;
+  const claimed = new Set<string>();
+  function reserve(kind: string, value: number | string) {
+    const key = kind + ":" + String(value).toLowerCase();
+    check(!claimed.has(key));
+    claimed.add(key);
+  }
+  // Job Apps may share credentials with each other, never with policy readers.
+  const jobApps = Object.values(cfg.githubApps ?? {});
+  const pipelines = cfg.pipelinesRepo ?? "thorsten-reitz/factory-pipelines";
+  const excluded = [...(cfg.repos ?? []), cfg.factoryRepo ?? "", pipelines].map(r => String(r).trim().toLowerCase());
+  check(object(cfg.policySources));
+  for (const [name, source] of Object.entries(cfg.policySources!)) {
+    check(id(name) && object(source, ["repo", "repoId", "app", "anchor", "issuer", "audience", "publicKey", "projects"]));
+    reserve("source", name);
+    const { repo, repoId, app, anchor, issuer, audience, publicKey, projects } = source;
+    check(typeof repo === "string" && REPO_NAME.test(repo) && !excluded.includes(repo.toLowerCase()));
+    check(positive(repoId) && id(issuer) && id(audience));
+    reserve("repo", repo);
+    reserve("repoId", repoId);
+    check(object(anchor, ["tag", "commit"]) && typeof anchor.tag === "string" && anchor.tag.length <= 64 &&
+      /^v[0-9]+\.[0-9]+\.[0-9]+$/.test(anchor.tag) && typeof anchor.commit === "string" && /^[a-f0-9]{40}$/.test(anchor.commit));
+    check(Array.isArray(projects) && projects.length && projects.length <= 4096);
+    for (const project of projects) {
+      check(typeof project === "string" && /^[a-z0-9][a-z0-9._-]{0,127}$/.test(project));
+      reserve("project", project);
+    }
+    // createPublicKey also accepts private keys. Require exactly one public PEM.
+    check(typeof publicKey === "string" && publicKey.length <= 256 && publicKey.startsWith("-----BEGIN PUBLIC KEY-----"));
+    try {
+      const key = createPublicKey(publicKey);
+      check(key.asymmetricKeyType === "ed25519" &&
+        key.export({ type: "spki", format: "pem" }).toString().trim() === publicKey.replaceAll("\r\n", "\n").trim());
+    } catch { check(false); }
+    check(object(app, ["appId", "installationId", "slug", "keyFile", "keyRef"]) &&
+      positive(app.appId) && positive(app.installationId) && typeof app.slug === "string" && /^[a-z0-9-]+$/.test(app.slug));
+    check((app.keyFile === undefined) !== (app.keyRef === undefined));
+    if (app.keyRef !== undefined) {
+      check(typeof app.keyRef === "string" && /^[a-zA-Z0-9_-]+$/.test(app.keyRef));
+      reserve("keyRef", app.keyRef);
+    } else {
+      check(typeof app.keyFile === "string" && /^\/etc\/software-factory\/(?!.*\.\.)[a-zA-Z0-9._/-]+$/.test(app.keyFile));
+      reserve("keyFile", app.keyFile!);
+    }
+    reserve("appId", app.appId);
+    reserve("installationId", app.installationId);
+    check(!jobApps.some(a => a?.appId === app.appId || a?.installationId === app.installationId ||
+      (app.keyRef && a?.keyRef?.toLowerCase() === app.keyRef.toLowerCase()) ||
+      (app.keyFile && a?.keyFile === app.keyFile)));
+  }
+}
+
 export function loadConfig(path = CONFIG_PATH): Config {
   const c = JSON.parse(readFileSync(path, "utf8"));
   if (c.securityProfiles !== undefined) c.securityProfiles = securitySettings(c.securityProfiles);
@@ -219,6 +281,7 @@ export function loadConfig(path = CONFIG_PATH): Config {
       typeof app?.legacyLogin === "string" && /^[a-z0-9][a-z0-9_-]{0,38}$/i.test(app.legacyLogin) ? [app.legacyLogin] : []);
     if (legacyUsers.length) c.allowedUsers = [...new Set([...(c.allowedUsers ?? []), ...legacyUsers])];
   }
+  if (c.policySources !== undefined) checkPolicySources(c);
   return {
     label: "factory", maxParallel: 2, model: "opus", workflow: "starter-kit", pollSeconds: 60,
     jobTimeoutMinutes: 90, image: "software-factory-job:latest", dataDir: "/var/lib/software-factory",

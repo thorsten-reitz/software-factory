@@ -80,7 +80,8 @@ export function appTokenIssuer(fetcher = fetch, now = Date.now, readKey = localK
     ...(body === undefined ? {} : { method: "POST", body: JSON.stringify(body) }),
   });
 
-  async function mint(cfg: AuthConfig, owner: string, repo: string | undefined, app: GitHubAppConfig, permissions?: TokenPermissions): Promise<GitHubAuth> {
+  async function mint(cfg: AuthConfig, owner: string, repo: string | undefined, app: GitHubAppConfig,
+                      permissions?: TokenPermissions, readOnlyInstallation = false): Promise<GitHubAuth> {
     const { appId, installationId, slug, keyRef, keyFile } = app;
     if (!Number.isSafeInteger(appId) || appId <= 0 || !Number.isSafeInteger(installationId) || installationId <= 0 ||
         !slug || !/^[a-z0-9-]+$/.test(slug) || Boolean(keyRef) === Boolean(keyFile)) {
@@ -98,6 +99,13 @@ export function appTokenIssuer(fetcher = fetch, now = Date.now, readKey = localK
         installation.suspended_at) {
       throw new Error("GitHub App: installation does not match the configured app, owner and repository");
     }
+    // Importing trusted policy requires a dedicated read-only installation.
+    // Limiting a token minted by a write-capable App would not be sufficient.
+    if (readOnlyInstallation && (installation.repository_selection !== "selected" ||
+        installation.permissions?.contents !== "read" || Object.entries(installation.permissions).some(
+          ([name, level]) => (name !== "contents" && name !== "metadata") || level !== "read"))) {
+      throw new Error("GitHub App: expected a selected, contents-read-only installation");
+    }
     const result = await request(`/app/installations/${installationId}/access_tokens`, jwt,
       { ...(repo ? { repositories: [repo] } : {}), ...(permissions ? { permissions } : {}) });
     const expires = Date.parse(result?.expires_at);
@@ -114,7 +122,9 @@ export function appTokenIssuer(fetcher = fetch, now = Date.now, readKey = localK
       const repos = result.repositories;
       const oneRepo = result.repository_selection !== "all" &&
         (!Array.isArray(repos) || (repos.length === 1 && String(repos[0]?.name).toLowerCase() === repo));
-      if (!same || !oneRepo) {
+      const invalidReadToken = readOnlyInstallation && (result.repository_selection !== "selected" ||
+        (result.permissions?.metadata !== undefined && result.permissions.metadata !== "read"));
+      if (!same || !oneRepo || invalidReadToken) {
         await revokeInstallationToken(result.token, fetcher).catch(() => {});
         throw new Error("GitHub App: token permissions or repositories differ from the requested ones");
       }
@@ -129,12 +139,17 @@ export function appTokenIssuer(fetcher = fetch, now = Date.now, readKey = localK
   }
 
   /** `permissions`: a new token limited to them (for one run, #76); implies fresh. */
-  return async (cfg: AuthConfig, target: string, fresh = false, permissions?: TokenPermissions): Promise<GitHubAuth | undefined> => {
+  return async (cfg: AuthConfig, target: string, fresh = false,
+                permissions?: TokenPermissions | "dedicated-contents-read"): Promise<GitHubAuth | undefined> => {
     const app = appFor(cfg, target);
     if (!app) return undefined;
     const [owner, repo, extra] = target.toLowerCase().split("/");
     if (!OWNER.test(owner) || (repo !== undefined && !REPOSITORY.test(repo)) || extra !== undefined) {
       throw new Error("GitHub App: invalid owner or repository");
+    }
+    if (permissions === "dedicated-contents-read") {
+      if (!repo) throw new Error("GitHub App: expected a single repository");
+      return mint(cfg, owner, repo, app, { contents: "read" }, true);
     }
     if (permissions) return mint(cfg, owner, repo, app, permissions);
     if (fresh) return mint(cfg, owner, repo, app);

@@ -25,6 +25,15 @@ done
 CONF="${FACTORY_CONFIG:-/etc/software-factory/config.json}"
 valid_repo "$REPO" || { echo "Ungültiger Repo-Name: $REPO (erwartet: besitzer/repo)"; exit 2; }
 
+# Auch bei manueller Einrichtung keine Richtlinienquelle als Arbeitsrepo verwenden.
+if [ -f "$CONF" ] && ! jq -e --arg repo "$REPO" '
+  (if has("policySources") then .policySources else {} end)
+  | type == "object" and all(.[]; (.repo | ascii_downcase) != ($repo | ascii_downcase))
+' "$CONF" >/dev/null 2>&1; then
+  echo "Anbindung nicht zulässig. Richtlinienquellen in der Konfiguration prüfen." >&2
+  exit 2
+fi
+
 APP_MODE=false
 if [ "$ENVIRONMENTS_ONLY" = 1 ] && [ "$NEW_BOARD_WANTED" = 1 ]; then
   echo "--environments-only und --new-board können nicht kombiniert werden."; exit 2

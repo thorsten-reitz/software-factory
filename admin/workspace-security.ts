@@ -4,6 +4,7 @@ import { resolvePolicy, policyActions, type PolicyScope, type PolicyAction, type
 import { workspacePrincipal } from "./workspace-access.ts";
 import { ScopeError } from "./workspace-scope.ts";
 import { activeWorkspace } from "./workspace-store.ts";
+import { localPolicy } from "../runner/security-local.ts";
 
 type Query = { revision: string; repo: string; project: string; workItem?: string; action: PolicyAction };
 type Load = (scope: PolicyScope, action: PolicyAction, preview: boolean) => PolicyInputs;
@@ -22,7 +23,7 @@ function query(raw: unknown): Query {
 
 // Inspection uses the existing all-project read decision, even with profiles
 // switched off. Neither the selected project nor a review grants execution.
-export function workspaceSecurity(currentConfig: () => Config, login: string | null, load: Load) {
+export function workspaceSecurity(currentConfig: () => Config, login: string | null, load?: Load) {
   function current(q: Query) {
     const cfg = currentConfig();
     const member = workspacePrincipal(cfg, login);
@@ -52,7 +53,7 @@ export function workspaceSecurity(currentConfig: () => Config, login: string | n
     try {
       const q = query(raw);
       const before = current(q);
-      const inputs = load(structuredClone(before.scope), q.action, preview);
+      const inputs = (load ?? localPolicy(currentConfig()))(structuredClone(before.scope), q.action, preview);
       const result = resolvePolicy(before.scope, q.action, inputs, before.settings, preview);
       if (!isDeepStrictEqual(before, current(q))) throw new ScopeError("scope-changed");
       return result;

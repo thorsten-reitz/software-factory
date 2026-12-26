@@ -13,12 +13,12 @@ export type PolicyScope = {
 };
 
 // Supplied by the trusted host adapter, never taken from the catalogue or a
-// workspace request. #165 and #167 will supply verified, adopted revisions.
+// workspace request. #165 verifies the import. #167 supplies adoption.
 export type ProjectRevision = {
   project: string; revision: string; bindingRevision: string; source: string;
   ismsApproved: boolean; ownerApproved: boolean; active: boolean;
   effectiveAt: number; expiresAt: number; withdrawnAt?: number;
-  mandatoryBaseline?: Pin;
+  mandatoryBaseline?: Pin; compatibility?: string;
   catalogues: unknown[]; plan: Plan;
 };
 type Notice = {
@@ -34,7 +34,7 @@ type Mode = SecurityProfiles["mode"];
 type Graph = ReturnType<typeof composeProfiles>;
 type Selection = {
   id: string; mode: Mode; revision: string | null; reasons: string[];
-  graph?: Graph; baseline?: Pin;
+  graph?: Graph; baseline?: Pin; compatibility?: string;
 };
 
 const time = (n: number) => Number.isSafeInteger(n) && n >= 0;
@@ -110,6 +110,7 @@ function select(scope: PolicyScope, project: PolicyScope["projects"][number], ac
     if (!reference(row.revision)) return missing("invalid-revision");
     result.reasons = adoption(row, action, scope, data);
     result.baseline = row.mandatoryBaseline;
+    result.compatibility = row.compatibility;
     candidate = row;
   }
   result.revision = candidate.revision;
