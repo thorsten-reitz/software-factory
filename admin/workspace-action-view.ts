@@ -1,5 +1,6 @@
-// These controls inspect an entry point. They never execute a downstream action.
+import { ANSWER_JS, ANSWER_CSS } from "./workspace-answer-view.ts";
 export const ACTION_CSS = `
+${ANSWER_CSS}
 .work-hint { font-size:.9rem; margin:-.35rem 0 1.2rem }
 .item-actions,.action-head { display:flex; align-items:center; gap:.45rem; flex-wrap:wrap }
 .item-actions { margin:1rem 0 1.25rem }
@@ -52,7 +53,7 @@ const copy = {
       "question-unavailable": "The current factory question could not be verified. Check the issue on GitHub.",
     },
     reference: "Source", destination: "Destination", factory: "Factory", comment: "Open question on GitHub",
-    readOnly: "Replies are not available in this workspace yet.", ready: "The destination accepts this reference.",
+    readOnly: "The factory could not verify the answer options or audience. Check the question on GitHub.", ready: "The destination accepts this reference.",
     detail: "The current details are shown below.", revision: "Revision", unavailable: "Show why this action is unavailable",
   },
   de: {
@@ -76,7 +77,7 @@ const copy = {
       "question-unavailable": "Die aktuelle Rückfrage ließ sich nicht verifizieren. Prüfe das Issue auf GitHub.",
     },
     reference: "Quelle", destination: "Ziel", factory: "Factory", comment: "Rückfrage auf GitHub öffnen",
-    readOnly: "Antworten sind in diesem Arbeitsbereich noch nicht möglich.", ready: "Das Ziel unterstützt diese Referenz.",
+    readOnly: "Die Factory konnte Optionen oder Leserkreis nicht prüfen. Sieh dir die Rückfrage auf GitHub an.", ready: "Das Ziel unterstützt diese Referenz.",
     detail: "Unten siehst du den aktuellen Stand.", revision: "Version", unavailable: "Grund für die fehlende Verfügbarkeit anzeigen",
   },
 };
@@ -106,7 +107,8 @@ export const ACTION_JS = `
       link.target = "_blank";
       link.rel = "noopener noreferrer";
       root.append(el("p", question.text, "action-question"), link);
-      if (!question.reply) root.append(el("p", item.actions.includes("answer") ? x.readOnly : t.cannotAnswer));
+      if (result.answer) replyPanel(root, selection, result);
+      else root.append(el("p", item.actions.includes("answer") ? x.readOnly : t.cannotAnswer));
     } else if (action.target === "detail") {
       root.append(el("p", x.detail));
     } else if (action.target === "draft") {
@@ -116,7 +118,9 @@ export const ACTION_JS = `
     }
   }
 
+  ${ANSWER_JS}
   function cancelInspection() {
+    forgetReply();
     ++generation;
     history.back();
   }
@@ -129,6 +133,7 @@ export const ACTION_JS = `
 
   function actionBar(card, selection, offers) {
     if (!offers?.length) return;
+    if (!history.state?.inspect || replyDraft?.ref !== selection.ref) forgetReply();
     const bar = el("div", null, "item-actions"), preview = el("section", null, "action-preview");
     bar.setAttribute("role", "group");
     bar.setAttribute("aria-label", actionText.group);

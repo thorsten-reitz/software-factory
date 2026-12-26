@@ -7,7 +7,9 @@ import { appFor } from "../runner/github-app.ts";
 // Rollout, Neustart und die Repo-Aktionen (#49: anbinden, reparieren, pausieren, fortsetzen, abhängen) starten feste
 // Befehle als eigene systemd-Units; nur diese ändern die Config auf dem Server, über scripts/lib/config.sh.
 
-import { createHmac, randomBytes, timingSafeEqual } from "node:crypto";
+import { randomBytes } from "node:crypto";
+import { csrfToken, postAllowed } from "./request-protection.ts";
+export { csrfToken, postAllowed };
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -78,17 +80,6 @@ export function adminSecret(cfg: Config): string {
   const s = randomBytes(32).toString("hex");
   writeFileSync(file, s, { mode: 0o600 });
   return s;
-}
-
-export const csrfToken = (secret: string, login: string) => createHmac("sha256", secret).update(login.toLowerCase()).digest("hex");
-
-/** Aktionen nur per POST von der eigenen Seite: passender Origin und CSRF-Token zum Login */
-export function postAllowed(cfg: Config, req: Request, secret: string, login: string): boolean {
-  if (req.method !== "POST") return false;
-  if (req.headers.get("origin") !== `https://${cfg.admin?.domain}`) return false;
-  const given = Buffer.from(req.headers.get("x-csrf-token") ?? "");
-  const expected = Buffer.from(csrfToken(secret, login));
-  return given.length === expected.length && timingSafeEqual(given, expected);
 }
 
 // ---------- Zustand des Runners (systemd) ----------
@@ -814,12 +805,14 @@ const json = (status: number, body: unknown) =>
 const text = (status: number, body: string, type = "text/plain") =>
   new Response(body, { status, headers: { ...SECURITY_HEADERS, "content-type": `${type}; charset=utf-8` } });
 
-/** Workspace reads have a closed route list. Everything else requires an operator, writes also need Origin and CSRF. */
+/** Workspace routes are explicit. Everything else requires an operator. */
 export function createHandler(getConfig: (strict?: boolean) => Config, github = exportGitHub,
                               readIssues = workspaceFacts, queue?: QueueSources) {
   return async (req: Request): Promise<Response> => {
     const url = new URL(req.url);
-    if (req.method === "GET" && ["/workspace/projects", "/workspace/item", "/workspace/work", "/workspace/action"].includes(url.pathname)) {
+    if ((req.method === "GET" && ["/workspace/projects", "/workspace/item", "/workspace/work", "/workspace/action",
+        "/workspace/answer/status"].includes(url.pathname)) ||
+        (req.method === "POST" && ["/workspace/answer/preview", "/workspace/answer/confirm"].includes(url.pathname))) {
       const result = await workspaceQuery(() => getConfig(true), req, url, readIssues, adminSecret, queue);
       return json(result.status, result.body);
     }
