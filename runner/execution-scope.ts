@@ -5,6 +5,7 @@ import { lstatSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } 
 import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
 import { runReceipt } from "./action-lifecycle.ts";
+import { witnessPath } from "./action-history.ts";
 import { workspacePrincipal } from "../admin/workspace-access.ts";
 import { owns, registration, sessionKey } from "./agent-limits.ts";
 import { agentRoutes, type AgentRoute } from "./agent-routes.ts";
@@ -14,6 +15,7 @@ import { effectLedger, type EffectEntry } from "./execution-effects.ts";
 import { fingerprint, syncDirectory } from "./security-action-events.ts";
 import { canonicalJSON } from "./security-catalogue.ts";
 import { policyWorkItem } from "./security-work-item.ts";
+import { supervisedSession } from "./workbench-session-store.ts";
 import type { Session } from "./sessions.ts";
 
 export type ExecutionView = {
@@ -220,12 +222,18 @@ export const executionItem = (repo: string, issue: number) => fingerprint(policy
 export function loadRun(cfg: Config, id: string) {
   return read(cfg, "run", id);
 }
-export function executionHeld(cfg: Config, session: string) {
+export function executionHeld(cfg: Config, session: string, workbench = false) {
   try {
-    if (!directory(root(cfg))) return false;
+    const runs = directory(root(cfg));
+    // A missing local journal or checkpoint after restore does not erase
+    // an enrolment. Older installations without a history keep their routes.
+    const live = !workbench && [witnessPath(cfg), join(cfg.dataDir, "workbench-sessions"),
+      join(cfg.dataDir, "action-position"), join(cfg.dataDir, "action-events")]
+      .some(path => lstatSync(path, { throwIfNoEntry: false }));
+    if (!runs && !live) return false;
     let id = sessionKey(session);
     for (let i = 0; i <= 128; i++) {
-      if (read(cfg, "owner", id)) return true;
+      if (runs && read(cfg, "owner", id) || live && supervisedSession(cfg, id)) return true;
       const grant = registration(cfg, id);
       if (!grant) return i > 0;
       if (!grant.parent) return false;

@@ -1,5 +1,5 @@
-// Private, short-lived host registry for one reviewed Workbench scope.
-// No handle is a grant. Every read and every derivative reopens its parents.
+// Private host registry for one reviewed Workbench scope. Session mode
+// rebuilds from witnessed results. Every use rechecks current authority.
 import { randomBytes } from "node:crypto";
 import { appendReceipt } from "./action-history.ts";
 import type { FossSession } from "./foss-assistance.ts";
@@ -19,7 +19,8 @@ type Passage = Range & { source: SourcePin; hash: string; search?: string };
 type Search = { query: string; matches: string[]; complete: boolean; sources: SourceRef[] };
 type Read = { passage: Passage; ref: SourceRef };
 type Entry = { row: ProvenanceRecord; check: (use: Use) => void };
-type Prompt = { input: SelectionRequest; reads: string[]; search?: string; root: SourceRef };
+type Prompt = { input: SelectionRequest; reads: string[]; search?: string; extraRefs?: SourceRef[]; root: SourceRef };
+export type SourceSnapshot = { id: string; text: string; query?: string };
 const opaque = () => randomBytes(32).toString("hex");
 const safe = <T>(fn: () => T) => { try { return fn(); } catch { return undefined; } };
 const textSize = (text: string) => typeof text === "string" && text.isWellFormed() && !!text.trim() &&
@@ -29,11 +30,16 @@ const coverage = (all: boolean) => all ? "complete" as const : "partial" as cons
 export const releaseBinding = (plan: SourcePlan, field: "selection" | "instruction", pin: string) =>
   fingerprint(["workbench-release/v1", plan, field, pin]);
 
-export function workbenchSources(host: SourceHost) {
+export function workbenchSources(host: SourceHost, { session = false } = {}) {
   const plan = structuredClone(host.reviewed());
   requireSource(plan);
   const { scope } = sourcePolicy(host, plan);
   const binding = fingerprint(plan);
+  // Rebuild private handles from witnessed results after restart. Their
+  // scope includes the session, actor, document version and approved set.
+  const keyFor = (...parts: unknown[]) => session ? fingerprint(["session-source/v1", binding, ...parts]) : opaque();
+  const loaded = new Map<string, ReturnType<typeof sourceContent>>();
+  const searched = new Set<string>();
   const entries = new Map<string, Entry>(), searches = new Map<string, Search>();
   const matches = new Map<string, Passage>(), reads = new Map<string, Read>(), prompts = new Map<string, Prompt>();
   const prepared = new Set<string>();
@@ -68,8 +74,13 @@ export function workbenchSources(host: SourceHost) {
     return result;
   }
 
-  function reopen(pin: SourcePin, use: Use) {
+  function reopen(pin: SourcePin, use: Use, claimed = false) {
     const before = sourcePolicy(host, plan, pin, use);
+    if (session && !claimed) {
+      const content = loaded.get(pin.id);
+      requireSource(content && content.digest === pin.digest);
+      return content;
+    }
     const doc = host.load(structuredClone(pin));
     requireSource(doc && (pin.kind === "file" ? doc.kind === "file" && doc.path === pin.path && doc.mode === pin.mode :
       doc.kind === "issue" && doc.number === pin.number));
@@ -77,11 +88,15 @@ export function workbenchSources(host: SourceHost) {
     requireSource(content.digest === pin.digest && sourcePolicy(host, plan, pin, use).evidence === before.evidence);
     return content;
   }
-  function origin(pin: SourcePin, content: string) {
-    return register(sourceRecord({ scope, handling: pin.handling, authority: "workbench-source", revision: pin.revision,
-      id: fingerprint(["origin/v1", binding, pin]), content }), use => {
+  function origin(pin: SourcePin) {
+    // The reviewed inventory already contains an exact content digest.
+    // Register its pin without fetching bytes before the action claim.
+    return register({ format: "factory-source/v1", kind: "source", inputs: [], fingerprint: pin.digest,
+      scope, handling: pin.handling, authority: "workbench-source", revision: pin.revision,
+      id: fingerprint(["origin/v1", binding, pin]) }, use => {
       sourcePolicy(host, plan, pin, use);
-      reopen(pin, "read");
+      if (session) sourcePolicy(host, plan, pin, "read");
+      else reopen(pin, "read");
     });
   }
   // Protected history holds digests only. The reference records exactly who
@@ -90,6 +105,9 @@ export function workbenchSources(host: SourceHost) {
     const decision = sourcePolicy(host, plan, source, use);
     const receipt = { version: 1, consumer: binding, source, use, range, hash,
       actor: plan.actor, service: plan.service, evidence: decision.evidence };
+    // The session action service records the claim and outcome once.
+    // Replaying a checkpoint does not make a new read or receipt.
+    if (session && use !== "cite") return receipt;
     const request = opaque();
     appendReceipt(decision.cfg, {
       at: decision.now, operation: "source-read", kind: "observed", reason: "observed",
@@ -104,7 +122,7 @@ export function workbenchSources(host: SourceHost) {
 
   function search(query: string) {
     return safe(() => {
-      requireSource(validQuery(query) && searches.size < 16);
+      requireSource(!session && validQuery(query) && searches.size < 16);
       sourcePolicy(host, plan);
       const key = opaque();
       const result: Search = { query, complete: plan.complete === true && plan.resources.length > 0, matches: [], sources: [] };
@@ -117,7 +135,7 @@ export function workbenchSources(host: SourceHost) {
           return { content, found };
         });
         if (!scanned) { result.complete = false; continue; }
-        result.sources.push(origin(source, scanned.content.text));
+        result.sources.push(origin(source));
         if (scanned.found.truncated) result.complete = false;
         for (const range of scanned.found.matches) {
           if (result.matches.length >= 16) { result.complete = false; break; }
@@ -140,7 +158,7 @@ export function workbenchSources(host: SourceHost) {
     requireSource(!match || hash === match.hash);
     const range = { start, end };
     const meta = { scope, handling: pin.handling, authority: "workbench-source", revision: pin.revision };
-    const parent = origin(pin, content.text);
+    const parent = origin(pin);
     const ref = register(derivativeRecord({ ...meta, kind: "excerpt", inputs: [parent], selection: range,
       parentContent: content.text, content: text, id: fingerprint(["excerpt/v1", parent, range]) }), () => {});
     const root = register(derivativeRecord({ ...meta, kind: "tool-output", inputs: [ref], content: text,
@@ -149,23 +167,75 @@ export function workbenchSources(host: SourceHost) {
     });
     verify([root], "read");
     const receipt = record(pin, "read", range, hash);
-    const key = opaque();
+    const key = keyFor("passage", root);
     reads.set(key, { ref: root, passage: { source: pin, ...range, hash, search: match?.search } });
     return { key, text, root: structuredClone(root), receipt: structuredClone(receipt) };
   }
   function read(handle: string) {
     return safe(() => {
       const match = matches.get(handle);
-      requireSource(match);
+      requireSource(!session && match);
       return passage(match.source, match, match);
     });
   }
   function retrieve(id: string, range?: Range) {
     return safe(() => {
       const pin = plan.resources.find(r => r.id === id);
-      requireSource(pin && (range === undefined || Object.keys(range).length === 2 &&
+      requireSource(!session && pin && (range === undefined || Object.keys(range).length === 2 &&
         Object.hasOwn(range, "start") && Object.hasOwn(range, "end")));
       return passage(pin, range);
+    });
+  }
+  // The approved request names a resource, not its unread content. The
+  // action service binds the literal query separately for each search.
+  function resource(id: string, query?: string) {
+    const pin = plan.resources.find(p => p.id === id);
+    requireSource(session && pin && (query === undefined || validQuery(query)));
+    const { evidence } = sourcePolicy(host, plan, pin, query === undefined ? "read" : "search");
+    requireSource(pin.uses.includes("read") && pin.uses.includes("model"));
+    return { pin, evidence };
+  }
+  function inventory(id: string, query?: string) {
+    return safe(() => {
+      const { pin, evidence } = resource(id, query), content = canonicalJSON(pin);
+      const root = register(sourceRecord({ scope, handling: pin.handling, authority: "workbench-inventory",
+        id: fingerprint(["inventory/v1", binding, pin]), revision: pin.revision, content }),
+        () => { resource(id, query); });
+      return { payload: Buffer.from(content), root, origin: origin(pin), evidence };
+    });
+  }
+  function ranges(content: ReturnType<typeof sourceContent>, query?: string) {
+    if (query === undefined) return [{ start: 0, end: Buffer.byteLength(content.read()) }];
+    const result = content.search(query);
+    requireSource(!result.truncated);
+    return result.matches;
+  }
+  // Only the host's claimed receiver calls fetch. The checkpoint is private,
+  // including nonmatching bytes needed to verify the exact approved digest.
+  function fetch(id: string, query?: string): SourceSnapshot | undefined {
+    return safe(() => {
+      const { pin } = resource(id, query);
+      const content = reopen(pin, query === undefined ? "read" : "search", true);
+      ranges(content, query);
+      return { id, text: content.text, ...(query !== undefined && { query }) };
+    });
+  }
+  // Restore only the witnessed operation and its result. Every subsequent
+  // use still resolves the live grant, head, policy and document authority.
+  function restore(snapshot: SourceSnapshot) {
+    return safe(() => {
+      const { id, text, query } = snapshot;
+      const { pin } = resource(id, query);
+      requireSource(typeof text === "string" && text.isWellFormed() && digest(text) === pin.digest);
+      const bytes = Buffer.from(text);
+      const content = sourceContent(pin.kind === "file" ? { kind: "file", path: pin.path, mode: pin.mode, bytes } :
+        { kind: "issue", number: pin.number, bytes });
+      const selected = ranges(content, query);
+      loaded.set(id, content);
+      if (query !== undefined) searched.add(origin(pin).recordDigest);
+      return selected.map(range => passage(pin, range, query === undefined ? undefined : {
+        source: pin, ...range, search: keyFor("search", pin, query), hash: digest(content.read(range.start, range.end)),
+      }));
     });
   }
   function released(input: SelectionRequest) {
@@ -224,6 +294,11 @@ export function workbenchSources(host: SourceHost) {
     const complete = covered(prompt);
     // Negative results also have contributors, even if no passage matched.
     if (complete) inputs.push(...complete.sources);
+    if (prompt.extraRefs) {
+      requireSource(session && Array.isArray(prompt.extraRefs) && prompt.extraRefs.length <= plan.resources.length &&
+        [...prompt.extraRefs].every(ref => searched.has(ref.recordDigest)));
+      inputs.push(...prompt.extraRefs);
+    }
     const { handling } = verify(inputs, "model");
     const content = canonicalJSON({ instruction: input.instruction, selection: input.selection, passages,
       coverage: coverage(!!complete), query: complete?.query });
@@ -233,13 +308,13 @@ export function workbenchSources(host: SourceHost) {
       () => { if (complete) for (const pin of plan.resources) sourcePolicy(host, plan, pin, "search"); });
     return { root, content };
   }
-  function propose(input: SelectionRequest, keys: string[], search?: string) {
+  function propose(input: SelectionRequest, keys: string[], search?: string, extraRefs?: SourceRef[]) {
     return safe(() => {
       sourcePolicy(host, plan);
       requireSource(prompts.size < 32 && Array.isArray(keys) && keys.length <= 16 && new Set(keys).size === keys.length);
-      const proposal = structuredClone({ input, reads: keys, search });
+      const proposal = structuredClone({ input, reads: keys, search, extraRefs });
       const { root } = compose(proposal);
-      const key = opaque();
+      const key = keyFor("prompt", root);
       prompts.set(key, { ...proposal, root });
       return key;
     });
@@ -274,22 +349,26 @@ export function workbenchSources(host: SourceHost) {
       requireSource(["summary", "model-output", "note", "export"].includes(kind) && textSize(content));
       const { handling } = verify(inputs, kind === "export" ? "handover" : "model");
       return register(derivativeRecord({ scope, kind, content, inputs, handling, authority: "workbench",
-        id: opaque(), revision: "1" }), () => {});
+        id: keyFor("derivative", kind, digest(content), inputs), revision: "1" }), () => {});
     });
   }
   // Only the host attaches a reply to its own prepared request. A provider
   // may select passage handles present in that payload, never name an origin.
-  function reply(key: string, text: string, cited: string[]) {
+  function reply(key: string, text: string, cited: string[], envelopeRoot?: SourceRef) {
     return safe(() => {
       const prompt = prompts.get(key);
       requireSource(prompt && prepared.has(key) && Array.isArray(cited) && cited.length <= 16 &&
         new Set(cited).size === cited.length && [...cited].every(id => prompt.reads.includes(id)) && answers.size < 32);
       if (cited.length) verify(cited.map(id => reads.get(id)!.ref), "cite");
-      const root = derive("model-output", text, [prompt.root]);
+      if (envelopeRoot) {
+        const envelope = entries.get(envelopeRoot.recordDigest)?.row;
+        requireSource(envelope?.kind === "prompt" && envelope.inputs.some(ref => ref.recordDigest === prompt.root.recordDigest));
+      }
+      const root = derive("model-output", text, [envelopeRoot ?? prompt.root]);
       requireSource(root);
-      const answer = opaque();
+      const answer = keyFor("answer", key, root, cited);
       const refs = cited.map(read => {
-        const token = opaque();
+        const token = keyFor("citation", answer, read);
         citations.set(token, { read, answer });
         return token;
       });
@@ -322,6 +401,6 @@ export function workbenchSources(host: SourceHost) {
     plan.deployment === s.deployment && plan.installation === s.installation &&
     plan.catalogueDigest === s.catalogueDigest && plan.provider === s.provider && plan.model === s.model &&
     plan.destination === s.destination && plan.audience === s.audience && fingerprint(plan.item) === fingerprint(s.item);
-  return { search, read, retrieve, propose, modelInput, matchesSession, envelope, lineage, derive, reply, answer, open,
+  return { search, read, retrieve, inventory, fetch, restore, propose, modelInput, matchesSession, envelope, lineage, derive, reply, answer, open,
     eligible: (ref: SourceRef, use: Use) => !!safe(() => verify([ref], use)) };
 }

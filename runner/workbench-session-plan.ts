@@ -1,0 +1,218 @@
+// Private, bounded transcript of confirmed operations. A proposed read is
+// never a receipt. Rebuild its arguments from the reviewed source inventory.
+import { inspectHistory } from "./action-history.ts";
+import { executionItem } from "./execution-scope.ts";
+import type { FossSession } from "./foss-assistance.ts";
+import { fingerprint } from "./security-action-storage.ts";
+import type { ActionFacts, ActionHost, ActionRecord } from "./security-actions.ts";
+import { canonicalJSON } from "./security-catalogue.ts";
+import { digest } from "./security-manifest.ts";
+import type { SourceRef } from "./security-provenance.ts";
+import { modelResultRef, type ModelEvent, type ModelInput, type ModelTool, type modelAdapter } from "./workbench-model.ts";
+import { validQuery } from "./workbench-source-content.ts";
+import type { SourceHost, SourcePin } from "./workbench-source-policy.ts";
+import type { SelectionRequest } from "./workbench-source-selection.ts";
+import { workbenchSources, type SourceSnapshot } from "./workbench-sources.ts";
+
+export type SessionHost = {
+  source: SourceHost; adapter: ReturnType<typeof modelAdapter>; authority: ActionHost;
+  session: () => FossSession;
+  // Trusted inventory metadata for this pin. Reading it must not fetch the blob.
+  sourceBytes: (pin: SourcePin) => number | undefined;
+  policy: (record: ActionRecord) => Pick<ActionFacts, "resourceAccess" | "workflow" | "limits" | "evidence" | "inventory" | "target">;
+  // Independent checker registers a binding on success only. Never infer a
+  // pass from a clean-looking answer or a previous step's screening.
+  screen: (facts: ActionFacts) => void;
+};
+export type SessionTask = {
+  input: SelectionRequest; tools: ModelTool[];
+  limits: { turns: number; tools: number; bytes: number; durationMs: number; tokens: number };
+};
+type Read = { operation: "read" | "search"; id: string; query?: string };
+type Intent = Read | { operation: "model" };
+type Completed = Extract<ModelEvent, { type: "completed" }>;
+export type Pending = { intent: Intent; request: string; effect: string; binding: string; payload: string; allowance: number };
+export type Step = Pending & { evidence: string; result: Completed | SourceSnapshot };
+export type Reason = "waiting" | "received" | "checkpoint" | "uncertain" | "approval" | "permission" |
+  "changed" | "unsupported" | "expired" | "budget" | "repeated" | "incomplete" | "refused" | "provider" |
+  "timeout" | "cancelled" | "invalid" | "unavailable";
+export type State = {
+  task: SessionTask; session: FossSession; reference: string; sources: string; start: number; expires: number;
+  status: "ready" | "running" | "review" | "held" | "stopped" | "confirmed" | "interrupted";
+  reason: Reason; pending?: Pending; steps: Step[];
+};
+export type Prepared = {
+  pending: Pending; record: ActionRecord; root: SourceRef; input?: ModelInput;
+};
+class Stop extends Error {
+  reason: Reason;
+  constructor(reason: Reason) { super("Session held"); this.reason = reason; }
+}
+export function requireStep(ok: unknown, reason: Reason): asserts ok {
+  if (!ok) throw new Stop(reason);
+}
+export const failure = (error: unknown): Reason => error instanceof Stop ? error.reason : "unavailable";
+const shape = (v: object, n: number) => v && Object.getPrototypeOf(v) === Object.prototype && Object.keys(v).length === n;
+const max = { turns: 8, tools: 16, bytes: 512 * 1024, durationMs: 300000, tokens: 1000000 };
+export function initialState(host: SessionHost, task: SessionTask): State {
+  const session = structuredClone(host.session()), start = host.authority.now();
+  requireStep(shape(task, 3) && shape(task.limits, 5) &&
+    (Object.keys(max) as (keyof typeof max)[]).every(k =>
+      Number.isSafeInteger(task.limits[k]) && task.limits[k] > 0 && task.limits[k] <= max[k]) &&
+    Array.isArray(task.tools) && new Set(task.tools).size === task.tools.length &&
+    [...task.tools].every(t => t === "search" || t === "read") &&
+    session.deployment !== "test" && session.operations.includes("model") &&
+    (!task.tools.length || session.operations.includes("source-read")), "unsupported");
+  const sources = fingerprint(host.source.reviewed());
+  const reference = fingerprint(["supervised/v1", session, task, sources]);
+  return { task, session, reference, sources, start, expires: Math.min(session.expiresAt, start + task.limits.durationMs),
+    status: "ready", reason: "waiting", steps: [] };
+}
+
+export function transcript(host: SessionHost, state: State) {
+  const { task, session, reference, expires } = state, { item } = session, { limits } = task;
+  const plan = structuredClone(host.source.reviewed());
+  requireStep(plan && state.sources === fingerprint(plan) && fingerprint(host.session()) === fingerprint(session) &&
+    fingerprint(host.adapter.catalogue() ?? null) === session.catalogueDigest, "changed");
+  const sources = workbenchSources(host.source, { session: true });
+  requireStep(sources.matchesSession(session), "permission");
+  const keys: string[] = [], history: ModelInput["history"] = [], queue: Read[] = [];
+  const origins = new Map<string, SourceRef>(), seen = new Set<string>();
+  let turns = 0, tools = 0, bytes = 0, tokens = 0, index = 0, answer: string | undefined;
+  let prior: SourceRef | undefined, beforeRead = 0;
+  const receipts = () => inspectHistory(host.authority.load(), executionItem(item.repo, item.number), host.authority.now()).rows;
+
+  function next(): Prepared {
+    const intent: Intent = queue[0] ?? { operation: "model" };
+    let payload: Buffer, root: SourceRef, input: ModelInput | undefined, access: string | undefined, allowance: number;
+    if (intent.operation === "model") {
+      requireStep(turns < limits.turns, "budget");
+      const proposal = sources.propose(task.input, keys, undefined, [...origins.values()]);
+      requireStep(proposal, "permission");
+      input = { proposal, history: [...history], tools: task.tools, response: "cited-answer/v1" };
+      const body = host.adapter.prepare(sources, input), bounds = host.adapter.limits();
+      requireStep(body && bounds, "unavailable");
+      ({ payload, root } = body);
+      allowance = bounds.maxResponseBytes;
+      // Reserve conservatively before sending. Never treat absent usage as
+      // zero or give the model credit for unused tokens from an unknown call.
+      requireStep(tokens + payload.length + bounds.maxOutputTokens <= limits.tokens, "budget");
+    } else {
+      requireStep(tools < limits.tools && keys.length < 16, "budget");
+      const inventory = sources.inventory(intent.id, intent.query);
+      requireStep(inventory && [inventory.root, inventory.origin].every(ref =>
+        session.sources.some(pin => fingerprint(pin) === fingerprint(ref))), "permission");
+      ({ payload, root, evidence: access } = inventory);
+      const size = host.sourceBytes(structuredClone(plan!.resources.find(p => p.id === intent.id)!));
+      requireStep(size && Number.isSafeInteger(size) && size > 0, "incomplete");
+      requireStep(size <= (intent.operation === "read" ? 8192 : 256 * 1024), "budget");
+      allowance = size;
+    }
+    requireStep(bytes + payload.length + allowance <= limits.bytes, "budget");
+    const binding = fingerprint([reference, index, intent, root, access, allowance, prior, state.steps[index - 1]?.evidence]);
+    const effect = fingerprint(["session-step/v1", reference, index]);
+    const request = fingerprint([effect, binding]);
+    const pending = { intent, request, effect, binding, payload: digest(payload), allowance };
+    const record: ActionRecord = {
+      request, session: session.session, correlation: reference, attempt: reference,
+      project: item.project, repo: item.repo, issue: item.number, sourceRevision: item.sourceRevision,
+      binding: session.binding, service: session.service, initiator: { user: session.actor }, payload,
+      ...(input ? { operation: "model", provider: session.provider, model: session.model,
+        destination: session.destination, audience: session.audience } : { operation: "source-read" }),
+    };
+    return { pending, record, root, input };
+  }
+
+  // Recheck every contributor before reading another resource. Model calls
+  // also recompose the full envelope under the claim in the model adapter.
+  function current(step: Prepared) {
+    if (host.authority.now() >= expires || host.authority.now() < state.start ||
+        fingerprint(host.session()) !== fingerprint(session) ||
+        fingerprint(host.adapter.catalogue() ?? null) !== session.catalogueDigest) return false;
+    if (step.input) return true;
+    return !!prior && sources.eligible(prior, "model") &&
+      fingerprint(next().pending) === fingerprint(step.pending) &&
+      [...origins.values()].every(ref => sources.eligible(ref, "model"));
+  }
+
+  function follow(proposal: NonNullable<Completed["result"]["proposal"]>) {
+    requireStep(shape(proposal, 2) && task.tools.includes(proposal.name), "unsupported");
+    const pin = fingerprint(proposal);
+    requireStep(!seen.has(pin), "repeated");
+    seen.add(pin);
+    beforeRead = keys.length;
+    if (proposal.name === "read") {
+      requireStep(typeof proposal.resource === "string" && plan!.resources.some(p => p.id === proposal.resource), "unsupported");
+      queue.push({ operation: "read", id: proposal.resource });
+    } else {
+      requireStep(proposal.name === "search" && validQuery(proposal.query) && plan!.resources.length, "unsupported");
+      for (const { id } of plan!.resources) queue.push({ operation: "search", id, query: proposal.query });
+    }
+    requireStep(turns < limits.turns && tools + queue.length <= limits.tools, "budget");
+  }
+
+  function accept(step: Prepared, result: Step["result"]) {
+    bytes += step.record.payload.length;
+    index++;
+    if ("id" in result) {
+      const read = queue.shift();
+      requireStep(read && read.id === result.id && read.query === result.query, "changed");
+      tools++;
+      requireStep(Buffer.byteLength(result.text) === step.pending.allowance, "changed");
+      bytes += step.pending.allowance;
+      requireStep(bytes <= limits.bytes, "budget");
+      const passages = sources.restore(result);
+      requireStep(passages, "permission");
+      if (result.query) origins.set(result.id, sources.inventory(result.id, result.query)!.origin);
+      for (const passage of passages) if (!keys.includes(passage.key)) keys.push(passage.key);
+      requireStep(keys.length <= 16, "budget");
+      if (!queue.length) requireStep(keys.length > beforeRead, "incomplete");
+      return;
+    }
+    const { text, proposal, usage } = result.result;
+    const input = step.input;
+    requireStep(input && typeof text === "string" && text.isWellFormed(), "invalid");
+    turns++;
+    requireStep(usage && Number.isSafeInteger(usage.input) && Number.isSafeInteger(usage.output) &&
+      usage.input! >= 0 && usage.output! > 0, "incomplete");
+    tokens += usage.input! + usage.output!;
+    bytes += Buffer.byteLength(canonicalJSON(result.result));
+    requireStep(bytes <= limits.bytes && tokens <= limits.tokens, "budget");
+    if (proposal) {
+      follow(proposal);
+      const content = canonicalJSON({ text, proposal });
+      prior = sources.derive("model-output", content, [step.root]);
+      const prompt = sources.modelInput(input.proposal);
+      requireStep(prior && prompt, "permission");
+      history.push({ role: "user", content: prompt.payload.toString(), ref: prompt.root },
+        { role: "assistant", content, ref: prior });
+    } else {
+      let parsed;
+      try { parsed = JSON.parse(text); } catch { throw new Stop("invalid"); }
+      requireStep(shape(parsed, 2) && typeof parsed.text === "string" && Array.isArray(parsed.citations), "invalid");
+      requireStep(parsed.citations.length, "incomplete");
+      answer = sources.reply(input.proposal, parsed.text, parsed.citations, step.root);
+      requireStep(answer, "invalid");
+    }
+  }
+
+  function confirm(step: Prepared, result: Step["result"], available = receipts()) {
+    const { request, payload, effect } = step.pending;
+    const evidence = "id" in result ? fingerprint([request, result]) :
+      modelResultRef(step.record, result.result, result.providerRef);
+    const rows = available.filter(r => r.request === fingerprint(request) && r.payload === payload && r.effect === effect);
+    const confirmed = rows.find(row => row.kind === "observed" && row.result === evidence);
+    requireStep(confirmed && rows.filter(r => r.kind === "dispatch").length === 1 &&
+      rows.some(r => r.kind === "dispatch" && r.descriptor === confirmed.descriptor) &&
+      ("id" in result || result.receipt === evidence), "uncertain");
+    return { ...step.pending, result, evidence };
+  }
+
+  const retained = state.steps.length ? receipts() : [];
+  for (const saved of state.steps) {
+    const step = next();
+    requireStep(fingerprint(confirm(step, saved.result, retained)) === fingerprint(saved), "checkpoint");
+    accept(step, saved.result);
+  }
+  return { sources, next, current, confirm, accept, answer: () => answer };
+}

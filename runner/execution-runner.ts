@@ -8,7 +8,7 @@ import { resolveMandate, type AgentJob } from "./agent-mandates.ts";
 import type { AgentRoute } from "./agent-routes.ts";
 import type { EffectClaim, EffectProof } from "./execution-effects.ts";
 import {
-  blockRun, currentEffects, executionItem, hasReviewed, interruption, lineage, loadRun,
+  blockRun, currentEffects, executionHeld, executionItem, hasReviewed, interruption, lineage, loadRun,
   markReviewed, recordHolds, runKey, saveRun, viewRun, watchRun, type Hold, type Restrictions, type Run,
 } from "./execution-scope.ts";
 import { fingerprint } from "./security-action-events.ts";
@@ -31,6 +31,36 @@ export type ExecutionHost = Omit<ActionHost, "control" | "receive" | "execution"
   observe?: (claim: EffectClaim) => Promise<EffectProof | undefined>;
 };
 type Guard = NonNullable<ActionHost["execution"]>;
+
+// A live session registers one immutable step at a time. Use the same
+// receiver ledger as fixed runs without giving the recorder a live route.
+export function supervisedStep(host: Pick<ActionHost, "load" | "now">, key: string,
+    ref: NonNullable<Guard["reference"]>, current: () => boolean): Guard {
+  const cfg = host.load(), ledger = currentEffects(cfg);
+  let claim: EffectClaim | undefined;
+  return {
+    reference: ref,
+    check(k, fresh, facts) {
+      const r = facts.record;
+      if (k !== key || r.request !== key || fingerprint(r.attempt) !== ref.attempt ||
+          fresh.dataDir !== cfg.dataDir || executionHeld(fresh, r.session, true) || !current()) return false;
+      const entry = ledger.read(ref.effect);
+      return claim ? entry?.state === "in-flight" && fingerprint(entry.claim) === fingerprint(claim) : !entry;
+    },
+    claim(k, request) {
+      if (claim || k !== key || request !== fingerprint(key) || !current()) return false;
+      const { effect, binding, attempt } = ref;
+      const next = { effect, binding, attempt, request, at: host.now() };
+      if (!ledger.claim(next)) return false;
+      claim = next;
+      return true;
+    },
+    settled(result) {
+      requireState(claim && ledger.finish(claim, result, host.now()));
+    },
+    async recorded() { throw Error("Recording unavailable"); },
+  };
+}
 
 function requireState(ok: unknown): asserts ok {
   if (!ok) throw Error("Execution held");
