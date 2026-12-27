@@ -20,7 +20,7 @@ import { localPolicy } from "./security-local.ts";
 import { resolvePolicy, type PolicyAction } from "./security-policy.ts";
 import type { Evidence } from "./security-evidence.ts";
 import { verifyIntent } from "./action-history.ts";
-import { actionJournal, fingerprint, type ActionEvent, type Result } from "./security-action-events.ts";
+import { actionJournal, fingerprint, type ActionEvent, type ModelRejection, type Result } from "./security-action-events.ts";
 import { callContext, projectCalls, sessionDenial } from "./agent-limits.ts";
 import { executionHeld } from "./execution-scope.ts";
 import { isRecordingReceiver, type CallControl } from "./agent-calls.ts";
@@ -72,7 +72,7 @@ export type ActionHost = {
   lookup: (key: string) => ActionFacts;
   lineage: (request: ActionRecord) => Pick<ProvenanceRequest, "lookup" | "current" | "review">;
   visible: (reader: string, ref: SourceRef) => boolean;
-  receive: (request: ActionRecord) => Promise<"observed" | "changed">;
+  receive: (request: ActionRecord) => Promise<"observed" | "changed" | "stopped" | { resultRef: string } | { response: ModelRejection }>;
 };
 const token = (v: string) => typeof v === "string" && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/.test(v);
 const list = (v: string[]) => Array.isArray(v) && v.every(token);
@@ -428,6 +428,8 @@ export function actionService(host: ActionHost) {
       }
       const fresh = assess(host, key, true);
       let result: Result = "stopped";
+      let resultRef: string | undefined;
+      let response: ModelRejection | undefined;
       if (fresh.cfg.dataDir === cfg.dataDir && fresh.summary.status === "allow" &&
           fingerprint(fresh.descriptor) === references.descriptor) {
         const record = structuredClone(fresh.record);
@@ -437,11 +439,19 @@ export function actionService(host: ActionHost) {
           attempted = true;
           try {
             const outcome = await host.receive(record);
-            result = outcome === "observed" || outcome === "changed" ? outcome : "unknown";
+            if (record.operation === "model" && outcome && typeof outcome === "object") {
+              if ("resultRef" in outcome && typeof outcome.resultRef === "string" && /^[a-f0-9]{64}$/.test(outcome.resultRef)) {
+                resultRef = outcome.resultRef;
+                result = "observed";
+              } else if ("response" in outcome && outcome.response) response = outcome.response;
+              else result = "unknown";
+            } else result = outcome === "observed" || outcome === "changed" ||
+              record.operation === "model" && outcome === "stopped" ? outcome : "unknown";
           } catch { result = "unknown"; }
         }
       }
-      append({ ...references, at: host.now(), type: "outcome", result });
+      append({ ...references, at: host.now(), type: "outcome", result,
+        ...(resultRef && { resultRef }), ...(response && { response }) });
       if (result === "unknown" || result === "stopped") return stopped(result === "unknown" ? "unknown" : "changed");
       return { ...summary, outcome: result };
     } catch { return stopped(attempted ? "unknown" : "unavailable"); }

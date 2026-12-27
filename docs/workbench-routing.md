@@ -6,7 +6,7 @@ Open **Projects** to check assistance for your project and engineering for each 
 | --- | --- |
 | Local preview | [Ask or suggest edits](workbench-assistant.md) on the host. Authorised readers of this work item can see the conversation. |
 | Test recording only | Check **Controlled run** for a [registered test plan](workbench-execution.md). Without one the run is unavailable. The host cannot run live calls or Legacy jobs. |
-| Supervised live assistance | A compatible host reports a live capability for this member. Each operation still needs its own authorisation. The current release supplies only the interface and a synthetic test fixture. |
+| Supervised live assistance | A compatible host reports a live capability for this member. Each operation still needs its own authorisation. The [host adapter](workbench-model.md) supports a separate staging check. Browser dispatch follows in #231. |
 | Engineering · Legacy | Eligible jobs submitted independently use the existing runner. If the policy is under observation, enforcing it would hold the job. |
 | Held or unavailable | Follow the reason in the panel. Check project access, source revisions, policy and session history before retrying. A failed live request cannot turn into a recording, a local answer or a job. |
 

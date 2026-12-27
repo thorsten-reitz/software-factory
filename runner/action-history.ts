@@ -252,7 +252,7 @@ function append(cfg: Config, input: Input, event?: ActionEvent, once?: string, b
       ref.claim = { request, approval, effect };
     }
     if (effect && state.outstanding.get(effect) === request &&
-        (event?.type === "outcome" && event.result === "stopped" ||
+        (event?.type === "outcome" && event.result === "stopped" && !event.response ||
          input.kind === "reconciled" && input.reason === "absent")) ref.release = { effect, request };
     const dir = events(cfg);
     if (!directory(dir)) {
@@ -381,7 +381,7 @@ function validateEvent(e: ActionEvent) {
   const shape = (value: object, allowed: string[]) => Object.getPrototypeOf(value) === Object.prototype &&
     Object.keys(value).every(k => allowed.includes(k));
   const extra = e.type === "decision" ? ["status", "reasons"] : e.type === "review" ? ["status"] :
-    e.type === "outcome" ? ["result"] : [];
+    e.type === "outcome" ? ["result", "resultRef", "response"] : [];
   ensure(shape(e, ["type", "format", "at", "request", "decision", "actor", "service", "item", "scope", "policy",
     "evidence", "descriptor", "correlation", "sources", "detail", "exact", "execution", "call", "approval", "grant", ...extra]));
   ensure(e.format === "factory-action-event/v1" && e.sources.every(hash) && /^[a-f0-9-]{36}$/.test(e.decision) &&
@@ -397,7 +397,10 @@ function validateEvent(e: ActionEvent) {
   if (e.type === "decision") ensure(["allow", "deny", "review"].includes(e.status) &&
     e.reasons.length && e.reasons.every(code => reasons.includes(code)));
   else if (e.type === "review") ensure(e.status === "required");
-  else if (e.type === "outcome") ensure(["observed", "changed", "unknown", "stopped"].includes(e.result));
+  else if (e.type === "outcome") ensure(["observed", "changed", "unknown", "stopped"].includes(e.result) &&
+    (e.resultRef === undefined || e.result === "observed" && e.call?.operation === "model" && hash(e.resultRef)) &&
+    (e.response === undefined || e.result === "stopped" && e.call?.operation === "model" &&
+      ["refused", "invalid", "provider", "limit"].includes(e.response)));
   else ensure(e.type === "attempt");
 }
 
@@ -405,14 +408,16 @@ export function recordAction(cfg: Config, e: ActionEvent) {
   validateEvent(e);
   const kind = e.type === "decision" ? e.status === "allow" ? "allowed" : e.status === "deny" ? "blocked" : "pending"
     : e.type === "attempt" ? "dispatch" : e.type === "outcome" ? e.result : "review";
-  const reason = e.type === "decision" ? e.reasons[0] : kind;
+  // An explicit remote response confirms delivery, even without usable
+  // output. Preserve the distinction from a stop before the request left.
+  const reason = e.type === "decision" ? e.reasons[0] : e.type === "outcome" && e.response ? "observed" : kind;
   const r: Input = {
     ...e.detail, item: e.item, actor: e.actor, service: e.service, request: e.request,
     correlation: e.correlation, policy: e.policy, evidence: e.evidence, scope: e.scope, descriptor: e.descriptor,
     operation: e.call?.operation ?? "unsupported", kind, reason: reasons.includes(reason) ? reason : "unavailable",
     at: e.at, source: fingerprint(e.sources), session: e.call?.session, grant: e.grant, approval: e.approval,
     ...(e.execution && { run: e.execution.run, effect: e.execution.effect, parent: e.execution.parent }),
-    ...(e.type === "outcome" && { result: fingerprint([e.request, e.descriptor, e.result]) }),
+    ...(e.type === "outcome" && { result: e.resultRef ?? fingerprint([e.request, e.descriptor, e.result]) }),
   };
   append(cfg, r, e);
 }
