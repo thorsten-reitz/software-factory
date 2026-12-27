@@ -898,3 +898,115 @@ test("#195 losing shared access during resolution clears the specification and i
   assert.doesNotMatch(await evaluate("document.body.innerHTML + JSON.stringify(history.state) + location.href"),
     /Topology check|Review topology|off-demo\/s|shared-pilot/);
 });
+
+const sessionPanel = "#delivery details.delivery-sessions";
+const openSessions = sessionPanel + " > summary";
+const sessionR = sessionPanel + ' .session-item[data-repo="off-demo/r"][data-number="7"]';
+const sessionS = sessionPanel + ' .session-item[data-repo="off-demo/s"][data-number="7"]';
+const retryRow = sessionS + " .session-row:has(.session-parent)";
+const earlierRow = sessionS + " .session-row:not(:has(.session-parent))";
+
+for (const language of ["en", "de"]) for (const theme of ["light", "navy"]) {
+  test("#196 inspect Resume and Retry in a delivery at 200% (" + language + ", " + theme + ")", options, async t => {
+    const { url, navigate, evaluate, wait, click, enter } = await walkthrough(
+      t, "workspace-delivery-demo.ts", "0", "contributor", "sessions");
+    const select = theme === "light" ? enter : click;
+    const text = (selector: string) => evaluate("document.querySelector(" + JSON.stringify(selector) + ").textContent");
+    const reads = () => evaluate('performance.getEntriesByType("resource").filter(e => new URL(e.name).pathname === "/workspace/delivery-sessions").length');
+    await navigate(url + "?view=projects&lang=" + language + "&theme=" + theme);
+    assert.equal(await evaluate("document.documentElement.lang"), language);
+    assert.equal(await evaluate("document.documentElement.dataset.theme"), theme);
+    assert.equal(await evaluate('document.documentElement.style.fontSize = "200%", getComputedStyle(document.documentElement).fontSize'), "32px");
+    await select(roads + " a[data-delivery]");
+    await wait(openSessions);
+    assert.equal(await reads(), 0);
+    await select(openSessions);
+    await wait(sessionS + " .session-parent");
+    assert.equal(await reads(), 1);
+    assert.equal(await text(".session-totals"), language === "en" ? "3 sessions · 4 attempts" : "3 Sitzungen · 4 Versuche");
+    assert.equal(await evaluate('document.querySelectorAll(".session-item").length'), 2);
+    assert.equal(await evaluate('document.querySelectorAll(".session-row").length'), 3);
+    assert.equal(await evaluate('document.querySelectorAll(".session-attempts, .session-issue").length'), 0);
+    assert.doesNotMatch(await text(sessionPanel), /Validate geometry|#4\b/);
+    assert.match(await text(sessionR + " .session-select"), /Build/);
+    assert.match(await text(sessionS + " .session-select"), language === "en" ? /Check/ : /Prüfung/);
+    await select(sessionR + " .session-select");
+    await wait(sessionR + " .session-attempts li:nth-child(2)");
+    assert.equal(await reads(), 2);
+    assert.match(await text(sessionR + " .session-attempts li"), language === "en" ? /Interrupted/ : /Unterbrochen/);
+    assert.match(await text(sessionR + " .session-attempts li:nth-child(2)"), language === "en" ? /Resume.*Completed/ : /Resume.*Abgeschlossen/);
+    assert.ok(await evaluate('document.querySelector("#delivery").scrollWidth <= document.querySelector("#delivery").clientWidth + 1'));
+    await select(retryRow + " .session-select");
+    await wait(retryRow + " .session-attempts li");
+    assert.equal(await evaluate('document.querySelectorAll(".session-attempts li").length'), 1);
+    assert.match(await text(retryRow + " .session-parent"), language === "en" ? /Retry of session/ : /Retry von Sitzung/);
+    await select(retryRow + " .session-parent");
+    await wait(earlierRow + ' .session-select[aria-expanded="true"]:focus');
+    assert.match(await text(earlierRow + " .session-attempts li"), language === "en" ? /Failed/ : /Fehlgeschlagen/);
+    assert.doesNotMatch(await evaluate("document.body.innerHTML + location.href + JSON.stringify(history.state) + JSON.stringify(localStorage) + JSON.stringify(sessionStorage)"),
+      /OFF_PRIVATE_|session\.json|attempt\.json|\/api\/sessions|\/api\/session-export/);
+  });
+}
+
+test("#196 open a closed contribution and return to the same selected session as an auditor", options, async t => {
+  const { url, navigate, evaluate, wait, click, clickAndWaitForLoad, back } = await walkthrough(
+    t, "workspace-delivery-demo.ts", "0", "auditor", "sessions");
+  await navigate(url + "?view=projects");
+  await click(roads + " a[data-delivery]");
+  await click(openSessions);
+  await click(retryRow + " .session-select");
+  await wait(retryRow + " .session-issue");
+  const selection = await evaluate("location.href");
+  assert.match(new URL(selection).hash, /^#sessions=[0-9a-f]{64}$/);
+  assert.doesNotMatch(await evaluate("JSON.stringify(history.state) + JSON.stringify(localStorage) + JSON.stringify(sessionStorage)"),
+    /Topology|Publish roads|OFF_PRIVATE_|off-demo/);
+  await clickAndWaitForLoad(retryRow + " .session-issue");
+  await wait("#work-detail .contribution-links .contribution-via");
+  assert.match(await evaluate('document.querySelector("#item-title").innerText'), /Review topology/);
+  await back();
+  await wait(retryRow + " .session-issue");
+  assert.equal(await evaluate("location.href"), selection);
+  assert.equal(await evaluate('document.querySelectorAll(".session-attempts li").length'), 1);
+});
+
+test("#196 shared grant loss in flight removes the selection, attempts, issue and counts", options, async t => {
+  const { url, navigate, evaluate, wait, click, clickAndWaitForLoad } = await walkthrough(
+    t, "workspace-delivery-demo.ts", "0", "contributor", "revoke-sessions");
+  await navigate(url + "?view=projects");
+  await click(roads + " a[data-delivery]");
+  await click(openSessions);
+  await clickAndWaitForLoad(retryRow + " .session-select");
+  await click(roads + " a[data-delivery]");
+  await click(openSessions);
+  await wait(sessionR + " .session-select");
+  assert.equal(await evaluate('document.querySelector(".session-totals").textContent'), "1 session · 2 attempts");
+  assert.equal(await evaluate('document.querySelectorAll(".session-parent, .session-attempts, .session-issue").length'), 0);
+  assert.doesNotMatch(await evaluate("document.body.innerHTML + location.href + JSON.stringify(history.state)"),
+    /Review topology|off-demo\/s|shared-pilot|#sessions=/);
+});
+
+test("#196 recover an interrupted session lookup without displaying a zero", options, async t => {
+  const { url, navigate, evaluate, wait, click } = await walkthrough(
+    t, "workspace-delivery-demo.ts", "0", "auditor", "unavailable-sessions");
+  await navigate(url + "?view=projects");
+  await click(roads + " a[data-delivery]");
+  await click(openSessions);
+  await wait(sessionPanel + " .session-error");
+  assert.equal(await evaluate('document.querySelectorAll(".session-totals, .session-empty").length'), 0);
+  await click(sessionPanel + " .session-reload");
+  await wait(sessionR + " .session-select");
+  assert.equal(await evaluate('document.querySelector(".session-totals").textContent'), "3 sessions · 4 attempts");
+});
+
+test("#196 malformed session leaves other history readable with unconfirmed totals", options, async t => {
+  const { url, navigate, evaluate, wait, click } = await walkthrough(
+    t, "workspace-delivery-demo.ts", "0", "auditor", "partial-sessions");
+  await navigate(url + "?view=projects");
+  await click(roads + " a[data-delivery]");
+  await click(openSessions);
+  await wait(sessionPanel + " .session-partial");
+  assert.equal(await evaluate('document.querySelector(".session-totals").textContent'), "Totals unconfirmed");
+  await click(sessionR + " .session-select");
+  await wait(sessionR + " .session-attempts li:nth-child(2)");
+  assert.equal(await evaluate('document.querySelectorAll(".session-parent, .session-empty").length'), 0);
+});

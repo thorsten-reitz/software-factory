@@ -37,6 +37,29 @@ test("#194 current and historical sources share a typed, repository-bound lookup
   ] });
 });
 
+test("#196 only session lookups request the creation and last transfer dates in the same batch", async () => {
+  const createdAt = "2024-01-01T00:00:00Z";
+  const probe = async (transfers: unknown, since = "2019-01-01T00:00:00Z") => {
+    const { sources } = await contributionSources(cfg, repo, [7, 8], async args => {
+      const query = args.at(-1)!;
+      assert.match(query, /timelineItems\(itemTypes: \[TRANSFERRED_EVENT\], last: 1\)/);
+      assert.match(query, /on TransferredEvent \{ createdAt \}/);
+      assert.doesNotMatch(query, /previousRepository|actor|body|comments/);
+      return result({ createdAt: since, item0: { ...issue(7), createdAt, transfers }, item1: pr });
+    }, true);
+    assert.equal(sources.length, 2);
+    assert.equal(sources[1].issueSince, undefined);
+    return sources[0].issueSince;
+  };
+  const original = { pageCount: 0, nodes: [] };
+  assert.equal(await probe(original), new Date(createdAt).toISOString());
+  assert.equal(await probe({ pageCount: 1, nodes: [{ createdAt: at }] }), at);
+  assert.equal(await probe(original, at), undefined);
+  for (const invalid of [null, {}, { pageCount: 1, nodes: [] }, { pageCount: 1, nodes: [null] },
+    { pageCount: 1, nodes: [{ createdAt: "2023-01-01T00:00:00Z" }] }])
+    assert.equal(await probe(invalid), undefined);
+});
+
 test("#194 recent selection is bounded, redacted and independent from other repository data", async () => {
   const queries: string[] = [];
   const read = await contributionSources(cfg, repo, undefined, async args => {

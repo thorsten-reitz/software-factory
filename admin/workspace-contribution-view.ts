@@ -68,6 +68,7 @@ export const CONTRIBUTION_JS = `
   function contributionPanel(project, delivery, ref, refreshDetail) {
     const x = ${JSON.stringify(labels)}[lang];
     const panel = el("details", null, "contributions");
+    if (delivery) panel.name = "delivery-work";
     const summary = el("summary", delivery ? x.work : x.plans);
     const count = el("span", null, "contribution-count");
     const status = el("div", null, "contribution-status"), body = el("div"), results = el("div");
@@ -296,8 +297,10 @@ export const CONTRIBUTION_JS = `
     panel.addEventListener("toggle", () => {
       if (!panel.isConnected || sessionGuard.closed) return;
       const url = new URL(location.href);
-      url.hash = panel.open ? "contributions" : "";
-      window.history.replaceState(window.history.state, "", url);
+      if (panel.open || url.hash === "#contributions") {
+        url.hash = panel.open ? "contributions" : "";
+        window.history.replaceState(window.history.state, "", url);
+      }
       if (panel.open) run();
       else {
         ++sequence;

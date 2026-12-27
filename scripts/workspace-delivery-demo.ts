@@ -10,6 +10,7 @@ import type { ContributionSource } from "../admin/workspace-contribution-sources
 import { completeFixture } from "../admin/workspace-delivery-fixture.ts";
 import { deliveryStore } from "../admin/workspace-delivery-store.ts";
 import { recordingHandover } from "../admin/workspace-handover-fixture.ts";
+import { sessionFixture } from "../admin/workspace-session-fixture.ts";
 import type { WorkspaceMap } from "../admin/workspace-map.ts";
 import { activateWorkspace, previewWorkspace, projectGenerations } from "../admin/workspace-store.ts";
 import { loadConfig } from "../runner/config.ts";
@@ -20,6 +21,7 @@ function issue(repo: string, number: number, title: string, closed = false): Con
   return {
     repo, number, title, type: "issue", repoId: "repo-" + repo.slice(-1),
     sourceId: "issue-" + repo.slice(-1) + "-" + number, sourceRevision: "2026-11-09T09:00:00.000Z",
+    issueSince: "2026-01-01T00:00:00.000Z",
     ...(closed && { terminal: "closed" as const }),
   };
 }
@@ -27,13 +29,15 @@ function issue(repo: string, number: number, title: string, closed = false): Con
 if (import.meta.main) {
   const [port = "0", role = "contributor", scenario = "normal", extra] = process.argv.slice(2);
   const roles = ["contributor", "owner", "auditor", "operator", "mixed"];
+  const sessionScenarios = ["sessions", "revoke-sessions", "unavailable-sessions", "partial-sessions"];
   const scenarios = ["normal", "lost-response", "revoke", "unavailable", "links", "lost-link", "revoke-shared",
-    "handover", "revoke-handover"];
+    "handover", "revoke-handover", ...sessionScenarios];
   if (!/^\d{1,5}$/.test(port) || Number(port) > 65535 || !roles.includes(role) || !scenarios.includes(scenario) || extra)
     throw new Error("Expected [port] [" + roles.join("|") + "] [" + scenarios.join("|") + "]");
 
   const login = "demo-" + role;
-  const handover = scenario === "handover" || scenario === "revoke-handover";
+  const sessions = sessionScenarios.includes(scenario);
+  const handover = sessions || scenario === "handover" || scenario === "revoke-handover";
   const linking = handover || ["links", "lost-link", "revoke-shared"].includes(scenario);
   const sources = linking ? [
     issue(r, 4, "Validate geometry"), issue(r, 7, "Publish roads"), issue(s, 7, "Review topology", true),
@@ -70,6 +74,11 @@ if (import.meta.main) {
   const publish = () => activateWorkspace(cfg, { draft }, previewWorkspace(cfg, { draft }).approval, "DEMO-1", "demo");
   const { revision } = publish();
   const generation = projectGenerations(cfg, revision).get(roads)!;
+  if (sessions) {
+    const { store, retry } = sessionFixture(root, r, s);
+    if (scenario === "partial-sessions")
+      writeFileSync(join(store.path(retry.sessionId), "session.json"), JSON.stringify({ ...retry, schemaVersion: 99 }));
+  }
   const recording = handover ? recordingHandover(roads, generation, shared, sources) : undefined;
   const { delivery } = deliveryStore(root, roads, generation).save("demo-owner", revision, {
     requestId: randomUUID(), base: 0, owner: "demo-owner", reopen: false,
@@ -95,14 +104,14 @@ if (import.meta.main) {
   // Populate read-only examples through the same service used by an editor.
   // This is fixture setup before the browser connects. The HTTP adapter
   // below always binds requests to the role supplied on the command line.
-  if (linking && (role === "auditor" || role === "mixed" || scenario === "revoke-shared" || scenario === "revoke-handover")) {
+  if (linking && (sessions || role === "auditor" || role === "mixed" || scenario === "revoke-shared" || scenario === "revoke-handover")) {
     const path = "https://demo.invalid" + links + "?revision=" + revision + "&project=" + roads + "&delivery=" + delivery.id;
     const headers = { "x-forwarded-user": "demo-owner" };
-    for (const repo of [r, s]) {
-      const search = await handle(new Request(path + (handover ? "&q=check" : "&q=7"), { headers }));
+    async function link(repo: string, specification: boolean) {
+      const search = await handle(new Request(path + (specification ? "&q=check" : "&q=7"), { headers }));
       const { token, items, specifications, planRevision } = await search.json();
-      const item = (handover ? specifications : items)?.find((i: { repo: string; sourceRevision: string }) =>
-        i.repo === repo && (!handover || i.sourceRevision === "v1"));
+      const item = (specification ? specifications : items)?.find((i: { repo: string; sourceRevision: string }) =>
+        i.repo === repo && (!specification || i.sourceRevision === "v1"));
       if (!item) throw new Error("Demo source unavailable");
       const response = await handle(new Request(path, {
         method: "POST", headers: { ...headers, origin: "https://demo.invalid", "x-csrf-token": token, "content-type": "application/json" },
@@ -111,6 +120,8 @@ if (import.meta.main) {
       }));
       if (!response.ok) throw new Error("Demo link unavailable");
     }
+    for (const repo of [r, s]) await link(repo, handover);
+    if (sessions) await link(r, false); // R#7 also contributes directly.
   }
   let simulate = true;
   const server = createServer(async (req, res) => {
@@ -138,12 +149,17 @@ if (import.meta.main) {
         }
       } else if (req.method !== "GET") return res.writeHead(403).end();
       const response = await handle(new Request(url, { method: req.method, headers, body }));
-      if (simulate && response.ok && url.pathname === links) {
-        if (scenario === "lost-link" && req.method === "POST") {
+      if (simulate && response.ok) {
+        const history = url.pathname === "/workspace/delivery-sessions";
+        if ((history && scenario === "unavailable-sessions") ||
+            (url.pathname === links && scenario === "lost-link" && req.method === "POST")) {
           simulate = false;
           return res.writeHead(503).end();
         }
-        if ((scenario === "revoke-shared" || scenario === "revoke-handover") && url.searchParams.has("delivery")) {
+        // The broad result is already in flight when the shared grant goes away.
+        const revokeLinks = (scenario === "revoke-shared" || scenario === "revoke-handover") &&
+          url.pathname === links && url.searchParams.has("delivery");
+        if (revokeLinks || (history && scenario === "revoke-sessions" && url.searchParams.has("session"))) {
           simulate = false;
           draft.memberships = draft.memberships.filter(m => m.login !== login || m.project !== shared);
           publish();

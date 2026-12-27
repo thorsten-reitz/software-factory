@@ -4,6 +4,7 @@ import { lstatSync, mkdirSync, readFileSync, readdirSync, renameSync, rmSync, st
 import { hostname } from "node:os";
 import { join } from "node:path";
 import type { Mode, Phase } from "./config.ts";
+import { regular } from "./archive-files.ts";
 import { redact } from "./jobfiles.ts";
 
 type Identity = {
@@ -58,12 +59,16 @@ function fields(value: object, allowed: string) {
   check(redact(raw) === raw, "Credential in metadata");
 }
 const mutable = "status branch baseSha headSha preserve pendingBackup";
+function validScope(s: Session) {
+  return matches(s?.repo, /^[\w-]+\/[\w.-]+$/) && !/\/\.{1,2}$/.test(s.repo) &&
+    Number.isSafeInteger(s.issue) && s.issue > 0;
+}
 export function validateSession(s: Session, id: string) {
   check(s?.schemaVersion === 1, "Unsupported session schema");
   fields(s, mutable + " schemaVersion sessionId repo issue phase role originalMode driver model effort parentSessionId taskDigest createdAt updatedAt attempts localDays");
   check(matches(id, uuid) && s.sessionId === id && (s.parentSessionId === undefined ||
     (matches(s.parentSessionId, uuid) && s.parentSessionId !== id)));
-  check(matches(s.repo, /^[\w-]+\/[\w.-]+$/) && !/\/\.{1,2}$/.test(s.repo) && Number.isSafeInteger(s.issue) && s.issue > 0);
+  check(validScope(s));
   check(["check", "build", "accept"].includes(s.phase) && [s.role, s.driver, s.effort].every(v => matches(v, token)));
   check(matches(s.model, /^[\w][\w.:/+@\[\]-]{0,199}$/));
   check(["new", "answer", "change-request", "retry", "rework", "dependencies-merged", "update", "reverify", "ci-failed"].includes(s.originalMode));
@@ -93,6 +98,91 @@ export function validateAttempt(a: Attempt, sessionId: string, attempt: string, 
 export function canExpire(s: Session, now = Date.now()) {
   return !s.preserve && !s.pendingBackup && s.localDays !== null &&
     ["completed", "failed", "stopped"].includes(s.status) && now >= Date.parse(s.updatedAt) + s.localDays * 86400000;
+}
+
+// Per-request, host-only reader for delivery history. SessionStore.load checks
+// the task text and withSnapshot acquires a writer lock. Neither is needed here.
+// A metadata snapshot conveys no authority to read or export session content.
+export function sessionMetadata(dataDir: string, observe?: (kind: "pass" | "metadata" | "attempt", id?: string) => void) {
+  const root = join(dataDir, "sessions");
+  const snapshots = new WeakMap<Session, string>();
+  const decoder = new TextDecoder("utf-8", { fatal: true });
+  const metadata = (file: string, max: number) => JSON.parse(decoder.decode(regular(file, max).data));
+
+  // Writers replace the manifest atomically. A lock or changed manifest
+  // means that selected attempt data may belong to a different revision.
+  function revision(dir: string) {
+    const st = lstatSync(join(dir, "session.json"), { bigint: true });
+    check(st.isFile() && st.nlink === 1n);
+    return [st.dev, st.ino, st.size, st.mtimeNs, st.ctimeNs].join("/");
+  }
+  function current(s: Session, version: string | undefined) {
+    check(version && !canExpire(s));
+    const dir = directory(join(directory(root), s.sessionId));
+    check(!lstatSync(join(dir, ".writing"), { throwIfNoEntry: false }) &&
+      !lstatSync(join(dir, "quarantined"), { throwIfNoEntry: false }) && revision(dir) === version);
+    return dir;
+  }
+
+  function scan(filter?: (repo: string, issue: number) => boolean,
+                uncertain?: (repo?: string, issue?: number, sessionId?: string) => void) {
+    const sessions: Session[] = [];
+    let incomplete = false;
+    observe?.("pass");
+    let ids: string[];
+    try { ids = readdirSync(directory(root)); }
+    catch {
+      uncertain?.();
+      return { sessions, incomplete: true };
+    }
+    for (const id of ids) {
+      if (!uuid.test(id)) continue;
+      let repo: string | undefined, issue: number | undefined;
+      try {
+        observe?.("metadata", id);
+        const dir = directory(join(root, id)), version = revision(dir);
+        const row = metadata(join(dir, "session.json"), 1024 * 1024);
+        // Use an unvalidated scope only to exclude unrelated damage.
+        // Never include a session without validating its entire manifest.
+        if (validScope(row)) {
+          if (filter && !filter(row.repo, row.issue)) continue;
+          repo = row.repo;
+          issue = row.issue;
+        }
+        const s = validateSession(row, id);
+        current(s, version);
+        Object.freeze(s.attempts);
+        snapshots.set(Object.freeze(s), version);
+        sessions.push(s);
+      } catch {
+        incomplete = true;
+        if (repo && issue) uncertain?.(repo, issue, id);
+        else uncertain?.();
+      }
+    }
+    return { sessions, incomplete };
+  }
+
+  function attempts(s: Session) {
+    try {
+      const version = snapshots.get(s);
+      const dir = current(s, version);
+      const rows: Attempt[] = [];
+      for (const id of s.attempts) {
+        observe?.("attempt", s.sessionId);
+        const parent = directory(join(dir, "attempts"));
+        const file = join(directory(join(parent, id)), "attempt.json");
+        const previous = rows.at(-1);
+        const row = validateAttempt(metadata(file, 8192), s.sessionId, id, previous?.attempt);
+        check(!previous || (previous.outcome === "interrupted" && previous.endedAt! <= row.startedAt));
+        check(row.outcome !== "running" || s.status === "active");
+        rows.push(row);
+      }
+      current(s, version);
+      return rows;
+    } catch { throw new Error("Session history unavailable"); }
+  }
+  return { scan, attempts };
 }
 
 // The configured dataDir is trusted and may be a symlink, e.g. to a data disk.

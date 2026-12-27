@@ -14,6 +14,7 @@ import { effectLedger, type EffectEntry } from "./execution-effects.ts";
 import { fingerprint, syncDirectory } from "./security-action-events.ts";
 import { canonicalJSON } from "./security-catalogue.ts";
 import { policyWorkItem } from "./security-work-item.ts";
+import type { Session } from "./sessions.ts";
 
 export type ExecutionView = {
   status: "queued" | "stopped" | "blocked" | "in-flight" | "unknown" | "confirmed";
@@ -189,6 +190,53 @@ function registered(cfg: Config, row: Run) {
 function active(cfg: Config, row: Run) {
   const record = read(cfg, "live", row.id);
   return record && fingerprint(record) === fingerprint(live(row));
+}
+
+// The caller has already verified the current issue and repository grants.
+// Follow this session's indexes only. No controls, effects or receipts are
+// needed to enforce the additional, original grants of a protected run.
+export function sessionReadable(cfg: Config, s: Pick<Session, "sessionId" | "repo" | "issue">,
+                                project: string, memberships: string[]): boolean {
+  if (!memberships.includes(project)) return false;
+  try {
+    const key = sessionKey(s.sessionId), grant = registration(cfg, key), owner = read(cfg, "owner", key);
+    if (!grant && !owner) return true; // Plain SessionStore history.
+    check(grant && grant.repo === s.repo && grant.issue === s.issue && owner);
+    const scope = read(cfg, "live", owner);
+    check(scope && scope.repo === fingerprint(s.repo) && scope.item === executionItem(s.repo, s.issue));
+    if (scope.project !== fingerprint(project)) return false;
+    const readable = new Set(memberships.map(fingerprint));
+    const first = loadRun(cfg, owner);
+    check(first && first.session === key && !continuation(first));
+    function permitted(run: Run) {
+      check(active(cfg, run) && registered(cfg, run) && run.authority);
+      return run.authority.projects.every(id => readable.has(id));
+    }
+
+    // Children inherit the original scope. A fresh retry has its own scope
+    // and must not acquire access to its predecessor's separate history.
+    for (const run of lineage(cfg, first)) {
+      if (!permitted(run)) return false;
+      if (!continuation(run)) check(read(cfg, "owner", run.session) === run.id);
+      if (run.mode === "initial") check(read(cfg, "chain", chainKey(run)) === run.id);
+      else if (run.mode !== "child") check(read(cfg, "next", predecessor(cfg, run)!.id) === run.id);
+    }
+
+    // Resume and restore share a session. Every such attempt must be
+    // readable before even the number of attempts can be disclosed.
+    let row = first;
+    for (let depth = 0; depth <= 128; depth++) {
+      const next = read(cfg, "next", row.id);
+      if (!next) return true;
+      const successor = loadRun(cfg, next);
+      check(successor && predecessor(cfg, successor)?.id === row.id);
+      if (successor.mode === "retry") return true;
+      check(continuation(successor));
+      if (!permitted(successor)) return false;
+      row = successor;
+    }
+  } catch { /* Never propagate raw state, parse failures or host paths. */ }
+  throw Error("Session scope unavailable");
 }
 
 export function saveRun(cfg: Config, run: Run) {

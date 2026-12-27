@@ -290,7 +290,7 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
   }
 
   function contributions(req: Request, params: URLSearchParams, secret: (cfg: Config) => string, sources?: QueueSources) {
-    return contributionRequest(current, req, params, secret, sources?.contributions, sources?.handovers);
+    return contributionRequest(current, req, params, secret, sources);
   }
 
   return { projects, item, work, projectSecurity, deliveries, contributions };
@@ -325,7 +325,7 @@ export async function workspaceQuery(currentConfig: () => Config, req: Request, 
   try {
     if (url.pathname === "/workspace/deliveries")
       return await reader.deliveries(req, url.searchParams, secret);
-    if (url.pathname === "/workspace/contributions")
+    if (url.pathname === "/workspace/contributions" || url.pathname === "/workspace/delivery-sessions")
       return await reader.contributions(req, url.searchParams, secret, queue);
     if (url.pathname.startsWith("/workspace/answer/")) {
       return await answerRequest(currentConfig, req, url, secret, (input, submit) =>
