@@ -1010,3 +1010,159 @@ test("#196 malformed session leaves other history readable with unconfirmed tota
   await wait(sessionR + " .session-attempts li:nth-child(2)");
   assert.equal(await evaluate('document.querySelectorAll(".session-parent, .session-empty").length'), 0);
 });
+
+const openAssessment = "#delivery details.delivery-assessment > summary";
+const completed = '.assessment-overall[data-state="complete"]';
+const outstanding = '.assessment-overall[data-state="open"]';
+const deliveryLink = (index: number) => roads + " .delivery-list li:nth-child(" + index + ") a[data-delivery]";
+const serviceRelease = deliveryLink(1), publishingGoal = deliveryLink(2), trainingGoal = deliveryLink(3);
+
+for (const language of ["en", "de"]) for (const theme of ["light", "navy"]) {
+  test("#197 separate publication, deployment and acceptance at 200% (" + language + ", " + theme + ")", options, async t => {
+    const { url, navigate, evaluate, wait, click, enter, key } = await walkthrough(
+      t, "workspace-delivery-demo.ts", "0", "owner", "assessment");
+    const select = theme === "light" ? enter : click, en = language === "en";
+    const reads = () => evaluate('performance.getEntriesByType("resource").filter(e => new URL(e.name).pathname === "/workspace/delivery-assessment").length');
+    await navigate(url + "?view=projects&lang=" + language + "&theme=" + theme);
+    assert.equal(await evaluate("document.documentElement.lang"), language);
+    assert.equal(await evaluate("document.documentElement.dataset.theme"), theme);
+    assert.equal(await evaluate('document.documentElement.style.fontSize = "200%", getComputedStyle(document.documentElement).fontSize'), "32px");
+    await select(serviceRelease);
+    await wait(openAssessment);
+    assert.equal(await reads(), 0);
+    await select(openAssessment);
+    await wait(completed);
+    assert.equal(await reads(), 1);
+    assert.equal(await evaluate('document.querySelector(".assessment-synthetic").textContent'),
+      en ? "Synthetic evidence" : "Synthetische Nachweise");
+    assert.equal(await evaluate('document.querySelector(".assessment-overall").textContent'), en ? "Completed" : "Abgeschlossen");
+    await wait('.assessment-release[data-state="confirmed"]');
+    await wait('.assessment-deployment[data-state="confirmed"]');
+    await wait(".assessment-item");
+    assert.equal(await evaluate('document.querySelectorAll(".assessment-facts dt").length'), 4);
+    assert.ok(await evaluate('document.querySelector("#delivery").scrollWidth <= document.querySelector("#delivery").clientWidth + 1'));
+    await key("Escape");
+
+    await select(publishingGoal);
+    await select(openAssessment);
+    await wait(outstanding);
+    await wait('.assessment-release[data-state="confirmed"]');
+    await wait('.assessment-criterion[data-state="pending"] .assessment-accept');
+    await select(".assessment-accept");
+    await wait(completed);
+    await wait('.assessment-criterion[data-state="confirmed"] h3:focus');
+    await wait('.assessment-outcome[data-state="confirmed"]');
+    await evaluate('document.querySelector("#delivery").style.width = "340px"');
+    assert.ok(await evaluate('document.querySelector("#delivery").scrollWidth <= document.querySelector("#delivery").clientWidth + 1'));
+    await select(".assessment-withdraw");
+    await wait(outstanding);
+    await wait('.assessment-criterion[data-state="pending"] h3:focus');
+    assert.equal(await evaluate('document.querySelectorAll(".assessment-history li").length'), 2);
+    assert.match(await evaluate('document.querySelector(".assessment-history").innerText'), en ? /Withdrawn/ : /Zurückgezogen/);
+    assert.doesNotMatch(await evaluate("location.href + JSON.stringify(history.state) + JSON.stringify(localStorage) + JSON.stringify(sessionStorage)"),
+      /demo-owner|off-demo|Publishing exercise|OFF_PRIVATE/);
+    await key("Escape");
+
+    await select(trainingGoal);
+    await select(openAssessment);
+    await wait(completed);
+    await wait('.assessment-release[data-state="na"]');
+    await wait('.assessment-deployment[data-state="na"]');
+    await wait('.assessment-outcome[data-state="confirmed"]');
+    assert.equal(await evaluate('document.querySelectorAll(".assessment-accept, .assessment-origin").length'), 0);
+  });
+}
+
+test("#175 and #197 follow the same release through both offerings, links, sessions and original evidence", options, async t => {
+  const { url, navigate, evaluate, wait, choose, click, clickAndWaitForLoad, back } = await walkthrough(
+    t, "workspace-delivery-demo.ts", "0", "auditor", "assessment");
+  await navigate(url + "?view=projects");
+  await wait(serviceRelease);
+  await choose("#offering-filter", "validation");
+  await click(serviceRelease);
+  const id = new URL(await evaluate("location.href")).searchParams.get("delivery");
+  await click(planLinks + " > summary");
+  await wait(linked + r7 + " .contribution-via");
+  await wait(linked + s7 + " .contribution-via");
+  assert.equal(await evaluate('document.querySelector(".contribution-count").textContent'), "2");
+  await click(openSessions);
+  await wait(sessionS + " .session-parent");
+  assert.equal(await evaluate('document.querySelector(".session-totals").textContent'), "3 sessions · 4 attempts");
+  assert.doesNotMatch(await evaluate('document.querySelector(".delivery-sessions").innerText'), /Validate geometry|#4\b/);
+  await click(".delivery-close");
+  await choose("#offering-filter", "publishing");
+  assert.equal(await evaluate("document.querySelector(" + JSON.stringify(serviceRelease) + ").dataset.delivery"), id);
+  await click(publishingGoal);
+  await click(openAssessment);
+  await wait(outstanding);
+  assert.equal(await evaluate('document.querySelectorAll(".assessment-accept, .assessment-refuse, .assessment-reopen").length'), 0);
+  const bookmark = await evaluate("location.href");
+  const record = await evaluate('document.querySelector(".assessment-origin").closest("li").dataset.record');
+  await clickAndWaitForLoad(".assessment-origin");
+  await wait(completed);
+  await wait('.assessment-check[data-record]:focus');
+  assert.equal(await evaluate("document.activeElement.dataset.record"), record);
+  assert.equal(new URL(await evaluate("location.href")).searchParams.get("delivery"), id);
+  await back();
+  await wait(outstanding);
+  assert.equal(await evaluate("location.href"), bookmark);
+});
+
+test("#197 a lost decision response reconciles once, then reopen keeps the earlier assessment", options, async t => {
+  const { url, navigate, evaluate, wait, click } = await walkthrough(t, "workspace-delivery-demo.ts", "0", "owner", "lost-decision");
+  await navigate(url + "?view=projects");
+  await click(publishingGoal);
+  await click(openAssessment);
+  await click(".assessment-accept");
+  await wait(".assessment-retry");
+  assert.equal(await evaluate('document.querySelectorAll(".assessment-overall").length'), 0);
+  await click(".assessment-retry");
+  await wait(completed);
+  assert.match(await evaluate('document.querySelector(".assessment-status").innerText'), /already recorded/);
+  assert.equal(await evaluate('document.querySelectorAll(".assessment-history li").length'), 1);
+  await click(".assessment-reopen");
+  await wait(".assessment-previous li");
+  await wait(outstanding);
+  assert.match(await evaluate('document.querySelector(".assessment-previous").innerText'), /Completed/);
+  assert.equal(await evaluate('document.querySelectorAll(".assessment-withdraw, .assessment-reopen").length'), 0);
+});
+
+test("#197 reload a changed target without applying the earlier decision", options, async t => {
+  const { url, navigate, evaluate, wait, click } = await walkthrough(t, "workspace-delivery-demo.ts", "0", "owner", "stale-decision");
+  await navigate(url + "?view=projects");
+  await click(publishingGoal);
+  await click(openAssessment);
+  await click(".assessment-accept");
+  await click(".assessment-retry");
+  await wait(outstanding);
+  assert.match(await evaluate('document.querySelector("#delivery").innerText'), /two road networks/);
+  assert.equal(await evaluate('document.querySelectorAll(".assessment-accept, .assessment-history li").length'), 0);
+});
+
+test("#197 an unavailable assessment can be retried without reporting success", options, async t => {
+  const { url, navigate, evaluate, wait, click } = await walkthrough(t, "workspace-delivery-demo.ts", "0", "owner", "unavailable-assessment");
+  await navigate(url + "?view=projects");
+  await click(serviceRelease);
+  await click(openAssessment);
+  await wait(".assessment-retry");
+  assert.equal(await evaluate('document.querySelectorAll(".assessment-overall, .assessment-reopen").length'), 0);
+  await click(".assessment-retry");
+  await wait(completed);
+});
+
+test("#197 revocation during the response clears protected checks and invalidates the broader result", options, async t => {
+  const { url, navigate, evaluate, wait, click, clickAndWaitForLoad } = await walkthrough(
+    t, "workspace-delivery-demo.ts", "0", "owner", "revoke-assessment");
+  await navigate(url + "?view=projects");
+  await click(serviceRelease);
+  await clickAndWaitForLoad(openAssessment);
+  await click(serviceRelease);
+  await click(openAssessment);
+  await wait(outstanding);
+  assert.equal(await evaluate('document.querySelectorAll(".assessment-reopen, .assessment-history li").length'), 0);
+  await click(openSessions);
+  await wait(sessionR + " .session-select");
+  assert.equal(await evaluate('document.querySelector(".session-totals").textContent'), "1 session · 2 attempts");
+  assert.doesNotMatch(await evaluate("document.body.innerHTML + JSON.stringify(history.state) + location.href"),
+    /Topology check|off-demo\/s|shared-pilot|OFF_PRIVATE|off-initiator|off-preparer/);
+});

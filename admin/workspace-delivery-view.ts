@@ -1,5 +1,6 @@
 import { CONTRIBUTION_CSS, CONTRIBUTION_JS } from "./workspace-contribution-view.ts";
 import { SESSION_VIEW_CSS, SESSION_VIEW_JS } from "./workspace-session-view.ts";
+import { ASSESSMENT_CSS, ASSESSMENT_JS } from "./workspace-assessment-view.ts";
 
 // The project catalogue already knows the permitted projects and offerings.
 // Only list rows are fetched up front. An opened plan and its revisions are
@@ -18,8 +19,9 @@ const labels = {
     release: "Release", outcome: "Outcome", version: "Release identifier or version", result: "Observable result",
     criteria: "Completion criteria", criterion: "Criterion", human: "Requires a human decision",
     remove: "Remove", add: "Add criterion", history: "Earlier revisions", revision: "Revision",
-    planned: "Planned", completed: "Completed", assessment: "Assessment", assessed: "Last assessed",
-    evidence: "Release evidence is unconfirmed.", reset: "Changing the target or criteria starts a new assessment.",
+    completed: "Completed", assessment: "Assessment", assessed: "Last assessed", inspect: "Check assessment",
+    staleReopen: "The plan or evidence changed. Review the current assessment before reopening.",
+    evidence: "Release evidence is unconfirmed in the plan. Open Assessment for the latest checks.", reset: "Changing the target or criteria starts a new assessment.",
     again: "Reopening starts a new assessment and keeps the previous revisions.",
   },
   de: {
@@ -36,8 +38,9 @@ const labels = {
     release: "Release", outcome: "Ergebnis", version: "Release-Kennung oder Version", result: "Beobachtbares Ergebnis",
     criteria: "Abschlusskriterien", criterion: "Kriterium", human: "Erfordert eine menschliche Entscheidung",
     remove: "Entfernen", add: "Kriterium hinzufügen", history: "Frühere Revisionen", revision: "Revision",
-    planned: "Geplant", completed: "Abgeschlossen", assessment: "Bewertung", assessed: "Zuletzt bewertet",
-    evidence: "Release-Nachweise sind unbestätigt.", reset: "Änderungen am Ziel oder an den Kriterien starten eine neue Bewertung.",
+    completed: "Abgeschlossen", assessment: "Bewertung", assessed: "Zuletzt bewertet", inspect: "Bewertung prüfen",
+    staleReopen: "Der Plan oder die Nachweise haben sich geändert. Prüfe vor dem erneuten Öffnen die aktuelle Bewertung.",
+    evidence: "Öffne die Bewertung, um die Release-Nachweise zu prüfen.", reset: "Änderungen am Ziel oder an den Kriterien starten eine neue Bewertung.",
     again: "Das erneute Öffnen startet eine neue Bewertung. Frühere Revisionen bleiben erhalten.",
   },
 };
@@ -66,7 +69,10 @@ export const DELIVERY_JS = `
     return n;
   };
   const time = at => new Date(at).toLocaleString(lang, {dateStyle:"medium", timeStyle:"medium"});
-  const label = d => [x[d.kind], x[d.state], d.assessedAt && x.assessed + " " + time(d.assessedAt)].filter(Boolean).join(" · ");
+  // A saved plan can already have a completed assessment for this reader.
+  // Only the opened panel can establish the current result.
+  const label = d => [x[d.kind], d.state === "completed" && x.completed,
+    d.assessedAt && x.assessed + " " + time(d.assessedAt)].filter(Boolean).join(" · ");
   const url = (project, delivery) => "/workspace?" + new URLSearchParams({view:"projects", project, delivery});
   let projects = new Map(), selected, suspended, listGeneration = 0, generation = 0;
   const dialog = el("dialog"), title = el("h2"), status = el("p"), content = el("div");
@@ -80,6 +86,7 @@ export const DELIVERY_JS = `
   document.getElementById("app").append(dialog);
   ${CONTRIBUTION_JS}
   ${SESSION_VIEW_JS}
+  ${ASSESSMENT_JS}
 
   async function request(params, live, change, token) {
     const options = {cache:"no-store", redirect:"manual", signal:AbortSignal.timeout(20000)};
@@ -122,7 +129,7 @@ export const DELIVERY_JS = `
           route();
         });
         const li = el("li");
-        li.append(link, el("span", label(d)));
+        li.append(link, el("span", d.state === "planned" ? x[d.kind] + " · " + x.inspect : label(d)));
         list.append(li);
       }
       contents.push(list);
@@ -276,7 +283,7 @@ export const DELIVERY_JS = `
     updateSummary(d);
     const permissions = selected.grant?.actions ?? [];
     const parts = [record(d, false)];
-    if (d.kind === "release") parts.push(el("p", x.evidence));
+    if (d.kind === "release" && d.state === "planned") parts.push(el("p", x.evidence, "delivery-evidence-hint"));
     const actions = row();
     if (permissions.includes("edit")) actions.append(button(x.edit, () => edit(d), "delivery-edit"));
     if (d.state === "completed" && permissions.includes("reopen")) {
@@ -284,7 +291,8 @@ export const DELIVERY_JS = `
       actions.append(button(x.reopen, () => save(d, fields(d), true), "delivery-reopen"));
     }
     if (actions.childElementCount) parts.push(actions);
-    parts.push(contributionPanel(selected.project, d, null, openDetail), sessionPanel(selected.project, d));
+    parts.push(assessmentPanel(selected.project, d, permissions.includes("reopen")),
+      contributionPanel(selected.project, d, null, openDetail), sessionPanel(selected.project, d));
     if (d.history.length) {
       const earlier = el("details", null, "delivery-history");
       earlier.append(el("summary", x.history + " (" + d.history.length + ")"));
@@ -415,7 +423,7 @@ export const DELIVERY_JS = `
       if (result.status === 422) return show("error", x.collision);
       if (result.status === 400) return edit(original, draft, x.invalid);
       const {delivery, replayed} = result.body;
-      if (result.status === 412) return reopen ? view(delivery, x.conflict) : conflict(original, draft, delivery);
+      if (result.status === 412) return reopen ? view(delivery, x.staleReopen) : conflict(original, draft, delivery);
       if (!original) history.pushState({scope}, "", url(project, delivery.id));
       view(delivery, replayed ? x.replayed : x.saved);
     } catch {
@@ -454,6 +462,7 @@ export const DELIVERY_JS = `
 export const DELIVERY_CSS = `
 ${CONTRIBUTION_CSS}
 ${SESSION_VIEW_CSS}
+${ASSESSMENT_CSS}
 .deliveries { border-top:1px solid var(--line); padding-block:1rem; margin-top:1rem }
 .deliveries h3 { font-size:1rem; margin:0 }
 .delivery-list ul { list-style:none; padding:0 }

@@ -1,4 +1,4 @@
-// Disposable OFF workspace. Only plans and their links can change. No runner,
+// Disposable OFF workspace. Only plans, links and synthetic decisions can change. No runner,
 // production map, GitHub access or operator surface is attached.
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -6,6 +6,7 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHandler } from "../admin/main.ts";
+import { assessmentFixture, recordingAssessments } from "../admin/workspace-assessment-fixture.ts";
 import type { ContributionSource } from "../admin/workspace-contribution-sources.ts";
 import { completeFixture } from "../admin/workspace-delivery-fixture.ts";
 import { deliveryStore } from "../admin/workspace-delivery-store.ts";
@@ -30,13 +31,15 @@ if (import.meta.main) {
   const [port = "0", role = "contributor", scenario = "normal", extra] = process.argv.slice(2);
   const roles = ["contributor", "owner", "auditor", "operator", "mixed"];
   const sessionScenarios = ["sessions", "revoke-sessions", "unavailable-sessions", "partial-sessions"];
+  const assessmentScenarios = ["assessment", "lost-decision", "stale-decision", "revoke-assessment", "unavailable-assessment"];
   const scenarios = ["normal", "lost-response", "revoke", "unavailable", "links", "lost-link", "revoke-shared",
-    "handover", "revoke-handover", ...sessionScenarios];
+    "handover", "revoke-handover", ...sessionScenarios, ...assessmentScenarios];
   if (!/^\d{1,5}$/.test(port) || Number(port) > 65535 || !roles.includes(role) || !scenarios.includes(scenario) || extra)
     throw new Error("Expected [port] [" + roles.join("|") + "] [" + scenarios.join("|") + "]");
 
   const login = "demo-" + role;
-  const sessions = sessionScenarios.includes(scenario);
+  const assessing = assessmentScenarios.includes(scenario);
+  const sessions = assessing || sessionScenarios.includes(scenario);
   const handover = sessions || scenario === "handover" || scenario === "revoke-handover";
   const linking = handover || ["links", "lost-link", "revoke-shared"].includes(scenario);
   const sources = linking ? [
@@ -80,17 +83,22 @@ if (import.meta.main) {
       writeFileSync(join(store.path(retry.sessionId), "session.json"), JSON.stringify({ ...retry, schemaVersion: 99 }));
   }
   const recording = handover ? recordingHandover(roads, generation, shared, sources) : undefined;
-  const { delivery } = deliveryStore(root, roads, generation).save("demo-owner", revision, {
+  const store = deliveryStore(root, roads, generation);
+  const example = assessing ? assessmentFixture(store, revision) : undefined;
+  const evidence = example && recordingAssessments(root, roads, generation,
+    example.release, example.goal, example.training, sources);
+  const delivery = example?.release ?? store.save("demo-owner", revision, {
     requestId: randomUUID(), base: 0, owner: "demo-owner", reopen: false,
     ...(linking ? { name: "Road service release", kind: "release", target: "v2.1.0" } :
       { name: "Road review pilot", kind: "outcome", target: "A reviewer can publish and check a road network." }),
     criteria: [{ id: randomUUID(), text: "A reviewer confirms the route is connected.", human: true }],
-  }, () => {});
+  }, () => {}).delivery;
   if (!linking) completeFixture(root, roads, generation, delivery.id);
   const open = (repo: string) => sources.filter(f => f.repo === repo && !f.terminal);
   const handle = createHandler(() => cfg, undefined,
     async (_, repo) => open(repo).map(f => ({ number: f.number, clarification: false })), {
       handovers: recording?.provider,
+      assessments: evidence?.provider,
       contributions: async (_, repo, numbers) => ({
         sources: sources.filter(f => f.repo === repo && (!numbers || numbers.includes(f.number))), incomplete: false,
       }),
@@ -100,7 +108,7 @@ if (import.meta.main) {
         return f ? { ...f, assignment: null, since: f.sourceRevision } : null;
       },
     });
-  const plans = "/workspace/deliveries", links = "/workspace/contributions";
+  const plans = "/workspace/deliveries", links = "/workspace/contributions", assessment = "/workspace/delivery-assessment";
   // Populate read-only examples through the same service used by an editor.
   // This is fixture setup before the browser connects. The HTTP adapter
   // below always binds requests to the role supplied on the command line.
@@ -138,7 +146,8 @@ if (import.meta.main) {
       const headers = new Headers({ "x-forwarded-user": login });
       let body: string | undefined;
       if (req.method === "POST") {
-        if (![plans, links].includes(url.pathname) || req.headers.origin !== origin) return res.writeHead(403).end();
+        if ((url.pathname !== plans && url.pathname !== links && !(example && url.pathname === assessment)) ||
+            req.headers.origin !== origin) return res.writeHead(403).end();
         headers.set("origin", "https://" + cfg.admin!.domain);
         headers.set("x-csrf-token", String(req.headers["x-csrf-token"] ?? ""));
         headers.set("content-type", String(req.headers["content-type"] ?? ""));
@@ -148,10 +157,19 @@ if (import.meta.main) {
           if (body.length > 192 * 1024) return res.writeHead(413).end();
         }
       } else if (req.method !== "GET") return res.writeHead(403).end();
+      if (simulate && example && scenario === "stale-decision" && url.pathname === assessment && req.method === "POST") {
+        simulate = false;
+        const { id, owner, kind, name, criteria, revision: base } = example.goal;
+        store.save("demo-owner", revision, {
+          requestId: randomUUID(), id, owner, kind, name, criteria, base, reopen: false,
+          target: "A reviewer can publish two road networks.",
+        }, () => {});
+      }
       const response = await handle(new Request(url, { method: req.method, headers, body }));
       if (simulate && response.ok) {
         const history = url.pathname === "/workspace/delivery-sessions";
-        if ((history && scenario === "unavailable-sessions") ||
+        if ((history && scenario === "unavailable-sessions") || (url.pathname === assessment &&
+            (scenario === "unavailable-assessment" || (scenario === "lost-decision" && req.method === "POST"))) ||
             (url.pathname === links && scenario === "lost-link" && req.method === "POST")) {
           simulate = false;
           return res.writeHead(503).end();
@@ -159,7 +177,8 @@ if (import.meta.main) {
         // The broad result is already in flight when the shared grant goes away.
         const revokeLinks = (scenario === "revoke-shared" || scenario === "revoke-handover") &&
           url.pathname === links && url.searchParams.has("delivery");
-        if (revokeLinks || (history && scenario === "revoke-sessions" && url.searchParams.has("session"))) {
+        if (revokeLinks || (history && scenario === "revoke-sessions" && url.searchParams.has("session")) ||
+            (url.pathname === assessment && scenario === "revoke-assessment")) {
           simulate = false;
           draft.memberships = draft.memberships.filter(m => m.login !== login || m.project !== shared);
           publish();
