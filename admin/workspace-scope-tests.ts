@@ -9,7 +9,7 @@ import type { WorkspaceMap } from "./workspace-map.ts";
 import { activateWorkspace, previewWorkspace } from "./workspace-store.ts";
 import { workspaceReader } from "./workspace-scope.ts";
 import { PROJECTS_JS } from "./workspace-projects.ts";
-import type { WorkspaceFacts } from "./workspace-facts.ts";
+import { workspaceFactsReader, type WorkspaceFacts } from "./workspace-facts.ts";
 
 const a = "sample-a", b = "sample-b", ra = "example/ra", rb = "example/rb", shared = "example/shared";
 const path = (project: string, repo: string, issue: number) =>
@@ -93,6 +93,37 @@ test("alternating sessions, search and exact filters never fetch or count hidden
     assert.deepEqual(await get("both", list), broad);
   }
   assert.deepEqual(readdirSync(cfg.dataDir), ["workspace-map"]);
+});
+
+test("one unreadable repository stays unavailable by itself, only for people who may see it", async t => {
+  const { cfg, get, read } = fixture(t);
+  const issue = (...names: string[]) => ({ number: 7, labels: { totalCount: names.length, nodes: names.map(name => ({ name })) } });
+  const reply = (nameWithOwner: string, node: object) => JSON.stringify({ data: { repository: { nameWithOwner,
+    issues: { nodes: [node], totalCount: 1, pageInfo: { hasNextPage: false } } } } });
+  const label = cfg.label;
+  const causes: Record<string, () => Promise<string>> = {
+    "GitHub error": async () => { throw new Error("private outage details"); },
+    "two status labels": async () => reply(shared, issue(label, "factory:working", "factory:question")),
+    "renamed repository": async () => reply("example/renamed", issue(label)),
+  };
+  const before = await get("alice", list);
+  for (const [cause, request] of Object.entries(causes)) {
+    const broken = workspaceFactsReader(request);
+    const serve = createHandler(() => cfg, undefined, (c, repo) => (repo === shared ? broken : read)(c, repo));
+    const { projects } = await get("both", list, 200, serve);
+    assert.deepEqual(projects.map(p => [p.id, p.counts, p.incomplete, p.actions]), [
+      [a, { open: 1, clarifications: 1 }, true, ["read", "answer"]], [b, { open: 1, clarifications: 0 }, true, ["read"]],
+    ], cause);
+    for (const project of projects) {
+      assert.equal(project.repositories.length, 2);
+      assert.deepEqual(project.repositories.find(r => r.repo === shared), { repo: shared, actions: ["read"], reason: "unavailable" });
+    }
+    assert.doesNotMatch(JSON.stringify(projects), /private|outage|renamed/);
+    // Alice has no access to the shared repository. Nothing tells her that something is missing.
+    assert.deepEqual(await get("alice", list, 200, serve), before, cause);
+    // A single item still fails closed.
+    assert.deepEqual(await get("both", path(a, shared, 42), 503, serve), { error: "unavailable" });
+  }
 });
 
 test("direct references bind project, repository and positive issue number together", async t => {
@@ -206,8 +237,12 @@ test("empty catalogues have sign-out, failed reads and invalid active grants hav
     assert.doesNotMatch(html, /Alpha|Bravo|example\/shared/);
   }
   const fail = () => { throw new Error("private details"); };
-  for (const source of [createHandler(() => cfg, undefined, fail), createHandler(fail)])
-    assert.deepEqual(await get("both", list, 503, source), { error: "unavailable" });
+  // Without any readable repository no count is shown, but the member still sees their own projects.
+  const { projects } = await get("both", list, 200, createHandler(() => cfg, undefined, fail));
+  assert.deepEqual(projects.map(p => [p.counts, p.incomplete]), Array(2).fill([{ open: 0, clarifications: 0 }, true]));
+  assert.ok(projects.every(p => p.repositories.every(r => r.reason === "unavailable" && !r.counts)));
+  assert.doesNotMatch(JSON.stringify(projects), /private/);
+  assert.deepEqual(await get("both", list, 503, createHandler(fail)), { error: "unavailable" });
   await get("both", list);
   const active = join(cfg.dataDir, "workspace-map", "active.json");
   const broken = JSON.parse(readFileSync(active, "utf8"));
@@ -225,6 +260,41 @@ test("runner login is trusted only for legacy repositories, explicit trust works
   cfg.githubApps = { example: { appId: 1, installationId: 2, slug: "factory" } };
   assert.equal((await get("untrusted", answer, 403)).reason, "runner-trust");
   await get("alice", answer);
+});
+
+test("Projects names an unavailable repository, keeps the counts of the others and offers a retry", async () => {
+  type Node = { textContent?: string; children: Node[]; append(...nodes: Node[]): void };
+  const node = (): Node => ({ children: [], append(...nodes) { this.children.push(...nodes); } });
+  const text = (n: Node): string => [n.textContent, ...n.children.map(text)].filter(Boolean).join(" ");
+  const search = Object.assign(new EventTarget(), { disabled: true, value: "" });
+  const retry = Object.assign(new EventTarget(), { hidden: true });
+  const identity = { login: "both", revision: "current" };
+  let rows: Node[] = [];
+  const card = { dataset: { project: a }, hidden: false, querySelectorAll: () => [{ textContent: "Alpha" }],
+    querySelector: () => ({ replaceChildren(...items: Node[]) { rows = items; } }) };
+  const status = { textContent: "" };
+  const counts = { open: 2, clarifications: 1 };
+  const lost = { repo: shared, actions: ["read"], reason: "unavailable" };
+  const readable = { repo: ra, counts, actions: ["read"], reason: "read-only" };
+  let repositories: object[] = [readable, lost];
+  const load = async (lang: string) => {
+    const document = { documentElement: { lang }, body: { dataset: identity }, createElement: node, querySelectorAll: () => [card],
+      getElementById: (id: string) => id === "project-filter" ? search : id === "project-retry" ? retry : status };
+    const total = repositories.includes(readable) ? counts : { open: 0, clarifications: 0 };
+    new Function("document", "window", "fetch", "sessionGuard", PROJECTS_JS)(document, new EventTarget(), async () =>
+      Response.json({ ...identity, projects: [{ id: a, counts: total, incomplete: true, repositories }] }), { restart: assert.fail });
+    await new Promise(resolve => setImmediate(resolve));
+    assert.ok(!card.hidden && !search.disabled && !retry.hidden);
+    return rows.map(text).join("\n");
+  };
+  assert.equal(await load("en"), "Repositories\nOpen factory issues 2 ·  Clarifications 1\n" +
+    "Incomplete: unavailable repositories are not counted.\n" +
+    "example/ra Open factory issues 2 ·  Clarifications 1 Read-only access. " +
+    "example/shared Temporarily unavailable. Its open work could not be read from GitHub.");
+  repositories = [lost];
+  const german = await load("de");
+  assert.match(german, /example\/shared Momentan nicht verfügbar/);
+  assert.doesNotMatch(german, /Factory-Issues/, "no zero stands for an unread repository");
 });
 
 // Exercise the script sent to the browser with delayed responses and a

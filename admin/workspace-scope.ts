@@ -87,8 +87,10 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
     const counts = new Map<string, { open: number; clarifications: number }>();
     for (let i = 0; i < repos.length; i += 4) {
       await Promise.all(repos.slice(i, i + 4).map(async repo => {
-        const issues = await read(cfg, repo);
-        counts.set(repo, { open: issues.length, clarifications: issues.filter(issue => issue.clarification).length });
+        try {
+          const issues = await read(cfg, repo);
+          counts.set(repo, { open: issues.length, clarifications: issues.filter(issue => issue.clarification).length });
+        } catch { /* Without counts the repository is unavailable below. The others stay, and no error text gets out. */ }
       }));
     }
     const fresh = refresh(member.revision, cfg.label);
@@ -106,14 +108,17 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
       const total = { open: 0, clarifications: 0 };
       const repositories = visible.map(({ repo }) => {
         const scope = repository(fresh.member, { project: id, repo });
-        const work = counts.get(repo)!;
+        const work = counts.get(repo);
+        if (!work) return { repo, actions: ["read"], reason: "unavailable" };
         total.open += work.open;
         total.clarifications += work.clarifications;
         const reason = answerReason(fresh.cfg, fresh.runnerLogin, member.login, scope, work.clarifications > 0);
         return { repo, counts: work, actions: reason === "allowed" ? ["read", "answer"] : ["read"], reason };
       });
       const actions = repositories.some(r => r.reason === "allowed") ? ["read", "answer"] : ["read"];
-      const card = { id, name, counts: total, actions, repositories };
+      // Only this member's own repositories were read, so the mark never hints at one they cannot see.
+      const incomplete = visible.some(r => !counts.has(r.repo));
+      const card = { id, name, counts: total, ...(incomplete && { incomplete }), actions, repositories };
       if (!baselines) return { ...card, baseline: { status: "unavailable", checkedAt } };
       const baseline = baselines.get(id);
       if (!baseline) return card;
