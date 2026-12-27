@@ -11,7 +11,7 @@ import { projectGenerations } from "./workspace-store.ts";
 import { deliveryStore } from "./workspace-delivery-store.ts";
 import { contributionSources, type ContributionSource } from "./workspace-contribution-sources.ts";
 import { contributionPaths, specificationLinks, type Path, type Spec } from "./workspace-specification-links.ts";
-import type { HandoverProvider } from "./workspace-handover.ts";
+import { deliverySessions } from "./workspace-delivery-sessions.ts";
 import {
   contributionStore, linked, sourceKey, uuid, validSource, validRevision, type Association, type LinkChange,
 } from "./workspace-contribution-store.ts";
@@ -75,7 +75,9 @@ async function batches(requests: Lookup[], read: (query: Lookup) => ReturnType<R
       for (const s of sources) {
         if (!validSource(s) || s.repo !== repo || !validRevision(s.type, s.sourceRevision) ||
             (requested && !requested.has(s.number))) { incomplete = true; continue; }
-        records.set(sourceKey(s), s);
+        const key = sourceKey(s), previous = records.get(key);
+        // A repeated identity must agree on the start of its local history.
+        records.set(key, previous && previous.issueSince !== s.issueSince ? { ...s, issueSince: undefined } : s);
       }
     }
   }
@@ -83,15 +85,21 @@ async function batches(requests: Lookup[], read: (query: Lookup) => ReturnType<R
 }
 
 export async function contributionRequest(current: Current, req: Request, params: URLSearchParams,
-    secret: (cfg: Config) => string, read: Reader = contributionSources, handovers?: HandoverProvider) {
+    secret: (cfg: Config) => string, sources: QueueSources = {}) {
+  const history = new URL(req.url).pathname === "/workspace/delivery-sessions";
+  const { handovers } = sources;
+  const read: Reader = sources.contributions ?? ((cfg, repo, numbers) =>
+    contributionSources(cfg, repo, numbers, undefined, history));
   const revision = params.get("revision"), project = params.get("project");
   const ids = [...new Set(params.getAll("delivery"))];
   const q = params.get("q")?.trim().toLowerCase(), repo = params.get("repo"), ref = params.get("ref");
   const write = req.method === "POST";
-  if (!write && req.method !== "GET") throw new ScopeError("denied");
+  if (req.method !== "GET" && (history || !write)) throw new ScopeError("denied");
+  const keys = history ? ["revision", "project", "session"] : ["revision", "project", "ref", "repo", "q"];
+  const session = params.get("session");
+  if (history && (!ids.length || (session !== null && !/^[0-9a-f]{64}$/.test(session)))) return notFound();
   if (!revision || !project || ids.length > 50 || !ids.every(uuid) ||
-      [...params.keys()].some(k => k !== "delivery" &&
-        (!["revision", "project", "ref", "repo", "q"].includes(k) || params.getAll(k).length !== 1)) ||
+      [...params.keys()].some(k => k !== "delivery" && (!keys.includes(k) || params.getAll(k).length !== 1)) ||
       (q !== undefined && (q.length > 200 || ref !== null)) || (repo !== null && q === undefined) ||
       (write && (params.size !== 3 || ids.length !== 1)) || (!ids.length && !ref) ||
       (ids.length > 1 && (q !== undefined || ref !== null))) return invalid;
@@ -172,8 +180,9 @@ export async function contributionRequest(current: Current, req: Request, params
   }
 
   catalogue();
-  const visible = (log: typeof store) => log.index().filter(e => access.has(e.source.repo) &&
-    (!ids.length || ids.includes(e.delivery)) && (ids.length < 2 || linked(e)));
+  const visible = (log: typeof store, rows = log.index()) => rows.filter(e => access.has(e.source.repo) &&
+    (!ids.length || ids.includes(e.delivery)) && ((!history && ids.length < 2) || linked(e)) &&
+    (!history || e.source.type !== "pr"));
   const specEdges = () => handovers ? visible(specStore) : [];
   const search = q !== undefined || ref !== null;
   const number = q !== undefined && /^#?(\d+)$/.exec(q)?.[1];
@@ -246,7 +255,22 @@ export async function contributionRequest(current: Current, req: Request, params
   const edges = specEdges();
   const allowed = specs.read(edges, onlyRepo);
   incomplete ||= allowed.incomplete;
-  const paths = contributionPaths(visible(store), edges, allowed.refs);
+  const direct = store.index();
+  const paths = contributionPaths(visible(store, direct), edges, allowed.refs);
+  if (history) {
+    // Only live issue paths reach the session reader. Skip display history,
+    // editor tokens and all of the operator recovery/export functionality.
+    const view = deliverySessions({
+      cfg, member, project, generation, ids, records, paths, session, secret: secret(cfg),
+      known: [...direct.filter(e => access.has(e.source.repo)).map(e => e.source),
+        ...[...allowed.refs.values()].flatMap(spec => spec.issue ? [spec.issue] : [])],
+      incomplete, linksFor: links.linksFor, observe: sources.observeSessionRead, recheck: checked,
+    });
+    checked();
+    return response({
+      ...(ids.length === 1 && { delivery, planRevision: latest.get(delivery)!.revision }), ...view,
+    });
+  }
   const route = ({ direct, via }: Path) => handovers ? { direct: linked(direct), via } : {};
   if (!delivery && selectedKey) {
     const deliveries = [];

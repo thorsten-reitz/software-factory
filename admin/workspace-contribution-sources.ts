@@ -3,12 +3,16 @@
 // A transfer or a reused repository name must not retarget a saved link.
 import { REPO_NAME, type Config } from "../runner/config.ts";
 import { ghWithConfig } from "../runner/shell.ts";
+import { sourceTime } from "../runner/jobs.ts";
 import { safeTitle } from "./workspace-queue.ts";
 import { workSnapshot, type WorkFact } from "./workspace-work-facts.ts";
 
 export type ContributionSource = {
   repo: string; repoId: string; number: number; type: "issue" | "pr";
   sourceId: string; sourceRevision: string; title: string; terminal?: WorkFact["terminal"];
+  // Earliest possible local session for the current issue in this repository.
+  // Only requested when opening delivery session history.
+  issueSince?: string;
 };
 type Request = (args: string[], cfg: Config) => Promise<string>;
 const size = 25;
@@ -21,17 +25,32 @@ const recent = (key: string, fields: string) => `
     pageInfo { hasNextPage } nodes { ${fields} }
   }`;
 
-function lookup(repo: string, numbers?: number[]) {
+const origin = `createdAt transfers: timelineItems(itemTypes: [TRANSFERRED_EVENT], last: 1) {
+  pageCount nodes { ... on TransferredEvent { createdAt } }
+}`;
+
+// Old runner manifests contain owner/name and number, but no GitHub node
+// IDs. Never carry history over an issue transfer or repository replacement.
+function issueSince(repository: any, node: any) {
+  const repo = sourceTime(repository.createdAt), created = sourceTime(node.createdAt);
+  const events = node.transfers;
+  if (!repo || !created || !Array.isArray(events?.nodes) ||
+      events.nodes.length !== events.pageCount || events.pageCount > 1) return;
+  const since = events.pageCount ? sourceTime(events.nodes[0]?.createdAt) : created;
+  if (since && since >= created && since >= repo) return since;
+}
+
+function lookup(repo: string, numbers?: number[], history = false) {
   const [owner, name] = repo.split("/");
   const variables = numbers?.map((_, i) => `, $n${i}: Int!`).join("") ?? "";
   const fields = numbers ? numbers.map((_, i) => `
     item${i}: issueOrPullRequest(number: $n${i}) {
       __typename
-      ... on Issue { ${issue} }
+      ... on Issue { ${issue} ${history ? origin : ""} }
       ... on PullRequest { ${pull} }
     }`).join("") : recent("issues", issue) + recent("pullRequests", pull);
   const query = `query ContributionSources($owner: String!, $name: String!${variables}) {
-    repository(owner: $owner, name: $name) { id nameWithOwner ${fields} }
+    repository(owner: $owner, name: $name) { id nameWithOwner ${history ? "createdAt" : ""} ${fields} }
   }`;
   return ["api", "graphql", "-f", "owner=" + owner, "-f", "name=" + name,
     ...(numbers ?? []).flatMap((n, i) => ["-F", `n${i}=${n}`]), "-f", "query=" + query];
@@ -43,7 +62,7 @@ const validId = (s: unknown) => typeof s === "string" && s.length > 0 && s.lengt
 // Omitted numbers request one recent page for the picker. An explicit empty
 // list costs nothing. Batch exact lookups sequentially within each repository.
 export async function contributionSources(cfg: Config, repo: string, numbers?: number[],
-    request: Request = (args, host) => ghWithConfig(host, args)) {
+    request: Request = (args, host) => ghWithConfig(host, args), history = false) {
   if (!REPO_NAME.test(repo) || !cfg.repos.includes(repo) || (numbers && !numbers.every(validNumber)))
     throw new Error("Invalid contribution target");
   const unique = numbers && [...new Set(numbers)];
@@ -51,7 +70,7 @@ export async function contributionSources(cfg: Config, repo: string, numbers?: n
   let incomplete = false, repoId: string | undefined;
   const matches = (owner: any) => typeof owner?.nameWithOwner === "string" &&
     owner.nameWithOwner.toLowerCase() === repo.toLowerCase();
-  function accept(node: any, number?: number, kind?: string) {
+  function accept(node: any, number?: number, kind?: string, repository?: unknown) {
     const fact = workSnapshot(node?.__typename === "PullRequest" ? { ...node, state: node.pullState } : node);
     if (!fact?.sourceId || !validId(fact.sourceId) || !fact.sourceRevision ||
         (number && fact.number !== number) || (kind && node.__typename !== kind) ||
@@ -62,6 +81,7 @@ export async function contributionSources(cfg: Config, repo: string, numbers?: n
     sources.push({
       repo, repoId, number: fact.number, type: fact.type, sourceId: fact.sourceId,
       sourceRevision: fact.sourceRevision, title: safeTitle(fact.title, repo + "#" + fact.number),
+      ...(history && fact.type === "issue" && { issueSince: issueSince(repository, node) }),
       ...(fact.terminal && { terminal: fact.terminal }),
     });
   }
@@ -71,7 +91,7 @@ export async function contributionSources(cfg: Config, repo: string, numbers?: n
     try {
       let raw: string;
       try {
-        raw = await request(lookup(repo, batch), cfg);
+        raw = await request(lookup(repo, batch, history), cfg);
       } catch (error) {
         // gh can discard partial GraphQL data on a nonzero exit. If it
         // names deleted numbers, retry the remaining subset once, together.
@@ -82,7 +102,7 @@ export async function contributionSources(cfg: Config, repo: string, numbers?: n
         if (rest.length === batch.length) throw error;
         if (!rest.length) continue;
         batch = rest;
-        raw = await request(lookup(repo, batch), cfg);
+        raw = await request(lookup(repo, batch, history), cfg);
       }
       const reply = JSON.parse(raw);
       const data = reply?.data?.repository;
@@ -102,7 +122,7 @@ export async function contributionSources(cfg: Config, repo: string, numbers?: n
       if (batch) {
         batch.forEach((n, index) => {
           const alias = "item" + index;
-          if (!failed.has(alias) && data[alias] !== null) accept(data[alias], n);
+          if (!failed.has(alias) && data[alias] !== null) accept(data[alias], n, undefined, data);
         });
       } else {
         for (const [key, kind] of [["issues", "Issue"], ["pullRequests", "PullRequest"]]) {

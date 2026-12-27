@@ -9,6 +9,7 @@ import { adminSecret, createHandler } from "./main.ts";
 import type { ContributionSource } from "./workspace-contribution-sources.ts";
 import { deliveryStore } from "./workspace-delivery-store.ts";
 import { recordingHandover } from "./workspace-handover-fixture.ts";
+import { sessionFixture } from "./workspace-session-fixture.ts";
 import { workLinks } from "./workspace-links.ts";
 import type { WorkspaceMap } from "./workspace-map.ts";
 import { activateWorkspace, previewWorkspace } from "./workspace-store.ts";
@@ -57,10 +58,12 @@ function fixture(t: TestContext, extra: string[] = [], withHandovers = false) {
     { repo: r, repoId: "repo-R", sourceId: "pull-R8", number: 8, type: "pr", title: "Fix", sourceRevision: "a".repeat(40) },
   ];
   const recording = recordingHandover("roads", revision, "shared", sources);
+  const reads: [string, string?][] = [];
   const calls: [string, number[] | undefined][] = [], queue: string[] = [];
   const state = { fail: "", offline: false, emptyRecent: false, after: () => {}, peak: 0, running: 0 };
   const service = (load = () => cfg) => createHandler(load, undefined, async () => assert.fail("unexpected overview"), {
     handovers: withHandovers ? recording.provider : undefined,
+    observeSessionRead: (kind, id) => reads.push([kind, id]),
     contributions: async (_, repo, numbers) => {
       calls.push([repo, numbers]);
       state.peak = Math.max(state.peak, ++state.running);
@@ -97,7 +100,7 @@ function fixture(t: TestContext, extra: string[] = [], withHandovers = false) {
       method: "POST", headers: { origin, "content-type": "application/json", "x-csrf-token": page.token, ...headers },
       body: JSON.stringify(change),
     }, revision, serve);
-  return { cfg, draft, publish, revision, service, state, calls, queue, plan, one, two, other, sources, call, path, work, pick, send, recording };
+  return { cfg, draft, publish, revision, service, state, calls, queue, plan, one, two, other, sources, call, path, work, pick, send, recording, reads };
 }
 
 function change(page: any, repo = r, action = "link") {
@@ -484,4 +487,175 @@ test("#195 an old destination outside recent results stays scoped to its permitt
   const revoked = await call("editor", query);
   assert.deepEqual([revoked.items, revoked.specifications, revoked.count, revoked.incomplete], [[], [], 0, false]);
   assert.equal(calls.length, 2);
+});
+
+async function histories(t: TestContext) {
+  const f = fixture(t, [], true);
+  for (const item of f.sources) if (item.type === "issue") item.issueSince = "2020-01-01T00:00:00Z";
+  const data = sessionFixture(f.cfg.dataDir, r, s);
+  const page = await f.call("editor", f.path() + "&q=check");
+  for (const repo of [r, s]) await f.send("editor", page, specChange(page, repo));
+  const direct = await f.pick();
+  await f.send("editor", direct, change(direct));
+  const url = (id = f.one, rev = f.revision) => "delivery-sessions?revision=" + rev + f.path(id);
+  assert.deepEqual(f.reads, []);
+  f.calls.length = 0;
+  return { ...f, ...data, url };
+}
+
+const counts = (row: any) => [row.sessionCount, row.attemptCount, row.incomplete];
+const item = (page: any, repo: string) => page.items.find(i => i.repo === repo);
+
+test("#196 pre-existing histories, Resume and Retry across two #7s, one scan and scoped detail", async t => {
+  const { url, call, work, reads, calls, queue, parent, retry, road, unassigned, cfg } = await histories(t);
+  const page = await call("editor", url());
+  assert.deepEqual(counts(page), [3, 4, false]);
+  assert.deepEqual(calls.sort(), [[r, [7]], [s, [7]]]);
+  assert.deepEqual(queue, []);
+  assert.deepEqual(reads.map(([kind]) => kind), ["pass", ...Array(4).fill("metadata")]);
+  assert.equal(page.items.length, 2);
+  const [build] = item(page, r).sessions, [check, fresh] = item(page, s).sessions;
+  assert.deepEqual([build, check, fresh].map(row => [row.phase, row.status, row.attemptCount, row.retryOf]), [
+    ["build", "completed", 2, undefined], ["check", "failed", 1, undefined], ["check", "completed", 1, check.id],
+  ]);
+  assert.equal(new Set([build.id, check.id, fresh.id]).size, 3);
+  reads.length = 0;
+  const detail = await call("editor", url() + "&session=" + build.id);
+  assert.equal(reads.filter(([k]) => k === "pass").length, 1);
+  assert.deepEqual(reads.filter(([k]) => k === "attempt"), [["attempt", road.sessionId], ["attempt", road.sessionId]]);
+  assert.equal(detail.selection.id, build.id);
+  assert.deepEqual(detail.selection.attempts.map(a => [a.sequence, a.outcome]), [[1, "interrupted"], [2, "completed"]]);
+  const child = await call("editor", url() + "&session=" + fresh.id);
+  assert.deepEqual(child.selection.attempts.map(a => [a.sequence, a.outcome]), [[1, "completed"]]);
+  assert.deepEqual(reads.at(-1), ["attempt", retry.sessionId]);
+  const raw = JSON.stringify([page, detail, child]);
+  for (const row of [road, parent, retry, unassigned]) assert.ok(!raw.includes(row.sessionId));
+  assert.ok(!raw.includes(JSON.stringify(cfg.dataDir).slice(1, -1)));
+  assert.doesNotMatch(raw, /OFF_PRIVATE|OFF_HANDOVER|receipt|evidence|nativeId|taskDigest|token|export|prompt|transcript|Older work/i);
+  const link = item(page, s).ref;
+  assert.equal((await call("editor", work(link))).selection.item.reason, "closed");
+  assert.equal(item(await call("editor", url()), s).sessions[1].id, fresh.id);
+});
+
+test("#196 deduplicate paths and deliveries, follow later sessions and remove the last route", async t => {
+  const { call, url, path, pick, send, one, two, store, reads } = await histories(t);
+  const second = await pick("editor", two);
+  await send("editor", second, change(second));
+  const both = await call("editor", url() + "&delivery=" + two + "&delivery=" + one);
+  assert.deepEqual(counts(both), [3, 4, false]);
+  assert.deepEqual(both.deliveries.map(counts), [[3, 4, false], [1, 2, false]]);
+  assert.equal(reads.filter(([k]) => k === "pass").length, 1);
+  const original = item(both, r).sessions[0].id;
+  const later = store.create({ repo: r, issue: 7, phase: "accept", role: "checker", originalMode: "new",
+    driver: "test", model: "OFF_PRIVATE_MODEL", effort: "default" }, "OFF_PRIVATE_TASK");
+  store.recordAttempt(later.sessionId, { schemaVersion: 1, sessionId: later.sessionId, attempt: "next",
+    outcome: "running", startedAt: new Date().toISOString(), imageDigest: "sha256:" + "a".repeat(64), cliVersion: "test" },
+    "OFF_PRIVATE_PROMPT");
+  const direct = await pick();
+  await send("editor", direct, change(direct, r, "unlink"));
+  const indirect = await call("editor", url());
+  assert.deepEqual(counts(indirect), [4, 5, false]);
+  assert.ok(item(indirect, r).sessions.some(row => row.phase === "accept" && row.status === "active"));
+  const page = await call("editor", path());
+  await send("editor", page, specChange(page, r, "v1", "unlink"));
+  assert.deepEqual(counts(await call("editor", url())), [2, 2, false]);
+  await call("editor", url() + "&session=" + original, 404);
+  assert.deepEqual(counts(await call("editor", url(two) + "&session=" + original)), [2, 3, false]);
+});
+
+test("#196 a locator cannot extend access, grant operations or survive a change of scope during lookup", async t => {
+  const { call, url, draft, publish, state, calls, reads, road } = await histories(t);
+  const page = await call("editor", url());
+  const id = item(page, s).sessions[0].id;
+  const select = "&session=" + id;
+  for (const login of ["mixed", "audit", "owner"]) {
+    assert.deepEqual(counts(await call(login, url())), [3, 4, false]);
+    await call(login, url() + select, 404);
+  }
+  await call("operator", url(), 403);
+  await call("editor", url() + select, 403, { method: "POST" });
+  await call("editor", url() + "&session=" + road.sessionId, 404);
+  for (const suffix of ["&q=OFF_PRIVATE", "&action=resume", "&export=1", select + select])
+    await call("editor", url() + suffix, 400);
+  assert.ok(!reads.some(([k]) => k === "attempt"));
+  reads.length = 0;
+  let active = "";
+  state.after = () => {
+    state.after = () => {};
+    draft.memberships = draft.memberships.filter(m => m.login !== "editor" || m.project !== "shared");
+    active = publish();
+  };
+  assert.deepEqual(await call("editor", url() + select, 409), { error: "scope-changed" });
+  assert.deepEqual(reads, []);
+  calls.length = 0;
+  const current = url(undefined, active);
+  const narrow = await call("editor", current);
+  assert.deepEqual(counts(narrow), [1, 2, false]);
+  assert.doesNotMatch(JSON.stringify(narrow), /off\/S|Topology|retryOf/);
+  const absent = await call("editor", current + "&session=" + "a".repeat(64), 404);
+  assert.deepEqual(await call("editor", current + select, 404), absent);
+  assert.ok(calls.every(([repo]) => repo === r));
+  assert.ok(!reads.some(([k]) => k === "attempt"));
+});
+
+test("#196 old, ambiguous, unverified and unavailable issue identities never inherit sessions or imply zero", async t => {
+  const { call, url, sources, state, recording } = await histories(t);
+  const road = sources[1], original = { ...road };
+  for (const patch of [{ issueSince: undefined }, { issueSince: "2099-01-01T00:00:00Z" },
+    { sourceId: "replaced" }, { repoId: "other-repository" }, { type: "pr" as const, sourceRevision: "b".repeat(40) }]) {
+    Object.assign(road, original, patch);
+    const page = await call("editor", url());
+    assert.deepEqual(counts(page), [null, null, true]);
+    assert.ok(!item(page, r)?.sessions.length);
+    assert.equal(item(page, s).sessionCount, 2);
+  }
+  Object.assign(road, original);
+  sources.push({ ...road, sourceId: "ambiguous" });
+  const ambiguous = await call("editor", url());
+  assert.deepEqual(counts(ambiguous), [null, null, true]);
+  assert.ok(!item(ambiguous, r)?.sessions.length);
+  sources.pop();
+  sources.push({ ...road, issueSince: "2010-11-10T00:00:00Z" });
+  assert.equal(item(await call("editor", url()), r).sessionCount, null);
+  sources.pop();
+  state.fail = s;
+  assert.deepEqual(counts(await call("editor", url())), [null, null, true]);
+  state.fail = "";
+  state.after = () => { recording.access.source = (_, repo) => repo !== s; };
+  const hidden = await call("editor", url());
+  assert.deepEqual(counts(hidden), [1, 2, false]);
+  assert.doesNotMatch(JSON.stringify(hidden), /off\/S|Topology|retryOf/);
+});
+
+test("#196 unknown counts stay scoped, missing parents leave no link and broken attempts fail privately", async t => {
+  const { call, url, two, pick, send, store, parent, road } = await histories(t);
+  const second = await pick("editor", two);
+  await send("editor", second, change(second));
+  const page = await call("editor", url());
+  const [previous, fresh] = item(page, s).sessions;
+  const manifest = join(store.path(parent.sessionId), "session.json");
+  for (const patch of [{ localDays: 0 }, { status: "invalid" }]) {
+    writeFileSync(manifest, JSON.stringify({ ...parent, ...patch }));
+    const partial = await call("editor", url() + "&delivery=" + two);
+    assert.deepEqual(counts(partial), [null, null, true]);
+    assert.deepEqual(partial.deliveries.map(counts), [[null, null, true], [1, 2, false]]);
+    assert.equal(item(partial, s).sessionCount, null);
+    assert.deepEqual(item(partial, s).sessions.map(row => row.id), [fresh.id]);
+    assert.ok(!JSON.stringify(partial).includes(previous.id));
+    assert.doesNotMatch(JSON.stringify(partial), /retryOf|parentSessionId|OFF_PRIVATE/);
+    await call("editor", url() + "&session=" + previous.id, 404);
+  }
+  writeFileSync(join(store.path(road.sessionId), "attempts", road.attempts[0], "attempt.json"), "OFF_PRIVATE");
+  const unavailable = await call("editor", url() + "&session=" + item(page, r).sessions[0].id, 503);
+  assert.deepEqual(unavailable, { error: "unavailable" });
+  assert.equal((await call("editor", url() + "&session=" + fresh.id)).selection.attempts.length, 1);
+});
+
+test("#196 PR-only delivery has no issue lookups or session reads", async t => {
+  const { url, two, pick, send, calls, reads, call } = await histories(t);
+  const page = await pick("editor", two, 8);
+  await send("editor", page, change(page));
+  calls.length = 0;
+  assert.deepEqual(counts(await call("editor", url(two))), [0, 0, false]);
+  assert.deepEqual([calls, reads], [[], []]);
 });

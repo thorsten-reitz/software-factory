@@ -1,4 +1,5 @@
 import { CONTRIBUTION_CSS, CONTRIBUTION_JS } from "./workspace-contribution-view.ts";
+import { SESSION_VIEW_CSS, SESSION_VIEW_JS } from "./workspace-session-view.ts";
 
 // The project catalogue already knows the permitted projects and offerings.
 // Only list rows are fetched up front. An opened plan and its revisions are
@@ -78,6 +79,7 @@ export const DELIVERY_JS = `
   dialog.append(row(title, close), status, content);
   document.getElementById("app").append(dialog);
   ${CONTRIBUTION_JS}
+  ${SESSION_VIEW_JS}
 
   async function request(params, live, change, token) {
     const options = {cache:"no-store", redirect:"manual", signal:AbortSignal.timeout(20000)};
@@ -202,6 +204,7 @@ export const DELIVERY_JS = `
   function route() {
     clear();
     if (sessionGuard.closed || suspended) return;
+    if (history.state?.scope && history.state.scope !== scope) clearSessionSelection();
     const params = new URL(location.href).searchParams;
     if (!params.has("delivery")) return;
     const project = params.get("project"), id = params.get("delivery");
@@ -217,7 +220,10 @@ export const DELIVERY_JS = `
     try {
       const result = await request({project:selected.project, id:selected.id}, live);
       if (!result) return;
-      if (result.status === 404) return show("error", x.missing);
+      if (result.status === 404) {
+        clearSessionSelection();
+        return show("error", x.missing);
+      }
       view(result.body.delivery);
     } catch {
       if (live()) show("error", x.unavailable, "", button(x.retry, openDetail, "delivery-retry"));
@@ -264,6 +270,8 @@ export const DELIVERY_JS = `
   }
   const fields = ({name, kind, target, owner, criteria}) => ({name, kind, target, owner, criteria});
   function view(d, message) {
+    if (selected.revision && selected.revision !== d.revision) clearSessionSelection();
+    selected.revision = d.revision;
     selected.id = d.id;
     updateSummary(d);
     const permissions = selected.grant?.actions ?? [];
@@ -276,7 +284,7 @@ export const DELIVERY_JS = `
       actions.append(button(x.reopen, () => save(d, fields(d), true), "delivery-reopen"));
     }
     if (actions.childElementCount) parts.push(actions);
-    parts.push(contributionPanel(selected.project, d, null, openDetail));
+    parts.push(contributionPanel(selected.project, d, null, openDetail), sessionPanel(selected.project, d));
     if (d.history.length) {
       const earlier = el("details", null, "delivery-history");
       earlier.append(el("summary", x.history + " (" + d.history.length + ")"));
@@ -425,6 +433,9 @@ export const DELIVERY_JS = `
     projects.clear();
     clear();
     cards.forEach(card => card.querySelector(".delivery-list").replaceChildren());
+    // Page navigation keeps the scoped history entry for Back. Account
+    // and grant changes discard it before this event is dispatched.
+    if (history.state?.scope !== scope) clearSessionSelection();
   });
   window.addEventListener("session-unavailable", () => {
     ++listGeneration;
@@ -442,6 +453,7 @@ export const DELIVERY_JS = `
 
 export const DELIVERY_CSS = `
 ${CONTRIBUTION_CSS}
+${SESSION_VIEW_CSS}
 .deliveries { border-top:1px solid var(--line); padding-block:1rem; margin-top:1rem }
 .deliveries h3 { font-size:1rem; margin:0 }
 .delivery-list ul { list-style:none; padding:0 }
