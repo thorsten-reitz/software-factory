@@ -17,11 +17,12 @@ import {
   type Run, type WorkbenchIntent,
 } from "./execution-scope.ts";
 import { fingerprint } from "./security-action-storage.ts";
+import type { ActionRecord } from "./security-actions.ts";
 import { localPolicy } from "./security-local.ts";
 import { digest } from "./security-manifest.ts";
 import { policyWorkItem } from "./security-work-item.ts";
 
-type Target = {
+export type Target = {
   generation: string; repoId: string; sourceId: string;
   // Explicitly released display material, never a path to open or a prompt.
   file: string; preview?: string;
@@ -41,14 +42,10 @@ function required(ok: unknown): asserts ok {
 const kinds = { source: "read", "read-issue": "tool", "write-note": "effect", model: "proposal" } as const;
 const safe = (id: string | undefined) => id && /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(id) ? id : undefined;
 
-export function workbenchExecution(host: ExecutionHost, key: string, target: Target) {
-  const cfg = host.load(), id = runKey(key), requests = workbenchRequests(cfg, id);
-  const spec = structuredClone(host.work(key));
-  required(spec.mode === "initial" && !spec.job && spec.runtime === "recording" && spec.steps.length === 3 &&
-    spec.steps[0].route === "source" && ["read-issue", "write-note"].includes(spec.steps[1].route) &&
-    spec.steps[2].route === "model");
-  const steps = spec.steps.map(s => kinds[s.route as keyof typeof kinds]);
-  const first = host.lookup(spec.steps[0].key).record;
+// The scheduler must be able to repeat the same checks independently of the
+// HTTP request, even after a restart or a change to another project's grants.
+export function workbenchScope(host: ExecutionHost, first: ActionRecord, target: Target) {
+  const cfg = host.load();
   const { project, repo, issue, binding, sourceRevision } = first;
   required(first.initiator.user && first.operation === "source-read");
   const actor = first.initiator.user;
@@ -58,28 +55,12 @@ export function workbenchExecution(host: ExecutionHost, key: string, target: Tar
   const policy = workspaceSecurity(host.load, actor, (scope, action, preview) =>
     localPolicy(host.load(), { now: host.now })(scope, action, preview));
 
-  // Pin the *assessed* operations, including their policy, inputs, destination,
-  // identities, tool arguments and limits. Inspection can never claim a call.
-  const planFor = (bases: string[]) =>
-    fingerprint([id, item, spec, bases, target.file, target.preview && digest(target.preview)]);
-  const specFor = (intent: WorkbenchIntent) => ({ ...spec, checkpoint: fingerprint([spec.checkpoint, intent]) });
-  function inspect() {
-    const bases: string[] = [], approvals: string[] = [];
-    const agent = recordingAgent({ ...host, execution: {
-      check(_, fresh, facts, basis, approval) {
-        const r = facts.record;
-        if (fresh.dataDir !== cfg.dataDir || r.initiator.user !== actor || r.service !== first.service ||
-            r.project !== project || r.repo !== repo || r.issue !== issue || r.binding !== binding ||
-            r.sourceRevision !== sourceRevision || r.session !== first.session || r.attempt !== first.attempt ||
-            r.correlation !== first.correlation) return false;
-        bases.push(basis);
-        if (approval) approvals.push(approval);
-        return true;
-      },
-      claim: () => false, recorded: async () => { throw Error("Inspection only"); },
-    } }, spec.steps);
-    if (!agent.ready || bases.length !== steps.length) return;
-    return { plan: planFor(bases), review: approvals.length > 0 };
+  function matches(config: Config, reader: string, revision: string, identity: DocumentIdentity) {
+    if (config.dataDir !== cfg.dataDir || config.agentExecution?.deployment !== "test" || binding !== revision ||
+        reader.toLowerCase() !== actor.toLowerCase() || identity.project !== item.project ||
+        identity.generation !== item.generation || sourceKey(identity) !== sourceKey(item)) return false;
+    const session = registration(config, sessionKey(first.session));
+    return !!session && owns(config, session, reader, revision);
   }
 
   function currentDraft() {
@@ -105,6 +86,43 @@ export function workbenchExecution(host: ExecutionHost, key: string, target: Tar
       workItem: policyWorkItem(repo, "issue", issue) });
     required(decision.ready || decision.mode === "off" && !decision.reasons.length);
     return draftBinding(item, state.document, context.version(snapshot), decision.policyRevision);
+  }
+  return { actor, item, currentDraft, matches };
+}
+
+export function workbenchExecution(host: ExecutionHost, key: string, target: Target) {
+  const cfg = host.load(), id = runKey(key), requests = workbenchRequests(cfg, id);
+  const spec = structuredClone(host.work(key));
+  required(spec.mode === "initial" && !spec.job && spec.runtime === "recording" && spec.steps.length === 3 &&
+    spec.steps[0].route === "source" && ["read-issue", "write-note"].includes(spec.steps[1].route) &&
+    spec.steps[2].route === "model");
+  const steps = spec.steps.map(s => kinds[s.route as keyof typeof kinds]);
+  const first = host.lookup(spec.steps[0].key).record;
+  const { project, repo, issue, binding, sourceRevision } = first;
+  const { actor, item, currentDraft, matches } = workbenchScope(host, first, target);
+
+  // Pin the *assessed* operations, including their policy, inputs, destination,
+  // identities, tool arguments and limits. Inspection can never claim a call.
+  const planFor = (bases: string[]) =>
+    fingerprint([id, item, spec, bases, target.file, target.preview && digest(target.preview)]);
+  const specFor = (intent: WorkbenchIntent) => ({ ...spec, checkpoint: fingerprint([spec.checkpoint, intent]) });
+  function inspect() {
+    const bases: string[] = [], approvals: string[] = [];
+    const agent = recordingAgent({ ...host, execution: {
+      check(_, fresh, facts, basis, approval) {
+        const r = facts.record;
+        if (fresh.dataDir !== cfg.dataDir || r.initiator.user !== actor || r.service !== first.service ||
+            r.project !== project || r.repo !== repo || r.issue !== issue || r.binding !== binding ||
+            r.sourceRevision !== sourceRevision || r.session !== first.session || r.attempt !== first.attempt ||
+            r.correlation !== first.correlation) return false;
+        bases.push(basis);
+        if (approval) approvals.push(approval);
+        return true;
+      },
+      claim: () => false, recorded: async () => { throw Error("Inspection only"); },
+    } }, spec.steps);
+    if (!agent.ready || bases.length !== steps.length) return;
+    return { plan: planFor(bases), review: approvals.length > 0 };
   }
 
   function work(k: string) {
@@ -139,11 +157,7 @@ export function workbenchExecution(host: ExecutionHost, key: string, target: Tar
   }
 
   function catalogue(config: Config, reader: string, revision: string, identity: DocumentIdentity) {
-    if (config.dataDir !== cfg.dataDir || config.agentExecution?.deployment !== "test" || binding !== revision ||
-        reader.toLowerCase() !== actor.toLowerCase() || identity.project !== item.project ||
-        identity.generation !== item.generation || sourceKey(identity) !== sourceKey(item)) return;
-    const session = registration(config, sessionKey(first.session));
-    if (!session || !owns(config, session, reader, revision)) return;
+    if (!matches(config, reader, revision, identity)) return;
     const intent = requests.read(), run = loadRun(cfg, id);
     const view = run && projectExecutions(config, reader, revision, repo, issue, project)
       .find(v => v.correlation === viewRun(config, run).correlation);

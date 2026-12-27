@@ -1932,3 +1932,127 @@ test("#207 Escape dismisses the stop confirmation, then stopping an unapproved t
   assert.equal(await evaluate(draftValue), assistantDraft);
   assert.equal(await evaluate('document.querySelectorAll(".run-start,.run-stop,.run-requested,.run-diff,.assistant-turn").length'), 0);
 });
+
+const continuationState = (state: string) => '.continuation-status[data-state="' + state + '"]';
+const continuationSecrets = /off-first|off-native-1|OFF_PRIVATE|OFF_CUSTOMER_SENTINEL|read-current-issue|\.jsonl/;
+
+async function continuationDemo(t: TestContext, mode = "normal", language = "en", theme = "navy") {
+  const page = await walkthrough(t, "workspace-continuation-demo.ts", "0", mode);
+  const keyboard = theme === "light";
+  const link = await openWorkbench(page, "engine/issue/42", language, theme, keyboard, "off-engine");
+  await selectParagraph(page, keyboard);
+  const select = reviewControl(page, keyboard);
+  const text = (selector: string) => page.evaluate("document.querySelector(" + JSON.stringify(selector) + ").innerText");
+  async function unchanged() {
+    assert.equal(await page.evaluate(draftValue), assistantDraft);
+    assert.equal(await page.evaluate(versionCount), 1);
+    assert.doesNotMatch(await page.evaluate("document.body.innerHTML + " + browserState), continuationSecrets);
+    assert.doesNotMatch(await page.evaluate(browserState), /Check the roads|example-model|review-model|Check connectivity|roads\.md/);
+  }
+  async function history(attempts: number[]) {
+    await select(".continuation-history");
+    await page.wait(".continuation-session .continuation-attempt");
+    assert.deepEqual(await page.evaluate('Array.from(document.querySelectorAll(".continuation-session"), ' +
+      'row => row.querySelectorAll(".continuation-attempt").length)'), attempts);
+    assert.equal(await page.evaluate('document.querySelectorAll(".continuation-parent").length'), attempts.length - 1);
+    await unchanged();
+  }
+  return { page, link, select, text, unchanged, history };
+}
+
+for (const language of ["en", "de"]) for (const theme of ["light", "navy"]) {
+  test("#208 inspect the checkpoint, return to the selection and resume at 200% (" + language + ", " + theme + ")", options, async t => {
+    const { page, link, select, text, history, unchanged } = await continuationDemo(t, "normal", language, theme);
+    const { wait, evaluate } = page;
+    await wait(continuationState("ready"));
+    await wait('.continuation-checkpoint[data-state="current"]');
+    assert.match(await text(".continuation-resume"), language === "en" ? /Resume session/ : /Sitzung fortsetzen/);
+    assert.match(await text(".continuation-settings"), /example-model/);
+    assert.match(await text(".continuation-statement"), /I inspected the road guide/);
+    assert.match(await text(".continuation-outstanding"), /Check road connectivity/);
+    assert.doesNotMatch(await text(".continuation-observed"), /I inspected/);
+    assert.ok(await evaluate('[".continuation-panel",".workbench-assistant","#work-detail"].every(s => {' +
+      'const p = document.querySelector(s); return p.scrollWidth <= p.clientWidth + 1 })'));
+    await history([1]);
+    await select(".continuation-back");
+    await wait(editor + ":focus");
+    assert.deepEqual(await evaluate("[document.activeElement.selectionStart, document.activeElement.selectionEnd]"),
+      [lead.length, lead.length + excerpt.length]);
+    await select(".continuation-resume:enabled");
+    await wait(continuationState("resumed"));
+    await wait('.continuation-decision[data-action="resume"]');
+    await unchanged();
+    await page.navigate(link);
+    await wait(continuationState("resumed"));
+    await history([2]);
+  });
+
+  test("#208 a model change starts a linked retry after explicit review at 200% (" + language + ", " + theme + ")", options, async t => {
+    const { page, link, select, history, text, unchanged } = await continuationDemo(t, "normal", language, theme);
+    const { wait, evaluate } = page;
+    const transfer = language === "en";
+    const decision = '.continuation-decision[data-action="retry"][data-transfer="' + (transfer ? "yes" : "no") + '"]';
+    await wait(continuationState("ready"));
+    await select(".continuation-retry:enabled");
+    await wait(".continuation-option:focus");
+    const other = await evaluate('Array.from(document.querySelector(".continuation-option").options)' +
+      '.find(option => option.text.includes("review-model")).value');
+    await page.choose(".continuation-option", other);
+    await wait(".continuation-preview");
+    assert.match(await text(".continuation-choice"), /review-model/);
+    assert.match(await text(".continuation-preview"), /Check connectivity at the end of each road segment/);
+    assert.match(await text(".continuation-source"), /guides\/road-network\.md/);
+    await wait(".continuation-confirm:disabled");
+    assert.equal(await evaluate('document.querySelectorAll(".continuation-panel [aria-pressed=true]").length'), 0);
+    await unchanged();
+    await select(transfer ? ".continuation-transfer" : ".continuation-none");
+    await wait(".continuation-confirm:enabled:focus");
+    await select(".continuation-confirm");
+    await wait(continuationState("retried"));
+    await wait(decision);
+    assert.match(await text(decision), /review-model/);
+    await unchanged();
+    await page.navigate(link);
+    await wait(continuationState("retried"));
+    await wait(decision);
+    await history([1, 1]);
+    await select(".continuation-parent");
+    await wait(".continuation-session:focus");
+    assert.match(await text(".continuation-session:focus"), /example-model/);
+  });
+}
+
+test("#208 a lost resume acknowledgement reconciles one session with two attempts", options, async t => {
+  const { page, link, select, history, unchanged } = await continuationDemo(t, "lost");
+  await select(".continuation-resume:enabled");
+  await page.wait(continuationState("error"));
+  assert.equal(await page.evaluate('document.querySelectorAll(".continuation-resume,.continuation-retry").length'), 0);
+  await unchanged();
+  await select(".continuation-refresh");
+  await page.wait(continuationState("resumed"));
+  await page.navigate(link);
+  await page.wait(continuationState("resumed"));
+  await history([2]);
+});
+
+for (const [mode, reason] of [["source", "source"], ["corrupt", "checkpoint"], ["denied", "permission"]]) {
+  test("#208 a changed prerequisite blocks resume and preserves the working document (" + mode + ")", options, async t => {
+    const { page, unchanged } = await continuationDemo(t, mode);
+    await page.wait('.continuation-reason[data-reason="' + reason + '"]');
+    assert.equal(await page.evaluate('document.querySelectorAll(".continuation-resume:enabled,.continuation-decision").length'), 0);
+    if (mode === "corrupt") await page.wait('.continuation-checkpoint[data-state="corrupt"]');
+    else {
+      assert.equal(await page.evaluate('document.querySelectorAll(".continuation-retry:enabled,.continuation-history").length'), 0);
+      assert.doesNotMatch(await page.evaluate('document.querySelector(".continuation-panel").innerText'),
+        /Check connectivity|road-network\.md|example-model|I inspected/);
+    }
+    await unchanged();
+    await page.click(editor);
+    await page.evaluate("document.activeElement.select()");
+    await page.insertText("Continue the OFF review manually.");
+    await page.saveShortcut();
+    await page.wait(documentState("saved"));
+    assert.equal(await page.evaluate(draftValue), "Continue the OFF review manually.");
+    assert.equal(await page.evaluate(versionCount), 2);
+  });
+}

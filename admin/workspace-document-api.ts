@@ -126,6 +126,7 @@ export async function documentRequest(current: Current, req: Request, params: UR
       login, revision, project, ref, sourceRevision, editable,
       ...(state && !version && { assistant: true }),
       ...(state && !version && sources.workbench && cfg.agentExecution?.deployment === "test" && { run: true }),
+      ...(state && !version && sources.continuation && cfg.agentExecution?.deployment === "test" && { continuation: true }),
       anchor: historyScope(scope!, ref + "/" + (state?.document.version ?? 0)),
       ...(editable && { token: csrfToken(tokenKey, login) }),
       document: state?.document ?? { version: 0, text: "", sourceRevision }, history: state?.history ?? [],

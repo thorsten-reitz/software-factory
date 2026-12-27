@@ -309,7 +309,7 @@ export const RUN_JS = `
     function sync() {
       if (!available()) {
         close();
-        if (live() && panel.open && documentState()?.assistant) {
+        if (live() && panel.open && documentState()?.assistant && !documentState().continuation) {
           box.hidden = false;
           state("unsupported", x.offline);
         }

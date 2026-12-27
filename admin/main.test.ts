@@ -172,6 +172,8 @@ await import("./workspace-context-view-tests.ts");
 await import("./workspace-assistant-view-tests.ts");
 await import("./workspace-run-api-tests.ts");
 await import("./workspace-run-view-tests.ts");
+await import("./workspace-continuation-api-tests.ts");
+await import("./workspace-continuation-view-tests.ts");
 await import("./workspace-contribution-sources-tests.ts");
 await import("./workspace-contribution-api-tests.ts");
 await import("./workspace-handover-tests.ts");

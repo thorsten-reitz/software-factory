@@ -24,6 +24,8 @@ Replace `review` with one of the following scenarios. Where needed, a simulated 
 
 ## Interruption and recovery
 
+For a registered interruption, [Continue interrupted work](workbench-continuation.md) explains which checks allow another attempt, how to retry with different settings and how to review a handover.
+
 The browser polls for progress while the panel is open. Refreshing, reopening a tab or losing a reply cannot start new work. Before pickup, a stop withdraws the request. After pickup it stops further work in the session and its descendants. A stop can interrupt an outstanding call, but the destination may already have accepted it.
 
 - **Awaiting independent review** requires a decision in My Work. Check a refusal, lost permission or changed inputs in Security. A held attempt stays held. Reinstating a grant does not authorise replay.

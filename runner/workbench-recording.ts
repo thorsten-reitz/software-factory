@@ -98,16 +98,17 @@ export function reviewTool(f: Recording, runner: Recording["runner"], choice: "a
   return true;
 }
 
-export function workbenchHandler(f: Recording, broker: Broker) {
+export function workbenchHandler(f: Recording, broker?: Broker,
+    continuation?: import("./workbench-continuation.ts").ContinuationCatalogue) {
   const { source, cfg, host } = f;
-  const desk = () => loadRun(cfg, runKey(f.key)) ? broker.runner.reviews(f.key)?.provider : undefined;
+  const desk = () => broker && loadRun(cfg, runKey(f.key)) ? broker.runner.reviews(f.key)?.provider : undefined;
   const reviews: ReviewProvider = {
     list: (...args) => desk()?.list(...args) ?? [],
     detail: (...args) => desk()?.detail(...args),
     submit: (...args) => desk()?.submit(...args) ?? false,
   };
   return createHandler(host.load, undefined, async () => [], {
-    workbench: broker.catalogue, reviews,
+    workbench: broker?.catalogue, continuation, ...(broker && { reviews }),
     read: async (_, repo) => repo !== ra ? [] : [{
       ...source, stage: "review", assignment: ["owner"], since: source.sourceRevision,
     }],

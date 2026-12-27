@@ -23,6 +23,7 @@ type Draft = {
 export type QueueSources = {
   // A read-only projection of a registered plan. Never a dispatch interface.
   workbench?: import("../runner/workbench-execution.ts").WorkbenchCatalogue;
+  continuation?: import("../runner/workbench-continuation.ts").ContinuationCatalogue;
   // Read-only summaries. The host verifies the current actor, exact item
   // and experiment permissions again on every listing or inspection.
   experiments?: (item: import("./workspace-document-store.ts").DocumentIdentity & { login: string; sourceRevision: string }) =>
