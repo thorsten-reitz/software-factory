@@ -12,6 +12,11 @@ import { projectCalls } from "../runner/agent-limits.ts";
 type Query = { revision: string; repo: string; project: string; workItem?: string; action: PolicyAction };
 export type ActionSelection = { model?: string; scenario?: string };
 export type AgentView = {
+  assistance?: {
+    revision: string; purpose: string; provider: string; model: string; destination: string; audience: string;
+    operations: string[]; classifications: string[]; sources: number; maxCalls: number; maxBytes: number;
+    expiresAt: number; exclusions: string[];
+  };
   calls?: ReturnType<typeof projectCalls>;
   scenario?: string; provenance?: import("../runner/security-provenance.ts").ProvenanceView;
   status: string; reasons: string[]; next: string; pending: boolean; inherited: string[];

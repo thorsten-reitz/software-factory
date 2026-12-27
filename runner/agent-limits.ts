@@ -19,7 +19,7 @@ export type CallContext = {
   session: string; operation: string; purpose: string; cuts: Cut[];
 };
 const operations = ["model", "source-read", "tool-read", "tool-write", "handover", "continue", "transfer", "export", "edit-offline"];
-const purposes = ["build", "accept", "check", "export", "triage", "improvement"];
+const purposes = ["build", "accept", "check", "export", "triage", "improvement", "workbench"];
 const hash = (key: string) => typeof key === "string" && /^[a-f0-9]{64}$/.test(key);
 const fail = (): never => { throw Error("Session controls unavailable"); };
 export const sessionKey = (id: string) => typeof id === "string" && id ? fingerprint(["session", id]) : fail();
@@ -227,6 +227,7 @@ type Call = {
   at: number; operation: string; purpose: string; target?: string; remote: boolean; reason: string; options: Option[];
 };
 const reasons = [
+  "access-review", "independent-owner", "assistance-scope", "assistance-content", "budget", "revoked",
   "allowed", "claimed", "unsupported", "authority", "expired", "session-limit", "mandate", "inventory", "audience", "approval",
   "verification", "publication", "source-access", "source-review", "source-changed", "source-unavailable",
   "source-session", "source-audience", "source-destination", "excluded-model", "excluded-provider",

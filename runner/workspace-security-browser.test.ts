@@ -322,23 +322,54 @@ test("#178 inspect a synthetic agent request without dispatch at 200% text size"
   }
 });
 
+async function openAgentAccess(page: Awaited<ReturnType<typeof walkthrough>>, language: string, theme: string,
+  select: (selector: string) => Promise<void>) {
+  const { url, navigate, evaluate, wait } = page;
+  await navigate(url + "?view=work&project=off-engine&lang=" + language + "&theme=" + theme);
+  await wait('#app[data-view="work"]');
+  assert.equal(await evaluate('document.documentElement.style.fontSize = "200%", getComputedStyle(document.documentElement).fontSize'), "32px");
+  await select('li[data-key$="/issue/42"] .work-row');
+  // The item resolves its own account/project defaults (#152). View URL
+  // overrides never carry into a bookmark. Use the actual item shortcuts.
+  await wait("#work-detail[open] .item-card");
+  if (await evaluate('document.querySelector("#work-detail").lang') !== language)
+    await select('#work-detail button[data-action="temporary-language"]');
+  if (await evaluate('document.querySelector("#work-detail").dataset.theme') !== theme)
+    await select('#work-detail button[data-action="temporary-theme"]');
+  await wait('#work-detail[lang="' + language + '"][data-theme="' + theme + '"] .item-card');
+  await select(".item-card .sec-toggle");
+}
+
+test("#227 inspect reviewed assistance limits by keyboard and pointer at 200% text size", options, async t => {
+  const page = await walkthrough(t, "workspace-action-demo.ts", "0", "assistance");
+  const { evaluate, wait, click, enter, key } = page;
+  for (const language of ["en", "de"]) for (const theme of ["light", "navy"]) {
+    await openAgentAccess(page, language, theme, theme === "light" ? enter : click);
+    await wait('.sec-agent[data-status="allow"] .sec-assistance');
+    const en = language === "en", limits = await evaluate('document.querySelector(".sec-assistance").innerText');
+    assert.match(limits, /FOSS-ASSISTANT:1/);
+    assert.match(limits, /example-model/);
+    assert.match(limits, en ? /Workbench assistance/ : /Workbench-Assistenz/);
+    assert.match(limits, en ? /Model call · Source read · Tool read/ : /Modellaufruf · Quelle lesen · Mit Werkzeug lesen/);
+    assert.match(limits, en ? /Public · Synthetic/ : /Öffentlich · Synthetisch/);
+    assert.match(limits, en ? /Maximum calls/ : /Maximale Aufrufe/);
+    assert.match(limits, en ? /Maximum bytes/ : /Maximale Datenmenge in Byte/);
+    assert.match(limits, en ? /Session expires/ : /Sitzungsende/);
+    assert.match(limits, en ? /Writes · Publication · Restricted material · Unclassified content/ :
+      /Schreibzugriffe · Veröffentlichung · Geschützte Inhalte · Ungeprüfte Inhalte/);
+    assert.equal(await evaluate('document.querySelectorAll(".sec-assistance :is(button, input, a)").length'), 0);
+    assert.ok(await evaluate('Array.from(document.querySelectorAll(".sec-agent, .sec-assistance, .sec-panel")).every(p => p.scrollWidth <= p.clientWidth + 1)'));
+    await key("Escape");
+    await wait('#work-detail[open] .sec-toggle:focus');
+  }
+});
+
 test("#179 follow source restrictions through an item, branch and export at 200% text size", options, async t => {
-  const { url, navigate, evaluate, wait, click, enter, key } = await walkthrough(t, "workspace-action-demo.ts");
+  const page = await walkthrough(t, "workspace-action-demo.ts");
+  const { evaluate, wait, click, enter, key } = page;
   for (const [language, theme] of [["de","light"], ["en","navy"]]) {
-    await navigate(url + "?view=work&project=off-engine&lang=" + language + "&theme=" + theme);
-    await wait('#app[data-view="work"]');
-    assert.equal(await evaluate('document.documentElement.style.fontSize = "200%", getComputedStyle(document.documentElement).fontSize'), "32px");
     const en = language === "en", select = en ? click : enter;
-    await select('li[data-key$="/issue/42"] .work-row');
-    // The item resolves its own account/project defaults (#152). View URL
-    // overrides never carry into a bookmark. Use the actual item shortcuts.
-    await wait("#work-detail[open] .item-card");
-    if (await evaluate('document.querySelector("#work-detail").lang') !== language)
-      await select('#work-detail button[data-action="temporary-language"]');
-    if (await evaluate('document.querySelector("#work-detail").dataset.theme') !== theme)
-      await select('#work-detail button[data-action="temporary-theme"]');
-    await wait('#work-detail[lang="' + language + '"][data-theme="' + theme + '"] .item-card');
-    await select(".item-card .sec-toggle");
+    await openAgentAccess(page, language, theme, select);
     await wait('.sec-agent[data-status="allow"] .sec-provenance');
     const bookmark = await evaluate("location.href");
     assert.match(await evaluate('document.querySelector(".sec-provenance").innerText'), en ? /\bInternal\b/ : /\bIntern\b/);
@@ -379,19 +410,10 @@ test("#179 follow source restrictions through an item, branch and export at 200%
 // cancel and confirm the same restriction without resetting host state.
 for (const [language, theme] of [["en", "light"], ["de", "navy"]]) {
   test("#180 inspect calls and restrict the recorded session at 200% text size (" + language + ")", options, async t => {
-    const { url, navigate, evaluate, wait, click, enter, key } = await walkthrough(t, "workspace-action-demo.ts", "0", "recorded");
+    const page = await walkthrough(t, "workspace-action-demo.ts", "0", "recorded");
+    const { evaluate, wait, click, enter, key } = page;
     const en = language === "en", select = en ? enter : click;
-    await navigate(url + "?view=work&project=off-engine&lang=" + language + "&theme=" + theme);
-    await wait('#app[data-view="work"]');
-    assert.equal(await evaluate('document.documentElement.style.fontSize = "200%", getComputedStyle(document.documentElement).fontSize'), "32px");
-    await select('li[data-key$="/issue/42"] .work-row');
-    await wait("#work-detail[open] .item-card");
-    if (await evaluate('document.querySelector("#work-detail").lang') !== language)
-      await select('#work-detail button[data-action="temporary-language"]');
-    if (await evaluate('document.querySelector("#work-detail").dataset.theme') !== theme)
-      await select('#work-detail button[data-action="temporary-theme"]');
-    await wait('#work-detail[lang="' + language + '"][data-theme="' + theme + '"] .item-card');
-    await select(".item-card .sec-toggle");
+    await openAgentAccess(page, language, theme, select);
     await wait('.sec-agent[data-status="allow"]');
     const bookmark = await evaluate("location.href");
     const sends = 'summary[data-key="calls-sends"]';
