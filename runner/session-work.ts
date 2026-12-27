@@ -4,7 +4,7 @@ import { chownSync, lstatSync, mkdirSync, renameSync } from "node:fs";
 import { join } from "node:path";
 import { createHash, randomUUID } from "node:crypto";
 import type { Config, Container, Issue } from "./config.ts";
-import { specPath } from "./ci.ts";
+import { platformType, readSpec, specPath } from "./ci.ts";
 import { gh, log } from "./shell.ts";
 import { CONTAINER_UID, readJobFile } from "./jobfiles.ts";
 import { eligibleFor, SessionStore, type Session } from "./sessions.ts";
@@ -26,16 +26,20 @@ export function quarantine(cfg: Config, repo: string, n: number) {
   }
 }
 
-export async function revisionOf(cfg: Config, repo: string, issue: Issue) {
+// Bind the role and revision to one read of the default branch. A cached CI
+// decision or a platform declaration in the issue itself cannot grant writes.
+export async function specificationOf(cfg: Config, repo: string, issue: Issue, read = gh) {
   const path = specPath(cfg, issue, repo);
-  if (path && !/^features\/(?:[\w.-]+\/)+spec\.md$/.test(path)) throw new Error("Unsafe spec path");
-  if (path?.split("/").includes("..")) throw new Error("Unsafe spec path");
   // Only the specification counts: the spec file if the issue has one, otherwise the issue body. A title edit or a
   // comment never invalidates scenarios or a pause (#108: bound to the check and the spec revision).
-  const material = path
-    ? ["spec", path, await gh(["api", "-H", "Accept: application/vnd.github.raw", `repos/${repo}/contents/${path}`])]
-    : ["body", issue.body ?? ""];
-  return createHash("sha256").update(JSON.stringify(material)).digest("hex");
+  const text = path ? await readSpec(repo, path, read) : issue.body ?? "";
+  const material = path ? ["spec", path, text] : ["body", text];
+  const revision = createHash("sha256").update(JSON.stringify(material)).digest("hex");
+  return { revision, platform: !!path && platformType(text) };
+}
+
+export async function revisionOf(cfg: Config, repo: string, issue: Issue) {
+  return (await specificationOf(cfg, repo, issue)).revision;
 }
 
 export function checkedDir(path: string) {

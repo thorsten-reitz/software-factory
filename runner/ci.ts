@@ -217,21 +217,32 @@ export async function ciGate(cfg: Config, repo: string, issue: number, pr: { hea
 
 export const PLATFORM_TYPE = /^\*\*(Typ|Type):\*\*\s*(Plattform|Platform)\b/im;
 
-/** Pfad der Spec aus dem Issue oder aus Kommentaren der Factory und berechtigter Personen (letzte Angabe zählt) */
+/** App reports contain untrusted agent prose, even when the controller publishes them.
+ *  Only the handover or a trusted human (including a board reply) can supply a new spec. */
 export function specPath(cfg: Config, issue: Issue, repo = repositoryFromUrl(issue.url)): string | null {
   const re = /^\s*Spec:\s*`?(features\/[^\s`]+\/spec\.md)`?/m;
   let path = issue.body?.match(re)?.[1] ?? null;
   for (const c of issue.comments) {
-    if (!isFactoryComment(c, cfg, repo) && !isTrusted(cfg, speakerOf(c, cfg, repo), repo)) continue;
+    if (isFactoryComment(c, cfg, repo)) {
+      if (repo && appFor(cfg, repo)) continue;
+    } else if (!isTrusted(cfg, speakerOf(c, cfg, repo), repo)) continue;
     const m = c.body.match(re);
     if (m) path = m[1];
   }
   return path;
 }
 
+export function readSpec(repo: string, path: string, read = gh) {
+  if (!/^features\/(?:[\w.-]+\/)+spec\.md$/.test(path) || path.split("/").some(p => p === "." || p === ".."))
+    throw new Error("Unsafe spec path");
+  return read(["api", "-H", "Accept: application/vnd.github.raw", `repos/${repo}/contents/${path}`]);
+}
+
+export const platformType = (text: string) => PLATFORM_TYPE.test(text.split("\n").slice(0, 30).join("\n"));
+
 /**
  * Plattform-Spec? Ihre Abnahme liest den CI-Lauf als Beleg, deshalb startet sie erst, wenn das Gate ein Ergebnis hat.
- * Einmal je Issue gelesen (Standard-Branch) und im Zustand gemerkt. Lesefehler: keine Plattform-Spec, nächster Versuch später.
+ * Nur als Hinweis für das CI-Gate zwischengespeichert. Laufrechte werden beim Start neu bestimmt.
  */
 export async function isPlatformSpec(cfg: Config, repo: string, issue: Issue): Promise<boolean> {
   const s = getState(cfg, repo, issue.number);
@@ -239,8 +250,7 @@ export async function isPlatformSpec(cfg: Config, repo: string, issue: Issue): P
   const path = specPath(cfg, issue, repo);
   if (!path) { setState(cfg, repo, issue.number, { ...s, platform: false }); return false; }
   try {
-    const text = await gh(["api", "-H", "Accept: application/vnd.github.raw", `repos/${repo}/contents/${path}`]);
-    const platform = PLATFORM_TYPE.test(text.split("\n").slice(0, 30).join("\n"));
+    const platform = platformType(await readSpec(repo, path));
     setState(cfg, repo, issue.number, { ...getState(cfg, repo, issue.number), platform });
     return platform;
   } catch (e) {
@@ -250,6 +260,11 @@ export async function isPlatformSpec(cfg: Config, repo: string, issue: Issue): P
 }
 
 // ---------- Statuswechsel am Gate ----------
+
+function clearReportGate(cfg: Config, repo: string, issue: Issue) {
+  const state = getState(cfg, repo, issue.number);
+  if (state.reportGate) setState(cfg, repo, issue.number, { ...state, reportGate: undefined });
+}
 
 const checkList = (ci: CiState) => (ci.failing ?? []).map((c) => (c.url && /^https:\/\//.test(c.url) ? `[${c.name}](${c.url})` : `\`${c.name}\``));
 
@@ -263,6 +278,7 @@ export async function gateToReview(cfg: Config, repo: string, issue: Issue, prUr
   await setStage(cfg, repo, issue, "review");
   await syncBoard(cfg, issue.url, "review");
   await comment(repo, issue.number, `review:${phase}`, texts(await projectLanguage(repo)).ciGreen(prUrl, ci.result === "none"));
+  clearReportGate(cfg, repo, issue);
   log("ci:review", { repo, issue: issue.number, sha: ci.sha.slice(0, 7), result: ci.result });
 }
 
@@ -274,12 +290,14 @@ export async function gateRed(cfg: Config, repo: string, issue: Issue, ci: CiSta
     await setStage(cfg, repo, issue, "failed");
     await syncBoard(cfg, issue.url, "failed");
     await comment(repo, issue.number, "failed:build", t.ciRedFinal(checkList(ci), MAX_CI_RETURNS));
+    clearReportGate(cfg, repo, issue);
     log("ci:red-final", { repo, issue: issue.number, sha: ci.sha.slice(0, 7) });
     return;
   }
   await setStage(cfg, repo, issue, "working");
   await syncBoard(cfg, issue.url, "working");
   await comment(repo, issue.number, "cifailed:build", t.ciRed(checkList(ci), n + 1, MAX_CI_RETURNS));
+  clearReportGate(cfg, repo, issue);
   log("ci:return", { repo, issue: issue.number, sha: ci.sha.slice(0, 7), n: n + 1 });
 }
 
@@ -288,4 +306,5 @@ export async function gateTimeout(cfg: Config, repo: string, issue: Issue, ci: C
   await setStage(cfg, repo, issue, "failed");
   await syncBoard(cfg, issue.url, "failed");
   await comment(repo, issue.number, "failed:build", texts(await projectLanguage(repo)).ciTimeout(ciWaitMinutes(cfg), ci.pending ?? []));
+  clearReportGate(cfg, repo, issue);
 }

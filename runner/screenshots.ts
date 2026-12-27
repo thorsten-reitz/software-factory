@@ -6,6 +6,7 @@
 
 import { closeSync, constants, fstatSync, lstatSync, openSync, readdirSync, readFileSync, rmSync } from "node:fs";
 import { join } from "node:path";
+import { createHash } from "node:crypto";
 import { gh, log } from "./shell.ts";
 
 export const ASSET_BRANCH = "factory-assets";
@@ -42,11 +43,12 @@ export function pendingScreenshots(dir: string): { name: string; data: Buffer }[
   return out;
 }
 
-export async function uploadScreenshots(repo: string, issue: number, dir: string) {
+export async function uploadScreenshots(repo: string, issue: number, dir: string, required = false) {
   const files = pendingScreenshots(dir);
   if (!files.length) return 0;
   try { await gh(["api", `repos/${repo}/branches/${ASSET_BRANCH}`]); }
-  catch {
+  catch (e) {
+    if (required && !/HTTP 404/.test(String(e))) throw e;
     const info = JSON.parse(await gh(["api", `repos/${repo}`]));
     const sha = (await gh(["api", `repos/${repo}/git/ref/heads/${info.default_branch}`, "--jq", ".object.sha"])).trim();
     await gh(["api", `repos/${repo}/git/refs`, "-f", `ref=refs/heads/${ASSET_BRANCH}`, "-f", `sha=${sha}`]);
@@ -54,10 +56,19 @@ export async function uploadScreenshots(repo: string, issue: number, dir: string
   let uploaded = 0;
   for (const { name, data } of files) {
     const body = JSON.stringify({ message: `Screenshot #${issue}: ${name}`, branch: ASSET_BRANCH, content: data.toString("base64") });
+    const path = `repos/${repo}/contents/screenshots/issue-${issue}/${name}`;
     try {
-      await gh(["api", "-X", "PUT", `repos/${repo}/contents/screenshots/issue-${issue}/${name}`, "--input", "-"], body);
+      await gh(["api", "-X", "PUT", path, "--input", "-"], body);
       uploaded++;
-    } catch (e) { log("screenshot:upload-error", { repo, issue, file: name, error: String(e).slice(0, 200) }); }
+    } catch (e) {
+      if (required) {
+        // A previous PUT may have succeeded. Never replace someone else's evidence
+        // or discard the upload queue until every image is confirmed.
+        const blob = createHash("sha1").update("blob " + data.length + "\0").update(data).digest("hex");
+        if ((await gh(["api", path + "?ref=" + ASSET_BRANCH, "--jq", ".sha"])).trim() !== blob) throw e;
+        uploaded++;
+      } else log("screenshot:upload-error", { repo, issue, file: name, error: String(e).slice(0, 200) });
+    }
   }
   rmSync(join(dir, "screenshots", "upload"), { recursive: true, force: true });
   log("screenshot:uploaded", { repo, issue, files: uploaded });

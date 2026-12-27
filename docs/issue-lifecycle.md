@@ -2,12 +2,12 @@
 
 **As of:** commit `4d1f9e4` on `main`, 2026-12-10
 
-Every status change of a factory issue, with what triggers it and who makes it. Overview, diagram and marker legend: [architecture.md, section 3.1](architecture.md#31-the-life-of-an-issue). Code: `runner/main.ts` (`tickRepo`, `lostJob`), `runner/jobs.ts` (`launch`, `finish`), `runner/build-check.ts` (`checkBuild`), `runner/ci.ts` (CI gate) and `image/bin/factory-report`.
+Every status change of a factory issue, with what triggers it and who makes it. Overview, diagram and marker legend: [architecture.md, section 3.1](architecture.md#31-the-life-of-an-issue). Code: `runner/main.ts` (`tickRepo`, `lostJob`), `runner/jobs.ts` (`launch`, `finish`), `runner/build-check.ts` (`checkBuild`), `runner/ci.ts` (CI gate), `runner/report-publication.ts` and `image/bin/factory-report`.
 
 ## How a status changes
 
 - **The runner** sets the running status when it starts a run (`launch`: `checking`, `working` or `accepting`), and every status that follows from something outside a run: a merge, a human comment, a lost or stopped run, the usage limit, a failed build check, and the CI gate (`review` only through the gate, see below).
-- **The agent** sets the end status of its run with `factory-report`, which swaps the label, writes a comment with a marker and writes `/work/status.json`. The runner reads `status.json` when the container has ended and accepts only the end statuses of the phase (below); anything else fails the run.
+- **The agent** reports progress and one outcome using `factory-report`. In the table below, “agent” identifies the source of a report. In App mode the runner validates [numbered events](interfaces.md) for the active attempt and publishes the resulting labels, markers and comments. A local `status.json` cannot trigger a transition. Legacy login jobs continue to publish directly and report their result in `status.json`.
 - A run starts only when a slot is free (`maxParallel`, shared by all phases, repos, the improvement run and triage runs), no usage-limit lock (`limit.json`) and no hold signal (`hold.json`) is active. Otherwise the issue keeps its status and is picked up on a later tick, oldest issue first. Issues always go first: a triage run takes only a slot no issue used in the same tick (see "Runs outside the life cycle").
 
 ## Transitions
@@ -80,7 +80,7 @@ A repo listed in `config.json` → `paused` keeps its issues in their status: th
 
 ## End statuses the runner accepts
 
-| Phase | `status.json` must say |
+| Phase | Validated outcome (legacy `status.json` status) |
 |---|---|
 | check | `approved`, `waiting`, `question`, `rejected`, `failed` |
 | build | `accepting`, `question`, `failed`; in mode `update` also `review` (`updated`: the label stays `working` until the gate is green) |

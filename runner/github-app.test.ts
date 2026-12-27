@@ -1,5 +1,8 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync, verify } from "node:crypto";
+import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { test } from "node:test";
 import type { Config, Comment, Issue } from "./config.ts";
 import { credentialResolver } from "./credentials.ts";
@@ -8,6 +11,7 @@ import { humanCommentsSinceFactory, lastFactoryMarker, sameLogin, setFactoryLogi
 import { buildPrompt } from "./prompt.ts";
 import { githubTarget, jobGitIdentity } from "./shell.ts";
 import { redact } from "./jobfiles.ts";
+import { maintainRunTokens, runGitHub, runPermissions, type RunTokenDeps } from "./run-tokens.ts";
 
 function signingKey() {
   const { publicKey, privateKey } = generateKeyPairSync("rsa", { modulusLength: 2048 });
@@ -221,10 +225,65 @@ test("GH routing keeps repo arguments, REST, GraphQL and project owners distinct
   assert.equal(redact("ghs_123456_aaa.bbb.ccc"), "[Zugangsdaten entfernt]");
 });
 
+test("check and acceptance stay read-only across owner-specific renewal, outage and revocation (#99)", async t => {
+  const { issuer, advance, widened, deleted } = fixture();
+  const dataDir = mkdtempSync(join(tmpdir(), "sf-readers-"));
+  t.after(() => rmSync(dataDir, { recursive: true, force: true }));
+  const cfg = { githubApps, infisical, dataDir } as unknown as Config;
+  let now = start, outage = false, running = true;
+  const revoked: string[] = [];
+  const deps: RunTokenDeps = {
+    mint: (config, repo, permissions) => {
+      if (outage && repo === "wetransform/sample") throw new Error("HTTP 503");
+      assert.ok(Object.values(permissions).every(right => right === "read"));
+      return issuer(config, repo, true, permissions);
+    },
+    revoke: async token => { revoked.push(token); },
+    containerState: async () => running ? "running" : "exited",
+    legacy: async () => assert.fail("no login fallback"),
+    now: () => now, uid: () => process.getuid?.() ?? 0,
+  };
+  const token = (name: string) => readFileSync(join(dataDir, "run-tokens", name, "token"), "utf8");
+  const tick = async (minutes: number) => {
+    now += minutes * 60_000;
+    advance(minutes);
+    await maintainRunTokens(cfg, deps);
+  };
+  const check = { kind: "job", phase: "check", mode: "new", platform: false } as const;
+  const accept = { kind: "job", phase: "accept", mode: "retry", platform: true } as const;
+  await runGitHub(cfg, "check", "wetransform/sample", check, deps);
+  await runGitHub(cfg, "accept", "thorsten-reitz/sample", accept, deps);
+  const first = [token("check"), token("accept")];
+  outage = true;
+  await tick(31);
+  assert.equal(token("check"), first[0]);
+  assert.notEqual(token("accept"), first[1]);
+  outage = false;
+  await tick(5);
+  assert.notEqual(token("check"), first[0]);
+  await tick(33);
+  for (const [name, owner, run] of [["check", "wetransform", check], ["accept", "thorsten-reitz", accept]] as const) {
+    const meta = JSON.parse(readFileSync(join(dataDir, "run-tokens", name + ".json"), "utf8"));
+    assert.equal(meta.repo, owner + "/sample");
+    assert.deepEqual(meta.permissions, runPermissions(run));
+    assert.equal(meta.tokens.length, 3);
+    assert.ok(meta.tokens.every((value: string) => value.startsWith("token-" + owner + "-")));
+    assert.equal(token(name), meta.tokens.at(-1));
+  }
+  widened.issues = "write";
+  const current = token("accept");
+  await tick(31);
+  assert.equal(token("accept"), current);
+  assert.equal(deleted.length, 2, "GitHub grants broader than requested are revoked before mounting");
+  running = false;
+  await tick(1);
+  assert.equal(new Set(revoked).size, 6);
+});
+
 test("run tokens (#76): limited to one repository and the requested permissions, mismatches are revoked", async () => {
   const { issuer, widened, extraRepos, deleted } = fixture();
   const cfg = { githubApps, infisical };
-  const permissions = { contents: "read", issues: "write" } as const;
+  const permissions = { contents: "read", issues: "read" } as const;
   const run = await issuer(cfg, "wetransform/sample", true, permissions);
   assert.deepEqual(run?.permissions, permissions);
   // A token with more than requested (e.g. a changed app) is not handed out and is revoked at once

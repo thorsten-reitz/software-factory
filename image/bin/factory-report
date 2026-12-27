@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Reports the state of a factory job to GitHub (status label and, where needed, a comment).
+# Queue structured reports for the runner. Older runners still use direct publication.
 # Comments are written in the project language (FACTORY_LANGUAGE, BCP 47): German for de-*, English otherwise.
 #
 # Phase "check":      factory-report checking  "<what you are checking>"
@@ -134,12 +134,18 @@ fi
 
 : "${REPO:?}" "${ISSUE:?}"
 PHASE="${PHASE:-build}"
+case "${FACTORY_REPORT_PROTOCOL:-}" in
+  "") ;; # Older runner
+  1) : "${MODE:?}" "${ATTEMPT:?}" ;;
+  *) echo "Unsupported factory report protocol" >&2; exit 2 ;;
+esac
 
 # Acceptance passed, but the default branch has moved since the build: the repository's required checks then demand an
 # up-to-date branch, and the human would have to update it and wait for CI again. So not "review" yet: the runner
 # starts a short update run (rebase, factory-verify, required checks), which reports "updated". Unresolved stays as it is.
 BEHIND=0
-if [ "$PHASE" = "accept" ] && { [ "$STAGE" = "accepted" ] || [ "$STAGE" = "review" ]; } && [ -n "${FACTORY_DEFAULT_BRANCH:-}" ] && [ -n "${BRANCH:-}" ]; then
+# In protocol 1 the host checks the actual PR and decides whether an update is needed.
+if [ -z "${FACTORY_REPORT_PROTOCOL:-}" ] && [ "$PHASE" = "accept" ] && { [ "$STAGE" = "accepted" ] || [ "$STAGE" = "review" ]; } && [ -n "${FACTORY_DEFAULT_BRANCH:-}" ] && [ -n "${BRANCH:-}" ]; then
   GITDIR="${FACTORY_WORK:-/work}/repo"
   if git -C "$GITDIR" fetch --quiet origin "$FACTORY_DEFAULT_BRANCH" "$BRANCH" 2>/dev/null; then
     BEHIND=$(git -C "$GITDIR" rev-list --count "origin/$BRANCH..origin/$FACTORY_DEFAULT_BRANCH" 2>/dev/null || echo 0)
@@ -173,7 +179,7 @@ trap 'rm -f "$REPORT_FILE"' EXIT
 case "$STAGE" in
   architecture|implementing|verifying|checking) ;;
   *)
-    if [ -n "${FACTORY_SESSION:-}" ] && [ -n "$ATTEMPT_KEY" ]; then
+    if [ -n "${FACTORY_SESSION:-}${FACTORY_REPORT_PROTOCOL:-}" ] && [ -n "$ATTEMPT_KEY" ]; then
       PUBLISH="<!-- factory-attempt:$ATTEMPT_KEY -->"
       case "$STAGE" in
         accepted|review|unresolved) if [ -s "$BODY_FILE" ]; then PR_COMMENT=true; fi ;;
@@ -196,7 +202,13 @@ jq -n --arg status "$STATUS" --arg step "$STEP" --arg phase "$PHASE" --arg summa
    + (if $pc then {prComment:true} else {} end)
    + (if $attempt != "" then {attempt:$attempt} else {} end)' > "$REPORT_FILE"
 
-# Only one terminal comment per attempt, even if gh loses its response. Until the comment is being sent
+if [ "${FACTORY_REPORT_PROTOCOL:-}" = 1 ]; then
+  node "$(dirname "$0")/factory-report-event.mjs" "$REPORT_FILE" "$STAGE" "$BODY_FILE"
+  echo "Queued: $STAGE"
+  exit 0
+fi
+
+# Legacy publication only. One terminal comment per attempt, even if gh loses its response. Until the comment is being sent
 # (report-sending), the report may be repeated: changing the label twice is harmless.
 SENDING="${FACTORY_WORK:-/work}/report-sending"
 if [ -n "$PUBLISH" ]; then

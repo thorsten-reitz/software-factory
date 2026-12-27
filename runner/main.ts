@@ -10,6 +10,8 @@ import { type Config, type Issue, type Container, type Phase, type Mode, CONFIG_
 import { configureGitHub, log, run, gh, docker } from "./shell.ts";
 import { CONTAINER_UID, setContainerUid, readJobJson } from "./jobfiles.ts";
 import { deliver } from "./reconciliation.ts";
+import { reportEvents } from "./report-events.ts";
+import { currentReport, reportRemote } from "./report-publication.ts";
 import { clearRequests, finishRequest, pendingRecovery, requestCurrent, type RecoveryRequest } from "./session-actions.ts";
 import { RecoveryError, retryRequested } from "./recovery.ts";
 import { limitUntil } from "./limit.ts";
@@ -168,6 +170,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       await startJob(...args);
       slots.free--;
       result = "started";
+      return true;
     } catch (e) {
       if (!(e instanceof RecoveryError)) {
         // Nothing was reserved (e.g. GitHub unreachable): keep the request, the next pass checks it again
@@ -248,12 +251,19 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     }
     if (running) {
       // Genauen Schritt aus dem laufenden Job aufs Board bringen
-      const step = readJobJson(join(containerWork(cfg, running), "status.json"), 10_000)?.step || undefined;
+      const work = containerWork(cfg, running);
+      const ref = getState(cfg, repo, issue.number).active;
+      let step: string | undefined;
+      if (ref?.reporting) {
+        try { step = reportEvents(work, running, ref).filter(e => e.step).at(-1)?.step; }
+        catch { /* A malformed queue cannot drive the board. finish rejects it after exit. */ }
+      } else step = readJobJson(join(work, "status.json"), 10_000)?.step || undefined;
       if (status) await syncBoard(cfg, issue.url, status, step);
       // CI rot während der Abnahme: Ihr Commit wird sich ändern, also anhalten und zurück in die Entwicklung (#59)
       if (running.phase === "accept" && status === "accepting") {
         const pr = await openPr(repo, issue.number);
-        const gate = pr ? await ciGate(cfg, repo, issue.number, pr) : null;
+        const gate = pr && (!ref?.reporting || (pr.url === ref.reporting.pr && pr.headRefOid === ref.head))
+          ? await ciGate(cfg, repo, issue.number, pr) : null;
         if (gate?.result === "red") {
           await stopRun(cfg, running, "CI red");
           if (!slots.held) slots.free++;
@@ -264,15 +274,30 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     }
     if (!status) { await setStage(cfg, repo, issue, "new"); }
     const current = stageOf(issue)!;
-    const marker = lastFactoryMarker(issue, cfg, repo);
+    let marker = lastFactoryMarker(issue, cfg, repo);
     const answers = humanCommentsSinceFactory(cfg, issue, repo);
     const answered = answers.length > 0;
 
     // CI-Gate (#59): Review erst, wenn die Abnahme bestanden hat (bzw. das Update fertig ist) und die Checks des
     // Head-Commits grün sind. Rot: zurück in die Entwicklung. Plattform-Specs: Abnahme erst mit einem Ergebnis.
     let gatePr: OpenPr | undefined;
-    if (current === "accepting" || (current === "working" && marker?.status === "updated")) {
+    const state = getState(cfg, repo, issue.number);
+    const bound = state.reportGate;
+    if (current === "accepting" || (current === "working" && (marker?.status === "updated" ||
+        (bound?.marker === "updated:build" && marker?.status !== "cifailed")))) {
       gatePr = await openPr(repo, issue.number);
+      if (bound && !currentReport(cfg, repo, issue, bound, gatePr)) {
+        // issue list may truncate the most recent comment. Never reuse a decision for another head.
+        issue.comments = (await reportRemote(repo, issue.number)).comments;
+        marker = lastFactoryMarker(issue, cfg, repo);
+        if (!currentReport(cfg, repo, issue, bound, gatePr)) {
+          await deliver(cfg, repo, issue, { ...state, reportGate: undefined, delivery: {
+            attempt: bound.key, stage: "failed", marker: "failed:build",
+            text: texts(await projectLanguage(repo)).recoveryReasons.publication_changed,
+          } });
+          continue;
+        }
+      }
       if (gatePr) {
         const done = current === "working" || marker?.status === "passed" || marker?.status === "unresolved";
         const gate = await ciGate(cfg, repo, issue.number, gatePr);
@@ -409,7 +434,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     if (lost && !(await lostJob(cfg, repo, issue))) continue;
 
     if (phase === "accept") {
-      if (mode === "resume" || mode === "retry") {
+      if (mode === "resume" || mode === "retry" || mode === "answer") {
         gatePr = await openPr(repo, issue.number);
         if (!gatePr?.headRefOid) {
           log("session:recovery", { repo, issue: issue.number, action: "blocked", code: "missing_pr",
@@ -431,20 +456,23 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
           `Its result is in /work/verify.json and /work/verify.md. Do not run factory-verify again; say in your report that you reused it.` : ""),
         reuse ?? {}, { head: gatePr?.headRefOid });
     } else if (reviewUpdate) {
-      setState(cfg, repo, issue.number, { ...getState(cfg, repo, issue.number), updatedFor: reviewUpdate.sha });
-      await comment(repo, issue.number, "update:review", texts(await projectLanguage(repo)).updating(reviewUpdate.why, reviewUpdate.base));
-      log("review:update", { repo, issue: issue.number, why: reviewUpdate.why, base: reviewUpdate.sha.slice(0, 7) });
-      await launch(recovery, cfg, repo, issue, phase, mode, prUrl, reviewUpdate.why === "conflict"
+      const started = await launch(recovery, cfg, repo, issue, phase, mode, prUrl, reviewUpdate.why === "conflict"
         ? "Reason: the PR conflicts with the default branch."
         : "Reason: the default branch has new commits, and the required checks need an up-to-date branch.");
+      if (started) {
+        setState(cfg, repo, issue.number, { ...getState(cfg, repo, issue.number), updatedFor: reviewUpdate.sha });
+        await comment(repo, issue.number, "update:review", texts(await projectLanguage(repo)).updating(reviewUpdate.why, reviewUpdate.base));
+        log("review:update", { repo, issue: issue.number, why: reviewUpdate.why, base: reviewUpdate.sha.slice(0, 7) });
+      }
     } else if (mode === "ci-failed" || (mode === "resume" && getState(cfg, repo, issue.number).resume?.mode === "ci-failed")) {
       // Der Lauf bekommt die roten Checks mit dem Ende ihrer Logs (/work/ci-failed.log)
       const failing = (getState(cfg, repo, issue.number).ci?.failing ?? []) as CiCheck[];
       await launch(recovery, cfg, repo, issue, phase, mode, prUrl, undefined, { "ci-failed.log": await failingLog(repo, failing) });
     } else if (released) {
-      await comment(repo, issue.number, "released:check", texts(await projectLanguage(repo)).released(released));
-      log("waiting:released", { repo, issue: issue.number, needs: released });
-      await launch(recovery, cfg, repo, issue, phase, mode, prUrl, `Merged dependencies: ${released.map((n) => `#${n}`).join(", ")}`);
+      if (await launch(recovery, cfg, repo, issue, phase, mode, prUrl, `Merged dependencies: ${released.map((n) => `#${n}`).join(", ")}`)) {
+        await comment(repo, issue.number, "released:check", texts(await projectLanguage(repo)).released(released));
+        log("waiting:released", { repo, issue: issue.number, needs: released });
+      }
     } else {
       // Antwort auf eine Rückfrage mit Optionen nur mit dem Buchstaben (#46): der Auftrag nennt den Text der Option
       const choice = mode === "answer" && marker?.status === "question" ? chosenOption(cfg, repo, issue) : null;

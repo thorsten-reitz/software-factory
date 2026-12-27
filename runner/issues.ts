@@ -48,12 +48,16 @@ export type RebaseState = { from: string; base: string; at: string; sha?: string
 /** ready: seit wann der nächste Lauf (Phase, Modus) starten könnte und nur auf einen freien Platz wartet (#86); gelöscht beim Start */
 /** resume.own: commits the interrupted build recorded as its own HEAD and pushed branch (#101) */
 /** launchFailed: docker run returned an error. Whether a container exists is unknown until the next inventory (#108). */
-export type Reservation = { sessionId: string; attempt: string; revision: string; launchFailed?: boolean; retryModel?: string; baseline?: import("./reconciliation.ts").Baseline; head?: string; stop?: boolean };
+export type Reservation = { sessionId: string; attempt: string; revision: string; launchFailed?: boolean; retryModel?: string; baseline?: import("./reconciliation.ts").Baseline; head?: string; stop?: boolean;
+  /** Absent on existing containers and login-mode jobs. Only the host selects the protocol. */
+  reporting?: import("./report-events.ts").Reporting };
 export type IssueState = {
   /** #114: never infer new work from ambiguous/restored GitHub state. Cleared only after offline review. */
   restoreHold?: string;
   active?: Reservation;
   delivery?: import("./reconciliation.ts").Delivery;
+  /** CI may advance only the exact PR and commit the controller reported. */
+  reportGate?: { pr: string; sha: string; base: string; marker: string; key: string };
   /** #110: a retry from the admin page whose start was rolled back. Its one further start keeps the chosen model. */
   retry?: { model: string; phase: Phase };
   lastSession?: string;
@@ -88,12 +92,12 @@ export const stageOf = (issue: { labels: { name: string }[] }) =>
   issue.labels.map((l) => l.name).find((n) => n.startsWith("factory:"))?.slice("factory:".length);
 
 /** `opts.attempt`: Versuch, zu dem der Wechsel gehört (#86); steht dann in der Zeile von events.jsonl */
-export async function setStage(cfg: Config, repo: string, issue: Issue, stage: string, opts: { attempt?: string } = {}) {
+export async function setStage(cfg: Config, repo: string, issue: Issue, stage: string, opts: { attempt?: string; needs?: number[] } = {}) {
   const args = ["issue", "edit", String(issue.number), "-R", repo, "--add-label", `factory:${stage}`];
   for (const l of issue.labels) if (l.name.startsWith("factory:") && l.name !== `factory:${stage}`) args.push("--remove-label", l.name);
   const before = stageOf(issue) ?? null;
   await gh(args);
-  recordStatus(cfg, repo, issue.number, stage, { before, ...(opts.attempt ? { attempt: opts.attempt } : {}) });
+  recordStatus(cfg, repo, issue.number, stage, { before, ...opts });
   issue.labels = issue.labels.filter((l) => !l.name.startsWith("factory:")).concat({ name: `factory:${stage}` });
 }
 

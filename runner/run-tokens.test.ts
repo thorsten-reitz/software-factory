@@ -3,7 +3,9 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
-import type { Config } from "./config.ts";
+import type { Config, Issue } from "./config.ts";
+import { boardMarker, setState } from "./issues.ts";
+import { specificationOf } from "./session-work.ts";
 import type { TokenPermissions } from "./github-app.ts";
 import { RENEW_BEFORE_MS, TOKEN_FILE, TOKEN_MOUNT, canPush, endRunToken, maintainRunTokens, refusedCalls, runGitHub, runPermissions,
   type RunTokenDeps } from "./run-tokens.ts";
@@ -39,11 +41,17 @@ function setup() {
 
 test("Rechte je Lauf (#76): Tabelle für Phasen, Modi, Plattform-Specs, Verbesserung und Klonen", () => {
   const ci = { checks: "read", statuses: "read" };
-  assert.deepEqual(runPermissions({ kind: "job", phase: "check", mode: "new", platform: false }),
-    { contents: "read", issues: "write", actions: "read", ...ci });
-  assert.deepEqual(runPermissions({ kind: "job", phase: "accept", mode: "new", platform: true }),
-    { contents: "read", pull_requests: "read", issues: "write", actions: "read", ...ci });
-  const build = { contents: "write", pull_requests: "write", issues: "write", actions: "read", ...ci };
+  for (const mode of ["new", "answer", "retry", "ci-failed", "update", "resume"] as const) {
+    for (const platform of [false, true]) {
+      assert.deepEqual(runPermissions({ kind: "job", phase: "check", mode, platform }),
+        { contents: "read", issues: "read" });
+      assert.deepEqual(runPermissions({ kind: "job", phase: "accept", mode, platform }),
+        { contents: "read", pull_requests: "read", issues: "read", ...(platform ? { actions: "read", ...ci } : {}) });
+    }
+  }
+  assert.throws(() => runPermissions({ kind: "job", phase: "unknown" } as never), /phase/);
+  assert.throws(() => runPermissions({ kind: "unknown", phase: "build" } as never), /kind/);
+  const build = { contents: "write", pull_requests: "write", issues: "read", actions: "read", ...ci };
   for (const mode of ["new", "answer", "rework", "change-request", "update", "reverify", "dependencies-merged"] as const) {
     assert.deepEqual(runPermissions({ kind: "job", phase: "build", mode, platform: false }), build, mode);
   }
@@ -60,6 +68,41 @@ test("Rechte je Lauf (#76): Tabelle für Phasen, Modi, Plattform-Specs, Verbesse
   assert.equal(canPush(runPermissions({ kind: "job", phase: "check", mode: "new", platform: true })), false);
   assert.equal(canPush(runPermissions({ kind: "job", phase: "accept", mode: "new", platform: true })), false);
   assert.equal(canPush(runPermissions({ kind: "job", phase: "build", mode: "new", platform: false })), true);
+});
+
+test("workflow writes come only from the current handover spec on the default branch (#99)", async () => {
+  const { cfg } = setup();
+  cfg.allowedUsers = ["owner"];
+  const repo = "app-owner/app";
+  const comment = (login: string, body: string) => ({ author: { login }, body, createdAt: new Date().toISOString() });
+  const issue: Issue = {
+    number: 7, title: "Feature", url: "https://github.com/app-owner/app/issues/7", labels: [],
+    body: "Spec: features/product/spec.md", comments: [
+      comment("factory-x[bot]", "<!-- software-factory:approved:check -->\nSpec: features/platform/spec.md"),
+      comment("untrusted", "Spec: features/platform/spec.md"),
+    ],
+  };
+  setState(cfg, repo, issue.number, { platform: true });
+  const paths: string[] = [];
+  const read = async (args: string[]) => {
+    paths.push(args.at(-1)!);
+    return args.at(-1)!.includes("/platform/") ? "**Typ:** Plattform" : "**Type:** Product";
+  };
+  const current = await specificationOf(cfg, repo, issue, read);
+  assert.equal(current.platform, false);
+  assert.deepEqual(paths, ["repos/app-owner/app/contents/features/product/spec.md"]);
+  issue.comments.push(comment("factory-x", boardMarker("owner", "0123456789abcdef") + "\nSpec: features/platform/spec.md"));
+  const corrected = await specificationOf(cfg, repo, issue, read);
+  assert.equal(corrected.platform, true);
+  assert.notEqual(corrected.revision, current.revision);
+  assert.equal(paths[1], "repos/app-owner/app/contents/features/platform/spec.md");
+  await assert.rejects(specificationOf(cfg, repo, issue, async () => { throw new Error("HTTP 503"); }), /503/);
+  issue.comments.push(comment("owner", "Spec: features/x?ref=branch/spec.md"));
+  await assert.rejects(specificationOf(cfg, repo, issue, read), /Unsafe spec/);
+  issue.comments = [];
+  issue.body = "**Type:** Platform";
+  assert.equal((await specificationOf(cfg, repo, issue, read)).platform, false);
+  assert.equal(paths.length, 2);
 });
 
 test("Token je Lauf (#76): Datei statt Umgebung, nur dieses Repo; im Login-Modus GH_TOKEN wie bisher", async () => {

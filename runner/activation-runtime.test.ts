@@ -161,16 +161,23 @@ test("real Docker: the image's own check accepts the observed workspace and refu
 });
 
 test("activation mints and revokes only the original mode's repository-scoped App token", async t => {
-  const { cfg, s, task, scratch, calls } = fixture(t);
+  const { cfg, s, task, scratch, calls, replies } = fixture(t);
   cfg.githubApps = { a: { appId: 1, installationId: 2, slug: "factory" } };
   task.body = "Spec: features/one/spec.md";
   const permissions = runPermissions({ kind: "job", phase: "build", mode: "retry", platform: true });
   const mint = t.mock.method(defaultDeps, "mint", async () => ({ token: "temporary" }));
   const revoke = t.mock.method(defaultDeps, "revoke", async () => {});
+  await assert.rejects(activationRuntime(cfg, s, task, scratch), /Rebuild/);
+  assert.equal(mint.mock.callCount(), 0);
+  replies['docker image inspect ' + digest + ' --format {{index .Config.Labels "software-factory.report"}}'] = "1";
   const result = await activationRuntime(cfg, s, task, scratch);
   assert.equal(result.binding, runtimeBinding(cfg, s.repo, { app: true, env: {}, args: [], permissions }));
   assert.deepEqual(mint.mock.calls.map(c => c.arguments.slice(1)), [[s.repo, permissions]]);
   assert.deepEqual(revoke.mock.calls.map(c => c.arguments), [["temporary"]]);
+  await activationRuntime(cfg, { ...s, phase: "accept" }, task, scratch);
+  assert.deepEqual(mint.mock.calls[1].arguments.slice(1), [s.repo,
+    runPermissions({ kind: "job", phase: "accept", mode: "retry", platform: true })]);
+  assert.equal(revoke.mock.callCount(), 2);
   assert.equal(calls.some(c => c.includes("--version") || c.includes("auth token")), false);
   assert.deepEqual(readdirSync(cfg.dataDir), ["scratch"]);
 });
