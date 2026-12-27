@@ -26,6 +26,8 @@ function tab(initial = "https://factory.example.org/workspace", saved: unknown =
     showModal() { this.open = true; }
     close() { this.open = false; this.fire("close"); }
     scrollIntoView() {}
+    contains(node: Node): boolean { return node === this || this.children.some(child => child.contains(node)); }
+    get isConnected(): boolean { return get("detail").contains(this); }
     hasAttribute(key: string) { return this.attributes.has(key); }
     cloneNode() { return Object.assign(new Node(this.tagName), { href:this.href }); }
     children: Node[] = [];
@@ -99,9 +101,13 @@ function tab(initial = "https://factory.example.org/workspace", saved: unknown =
   };
   const requests: ((r: Response) => void)[] = [];
   const urls: string[] = [];
-  const fetch = (url: string) => {
+  const decisions: RequestInit[] = [];
+  const fetch = (url: string, init: RequestInit = {}) => {
     urls.push(url);
-    assert.match(url, /^\/workspace\/(?:work\?revision=v1(?:&ref=[a-zA-Z0-9_-]+)?|answer\/(?:preview|confirm)|action\?revision=v1&ref=[a-zA-Z0-9_-]+&kind=\w+&stamp=[a-zA-Z0-9_-]+&scope=alice-v1)$/);
+    if (url.startsWith("/workspace/review?")) {
+      assert.match(url, /^\/workspace\/review\?revision=v1&ref=[a-zA-Z0-9_-]+&scope=alice-v1$/);
+      decisions.push(init);
+    } else assert.match(url, /^\/workspace\/(?:work\?revision=v1(?:&ref=[a-zA-Z0-9_-]+)?|answer\/(?:preview|confirm)|action\?revision=v1&ref=[a-zA-Z0-9_-]+&kind=\w+&stamp=[a-zA-Z0-9_-]+&scope=alice-v1)$/);
     return new Promise<Response>(resolve => requests.push(resolve));
   };
   const preferenceCalls: {url: string; body?: string}[] = [];
@@ -119,7 +125,7 @@ function tab(initial = "https://factory.example.org/workspace", saved: unknown =
     doc, win, { restart() { ++restarts; } }, fetch, Node, location, { clipboard:{ writeText:async (value: string) => { clipboard = value; } } },
   );
   return {
-    get, requests, urls, history, location, projects, copied: () => clipboard, state: () => ({ active, y, restarts }),
+    get, requests, urls, history, location, projects, decisions, copied: () => clipboard, state: () => ({ active, y, restarts }),
     back: history.back, preferenceCalls,
     event: (name: string) => win.dispatchEvent(new Event("session-" + name)),
     rows: (id = "decisions") => get(id).querySelectorAll("li[data-key]"),
@@ -536,5 +542,104 @@ test("Continue previews, edits and cancels locally, then confirms only the new a
     await w.show([], {receipt:{id:prepared.id, slot:"slot", status:"posted", url:link}});
     assert.ok(panel.querySelectorAll("a").some(n => n.href === link));
     assert.doesNotMatch(JSON.stringify([w.history.state,w.urls]), /private|proof|0123456789abcdef/i);
+  }
+});
+
+test("#181 session decisions stay in the panel, and a lost response refreshes before another action", async t => {
+  const w = tab("https://factory.example.org/workspace?item=" + a.ref);
+  t.after(() => w.event("ended"));
+  const panel = w.get("detail");
+  const item = { ...first, reason:"approval", approval:"session", group:"decisions", contexts:[a] };
+  const review = {
+    kind:"session", project:"a", repo:item.repo, issue:item.number, projects:["a","b"], reviewers:[],
+    evaluatedAt:1000, expiresAt:60000, principal:"owner", service:"demo-service", session:"session-marker",
+    provider:"demo-provider", operation:"model", model:"demo-model", destination:"assistant", audience:"team",
+    sources:[{id:"guide", revision:"v3"}], exclusions:["logs"], obligations:["internal-only"], categories:["internal"],
+  };
+  const show = (status: string, extra = {}) => w.show([], { selection: {
+    ref:a.ref, item, source:"review", project:"a", related:[], review:{...review, status, ...extra},
+  }});
+  const action = (key: string) => panel.querySelectorAll("button").find(n => n.dataset.action === key)!;
+  await show("pending", { approve:"personal-token", refuse:"other-token" });
+  assert.equal(panel.querySelector("h1").textContent, "Review session permissions");
+  assert.equal(panel.querySelectorAll(".review-content").length, 0);
+  const facts = panel.querySelectorAll("dd").map(n => n.textContent);
+  for (const value of ["demo-model", "demo-provider", "guide · v3", "session-marker", "team", "logs", "internal-only"])
+    assert.ok(facts.includes(value));
+  action("approve").fire("click");
+  const confirm = action("approve-final");
+  assert.equal(w.state().active, confirm);
+  confirm.fire("click");
+  confirm.fire("click");
+  assert.equal(w.decisions.length, 1);
+  assert.equal(new Headers(w.decisions[0].headers).get("X-CSRF-Token"), "personal-token");
+  assert.equal(w.decisions[0].body, '{"choice":"approve"}');
+  await w.fail(503);
+  assert.match(w.urls.at(-1)!, /^\/workspace\/work\?/);
+  await show("submitted");
+  assert.match(w.state().active.textContent, /verify/);
+  assert.ok(!action("approve"));
+  for (const status of ["approved", "refused", "expired", "stale", "blocked", "unknown", "confirmed"]) {
+    action("review-status").fire("click");
+    await show(status);
+    assert.equal(panel.querySelector(".item-review").dataset.status, status);
+    assert.ok(!action("approve") && !action("refuse"));
+  }
+  assert.equal(w.decisions.length, 1);
+  assert.doesNotMatch(JSON.stringify([w.history.state, w.urls]), /personal-token|demo-provider|session-marker/);
+});
+
+test("#181 private binary previews preserve exact bytes, and stale versions withhold all content", async () => {
+  const w = tab("https://factory.example.org/workspace?item=" + a.ref, null, "de");
+  const item = { ...first, reason:"approval", approval:"redaction", group:"decisions", contexts:[a] };
+  const show = (extra: object) => w.show([], { selection: {
+    ref:a.ref, item, source:"review", project:"a", related:[], review:{
+      kind:"redaction", project:"a", repo:item.repo, issue:item.number, ...extra,
+    },
+  }});
+  const panel = w.get("detail");
+  const action = (key: string) => panel.querySelectorAll("button").find(n => n.dataset.action === key)!;
+  await show({ status:"submitted", payload:"AGL/", payloadEncoding:"base64", parameters:"AQ==", parametersEncoding:"base64" });
+  assert.ok(panel.querySelectorAll("h2").some(n => /3 Bytes · Base64/.test(n.textContent)));
+  assert.deepEqual(panel.querySelectorAll(".review-content").map(n => n.textContent), ["AGL/","AQ=="]);
+  const [content, parameters] = panel.querySelectorAll("details");
+  for (const detail of [content, parameters]) { detail.open = true; detail.fire("toggle"); }
+  assert.equal(content.querySelector("pre").textContent, "00 62 ff");
+  assert.equal(parameters.querySelector("pre").textContent, "01");
+  action("review-status").fire("click");
+  await show({ status:"stale" });
+  assert.equal(panel.querySelectorAll("pre").length, 0);
+  assert.match(w.state().active.textContent, /geändert/);
+  assert.equal(w.decisions.length, 0);
+  assert.doesNotMatch(JSON.stringify([w.history.state, w.urls]), /AGL\/|AQ==/);
+});
+
+test("#181 a redaction compares handling for the new version and explicitly leaves publication out", async t => {
+  for (const lang of ["de", "en"]) {
+    const w = tab("https://factory.example.org/workspace?item=" + a.ref, null, lang);
+    t.after(() => w.event("ended"));
+    const item = { ...first, reason:"approval", approval:"redaction", group:"decisions", contexts:[a] };
+    const show = (redaction?: object) => w.show([], { selection: {
+      ref:a.ref, item, source:"review", project:"a", related:[], review:{
+        kind:"redaction", status:"pending", project:"a", repo:item.repo, issue:item.number,
+        principal:"requester", preparer:"editor", sources:[{id:"derived", revision:"v2"}],
+        evaluatedAt:1000, expiresAt:60000, approve:"ok", refuse:"no",
+        categories:["customer"], obligations:["retain-lineage"], payload:"Sanitised copy", redaction,
+      },
+    }});
+    const panel = w.get("detail");
+    const action = (key: string) => panel.querySelectorAll("button").find(n => n.dataset.action === key)!;
+    await show();
+    assert.ok(!action("approve"));
+    action("review-status").fire("click");
+    await show({categories:["internal"], obligations:["no-forward"], audiences:["engine-team"], destinations:["internal-review"]});
+    const facts = panel.querySelector(".item-review").querySelectorAll("dl").map(d => d.querySelectorAll("dd").map(n => n.textContent));
+    assert.ok(facts[0].includes("editor"));
+    assert.deepEqual(facts[1], ["customer", "retain-lineage"]);
+    assert.deepEqual(facts[2], ["internal", "no-forward", "engine-team", "internal-review"]);
+    action("approve").fire("click");
+    const note = panel.querySelectorAll("p").find(p => p.id === "review-consequence")!;
+    assert.match(note.textContent, lang === "de" ? /weder den Versand noch die Veröffentlichung/ : /does not authorise sending or publishing/);
+    assert.equal(w.decisions.length, 0);
   }
 });

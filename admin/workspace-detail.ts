@@ -1,6 +1,9 @@
+import { REVIEW_CSS, REVIEW_JS } from "./workspace-review-view.ts";
+
 // Inserted into WORK_JS. All labels, contexts and relations come from the
 // current scoped overview. Only the canonical item URL goes on the clipboard.
 export const DETAIL_CSS = `
+${REVIEW_CSS}
 body:has(#work-detail[open]) { overflow:hidden }
 .item-choices { display:grid; gap:.65rem; margin-top:1rem }
 .item-choices button { padding:.85rem 1rem; font:inherit; text-align:left; color:var(--accent); background:var(--soft); border:1px solid var(--line); border-radius:.6rem; cursor:pointer; overflow-wrap:anywhere }
@@ -62,6 +65,7 @@ body:has(#work-detail[open]) { overflow:hidden }
 `;
 
 export const DETAIL_JS = `
+  ${REVIEW_JS}
   function appendSource(card, item, verifiedDraft = false) {
     const draft = item.type === "draft";
     const kind = draft ? t.reason.draft : item.type === "pr" ? "GitHub Pull Request" : "GitHub Issue";
@@ -153,7 +157,7 @@ export const DETAIL_JS = `
       select.addEventListener("change", () => controls.switchProject(select.value));
       context.append(el("span", t.project), select);
     } else context.append(el("span", t.project), el("strong", projects.get(project)));
-    const title = el("h1", item.title || ref(item));
+    const title = el("h1", itemTitle(item));
     title.id = "item-title";
     title.tabIndex = -1;
     const facts = el("dl", null, "item-facts");
@@ -171,10 +175,11 @@ export const DETAIL_JS = `
     field(facts, t.assignment, t[item.assignment]);
     field(facts, historical ? d.ended : d.age, age(item.since));
     card.append(context, title);
-    const restoreActions = actionBar(card, selection, offers);
+    const decision = selection.source === "review";
+    const restoreActions = decision ? showReview(card, selection, field) : actionBar(card, selection, offers);
     const stamp = offers?.find(offer => offer.kind === "continue")?.stamp;
     if (stamp) window.workspaceSecurity?.mount(card, { project, repo:item.repo, ref:selection.ref, stamp }, lang, () => load());
-    card.append(facts);
+    if (!decision) card.append(facts);
 
     appendSource(card, item);
     if (historical) card.append(el("p", d.readOnly, "item-note"));
@@ -183,9 +188,9 @@ export const DETAIL_JS = `
 
     const details = el("dl", null, "item-facts");
     if (item.since) field(details, historical ? d.ended : t.since, new Date(item.since).toLocaleString(lang));
-    if (!historical) field(details, d.assignedBy, t[item.assignmentSource]);
+    if (!historical && !decision) field(details, d.assignedBy, t[item.assignmentSource]);
     field(details, d.contexts, item.contexts.map(c => projects.get(c.project)).join(" · "));
-    field(details, d.revision, item.sourceRevision ? el("code", item.sourceRevision) : d.revisionMissing);
+    if (!decision) field(details, d.revision, item.sourceRevision ? el("code", item.sourceRevision) : d.revisionMissing);
     extra.append(el("h2", d.more), details);
     card.append(extra);
 

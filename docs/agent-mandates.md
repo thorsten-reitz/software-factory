@@ -9,7 +9,7 @@ Use the [route checks](../runner/agent-routes.ts) to distinguish a recording fro
 | Supervised model | Records the exact permitted bytes for the pinned provider, model and audience | Held |
 | Source and local issue read | Checks active source access, operation, issue and argument pin | Held |
 | Write a note | Build only, with current verification for the exact change | Held |
-| Report or handover | Records a permitted routine transfer. Holds publications requiring new confirmation for [#181](https://github.com/thorsten-reitz/software-factory/issues/181) | Held |
+| Report or handover | Records a permitted routine transfer. Holds designated publications for [exact review](action-reviews.md) | Held |
 | Dependency triage | Inspects approved inputs and returns a recommendation to the host | Held |
 | Scheduled improvement | Uses approved summaries and returns a proposed PR to the host | Held |
 | Hooks, subprocesses, arbitrary tools, local continuation and deployment | Unsupported | Held |

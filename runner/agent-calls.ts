@@ -55,9 +55,11 @@ export function recordingAgent(host: Host, plan: Plan, independent?: AgentJob) {
 
 function preflight(host: Host, plan: Plan, independent?: AgentJob) {
   const running = host.load().agentExecution;
+  const requiresReviewAdapter = !!host.review;
   const job = independent && structuredClone(independent);
   const launch = job && running && resolveMandate(running.mandates, job, host.now());
-  const planned = new Map<string, { route: AgentRoute; binding: string }>();
+  const rulePin = (r: ActionRecord) => host.review && fingerprint(host.review.rule(r));
+  const planned = new Map<string, { route: AgentRoute; binding: string; rule?: string }>();
   const received: Receipt[] = [];
   const hold = (reason: string) => ({ ready: false as const, reason });
   if (!running || !validExecution(running) || running.deployment !== "test" || !plan.length) return hold("unsupported");
@@ -74,14 +76,15 @@ function preflight(host: Host, plan: Plan, independent?: AgentJob) {
     const actor = fingerprint({ initiator, service, session, project, repo, issue, binding });
     if (principal && principal !== actor) return hold("authority");
     principal = actor;
-    planned.set(key, { route, binding: bind(facts, route) });
+    planned.set(key, { route, binding: bind(facts, route), rule: rulePin(facts.record) });
   }
 
   const control: CallControl = (key, cfg, facts) => {
     const step = planned.get(key), current = cfg.agentExecution;
-    if (!step || !current || current.deployment !== environment.deployment || current.target !== environment.target ||
+    if (!!host.review !== requiresReviewAdapter || !step || !current || current.deployment !== environment.deployment || current.target !== environment.target ||
         !validExecution(current)) return { reason: "unsupported" };
-    if (!matches(step.route, facts, job) || step.binding !== bind(facts, step.route)) return { reason: "changed" };
+    if (!matches(step.route, facts, job) || step.binding !== bind(facts, step.route) ||
+        step.rule !== rulePin(facts.record)) return { reason: "changed" };
     const { session, repo, issue } = facts.record;
     if (!registeredSession(cfg, session, repo, issue)) return { reason: "changed" };
     const binding = fingerprint({ environment, step });
@@ -105,8 +108,9 @@ function preflight(host: Host, plan: Plan, independent?: AgentJob) {
   // receive method cannot turn this execution into a real deployment.
   function service(key: string, route: AgentRoute) {
     return actionService({
-      load: host.load, now: host.now, lineage: host.lineage, visible: host.visible,
-      lookup: k => host.lookup(k), control,
+      load: () => host.load(), now: () => host.now(), lineage: r => host.lineage(r),
+      visible: (reader, ref) => host.visible(reader, ref),
+      lookup: k => host.lookup(k), control, get review() { return host.review; },
       async receive(r: ActionRecord) {
         if (planned.get(key)?.route !== route) throw Error("Unknown recording");
         received.push({ route, request: r.request, bytes: r.payload.length, digest: digest(r.payload),
@@ -128,6 +132,7 @@ function preflight(host: Host, plan: Plan, independent?: AgentJob) {
   }
   return {
     ready: true as const, inspect,
+    reviews: service(plan[0].key, plan[0].route).reviews([...planned.keys()]),
     async dispatch(key: string) {
       const step = planned.get(key);
       if (!step) return { status: "deny" as const, reasons: ["unsupported"] };

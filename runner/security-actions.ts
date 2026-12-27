@@ -1,6 +1,9 @@
 // The only untrusted input to inspection is a locator. The runner reconstructs
 // the request, capability, bytes, policy, evidence and acting identity locally.
 // An inspection is neither a dispatch ticket nor a reservation.
+import { requestReview, reviewDesk, reviewGrant, type ReviewAuthority, type Plan } from "./action-reviews.ts";
+import { prepareReview } from "./action-review-scope.ts";
+import { reviewStore } from "./action-review-store.ts";
 import { randomUUID } from "node:crypto";
 import { workspacePrincipal } from "../admin/workspace-access.ts";
 import { permittedRepositories } from "../admin/workspace-map.ts";
@@ -47,11 +50,12 @@ export type ActionFacts = {
   limits: Limits[]; evidence: Evidence[];
   // Absent for local operations. The target adapter supplies the real audience,
   // including the whole repository readership for a draft or unmerged branch.
-  target?: { audience: string; routine: boolean; publication: boolean };
+  target?: { audience: string; routine: boolean; publication: boolean; visibility?: string; newAudience?: boolean };
 };
 export type ActionHost = {
   load: () => Config; now: () => number;
   control?: CallControl;
+  review?: ReviewAuthority;
   lookup: (key: string) => ActionFacts;
   lineage: (request: ActionRecord) => Pick<ProvenanceRequest, "lookup" | "current" | "review">;
   visible: (reader: string, ref: SourceRef) => boolean;
@@ -132,8 +136,7 @@ function assess(host: ActionHost, key: string) {
     denied.add("inventory");
   if (sends) {
     if (!target || !valid(target.audience) || target.audience !== audience) denied.add("audience");
-    // No request path for exceptions or publication approvals in this slice.
-    if (operation === "export" || target?.routine !== true || target.publication !== false) review.add("publication");
+    if (operation === "export" || target?.newAudience || target?.routine !== true || target.publication !== false) review.add("publication");
   }
 
   const payloadDigest = digest(r.payload);
@@ -142,11 +145,25 @@ function assess(host: ActionHost, key: string) {
   const { root, argumentRoot, phase } = facts;
   if (!["build", "check", "accept", "export"].includes(phase)) denied.add("source-session");
   const { lookup, current, review: verify } = host.lineage(r);
+  const rule = host.review?.rule(r);
+  if (host.review && !rule) denied.add("unavailable");
+  let redactionBinding: string | undefined;
+  const sourceGrants: string[] = [];
   const sources = resolveProvenance({
     scope: { repo: r.repo, issue: r.issue, projects: scope?.projects.map(p => p.id) ?? [] },
     refs: scope && facts.resourceAccess === true ? [root, ...(argumentRoot ? [argumentRoot] : [])] : [],
     target: operation === "export" ? "export" : phase,
-    lookup, current, review: verify, ...(sends && { audience, destination }),
+    lookup, current, review: rule?.require === "redaction" ? input => {
+      if (input.purpose === "redaction" && fingerprint(input.ref) === fingerprint(root)) redactionBinding = input.binding;
+      return undefined;
+    } : verify && (input => {
+      const decision = verify(input);
+      if (decision?.binding === input.binding) {
+        if (decision.expiresAt !== undefined) cut(decision.expiresAt);
+        if (decision.grant) sourceGrants.push(decision.grant);
+      }
+      return decision;
+    }), ...(sends && { audience, destination }),
   });
   if (sessionDenial(cfg, r, sources.refs)) denied.add("session-limit");
   const control = host.control?.(key, cfg, facts);
@@ -226,8 +243,26 @@ function assess(host: ActionHost, key: string) {
     sources, phase, inputs, expiresAt: deadline, target,
     authority: fingerprint([facts.workflow, facts.limits, control, inventory]),
     policy: policies.map(p => ({ action: p.action, mode: p.mode, revision: p.policyRevision })),
-    evidence: fingerprint(evidence),
+    evidence: fingerprint([evidence, sourceGrants]),
   };
+  let plan: Plan | undefined, grant: string | undefined;
+  if (rule && scope && !denied.size && (review.size || rule.require)) {
+    if (sources.status !== "allow") denied.add("verification");
+    else {
+      const prepared = prepareReview({ host, key, facts, rule, scope, sources, policies, review,
+        redactionBinding, deadline, now, policy: descriptor.policy, evidence: descriptor.evidence, sourceGrants,
+        control: control && { grant: control.grant, trigger: control.trigger } });
+      if ("reason" in prepared) denied.add(prepared.reason);
+      else {
+        plan = prepared.plan;
+        const decision = reviewGrant(host, plan);
+        cut(decision.deadline);
+        if (decision.reason) denied.add(decision.reason);
+        else if (decision.grant) { grant = decision.grant; review.clear(); }
+        else if (!review.size) review.add("approval");
+      }
+    }
+  }
   const status: "deny" | "review" | "allow" = denied.size ? "deny" : review.size ? "review" : "allow";
   const reasons = denied.size ? [...denied] : review.size ? [...review] : ["allowed"];
   const summary = {
@@ -236,7 +271,8 @@ function assess(host: ActionHost, key: string) {
     inherited: sorted(policies.flatMap(p => p.checks.flatMap(c => c.origins.map(o => o.level)))),
     modes: sorted(policies.map(p => p.mode)),
   };
-  return { cfg, descriptor, summary, record: r };
+  return { cfg, descriptor: { ...descriptor, expiresAt: deadline,
+    ...(plan && { approval: plan.scope, grant }) }, summary, record: r, plan };
 }
 
 const stopped = (reason: string) => ({
@@ -295,12 +331,13 @@ export function actionService(host: ActionHost) {
   async function dispatch(key: string) {
     let attempted = false;
     try {
-      const { cfg, descriptor: d, summary, record: r } = assess(host, key);
+      const { cfg, descriptor: d, summary, record: r, plan } = assess(host, key);
       const { append } = actionJournal(cfg.dataDir);
       const references = {
         format: "factory-action-event/v1" as const, request: fingerprint(d.request),
         decision: randomUUID(), correlation: fingerprint(d.correlation),
         call: callContext(r, d.sources.refs, d.phase),
+        ...(plan && { approval: plan.scope, grant: d.grant }),
         sources: d.sources.refs.map(ref => fingerprint(ref)),
         descriptor: fingerprint(d), actor: fingerprint(d.initiator), service: fingerprint(d.service),
         item: fingerprint(d.scope.workItem ?? null), scope: fingerprint(d.scope), policy: fingerprint(d.policy), evidence: d.evidence,
@@ -308,8 +345,16 @@ export function actionService(host: ActionHost) {
       const at = summary.evaluatedAt;
       const { status, reasons } = summary;
       append({ ...references, at, type: "decision", status, reasons });
-      if (status === "review") append({ ...references, at, type: "review", status: "required" });
+      if (status === "review") {
+        if (plan) requestReview(host, plan);
+        append({ ...references, at, type: "review", status: "required" });
+      }
       if (status !== "allow") return summary;
+      // A classification decision is evidence for the new derivative only.
+      // It cannot be used as a publication or a call to a receiver.
+      if (plan?.kind === "redaction") return summary;
+      if (plan?.kind === "exact" && !reviewStore(cfg.dataDir).claim(plan.scope, references.request))
+        return stopped("claimed");
       try { append({ ...references, at, type: "attempt" }); }
       catch (error) {
         return stopped((error as NodeJS.ErrnoException).code === "EEXIST" ? "claimed" : "unavailable");
@@ -318,16 +363,36 @@ export function actionService(host: ActionHost) {
       let result: Result = "stopped";
       if (fresh.cfg.dataDir === cfg.dataDir && fresh.summary.status === "allow" &&
           fingerprint(fresh.descriptor) === references.descriptor) {
-        attempted = true;
-        try {
-          const outcome = await host.receive(structuredClone(fresh.record));
-          result = outcome === "observed" || outcome === "changed" ? outcome : "unknown";
-        } catch { result = "unknown"; }
+        const record = structuredClone(fresh.record);
+        const now = host.now();
+        if (time(now) && fresh.summary.evaluatedAt <= now && now < fresh.descriptor.expiresAt) {
+          attempted = true;
+          try {
+            const outcome = await host.receive(record);
+            result = outcome === "observed" || outcome === "changed" ? outcome : "unknown";
+          } catch { result = "unknown"; }
+        }
       }
       append({ ...references, at: host.now(), type: "outcome", result });
       if (result === "unknown" || result === "stopped") return stopped(result === "unknown" ? "unknown" : "changed");
       return { ...summary, outcome: result };
     } catch { return stopped(attempted ? "unknown" : "unavailable"); }
   }
-  return { inspect: (key: string) => inspection(key).view, project, dispatch };
+  function redaction(key: string): NonNullable<ProvenanceRequest["review"]> {
+    return input => {
+      if (input.purpose !== "redaction") return;
+      const { plan, summary, descriptor } = assess(host, key);
+      if (summary.status !== "allow" || plan?.kind !== "redaction" || !descriptor.grant ||
+          input.binding !== plan.redactionBinding || !plan.rule.redaction ||
+          input.scope.repo !== plan.record.repo || input.scope.issue !== plan.record.issue ||
+          fingerprint([...input.scope.projects].sort()) !== fingerprint([...plan.projects].sort()) ||
+          fingerprint(input.ref) !== fingerprint(plan.refs[0])) return;
+      const now = host.now();
+      if (!time(now) || now < summary.evaluatedAt || now >= descriptor.expiresAt) return;
+      return { binding: input.binding, handling: structuredClone(plan.rule.redaction),
+        grant: descriptor.grant, expiresAt: descriptor.expiresAt };
+    };
+  }
+  return { inspect: (key: string) => inspection(key).view, project, dispatch, redaction,
+    reviews: (keys: string[]) => reviewDesk(host, keys, key => assess(host, key)) };
 }

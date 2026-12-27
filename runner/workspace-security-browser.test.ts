@@ -391,3 +391,58 @@ for (const [language, theme] of [["en", "light"], ["de", "navy"]]) {
     await wait('#work-detail[open] .sec-toggle:focus');
   });
 }
+
+// Each walkthrough starts from an independent host decision. The first
+// demonstration deliberately drops its reply after accepting the request.
+for (const [language, theme] of [["en", "light"], ["de", "navy"]]) {
+  test("#181 review exact OFF content and return to My Work at 200% text size (" + language + ")", options, async t => {
+    const en = language === "en";
+    const { url, navigate, evaluate, wait, click, enter, key } = await walkthrough(
+      t, "workspace-review-demo.ts", "0", ...en ? ["lost-response"] : []);
+    const select = en ? enter : click;
+    const row = '#work-decisions .work-row[data-approval="exact"]';
+    await navigate(url + "?view=work&project=off-engine&lang=" + language + "&theme=" + theme);
+    await wait(row);
+    assert.equal(await evaluate('document.documentElement.style.fontSize = "200%", getComputedStyle(document.documentElement).fontSize'), "32px");
+    assert.equal(await evaluate('document.querySelectorAll(\'[data-approval="exact"]\').length'), 1);
+    assert.doesNotMatch(await evaluate('document.querySelector("#work-list").innerText'), /OFF network check complete/);
+    await select(row);
+    await wait("#work-detail[open] .item-review");
+    if (await evaluate('document.querySelector("#work-detail").lang') !== language)
+      await select('#work-detail button[data-action="temporary-language"]');
+    if (await evaluate('document.querySelector("#work-detail").dataset.theme') !== theme)
+      await select('#work-detail button[data-action="temporary-theme"]');
+    await wait('#work-detail[lang="' + language + '"][data-theme="' + theme + '"] .item-review[data-status="pending"]');
+    const bookmark = await evaluate("location.href");
+    const details = await evaluate('document.querySelector(".item-review").innerText');
+    assert.match(details, /example-review-space/);
+    assert.match(details, /engine-team/);
+    assert.match(details, en ? /Potential readers/ : /Möglicher Leserkreis/);
+    assert.equal(await evaluate('document.querySelector(".review-content").textContent'), "OFF network check complete.\n");
+    await select(".item-review summary");
+    await wait(".item-review details[open] pre");
+    assert.match(await evaluate('document.querySelector(".item-review details pre").textContent'), /2e 0a$/);
+    const choice = en ? "approve" : "refuse";
+    const start = '.item-review button[data-action="' + choice + '"]';
+    const confirm = '.item-review button[data-action="' + choice + '-final"]';
+    await select(start);
+    await wait(confirm + ":focus");
+    if (en) await key("Escape");
+    else await click('button[data-action="cancel-review"]');
+    await wait(start + ":focus");
+    await select(start);
+    await select(confirm);
+    await wait('.item-review[data-status="' + (en ? "approved" : "refused") + '"] .review-state:focus');
+    assert.match(await evaluate('document.querySelector(".review-state").innerText'),
+      en ? /Approval recorded/ : /Abgelehnt/);
+    assert.equal(await evaluate('document.querySelectorAll(".item-review button").length'), 1);
+    assert.equal(await evaluate("location.href"), bookmark);
+    assert.doesNotMatch(await evaluate("location.href + JSON.stringify(history.state)"), /OFF network check|example-review-space|engine-team/);
+    assert.ok(await evaluate('Array.from(document.querySelectorAll(".item-review, .item-review pre")).every(p => p.scrollWidth <= p.clientWidth + 1)'));
+    if (en) await key("Escape");
+    else await click('button[data-action="back"]');
+    await wait("#work-results:not([hidden])");
+    assert.equal(await evaluate('document.querySelectorAll(\'[data-approval="exact"]\').length'), 0);
+    assert.equal(await evaluate('document.querySelector("#work-detail").open'), false);
+  });
+}
