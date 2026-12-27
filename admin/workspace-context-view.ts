@@ -18,6 +18,7 @@ const labels = {
     latest: "Saved notes", keep: "Keep my edits", dirty: "Unsaved notes.", pending: "Save or discard your notes before changing sources.",
     connections: "Connections", session: "Session", result: "Factory result", experiment: "Experiment",
     back: "Back to connections", replayed: "Already saved. Showing current context.",
+    openExperiment: "Open experiment",
     attempt: "Attempt", check: "Check", build: "Build", acceptPhase: "Acceptance", completed: "Completed",
     interrupted: "Interrupted", active: "Active", paused: "Paused", failedSession: "Failed", stopped: "Stopped", running: "Running",
   },
@@ -39,6 +40,7 @@ const labels = {
     pending: "Speichere oder verwirf deine Notizen, bevor du die Quellen änderst.",
     connections: "Verbindungen", session: "Sitzung", result: "Factory-Ergebnis", experiment: "Experiment",
     back: "Zurück zu den Verbindungen", replayed: "Bereits gespeichert. Der aktuelle Kontext wird angezeigt.",
+    openExperiment: "Experiment öffnen",
     attempt: "Versuch", check: "Prüfung", build: "Build", acceptPhase: "Abnahme", completed: "Abgeschlossen",
     interrupted: "Unterbrochen", active: "Aktiv", paused: "Pausiert", failedSession: "Fehlgeschlagen", stopped: "Gestoppt", running: "Läuft",
   },
@@ -320,6 +322,9 @@ export const CONTEXT_JS = `
         x.attempt + " " + a.sequence + " · " + outcome(a.outcome) + "\\n" +
         [a.startedAt, a.endedAt].filter(Boolean).map(time).join(" – ")).join("\\n\\n") : item.summary;
       section.append(back, el("p", x[item.kind]), el("h2", connectionLabel(item)), el("p", summary, "context-summary"));
+      if (item.kind === "experiment" && item.locator)
+        section.append(button(x.openExperiment, "open-experiment", () =>
+          panel.dispatchEvent(new CustomEvent("open-experiment", {detail:item.locator}))));
       content.append(section);
       return back;
     }

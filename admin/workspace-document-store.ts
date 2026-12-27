@@ -22,7 +22,15 @@ export type DocumentState = {
   projects: BoundProject[]; document: DocumentVersion & { text: string }; history: DocumentVersion[];
 };
 type StoredLineage = Omit<ProvenanceRecord, "inputs"> & { inputs: string };
-type Entry = DocumentVersion & { key: string; request: string; mapRevision: string; repin: boolean; lineage?: StoredLineage };
+// A promotion and the attributed working version must become visible at the
+// same instant. These private references never enter document metadata.
+type Promotion = {
+  branch: string; snapshot: string; request: string; policy: string; review: string; resolve: boolean;
+};
+export const experimentRequestKey = (actor: string, id: string) => fingerprint(["experiment", actor.toLowerCase(), id]);
+type Entry = DocumentVersion & {
+  key: string; request: string; mapRevision: string; repin: boolean; lineage?: StoredLineage; promotion?: Promotion;
+};
 type Index = { projects: BoundProject[]; entries: Entry[]; inputs?: Record<string, SourceRef[]>; conversation?: string[] };
 type Recheck = (scope: BoundProject[], lineage?: ProvenanceRecord) => void;
 const eventLimit = 384 * 1024, conversationLimit = 8 * 1024 * 1024;
@@ -128,7 +136,10 @@ export function documentStore(dataDir: string, identity: DocumentIdentity) {
         }
         lineage = stamp(row.version, row.lineage.fingerprint, id);
       } else check(!last);
-      return { ...metadata(row), key, request, mapRevision, repin, ...(lineage && { lineage }) };
+      const p = row.promotion;
+      if (p) check(i > 0 && !repin && Object.keys(p).length === 6 &&
+        [p.branch, p.snapshot, p.request, p.policy, p.review].every(hash) && typeof p.resolve === "boolean");
+      return { ...metadata(row), key, request, mapRevision, repin, ...(lineage && { lineage }), ...(p && { promotion: p }) };
     });
     // #204 indexes without any pinned source retain their original encoding.
     const { conversation } = index;
@@ -214,12 +225,14 @@ export function documentStore(dataDir: string, identity: DocumentIdentity) {
 
   function save(author: string, mapRevision: string, projects: BoundProject[], input: DocumentChange,
                 recheck: Recheck, derive?: () => ProvenanceRecord | undefined,
-                record?: { snapshot: string; bytes: number; event: unknown; change: boolean }):
+                record?: { snapshot: string; bytes: number; event: unknown; change: boolean }, promotion?: Promotion):
                 { state: DocumentState; replayed: boolean; conflict?: boolean } {
     const { requestId, base, text, sourceRevision, repin } = input;
     check(login(author) && uuid(mapRevision) && uuid(requestId) && Number.isSafeInteger(base) && base >= 0 &&
       validDocumentText(text) && validRevision(type, sourceRevision) && typeof repin === "boolean" && bound(projects));
-    const key = fingerprint([...(record ? ["assistant"] : []), author.toLowerCase(), requestId]);
+    if (promotion) check(!record && !repin && base > 0);
+    const key = promotion ? experimentRequestKey(author, requestId) :
+      fingerprint([...(record ? ["assistant"] : []), author.toLowerCase(), requestId]);
     const receipt = request(key, base, sourceRevision, repin, text);
     return locked((staging, index) => {
       const scope = union([...index.projects, ...projects]);
@@ -263,7 +276,7 @@ export function documentStore(dataDir: string, identity: DocumentIdentity) {
         (index.inputs ??= {})[id] = lineage.inputs;
       } else check(!inherited);
       const row = { version: base + 1, author, sourceRevision, at: new Date().toISOString(), key, request: receipt,
-        mapRevision, repin, ...(packed && { lineage: packed }) };
+        mapRevision, repin, ...(packed && { lineage: packed }), ...(promotion && { promotion }) };
       const next = { ...index, projects: scope, entries: [...index.entries, row] };
       files.set(key + ".md", text);
       publish(staging, next, files, !head, recheck);
@@ -271,5 +284,15 @@ export function documentStore(dataDir: string, identity: DocumentIdentity) {
         replayed: false };
     });
   }
-  return { read, save, conversation, projects: () => load()?.projects ?? [] };
+  function experimentHistory(actor: string) {
+    const entries = load()?.entries ?? [];
+    return {
+      // Bind a private fork to the exact original save, including after a
+      // restore that happens to have a different document of the same age.
+      bases: entries.map(row => row.request),
+      promotions: entries.flatMap(row => row.promotion && row.author.toLowerCase() === actor.toLowerCase()
+        ? [{ ...row.promotion, ...metadata(row), key: row.key, revision: row.mapRevision }] : []),
+    };
+  }
+  return { read, save, conversation, experimentHistory, projects: () => load()?.projects ?? [] };
 }

@@ -27,7 +27,7 @@ export type QueueSources = {
   // Read-only summaries. The host verifies the current actor, exact item
   // and experiment permissions again on every listing or inspection.
   experiments?: (item: import("./workspace-document-store.ts").DocumentIdentity & { login: string; sourceRevision: string }) =>
-    { id: string; label: string; summary: string }[];
+    { id: string; label: string; summary: string; locator?: string }[];
   assessments?: AssessmentProvider;
   observeSessionRead?: Parameters<typeof sessionMetadata>[1];
   // A read-only host adapter. Live submission belongs to the work item.

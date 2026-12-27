@@ -121,10 +121,12 @@ export async function documentRequest(current: Current, req: Request, params: UR
   };
 
   function respond(state?: DocumentState, conflict?: "version" | "source", replayed?: boolean) {
-    const editable = check([...snapshot.projects, ...state?.projects ?? []]) && allowed && !source.terminal && canEdit;
+    const editor = check([...snapshot.projects, ...state?.projects ?? []]) && allowed && canEdit;
+    const editable = editor && !source.terminal;
     return { status: conflict ? 412 : 200, body: {
       login, revision, project, ref, sourceRevision, editable,
       ...(state && !version && { assistant: true }),
+      ...(state && !version && editor && pins.length === snapshot.pins.length && { experiments: true }),
       ...(state && !version && sources.workbench && cfg.agentExecution?.deployment === "test" && { run: true }),
       ...(state && !version && sources.continuation && cfg.agentExecution?.deployment === "test" && { continuation: true }),
       anchor: historyScope(scope!, ref + "/" + (state?.document.version ?? 0)),

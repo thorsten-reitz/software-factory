@@ -20,6 +20,7 @@ import { deliveryRequest } from "./workspace-delivery-api.ts";
 import { assessmentRequest } from "./workspace-assessment-api.ts";
 import { documentRequest, documentSources } from "./workspace-document-api.ts";
 import { contextRequest } from "./workspace-context-api.ts";
+import { experimentRequest } from "./workspace-experiment-api.ts";
 import { assistantRequest } from "./workspace-assistant-api.ts";
 import { contributionRequest, resolveContribution } from "./workspace-contribution-api.ts";
 import { projectGenerations } from "./workspace-store.ts";
@@ -311,8 +312,10 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
   function document(req: Request, params: URLSearchParams, secret: (cfg: Config) => string, sources?: QueueSources) {
     if (["/workspace/assistant", "/workspace/run", "/workspace/continuation"].includes(new URL(req.url).pathname))
       return assistantRequest(current, req, params, secret, security, sources);
+    if (new URL(req.url).pathname === "/workspace/experiment")
+      return experimentRequest(current, req, params, secret, security, sources);
     if (new URL(req.url).pathname === "/workspace/context")
-      return contextRequest(current, req, params, secret, sources);
+      return contextRequest(current, req, params, secret, security, sources);
     return documentRequest(current, req, params, secret, sources);
   }
 
@@ -346,7 +349,8 @@ export async function workspaceQuery(currentConfig: () => Config, req: Request, 
     return values[0] as string | undefined;
   };
   try {
-    if (["/workspace/document", "/workspace/context", "/workspace/assistant", "/workspace/run", "/workspace/continuation"].includes(url.pathname))
+    if (["/workspace/document", "/workspace/context", "/workspace/experiment", "/workspace/assistant",
+        "/workspace/run", "/workspace/continuation"].includes(url.pathname))
       return await reader.document(req, url.searchParams, secret, queue);
     if (url.pathname === "/workspace/deliveries" || url.pathname === "/workspace/delivery-assessment")
       return await reader.deliveries(req, url.searchParams, secret, queue);
