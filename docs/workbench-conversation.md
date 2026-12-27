@@ -15,6 +15,8 @@ With Node 24, run `node scripts/workspace-conversation-demo.ts 0 owner`. Open th
 
 Use `review` instead of `owner` to require an independent owner's decision. Keep both printed addresses. Open **My Work** as the second owner and inspect the exact operation, payload and audience. After a decision, refresh the first browser. A review can cover only that permitted operation. It cannot expand a repository or provider grant. The `lost` scenario drops a successful submission response and `disabled` leaves the local editor available. Stop the demo with Ctrl+C to remove its temporary data.
 
+For stop, restrictions, interruption, fresh retries and operator checks, see [Recover a live Workbench session](workbench-recovery.md).
+
 ## Host integration
 
 - Install the [reviewed FOSS authority](foss-assistance.md), [source resolver](workbench-sources.md), [model adapter](workbench-model.md) and [session](workbench-session.md) in the trusted runner. Give [conversationWorker](../runner/workbench-conversation-worker.ts) a registration per actor, project generation and issue. Supply a current source plan, an offline policy revision resolver that checks the current issue and contributors, exact limits, tools and exclusions. Keep the source grants, audience and catalogue current throughout the session.

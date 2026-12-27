@@ -435,3 +435,165 @@ test("#231 a grant change during a progress read removes the old thread and stop
   t.mock.timers.tick(5000);
   assert.equal(f.requests.length,0);
 });
+
+const session = {
+  requestId:"request", reference:"ticket", receipt:"a".repeat(64), attempt:1,
+  settings:{driver:"read-only",provider:"OFF",model:"roads/v1",effort:"low"},
+  steps:[{operation:"read", source:"network/check.ts @ abc", evidence:"observed"},
+    {operation:"model", state:"sent", destination:"provider.eu"}],
+};
+const interrupted = {
+  ...session, status:"interrupted", checkpoint:"b".repeat(64), canResume:true,
+  retry:[{...session.settings, id:"a", context:"Task\n<road> & route",reference:"transfer-a"},
+    {...session.settings, id:"b", provider:"example", model:"roads/v2", effort:"high", context:"Task\nroads", reference:"transfer-b"}],
+};
+
+for (const lang of ["de","en"]) {
+  test("#232 withdraw a queued request and distinguish a send from confirmation (" + lang + ")", async t => {
+    t.mock.timers.enable({apis:["setTimeout"]});
+    const f = fixture(lang);
+    const running = {...session,status:"running",canStop:true};
+    await f.show({live:{...offer,pending:{...running,attempt:0,steps:[]}}});
+    assert.equal(f.get("progress").dataset.state,"queued");
+    assert.match(f.get("stop").textContent,lang === "de" ? /zurückziehen/ : /Withdraw/);
+    const old = f.get("stop");
+    t.mock.timers.tick(1000);
+    await f.show({live:{...offer,pending:running}});
+    old.fire("click");
+    assert.equal(f.requests.length,0);
+    assert.equal(f.get("steps").children[1].dataset.state,"sent");
+    assert.match(f.get("steps").children[1].textContent, /provider\.eu/);
+    assert.match(f.get("last").textContent, /network\/check\.ts @ abc/);
+    assert.match(f.get("recovery").children[0].textContent,lang === "de" ? /nicht zurückholen/ : /cannot recall/);
+    f.state.clean = false;
+    f.sync();
+    const stop = f.get("stop");
+    stop.fire("click");
+    stop.fire("click");
+    assert.equal(f.requests.length,1);
+    assert.match(f.requests[0].url,/^\/workspace\/conversation\?/);
+    assert.deepEqual(f.command(),{action:"stop",requestId:session.requestId,reference:session.reference});
+    await f.show({},503);
+    f.get("retry").fire("click");
+    assert.equal(f.requests[0].options.body,undefined);
+    await f.show({live:{...offer,pending:{...interrupted,status:"uncertain",reason:"uncertain"}}});
+    assert.equal(f.get("receipt").textContent,session.receipt);
+    assert.equal(f.panel.find("resume"),undefined);
+    assert.equal(f.panel.find("retrySetup"),undefined);
+    assert.equal(f.get("progress").dataset.state,"uncertain");
+    assert.equal(f.editor.value,"roads, roads");
+    t.mock.timers.tick(5000);
+    assert.equal(f.requests.length,0);
+  });
+
+  test("#232 review exact handover, reset on settings changes and open a fresh session (" + lang + ")", async () => {
+    const f = fixture(lang);
+    const snapshot = {live:{...offer,pending:interrupted}};
+    await f.show(snapshot);
+    f.get("retrySetup").fire("click");
+    assert.equal(f.requests[0].options.body,undefined);
+    assert.equal(f.panel.find("handover"),undefined);
+    await f.show(snapshot);
+    assert.equal(f.get("handover").textContent,interrupted.retry[0].context);
+    assert.ok(f.get("settings").focused);
+    assert.ok(f.get("newSession").disabled);
+    f.get("transfer").fire("click");
+    assert.equal(f.get("newSession").disabled,false);
+    const select = f.get("settings");
+    select.value = "b";
+    select.fire("change");
+    assert.match(f.get("settingDetails").textContent,/example.*roads\/v2.*read-only.*high/);
+    assert.equal(f.get("handover").textContent,interrupted.retry[1].context);
+    assert.ok(f.get("newSession").disabled);
+    f.get("newSession").fire("click");
+    assert.equal(f.requests.length,0);
+    const transfer = lang === "en";
+    f.get(transfer ? "transfer" : "omit").fire("click");
+    const confirm = f.get("newSession");
+    confirm.fire("click");
+    confirm.fire("click");
+    assert.equal(f.requests.length,1);
+    assert.deepEqual(f.command(),{action:"retry",requestId:session.requestId,reference:"transfer-b",settings:"b",transfer});
+    assert.doesNotMatch(String(f.requests[0].options.body),/roads|provider|decision/);
+    const settings = interrupted.retry[1];
+    await f.show({live:{...offer,provider:settings.provider,model:settings.model,pending:{...session,
+      settings,status:transfer ? "review" : "retry", parent:"prior", restrictions:["checks/customer.csv"]}}});
+    assert.equal(f.get("parent").textContent,"prior");
+    assert.equal(f.get("limited").textContent,"checks/customer.csv");
+    if (!transfer) {
+      selectMode(f);
+      assert.match(f.get("retrySettings").textContent,/example.*roads\/v2/);
+      assert.equal(f.panel.find("included"),undefined);
+      f.prompt("Independent input");
+      assert.equal(f.get("ask").disabled,false);
+      assert.equal(f.requests.length,0);
+    }
+  });
+}
+
+test("#232 the selected limit survives progress polling and submits only a listed opaque choice",async t => {
+  t.mock.timers.enable({apis:["setTimeout"]});
+  const f = fixture("en");
+  const limits = ["source","provider","model","tool","destination"].map((kind,i)=>({kind, id:"option-"+i,label:"Item "+i}));
+  const pending = {...session, status:"running", limits};
+  await f.show({live:{...offer,pending}});
+  const select = f.get("limit");
+  assert.equal(select.children.length,5);
+  select.value = "invented";
+  f.get("restrict").fire("click");
+  assert.equal(f.requests.length,0);
+  select.value = "option-4";
+  t.mock.timers.tick(1000);
+  await f.show({live:{...offer,pending:{...pending,steps:[...session.steps,{operation:"model",state:"review"}],reference:"latest"}}});
+  assert.equal(f.get("limit"),select);
+  assert.equal(f.get("limit").value,"option-4");
+  f.get("restrict").fire("click");
+  assert.deepEqual(f.command(),{action:"restrict",requestId:"request",limit:"option-4",reference:"latest"});
+  await f.show({live:{...offer,pending:{...session,status:"restricted"}}});
+  selectMode(f);
+  f.prompt("Follow up");
+  assert.ok(f.get("ask").disabled);
+  selectMode(f,"local");
+  f.prompt("Manual review");
+  assert.equal(f.get("ask").disabled,false);
+});
+
+test("#232 resume only a compatible verified interruption and never replay on a stale response",async () => {
+  const f = fixture("en");
+  await f.show({live:{...offer,pending:interrupted}});
+  assert.equal(f.get("checkpoint").textContent,interrupted.checkpoint);
+  f.state.clean = false;
+  f.sync();
+  assert.ok(f.get("resume").disabled);
+  f.get("resume").fire("click");
+  assert.equal(f.requests.length,0);
+  f.state.clean = true;
+  f.sync();
+  f.get("resume").fire("click");
+  assert.deepEqual(f.command(),{action:"resume",requestId:"request",reference:"ticket"});
+  await f.show({conflict:true,live:{...offer,pending:{...interrupted,status:"stale",reason:"changed"}}},412);
+  assert.equal(f.panel.find("resume"),undefined);
+  assert.equal(f.get("status").dataset.state,"stale");
+  assert.equal(f.requests.length,0);
+});
+
+test("#232 Escape cancels a handover and changed access withholds the preview",async () => {
+  const f = fixture();
+  const snapshot = {live:{...offer,pending:interrupted}};
+  await f.show(snapshot);
+  f.get("retrySetup").fire("click");
+  await f.show(snapshot);
+  f.get("omit").fire("click");
+  const confirm = f.get("newSession");
+  f.get("retryForm").dispatchEvent(Object.assign(new Event("keydown"),{key:"Escape"}));
+  assert.equal(f.panel.find("handover"),undefined);
+  assert.ok(f.get("retrySetup").focused);
+  confirm.fire("click");
+  assert.equal(f.requests.length,0);
+  f.get("retrySetup").fire("click");
+  await f.show({live:{mode:"unavailable",reason:"changed"}});
+  assert.equal(f.panel.find("handover"),undefined);
+  assert.equal(f.panel.find("retrySetup"),undefined);
+  assert.equal(f.panel.find("step"),undefined);
+  assert.equal(f.get("prompt").disabled,false);
+});

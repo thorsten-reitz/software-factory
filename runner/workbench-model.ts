@@ -29,6 +29,8 @@ export type ModelInput = {
 export type ModelHost = Omit<ActionHost, "control" | "lineage" | "receive"> & {
   sources: Sources;
   input: (key: string) => ModelInput;
+  beforeSend?: () => boolean;
+  sent?: () => void;
 };
 
 // Private infrastructure boundary. A snapshot binds fixed transport settings
@@ -149,14 +151,18 @@ export function modelAdapter(resolve: () => ModelProvider | undefined) {
           // Synchronous handoff following verifyIntent. Never reconstruct a
           // different body here or let a caller replace the receiver.
           const current = resolve();
-          if (!current || fingerprint(current.registration) !== pin) return "stopped";
+          if (!current || fingerprint(current.registration) !== pin || host.beforeSend && !host.beforeSend()) return "stopped";
           const before = interrupted();
           if (before) { received = { type: before, uncertain: false }; return "stopped"; }
           sent = record;
           attempted = true;
-          const reply = await current.send(record.payload, tools, stop, text => {
+          const response = current.send(record.payload, tools, stop, text => {
             if (!interrupted()) emit({ type: "text", text });
           });
+          // The adapter owns the request now. A third-party acceptance or
+          // a completed result still requires its own evidence.
+          try { host.sent?.(); } catch { /* detached observer */ }
+          const reply = await response;
           const after = interrupted();
           if (after) {
             received = { type: after, uncertain: true };

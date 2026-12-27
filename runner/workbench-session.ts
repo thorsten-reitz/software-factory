@@ -4,24 +4,28 @@ import { sessionKey } from "./agent-limits.ts";
 import { workspacePrincipal } from "../admin/workspace-access.ts";
 import { currentConfig } from "./config.ts";
 import { supervisedStep } from "./execution-runner.ts";
-import { executionHeld } from "./execution-scope.ts";
+import { currentEffects, executionHeld } from "./execution-scope.ts";
 import { fingerprint } from "./security-action-storage.ts";
 import { actionService, type ActionFacts, type ActionHost } from "./security-actions.ts";
 import { sessionStore } from "./workbench-session-store.ts";
 import {
-  failure, initialState, requireStep, transcript,
-  type Prepared, type Reason, type SessionAnswer, type SessionHost, type SessionProgress, type SessionTask, type State, type Step,
+  describe, failure, initialState, requireStep, transcript,
+  type Pending, type Prepared, type Reason, type SessionAnswer, type SessionHost, type SessionOperation,
+  type SessionProgress, type SessionTask, type State, type Step,
 } from "./workbench-session-plan.ts";
 
-export type { SessionAnswer, SessionHost, SessionProgress, SessionTask } from "./workbench-session-plan.ts";
+export type { SessionAnswer, SessionHost, SessionOperation, SessionProgress, SessionTask } from "./workbench-session-plan.ts";
 type Progress = { operation: Step["intent"]["operation"]; evidence: string };
 export type SessionView = {
   reference: string; status: State["status"]; reason: Reason; steps: Progress[]; last?: Progress;
+  attempts: number; checkpoint?: string; operations?: SessionOperation[]; pending?: SessionOperation & { sent: boolean };
   next?: "reviewer" | "operator" | "owner";
   answer?: SessionAnswer;
   passages?: { path: string; revision: string; start: number; end: number; text: string }[];
 };
 type Transcript = ReturnType<typeof transcript>;
+const checkpoint = (state: State) => fingerprint(["session-checkpoint/v1", state]);
+const attempts = (state: State) => state.attempts ?? (state.status === "ready" ? 0 : 1);
 
 export function workbenchSession(host: SessionHost) {
   const { authority, adapter } = host;
@@ -38,10 +42,29 @@ export function workbenchSession(host: SessionHost) {
       target.binding === s.binding && authority.load().dataDir === cfg.dataDir &&
       sessionKey(host.session().session) === key && fingerprint(target.resolve()) === fingerprint(s.item);
   }
-  function project(state: State, context?: Transcript): SessionView {
+  function control(state: State, step: Pending) {
+    if (!host.guard) return state.controlled ? "restricted" : "allow";
+    try { return host.guard(describe(state, step)); }
+    catch { return "restricted"; }
+  }
+  function requireDelivery(state: State) {
+    const step = state.steps.at(-1);
+    requireStep(step?.intent.operation === "model", "checkpoint");
+    const decision = control(state, step);
+    requireStep(decision !== "stop", "cancelled");
+    requireStep(decision === "allow", "restricted");
+  }
+  function project(state: State, context?: Transcript, details = true): SessionView {
     const { reference } = state;
     const steps = state.steps.map(s => ({ operation: s.intent.operation, evidence: s.evidence }));
-    const view: SessionView = { reference, steps, last: steps.at(-1), status: state.status, reason: state.reason };
+    const view: SessionView = { reference, steps, last: steps.at(-1), status: state.status, reason: state.reason,
+      attempts: attempts(state) };
+    if (details && (host.guard || host.onOperation)) {
+      view.operations = state.steps.map((step, index) => describe(state, step, index));
+      if (state.pending) view.pending = { ...describe(state, state.pending), sent: state.sent === true };
+    }
+    if (state.status === "interrupted" && !state.pending && authority.now() >= state.start && authority.now() < state.expires)
+      view.checkpoint = checkpoint(state);
     if (state.status === "running" && !active.has(reference)) {
       // A different process cannot infer where the previous worker stopped.
       view.status = "held";
@@ -50,6 +73,7 @@ export function workbenchSession(host: SessionHost) {
     if (view.status === "held") view.next = view.reason === "uncertain" ? "operator" : "owner";
     if (view.status === "review") view.next = "reviewer";
     if (view.status === "confirmed") {
+      requireDelivery(state);
       const answer = context?.answer(), verified = answer && context?.sources.answer(answer.id);
       requireStep(answer && verified, "permission");
       view.answer = { ...answer.value, citations: verified.citations };
@@ -72,15 +96,28 @@ export function workbenchSession(host: SessionHost) {
       } catch (error) {
         // A stale grant never discloses cached text, paths or private reasons.
         const reason = failure(error);
-        if (state.status === "stopped" && state.reason === reason) return project(state);
-        return project({ ...state, status: "held", reason: reason === "unavailable" ? "permission" : reason });
+        if (state.status === "stopped" && state.reason === reason) return project(state, undefined, false);
+        return project({ ...state, status: "held", reason: reason === "unavailable" ? "permission" : reason }, undefined, false);
       }
     } catch { return; }
   }
+  // A read-only eligibility check. Rebuild the next operation from verified
+  // receipts without screening, reserving a call or consuming an attempt.
+  function canResume(reference: string, expected: string) {
+    try {
+      const state = store.read()?.value;
+      if (!state || state.status !== "interrupted" || state.pending || checkpoint(state) !== expected ||
+          !access(state, reference) || authority.now() < state.start || authority.now() >= state.expires) return false;
+      const next = transcript(host, state).next(attempts(state) + 1);
+      return control(state, next.pending) === "allow" && !currentEffects(cfg).read(next.pending.effect);
+    } catch { return false; }
+  }
+
   function open(reference: string, token: string) {
     try {
       const state = store.read()?.value;
       if (!state || state.status !== "confirmed" || !access(state, reference)) return;
+      requireDelivery(state);
       const context = transcript(host, state), answer = context.answer();
       if (answer) return context.sources.open(answer.id, token);
     } catch { return; }
@@ -103,12 +140,15 @@ export function workbenchSession(host: SessionHost) {
     } catch { return; }
   }
 
-  function operation(state: State, context: Transcript, step: Prepared, live: () => boolean) {
+  function operation(state: State, context: Transcript, step: Prepared, live: () => boolean, sent?: () => void) {
     const { pending, record, root, input } = step;
     const { request, effect, binding, intent } = pending;
+    // Registration only inspects the plan. A queued stop or interruption
+    // is consumed by advance before dispatch, with a durable outcome.
+    const allowed = () => live() && (state.status === "ready" || control(state, pending) === "allow");
     const guard = supervisedStep(authority, request, {
       run: state.reference, attempt: fingerprint(record.attempt), effect, binding,
-    }, () => live() && context.current(step));
+    }, () => context.current(step) && allowed());
     const lookup = (k: string): ActionFacts => {
       requireStep(k === request, "changed");
       const policy = host.policy(structuredClone(record));
@@ -123,7 +163,8 @@ export function workbenchSession(host: SessionHost) {
       visible: (reader: string, ref: ActionFacts["root"]) => authority.visible(reader, ref),
     };
     if (input) {
-      const call = adapter.call({ ...common, sources: context.sources, input: () => input }, request);
+      const call = adapter.call({ ...common, sources: context.sources, input: () => input,
+        beforeSend: host.guard && allowed, sent }, request);
       return {
         inspect: call.inspect, reviews: call.reviews,
         async dispatch(signal: AbortSignal) {
@@ -147,7 +188,7 @@ export function workbenchSession(host: SessionHost) {
       control: () => ({ binding }),
       async receive(actual) {
         requireStep(intent.operation !== "model" && actual.operation === "source-read" &&
-          actual.request === request && live(), "changed");
+          actual.request === request && allowed(), "changed");
         result = context.sources.fetch(intent.id, intent.query);
         requireStep(result, "incomplete");
         return { resultRef: fingerprint([request, result]) };
@@ -169,20 +210,25 @@ export function workbenchSession(host: SessionHost) {
   function reviews(reference: string) {
     try {
       const state = store.read()?.value;
-      if (!state || state.status !== "review" || !access(state, reference)) return;
+      if (!state || state.status !== "review" || (state.controlled && !host.guard) || !access(state, reference)) return;
       const context = transcript(host, state), step = context.next();
       requireStep(state.pending && fingerprint(state.pending) === fingerprint(step.pending), "changed");
       return operation(state, context, step, () => store.read()?.value.status === "review").reviews;
     } catch { return; }
   }
 
-  async function advance(reference: string, resume: boolean, signal?: AbortSignal) {
+  async function advance(reference: string, resume: boolean, signal?: AbortSignal, expected?: string) {
     try {
       const saved = store.read();
       if (!saved || !access(saved.value, reference)) return;
       const state = saved.value;
+      if (state.controlled && !host.guard) return;
       if (active.has(reference) || (resume ? !["interrupted", "review"].includes(state.status) : state.status !== "ready"))
         return view(reference);
+      // A reviewed request keeps the same exact attempt. An interrupted
+      // session can only start a fresh attempt at its verified boundary.
+      if (expected !== undefined && (state.status !== "interrupted" || expected !== checkpoint(state))) return;
+      if (state.status === "interrupted" && (state.pending || host.guard && !expected)) return;
       let version = saved.version, published = state.steps.length;
       const remaining = state.expires - authority.now();
       const timeout = AbortSignal.timeout(Math.max(0, Math.min(remaining, state.task.limits.durationMs)));
@@ -192,38 +238,62 @@ export function workbenchSession(host: SessionHost) {
         if (!host.onProgress || stop.aborted || !access(state, reference)) return;
         try { host.onProgress(event); } catch { /* detached observer */ }
       };
+      const notify = (step: Pending, stage: "proposed" | "sent" | "confirmed", evidence?: string) => {
+        if (!host.onOperation || !access(state, reference)) return;
+        const index = stage === "confirmed" ? state.steps.length - 1 : state.steps.length;
+        const event = { ...describe(state, step, index), stage, ...(evidence && { evidence }) };
+        try { host.onOperation(event); } catch { /* detached observer */ }
+      };
       const commit = (status: State["status"], reason: Reason) => {
         state.status = status;
         state.reason = reason;
         if (!store.append(version, state, authority.now())) return false;
         version++;
-        if (status === "running" && state.pending)
-          emit({ reference, type: "proposed", operation: state.pending.intent.operation });
+        if (status === "running" && state.pending) {
+          notify(state.pending, state.sent ? "sent" : "proposed");
+          if (!state.sent) emit({ reference, type: "proposed", operation: state.pending.intent.operation });
+        }
         if (state.steps.length > published) {
-          const { intent, evidence } = state.steps[published++];
+          const step = state.steps[published++], { intent, evidence } = step;
+          notify(step, "confirmed", evidence);
           emit({ reference, type: "confirmed", operation: intent.operation, evidence });
         }
         return true;
       };
+      let interrupted = false;
       active.add(reference);
       try {
         const context = transcript(host, state);
+        if (host.guard) state.controlled = true;
+        if (state.status !== "review") state.attempts = attempts(state) + 1;
         for (;;) {
           requireStep(!timeout.aborted && authority.now() < state.expires, "expired");
-          requireStep(!stop.aborted, "cancelled");
           const step = context.next();
           if (state.pending) requireStep(fingerprint(state.pending) === fingerprint(step.pending), "changed");
+          const decision = control(state, step.pending);
+          if (decision === "interrupt" || (decision === "allow" && stop.aborted)) {
+            if (state.pending) return view(reference); // leave an outstanding review unchanged
+            interrupted = true;
+            requireStep(false, "checkpoint");
+          }
           state.pending = step.pending;
+          requireStep(decision !== "stop", "cancelled");
+          requireStep(decision === "allow", "restricted");
           if (!commit("running", "waiting")) return view(reference);
           const live = () => !stop.aborted && store.read()?.version === version && access(state, reference);
-          const action = operation(state, context, step, live);
+          const action = operation(state, context, step, live, host.guard || host.onOperation ? () => {
+            state.sent = true;
+            commit("running", "waiting");
+          } : undefined);
           const result = await action.dispatch(stop);
           const confirmed = context.confirm(step, result);
           state.steps.push(confirmed);
           delete state.pending;
+          delete state.sent;
           context.accept(step, result);
           requireStep(authority.now() < state.expires && !timeout.aborted, "expired");
           if (context.answer()) {
+            requireDelivery(state);
             if (!commit("confirmed", "received")) return view(reference);
             if (!access(state, reference)) return;
             const result = project(state, context);
@@ -235,16 +305,30 @@ export function workbenchSession(host: SessionHost) {
           if (!commit("interrupted", "checkpoint")) return view(reference);
         }
       } catch (error) {
-        const reason = failure(error);
-        const status = reason === "approval" ? "review" : reason === "cancelled" && !state.pending ? "interrupted" :
-          ["budget", "expired", "repeated", "refused", "timeout", "cancelled"].includes(reason) ? "stopped" : "held";
+        let reason = failure(error);
+        if (state.pending && host.guard) {
+          const effect = currentEffects(cfg).read(state.pending.effect);
+          const decision = control(state, state.pending);
+          if (effect?.state === "in-flight" || effect?.state === "unknown") reason = "uncertain";
+          else if (!state.sent && (!effect || effect.state === "stopped")) {
+            if (decision === "stop") reason = "cancelled";
+            else if (decision === "restricted") reason = "restricted";
+            else if (decision === "interrupt" && !effect) {
+              delete state.pending;
+              interrupted = true;
+              reason = "checkpoint";
+            }
+          }
+        }
+        const status = reason === "approval" ? "review" : interrupted ? "interrupted" :
+          ["budget", "expired", "repeated", "refused", "timeout", "cancelled", "restricted"].includes(reason) ? "stopped" : "held";
         if (!commit(status, reason)) return view(reference);
-        if (access(state, reference)) return project(state);
+        if (access(state, reference)) return project(state, undefined, !["changed", "permission", "unavailable"].includes(reason));
       } finally { active.delete(reference); }
     } catch { return; }
   }
 
-  return { register, view, open, reviews,
+  return { register, view, open, reviews, canResume,
     run: (reference: string, signal?: AbortSignal) => advance(reference, false, signal),
-    resume: (reference: string, signal?: AbortSignal) => advance(reference, true, signal) };
+    resume: (reference: string, signal?: AbortSignal, expected?: string) => advance(reference, true, signal, expected) };
 }

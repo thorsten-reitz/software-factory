@@ -20,7 +20,8 @@ type Response = { complete: boolean; answer: string; hunks: Edit[] };
 export type LiveContent = { text: string; question?: string; uncertainties?: string[]; hunks?: Edit[] };
 type LiveDetails = {
   mode: "live" | "test"; provider: string; model: string; authority: string; session: string;
-  steps: { operation: string; evidence: string }[]; citations: { label: string; text: string }[];
+  steps: { operation: string; evidence: string; source?: string; destination?: string }[];
+  citations: { label: string; text: string }[];
 } & Pick<LiveContent, "question" | "uncertainties">;
 export type LiveReply = LiveDetails & LiveContent;
 
@@ -112,11 +113,14 @@ function liveDetails(reply: LiveReply): LiveDetails {
   const { mode, provider, model, authority, session, steps, citations, question, uncertainties } = reply;
   if ((mode !== "live" && mode !== "test") || !nonempty(provider) || !nonempty(model) || !hash(authority) || !nonempty(session) ||
       !Array.isArray(steps) || !steps.length || steps.length > 24 ||
-      !steps.every(s => s && nonempty(s.operation) && nonempty(s.evidence)) ||
+      !steps.every(s => s && nonempty(s.operation) && nonempty(s.evidence) &&
+        (s.source === undefined || nonempty(s.source)) && (s.destination === undefined || nonempty(s.destination))) ||
       !citations.every(c => c && nonempty(c.label) && typeof c.text === "string" && c.text.trim() &&
         c.text.isWellFormed() && !c.text.includes("\0") && Buffer.byteLength(c.text) <= 8192))
     throw new ScopeError("unavailable");
-  return { mode, provider, model, authority, session, steps: steps.map(({ operation, evidence }) => ({ operation, evidence })),
+  return { mode, provider, model, authority, session,
+    steps: steps.map(({ operation, evidence, source, destination }) =>
+      ({ operation, evidence, ...(source && { source }), ...(destination && { destination }) })),
     citations: citations.map(({ label, text }) => ({ label, text })),
     ...(question && { question }), ...(uncertainties && { uncertainties }) };
 }

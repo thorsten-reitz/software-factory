@@ -5,6 +5,7 @@ import { fingerprint } from "../runner/security-action-storage.ts";
 import type { ProvenanceRecord } from "../runner/security-provenance.ts";
 import { policyWorkItem } from "../runner/security-work-item.ts";
 import { conversationBase, conversationInbox, currentObjective, followUp } from "../runner/workbench-conversation.ts";
+import { controlCommand, type Control } from "../runner/workbench-recovery.ts";
 import { assistantPlan, assistanceStatus, itemEngineering } from "../runner/workbench-routing.ts";
 import { csrfToken, postAllowed, readWorkspaceJson } from "./request-protection.ts";
 import {
@@ -51,6 +52,7 @@ export async function assistantRequest(current: Current, req: Request, params: U
   const binding = "/v1/" + JSON.stringify([revision, project, generation, sourceKey(item)]);
   const tokenKey = key + path + binding;
   let collect: string | undefined, reply: LiveReply | undefined, verifyLive: (() => void) | undefined;
+  let control: Control | undefined;
   let continuation: Parameters<typeof requestContinuation>[2];
   let input: AssistantChange | undefined;
   let command: Parameters<typeof runRequest>[2];
@@ -65,6 +67,8 @@ export async function assistantRequest(current: Current, req: Request, params: U
     } else if (running) {
       if (!runCommand(value)) return invalid;
       command = value;
+    } else if (conversation && controlCommand(value)) {
+      control = value;
     } else if (conversation && value && typeof value === "object" && "action" in value && value.action === "collect") {
       if (Object.keys(value).length !== 2 || !("requestId" in value) || !uuid(value.requestId)) return invalid;
       collect = value.requestId;
@@ -135,21 +139,28 @@ export async function assistantRequest(current: Current, req: Request, params: U
       } catch { /* A disconnected runner must not disable the editor. */ }
     }
     const offer = capability();
-    const visible = (turn: Review) => !turn.live || (offer?.authority === turn.live.authority &&
+    const visible = (turn: Review) => !turn.live || (offer?.recovery.routes.some(r => r.authority === turn.live!.authority) &&
       turn.author.toLowerCase() === subject.actor && currentObjective(cfg, turn.live.session));
     const currentTurn = (turn: Review) =>
       visible(turn) && !stale && allowed(decision) && turn.head === version && turn.pins === pinSet &&
       turn.policy === policy && turn.sourceRevision === sourceRevision;
     const prior = offer && followUp(events, turns, offer.authority, version);
     const answer = prior && currentObjective(cfg, prior.session) ? prior.answer : undefined;
-    const liveKey = key + "/workspace/conversation" + binding + base + fingerprint([offer?.authority, answer]);
-    const inbox = () => offer && conversationInbox(cfg, subject, offer.authority, answer);
+    const inbox = () => offer && conversationInbox(cfg, subject, offer, answer);
+    const liveKey = () => key + "/workspace/conversation" + binding + base +
+      fingerprint([offer?.authority, offer?.recovery.routes[0].id, answer, inbox()?.retry]);
     function projection(reason: string) {
       if (offer) try {
-        const { authority, projects, ...details } = offer;
-        return { ...details, private: true, token: csrfToken(liveKey, login),
-          decision: answer, pending: inbox()?.pending(offset === null ? undefined : Number(offset)) };
-      } catch { /* Never turn a broken checkpoint into a new request. */ }
+        const { authority, projects, recovery, ...details } = offer;
+        const channel = inbox()!, { route, retry } = channel;
+        const pending = channel.pending(offset === null ? undefined : Number(offset));
+        const blocked = !channel.newQuestion && pending && "restrictions" in pending ? pending.restrictions : [];
+        return { ...details, private: true, token: csrfToken(liveKey(), login),
+          ...(route && { provider: route.settings.provider, model: route.settings.model,
+            audience: [route.audience, route.destination] }),
+          sources: offer.sources.filter(s => !blocked?.includes(s)),
+          decision: retry ? undefined : answer, pending };
+      } catch { return { mode: "unavailable", reason: "changed" }; }
       return { mode: "unavailable", reason: reason === "live" ? "unavailable" : reason };
     }
     function response(conflict = false, replayed = false) {
@@ -182,7 +193,9 @@ export async function assistantRequest(current: Current, req: Request, params: U
     }
     return { state, events, turns, currentTurn, writable, stale, base, response, offer, inbox, liveKey,
       verify: (session?: string) => {
-        if (!offer || capability()?.authority !== offer.authority ||
+        const fresh = capability();
+        if (!offer || fresh?.authority !== offer.authority ||
+            fingerprint(fresh.recovery.routes) !== fingerprint(offer.recovery.routes) ||
             (session && !currentObjective(cfg, session))) throw new ScopeError("stale");
       } };
   }
@@ -193,12 +206,21 @@ export async function assistantRequest(current: Current, req: Request, params: U
   const { state, events, turns, currentTurn, writable, base, response } = thread;
   if (conversation && write) {
     if (!thread.offer) return denied();
-    if (!postAllowed(cfg, req, thread.liveKey, login)) return response(true);
+    if (!postAllowed(cfg, req, thread.liveKey(), login)) return response(true);
     verifyLive = thread.verify;
+    if (control) {
+      const channel = thread.inbox()!;
+      const { owner, current } = channel;
+      if (!owner || !current) return response(true);
+      beforeCommit(original);
+      if (current.saved?.value.session && !currentObjective(cfg, current.saved.value.session)) return denied();
+      return response(!owner.request(control));
+    }
     if (collect) {
       const pending = thread.inbox()?.current;
-      if (!pending || pending.change.requestId !== collect || pending.saved?.value.status !== "ready" ||
-          pending.saved.value.reply?.authority !== thread.offer.authority ||
+      if (!pending || pending.change.requestId !== collect || thread.inbox()?.pending()?.status !== "ready" ||
+          pending.saved?.value.status !== "ready" ||
+          pending.saved.value.reply?.authority !== pending.route.authority ||
           !currentObjective(cfg, pending.saved.value.reply.session)) return response(true);
       input = pending.change;
       reply = pending.saved.value.reply;

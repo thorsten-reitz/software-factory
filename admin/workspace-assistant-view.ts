@@ -2,6 +2,7 @@ import { RUN_CSS, RUN_JS } from "./workspace-run-view.ts";
 import { CONTINUATION_CSS, CONTINUATION_JS } from "./workspace-continuation-view.ts";
 import { ROUTE_JS } from "./workspace-route-view.ts";
 import { conversationLabels, CONVERSATION_CSS, CONVERSATION_JS } from "./workspace-conversation-view.ts";
+import { recoveryLabels, RECOVERY_JS } from "./workspace-recovery-view.ts";
 
 // The Workbench owns the document and its save queue. This panel can only
 // request changes to a confirmed version and inspect the host's projection.
@@ -79,7 +80,8 @@ export const ASSISTANT_JS = `
   ${RUN_JS}
   ${CONTINUATION_JS}
   function assistantPanel({panel, selection, editor, connections, live, draft, documentState, clean, reconcile}) {
-    const x = {...${JSON.stringify(labels)}[lang], ...${JSON.stringify(conversationLabels)}[lang]};
+    const x = {...${JSON.stringify(labels)}[lang], ...${JSON.stringify(conversationLabels)}[lang],
+      ...${JSON.stringify(recoveryLabels)}[lang]};
     const {ref, project} = selection;
     // Unconfirmed prompts and exact retry requests live in this tab only.
     const local = draft.assistantInput ??= {};
@@ -94,6 +96,8 @@ export const ASSISTANT_JS = `
     const thread = el("div");
     const progress = el("div", null, "assistant-progress");
     progress.setAttribute("role", "status");
+    const recovery = el("div", null, "assistant-recovery");
+    let recoveryKey, updateRecovery;
     const routes = el("div", null, "assistant-routes");
     routes.setAttribute("role", "status");
     panel.append(routes);
@@ -108,7 +112,7 @@ export const ASSISTANT_JS = `
         else if (!local.pending) request(null, focus);
       }
     });
-    panel.append(first, content, status, progress, thread);
+    panel.append(first, content, status, progress, recovery, thread);
     let sequence = 0, busy = false, version, data, updateControls, refreshNeeded = false, timer, submitted;
     const visible = () => live() && panel.open && documentState()?.assistant;
     const current = () => data && data.version === documentState()?.document.version &&
@@ -140,7 +144,10 @@ export const ASSISTANT_JS = `
       thread.replaceChildren();
       status.replaceChildren();
       progress.replaceChildren();
+      recovery.replaceChildren();
+      recoveryKey = updateRecovery = undefined;
     }
+    ${RECOVERY_JS}
     ${CONVERSATION_JS}
     function send(command, conversation = false) {
       if (!permitted()) return;
@@ -157,7 +164,7 @@ export const ASSISTANT_JS = `
     function show(inspect) {
       const view = data, decisions = [], updates = [];
       const writable = data.editable && data.token && !data.stale && documentState().editable && current();
-      const collect = progressView(data.live);
+      const collect = progressView(data.live,inspect);
       if (collect) decisions.push(collect);
       if (data.routes) {
         for (const service of ["assistance", "engineering"])
@@ -272,6 +279,7 @@ export const ASSISTANT_JS = `
         discard.hidden = !prompt.value;
         for (const control of decisions) control.disabled = !allowed;
         for (const update of updates) update();
+        updateRecovery?.();
       };
       updateControls();
       inspect?.target?.focus();
@@ -288,7 +296,7 @@ export const ASSISTANT_JS = `
         busy = true;
         version = documentState().document.version;
         reset();
-        state(change ? "saving" : "loading", change?.conversation && change.body.action !== "collect"
+        state(change ? "saving" : "loading", change?.control ? x.checkingControl : change?.conversation && change.body.action !== "collect"
           ? x.connecting : change ? x.saving : x.loading);
         if (interacted) status.focus();
       }
@@ -336,7 +344,7 @@ export const ASSISTANT_JS = `
         // keeps it editable and a newly typed follow-up is never cleared.
         const sent = local.pending;
         if (sent?.conversation && !next.conflict && pending?.requestId === sent.body.requestId &&
-            ["running","review","ready"].includes(pending.status) && sent.body.prompt === local.prompts[sent.mode])
+            ["queued","running","review","ready"].includes(pending.status) && sent.body.prompt === local.prompts[sent.mode])
           delete local.prompts[sent.mode];
         // A progress read can only finish a request explicitly made in this
         // instance. A restored tab can inspect it and choose to collect.
@@ -348,15 +356,17 @@ export const ASSISTANT_JS = `
         // Leave keyboard focus, selections and draft replies alone while the
         // same scoped request is in flight. Replace any revoked view in full.
         const watch = () => {
-          if (pending?.status === "running")
+          if (watching(pending?.status))
             timer = setTimeout(() => { if (active()) request(null, false, null, null, true); }, pending.cursor ? 0 : 1000);
         };
-        if (poll && data && pending?.status === "running" && data.live?.pending?.requestId === pending.requestId &&
+        if (poll && data && watching(pending?.status) && data.live?.pending?.requestId === pending.requestId &&
             next.base === data.base && next.editable === data.editable && !next.stale && current() &&
-            next.live.token === data.live.token && next.turns.length === data.turns.length) {
+            next.live.token === data.live.token && next.turns.length === data.turns.length &&
+            JSON.stringify(next.live.sources) === JSON.stringify(data.live.sources)) {
           if (JSON.stringify(pending) !== JSON.stringify(data.live.pending)) {
             data.live.pending = pending;
             progressView(data.live);
+            updateControls();
           }
           watch();
           return;
@@ -377,7 +387,7 @@ export const ASSISTANT_JS = `
         if (change && !change.conversation && !next.conflict && change.body.prompt &&
             change.body.prompt === local.prompts[change.mode]) delete local.prompts[change.mode];
         local.pending = undefined;
-        if (pending?.status !== "running") submitted = undefined;
+        if (!watching(pending?.status)) submitted = undefined;
         for (const id of Object.keys(local.replies))
           if (!next.turns.some(turn => turn.id === id && turn.live?.question && !turn.live.decision))
             delete local.replies[id];
