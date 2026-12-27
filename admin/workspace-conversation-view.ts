@@ -83,12 +83,12 @@ export const conversationLabels = {
 };
 
 export const CONVERSATION_CSS = `
-.workbench-assistant .assistant-mode { width:100%; min-height:2.75rem; padding:.45rem;
+.workbench-assistant :is(.assistant-mode,.assistant-settings,.assistant-limit) { width:100%; min-width:0; min-height:2.75rem; padding:.45rem;
   font:inherit; color:var(--fg); background:var(--tile); border:1px solid var(--muted); border-radius:.5rem }
 .workbench-assistant :is(.assistant-scope,.assistant-steps) { margin:.65rem 0; font-size:.875rem }
 .workbench-assistant summary { cursor:pointer; color:var(--accent); padding-block:.35rem; font-weight:600 }
-.workbench-assistant :is(.assistant-mode,summary,pre):focus-visible { outline:2px solid var(--accent); outline-offset:2px }
-.workbench-assistant :is(.assistant-context,.assistant-passage) { overflow:auto; max-height:13rem;
+.workbench-assistant :is(.assistant-mode,.assistant-settings,.assistant-limit,summary,pre):focus-visible { outline:2px solid var(--accent); outline-offset:2px }
+.workbench-assistant :is(.assistant-context,.assistant-passage,.assistant-handover) { overflow:auto; max-height:13rem;
   margin:.4rem 0; padding:.65rem; background:var(--tile); color:var(--fg); border:1px solid var(--line);
   border-radius:.5rem; font:.875rem/1.5 ui-monospace,monospace; white-space:pre-wrap; overflow-wrap:anywhere; unicode-bidi:plaintext }
 .workbench-assistant :is(.assistant-steps,.assistant-uncertainties) { padding-inline-start:1.4rem }
@@ -96,6 +96,10 @@ export const CONVERSATION_CSS = `
 .workbench-assistant .assistant-progress:not(:empty) { padding:.65rem; border-inline-start:.2rem solid var(--accent); background:var(--tile); margin-top:.65rem }
 .workbench-assistant .assistant-progress p { margin:.25rem 0 }
 .workbench-assistant .assistant-progress .assistant-answer { color:var(--fg) }
+.workbench-assistant .assistant-progress dd { margin-inline-start:0; color:var(--fg); white-space:pre-wrap }
+.workbench-assistant .assistant-recovery:not(:empty) { padding-block:.65rem; border-bottom:1px solid var(--line) }
+.workbench-assistant .assistant-recovery p { margin:.4rem 0 }
+.workbench-assistant .assistant-stop { color:var(--warnText); border-color:currentColor }
 .workbench-assistant .assistant-decision { height:5rem; font:inherit; padding:.6rem }
 .workbench-assistant [hidden] { display:none }
 `;
@@ -107,7 +111,8 @@ export const CONVERSATION_JS = `
       off:x.off, access:x.access, stale:x.changed, provider:x.providerOff, unavailable:x.unavailable,
       full:x.full, policy:x.policy, unsupported:x.unsupported, scope:x.refusedScope,
       excluded:x.customer + " " + x.restricted, approval:x.review, uncertain:x.uncertainLive,
-      expired:x.expired, budget:x.budget, invalid:x.invalid, permission:x.access
+      expired:x.expired, budget:x.budget, invalid:x.invalid, permission:x.access, revoked:x.revoked,
+      cancelled:x.beforeSend, restricted:x.restrictedSession, checkpoint:x.missingCheckpoint, changed:x.changedInput
     };
     const explain = reason => Object.hasOwn(reasons, reason) ? reasons[reason] : x.unavailable;
     const provider = source => [source.mode === "test" ? x.test : x.live, source.provider, source.model].join(" · ");
@@ -129,28 +134,35 @@ export const CONVERSATION_JS = `
       const items = el("ol", null, "assistant-steps");
       for (const step of list) {
         if (!Object.hasOwn(x.operations,step.operation)) continue;
-        const state = step.evidence ? "confirmed" : "proposed";
-        const item = el("li", x[state] + " · " + x.operations[step.operation], "assistant-step");
+        const state = confirmed(step) ? "confirmed" : !step.state ? "proposed" :
+          Object.hasOwn(x.actions,step.state) && step.state !== "confirmed" ? step.state : "unknown";
+        const item = el("li", summary([x.actions[state],operation(step)]), "assistant-step");
         item.dataset.state = state;
         items.append(item);
       }
       return items;
     }
-    const activeRequest = request => request && request.status !== "refused";
-    function progressView(source) {
+    const activeRequest = request => request && !["refused","retry","cancelled"].includes(request.status);
+    function progressView(source, inspect) {
       const pending = source?.pending;
       progress.replaceChildren();
       delete progress.dataset.state;
       if (!pending) return;
-      const status = pending.status;
-      const note = {running:x.running,ready:x.ready,refused:x.refused,review:x.review,uncertain:x.uncertainLive,stale:x.changed};
+      const status = queued(pending) ? "queued" : pending.status;
+      const note = {running:x.running,ready:x.ready,refused:x.refused,review:x.review,uncertain:x.uncertainLive,stale:x.changed,
+        queued:x.queued,stopping:x.stopping,stopped:x.stopped,interrupted:x.interrupted,
+        restricted:x.restrictedSession,cancelled:x.beforeSend,retry:x.omitted};
       progress.dataset.state = status;
       progress.append(el("p", Object.hasOwn(note,status) ? note[status] : x.unavailable,
-        ["running","ready"].includes(status) ? "" : "assistant-warning"), steps(pending.steps));
-      if (pending.reason && explain(pending.reason) !== note[status])
+        ["queued","running","ready","retry"].includes(status) ? "" : "assistant-warning"), steps(pending.steps));
+      if (pending.reason && explain(pending.reason) !== note[status] &&
+          !(pending.reason === "checkpoint" && pending.canResume) &&
+          !(pending.reason === "cancelled" && ["stopping","stopped","ready"].includes(status)))
         progress.append(el("p", explain(pending.reason), "assistant-warning"));
       if (pending.text && (status === "ready" || status === "running" && pending.cursor))
         progress.append(el("p", pending.text, "assistant-answer"));
+      sessionDetails(pending);
+      sessionControls(source, inspect);
       if (status === "ready" && source.token) {
         const collect = button("collect", () => {
           if (permitted() && data.live?.pending === pending) collectAnswer(source);
@@ -179,7 +191,7 @@ export const CONVERSATION_JS = `
     function modeControls(source, preview, audience, behaviour, prompt) {
       if (!source) return;
       if (!["test","live"].includes(source.mode) || !source.token) {
-        if (source.reason !== data.routes?.assistance?.reason || source.reason === "unavailable")
+        if (source.reason !== data.routes?.assistance?.reason || ["unavailable","changed"].includes(source.reason))
           content.append(el("p", explain(source.reason), "assistant-warning"));
         return;
       }
@@ -195,6 +207,7 @@ export const CONVERSATION_JS = `
       const details = el("details", null, "assistant-scope"), list = el("dl");
       details.append(el("summary", x.scopeTitle), list);
       const field = (key, text) => list.append(el("dt", x[key]), el("dd", text, "assistant-" + key));
+      const retry = source.pending?.status === "retry";
       field("provider",source.provider);
       field("model",source.model);
       field("sources",source.sources.join("\\n"));
@@ -204,8 +217,12 @@ export const CONVERSATION_JS = `
       const excerpt = el("pre", null, "assistant-context");
       excerpt.tabIndex = 0;
       if (source.mode === "test") info.append(el("p", x.testNotice));
+      if (retry) {
+        info.append(el("p", x.omitted));
+        if (source.pending.settings) info.append(el("p", settings(source.pending.settings), "assistant-retrySettings"));
+      }
       info.append(el("p", x.boundary), details, el("h3", x.context), excerpt);
-      if (source.decision) info.append(el("h3", x.includedDecision), el("p", source.decision, "assistant-included"));
+      if (!retry && source.decision) info.append(el("h3", x.includedDecision), el("p", source.decision, "assistant-included"));
       const excluded = source.excluded.map(key => Object.hasOwn(x.exclusions,key) ? x.exclusions[key] : key);
       info.append(el("h3", x.excluded), el("p", excluded.join("\\n") || x.noneExcluded, "assistant-excluded"),
         el("p", x.privacy));
@@ -223,7 +240,7 @@ export const CONVERSATION_JS = `
         audience.textContent = enabled() ? source.private ? x.private : x.shared : x.scope;
         behaviour.textContent = enabled() ? x.intended : x.behaviour;
       }
-      const tooLong = () => source.decision &&
+      const tooLong = () => !retry && source.decision &&
         JSON.stringify({instruction:prompt.value,decision:source.decision}).length > 4000;
       mode.addEventListener("change", () => { switchMode(); updateControls(); });
       switchMode();

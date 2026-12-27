@@ -70,18 +70,18 @@ async function browser(executable: string, home: string, children: ChildProcess[
     })`);
     assert.ok(found, "Expected " + selector);
   }
-  async function key(key: "Enter" | "Escape" | "Tab" | "Space" | "ArrowDown" | "ArrowUp") {
+  async function key(key: "Enter" | "Escape" | "Tab" | "Space" | "ArrowDown" | "ArrowUp", shift = false) {
     const windowsVirtualKeyCode = { Enter: 13, Escape: 27, Tab: 9, Space: 32, ArrowDown: 40, ArrowUp: 38 }[key];
-    const event = { key: key === "Space" ? " " : key, code: key, windowsVirtualKeyCode };
+    const event = { key: key === "Space" ? " " : key, code: key, windowsVirtualKeyCode, modifiers: shift ? 8 : 0 };
     const down = key === "Enter" ? { type: "keyDown", text: "\r" } : { type: "rawKeyDown" };
     await send("Input.dispatchKeyEvent", { ...event, ...down });
     await send("Input.dispatchKeyEvent", { ...event, type: "keyUp" });
   }
-  async function tabTo(selector: string) {
+  async function tabTo(selector: string, reverse = false) {
     await wait(selector);
     for (let i = 0; i < 35; i++) {
       if (await evaluate("document.activeElement.matches(" + JSON.stringify(selector) + ")")) return;
-      await key("Tab");
+      await key("Tab", reverse);
     }
     assert.fail("Tab did not reach " + selector);
   }
@@ -1790,9 +1790,7 @@ for (const language of ["en", "de"]) for (const theme of ["light", "navy"]) {
   });
 }
 
-for (const [language, theme] of [["en", "light"], ["de", "navy"]])
-test("#231 ask, inspect a citation and review across browsers at 200% (" + language + ", " + theme + ")", options, async t => {
-  const page = await walkthrough(t, "workspace-conversation-demo.ts", "0", "owner");
+async function askInWorkbench(page: WorkbenchPage, language: string, theme: string) {
   const { wait, evaluate, insertText } = page;
   const keyboard = language === "de";
   const focus = keyboard ? page.tabTo : page.click;
@@ -1816,6 +1814,14 @@ test("#231 ask, inspect a citation and review across browsers at 200% (" + langu
   await focus(".assistant-prompt:enabled");
   await insertText("What is checked?");
   await select(".assistant-ask:enabled");
+  return { keyboard, focus, select, link, draft };
+}
+
+for (const [language, theme] of [["en", "light"], ["de", "navy"]])
+test("#231 ask, inspect a citation and review across browsers at 200% (" + language + ", " + theme + ")", options, async t => {
+  const page = await walkthrough(t, "workspace-conversation-demo.ts", "0", "owner");
+  const { wait, evaluate, insertText } = page;
+  const { keyboard, focus, select, link, draft } = await askInWorkbench(page, language, theme);
   await wait(".assistant-turn .assistant-question", 30000);
   assert.match(await evaluate('document.querySelector(".assistant-source").textContent'), /checks\/endpoints\.md/);
   await (keyboard ? page.enter : page.click)(".assistant-source");
@@ -1859,6 +1865,58 @@ test("#231 ask, inspect a citation and review across browsers at 200% (" + langu
   await other.wait('.assistant-hunk[data-state="undone"]');
   assert.equal(await other.evaluate(draftValue), draft);
   assert.equal(await other.evaluate(versionCount), 3);
+});
+
+for (const [language, theme] of [["en", "light"], ["de", "navy"]])
+test("#232 cancel a changed retry and resume the original request at 200% (" + language + ", " + theme + ")", options, async t => {
+  const page = await walkthrough(t, "workspace-conversation-demo.ts", "0", "interrupt");
+  const { wait, evaluate, tabTo } = page;
+  const { keyboard, select, draft } = await askInWorkbench(page, language, theme);
+  const text = (selector: string) => evaluate("document.querySelector(" + JSON.stringify(selector) + ").textContent");
+  const confirmed = 'document.querySelectorAll(".assistant-progress .assistant-step[data-state=confirmed]").length';
+  await wait('.assistant-progress[data-state="interrupted"] .assistant-checkpoint', 30000);
+  assert.equal(await text(".assistant-attempt"), "1");
+  assert.equal(await evaluate(confirmed), 2); // Model proposal, then the source read.
+  const receipt = await text(".assistant-receipt");
+  assert.match(receipt, /^[a-f0-9]{64}$/);
+  assert.match(await text(".assistant-last"), language === "de" ? /Quelle lesen/ : /Read source/);
+  assert.match(await text(".assistant-resume:enabled"), language === "de" ? /Sitzung fortsetzen/ : /Resume session/);
+  await select(".assistant-retrySetup:enabled");
+  await wait(".assistant-settings:focus", 30000);
+  const task = language === "de" ? "Erkläre die Auswahl mit Quellen." : "Explain the selection with citations.";
+  assert.equal(await text(".assistant-handover"), task + "\n\n" + draft);
+  await wait(".assistant-newSession:disabled");
+  await select(".assistant-transfer:enabled");
+  await wait(".assistant-newSession:enabled:focus");
+  await wait('.assistant-transfer[aria-pressed="true"]');
+
+  // Return to the model selector from the confirmation button using Shift+Tab.
+  await tabTo(".assistant-settings", true);
+  const other = await evaluate('Array.from(document.activeElement.options).find(o => o.text.includes("review-model")).value');
+  await page.choose(".assistant-settings", other);
+  assert.match(await text(".assistant-settingDetails"), /review-model/);
+  await wait(".assistant-newSession:disabled");
+  assert.equal(await evaluate('document.querySelectorAll(".assistant-recovery [aria-pressed=true]").length'), 0);
+  assert.ok(await evaluate('[".assistant-recovery",".workbench-assistant","#work-detail"].every(s => {' +
+    'const p = document.querySelector(s); return p.scrollWidth <= p.clientWidth + 1 })'));
+  if (keyboard) await page.key("Escape");
+  else await page.click(".assistant-retryCancel");
+  await wait(".assistant-retrySetup:focus");
+  assert.equal(await evaluate('document.querySelectorAll(".assistant-handover,.assistant-newSession").length'), 0);
+
+  if (keyboard) await tabTo(".assistant-resume:enabled", true);
+  await select(".assistant-resume:enabled");
+  await wait(".assistant-collect:enabled", 30000);
+  assert.equal(await text(".assistant-receipt"), receipt);
+  assert.equal(await text(".assistant-attempt"), "2");
+  assert.equal(await evaluate(confirmed), 3); // Only the final model answer is new.
+  assert.doesNotMatch(await text(".assistant-currentSettings"), /review-model/);
+  await select(".assistant-collect:enabled");
+  await wait(".assistant-turn .assistant-question", 30000);
+  assert.equal(await evaluate('document.querySelectorAll(".assistant-turn").length'), 1);
+  assert.equal(await evaluate(draftValue), draft);
+  assert.equal(await evaluate(versionCount), 1);
+  assert.doesNotMatch(await evaluate(browserState), /Match endpoints|What is checked|review-model/);
 });
 
 test("#206 an edit in another browser invalidates a pending proposal before acceptance", options, async t => {

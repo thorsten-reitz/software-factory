@@ -12,18 +12,24 @@ import { conversationSlot } from "./execution-scope.ts";
 import { fingerprint } from "./security-action-storage.ts";
 import { canonicalJSON } from "./security-catalogue.ts";
 import type { SessionTask } from "./workbench-session.ts";
+import {
+  controls, handover, options, ownerControls, type Objective, type Recovery, type Retry,
+} from "./workbench-recovery.ts";
 import { sessionStore } from "./workbench-session-store.ts";
 
 export type Change = AssistantChange & Message;
 export type Subject = { actor: string; binding: string; item: DocumentIdentity & { sourceRevision: string; revision: string } };
 export type Offer = {
+  recovery: Recovery;
   authority: string; projects: BoundProject[]; mode: "live" | "test"; provider: string; model: string;
   sources: string[]; excluded: string[]; audience: string[]; expires: number; limits: SessionTask["limits"];
 };
 export type ConversationCatalogue = (subject: Subject) => Offer | undefined;
 export type Update = {
-  status: "running" | "refused" | "uncertain" | "review" | "ready" | "stale";
-  reason?: string; reference?: string; session?: string; steps: { operation: string; evidence?: string }[]; reply?: LiveReply;
+  status: "running" | "refused" | "uncertain" | "review" | "ready" | "stale" | "stopped" | "interrupted" | "restricted";
+  reason?: string; reference?: string; session?: string; checkpoint?: string; attempt?: number; settings?: string;
+  steps: { operation: string; evidence?: string; state?: string; source?: string; destination?: string; reference?: string }[];
+  reply?: LiveReply;
 };
 
 export const conversationBase = (snapshot: string, context: string, policy: string, revision: string) =>
@@ -66,43 +72,91 @@ export function followUp(events: AssistantEvent[], turns: ReturnType<typeof revi
   }
 }
 
-export function conversationInbox(cfg: Config, subject: Subject, authority: string, decision?: string) {
+export function conversationInbox(cfg: Config, subject: Subject, offer: Offer, decision?: string) {
+  const { authority, recovery } = offer;
   const key = fingerprint(["workbench-conversation/v1", subject, authority, decision]);
   const slot = (index: number) => conversationSlot(cfg, fingerprint([key, index]));
   const seen = new Map<string, string>();
   let index = 0;
+  let waiting: { retry: Retry; id: string } | undefined;
+  function resolve(change: Change, id: string, original: Objective["route"], retry?: Retry, ancestors: string[] = []): (Objective & {
+    journal: ReturnType<typeof sessionStore<Update>>;
+  }) | undefined {
+    const depth = ancestors.length;
+    if (depth > 8 || change.base !== subject.item.revision) throw Error("Invalid retry lineage");
+    const route = retry ? recovery.routes.find(r => r.id === retry.route) : original;
+    if (!route) throw Error("Retry settings changed");
+    const journal = sessionStore<Update>(cfg, id), saved = journal.read();
+    const link = controls(cfg, id).read()?.value.retry;
+    if (link) {
+      if (!saved || saved.value.reference !== link.parent || !saved.value.session || !currentObjective(cfg, saved.value.session) ||
+          !["interrupted", "stopped", "restricted", "review", "ready"].includes(saved.value.status))
+        throw Error("Invalid retry parent");
+      const next = fingerprint(["retry/v1", id, link]);
+      const lineage = [...ancestors, saved.value.session];
+      if (link.transfer) {
+        const task = handover(change), selected = recovery.routes.find(r => r.id === link.route);
+        if (!selected || fingerprint(task) !== link.material || !recovery.release(task, selected))
+          throw Error("Transfer unavailable");
+        return resolve({ ...task, requestId: link.requestId }, next, original, link, lineage);
+      }
+      const raw = conversationSlot(cfg, next).read();
+      if (!raw) { waiting = { retry: link, id: next }; return; }
+      const fresh = JSON.parse(raw);
+      if (!assistantChange(fresh) || "turn" in fresh) throw Error("Invalid retry input");
+      return resolve(fresh, next, original, link, lineage);
+    }
+    if (retry) seen.set(change.requestId, fingerprint(change));
+    const request = retry ? fingerprint([subject, authority, id, change, route.id]) :
+      fingerprint([subject, authority, change, decision]);
+    return { id, key: request, route, retry, depth, ancestors, change, journal, saved };
+  }
   function latest() {
     for (; index < 16; index++) {
       const raw = slot(index).read();
       if (!raw) return;
-      const change = JSON.parse(raw);
+      // Bind the reviewed driver and effort even before the first pickup.
+      // Drain old, unbound requests with the version that accepted them.
+      const { change, route } = JSON.parse(raw);
+      if (!route || route.authority !== authority || route.id !== fingerprint([route.settings, authority]))
+        throw Error("Unbound conversation");
       if (!assistantChange(change) || "turn" in change || change.base !== subject.item.revision)
         throw Error("Invalid conversation request");
       const digest = fingerprint(change);
       seen.set(change.requestId, digest);
-      const journal = sessionStore<Update>(cfg, fingerprint([key, index, digest]));
-      const saved = journal.read();
-      // Only a conclusive refusal permits an independent new request on
-      // this same version. No response loss or review can trigger a resend.
-      if (saved?.value.status === "refused" && index < 15 && slot(index + 1).read()) continue;
-      return { change, journal, saved };
+      const row = resolve(change, fingerprint([key, index, digest, route.id]), route);
+      if (row && closed(row) && index < 15 && slot(index + 1).read()) continue;
+      return row;
     }
   }
+  function closed(row: Objective) {
+    const value = row.saved?.value;
+    return value?.status === "refused" || value?.status === "stopped" && !value.reference ||
+      (!value && !!controls(cfg, row.id).read()?.value.stopped);
+  }
   const current = latest();
+  const route = waiting ? recovery.routes.find(r => r.id === waiting!.retry.route) : current?.route;
+  if (waiting && !route) throw Error("Retry settings changed");
+  const owner = current && ownerControls(cfg, subject.actor, recovery, current);
   function submit(change: Change) {
     if (seen.has(change.requestId)) return seen.get(change.requestId) === fingerprint(change);
-    if (current && current.saved?.value.status !== "refused") return false;
+    if (waiting) return conversationSlot(cfg, waiting.id).submit(canonicalJSON(change));
+    if (current && !closed(current)) return false;
     const next = current ? index + 1 : index;
-    return next < 16 && slot(next).submit(canonicalJSON(change));
+    return next < 16 && slot(next).submit(canonicalJSON({ change, route: recovery.routes[0] }));
   }
   function pending(offset?: number) {
-    if (!current) return;
+    if (waiting) return { status: "retry", requestId: waiting.retry.requestId, parent: waiting.retry.parent,
+      attempt: 0, settings: route!.settings, steps: [], restrictions: options(recovery, route!)
+        .filter(resource => waiting!.retry.sources.includes(resource.id)).map(resource => resource.label) };
+    if (!current || !owner) return;
     const session = current.saved?.value.session;
     if (session && !currentObjective(cfg, session))
       return { requestId: current.change.requestId, status: "stale", steps: [], reason: "permission" };
-    const { status, reason, steps, reply } = current.saved?.value ?? { status: "running", steps: [] };
-    return { requestId: current.change.requestId, status, reason, steps,
-      ...(reply && status === "ready" && answerWindow(reply.text, offset)) };
+    const view = owner.project(), reply = current.saved?.value.reply;
+    return { ...view, ...(reply && view.status === "ready" && answerWindow(reply.text, offset)) };
   }
-  return { current, submit, pending };
+  const newQuestion = current && closed(current);
+  return { current, submit, pending, owner, route: newQuestion ? recovery.routes[0] : route,
+    retry: newQuestion ? undefined : current?.retry ?? waiting?.retry, newQuestion };
 }

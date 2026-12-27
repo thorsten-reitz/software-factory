@@ -6,6 +6,8 @@ import { workspaceSecurity } from "../admin/workspace-security.ts";
 import { registerSession } from "./agent-limits.ts";
 import { decideFossSession, screeningBinding } from "./foss-assistance.ts";
 import { localPolicy } from "./security-local.ts";
+import { fingerprint } from "./security-action-storage.ts";
+import { modelAdapter } from "./workbench-model.ts";
 import { savedConversation } from "./workbench-conversation.ts";
 import { conversationWorker } from "./workbench-conversation-worker.ts";
 import { sessionFixture } from "./workbench-session-fixture.ts";
@@ -14,8 +16,8 @@ import { selectionPins } from "./workbench-source-selection.ts";
 import { releaseBinding, workbenchSources } from "./workbench-sources.ts";
 
 export const roadDraft = "Match endpoints. Check connectivity.";
-export function conversationFixture(t?: TestContext) {
-  const x = sessionFixture(t, { search: true });
+export function conversationFixture(t?: TestContext, interrupt = false) {
+  const x = sessionFixture(t, { search: !interrupt });
   const { f, host, example, task, respond } = x;
   host.source.now = f.now;
   const { cfg, item, binding, session, workItem } = f;
@@ -55,12 +57,23 @@ export function conversationFixture(t?: TestContext) {
   };
 
   const sessions = new Map<string, SessionHost>();
-  const worker = conversationWorker({
+  const settings = { driver: "recording", provider: session.provider, model: session.model, effort: "normal" };
+  const alternate = { ...x.provider, registration: { ...x.provider.registration, model: "review-model", revision: "review-v2" } };
+  const alternateAdapter = modelAdapter(() => alternate);
+  const variant = { model: alternate.registration.model, catalogueDigest: fingerprint(alternateAdapter.catalogue()) };
+  const alternateSource = { ...host.source, target: { ...host.source.target, catalogue: alternateAdapter.catalogue },
+    reviewed: () => ({ ...example.reviewed, ...variant }) };
+  const parents = new Map<string, string>();
+  const alternatives = [{ source: alternateSource, settings: { ...settings, model: variant.model, effort: "high" } }];
+  const restart = () => conversationWorker({
     mode: "test", source: host.source, policy, limits: task.limits, tools: task.tools,
+    settings, alternatives: () => alternatives,
+    release: (_, task) => task.input.selection === roadDraft,
     excluded: ["customer", "experiments"],
     lookup: key => sessions.get(key),
-    prepare(subject, key, { input }) {
+    prepare(subject, key, { input }, chosen, parent) {
       if (sessions.has(key)) return sessions.get(key)!;
+      if (parent) parents.set(key, parent);
       // Fixed policy examples for a completely isolated recording. A real
       // host requires independent classification and approved releases.
       const text = input.selection + "\n" + input.instruction;
@@ -68,15 +81,18 @@ export function conversationFixture(t?: TestContext) {
       if (/extra repo|other provider|anderer Anbieter/i.test(text)) return { reason: "scope" };
       const saved = savedConversation(cfg, item, policy()!);
       if (saved.pins.length || saved.base !== subject.item.revision) return { reason: "permission" };
-      const current = { ...session, item: subject.item, session: key };
-      const plan = { ...example.reviewed, item: subject.item, session: key };
+      const adapter = chosen.model === variant.model ? alternateAdapter : host.adapter;
+      const catalogue = adapter.catalogue()!;
+      const identity = { item: subject.item, session: key, model: chosen.model, catalogueDigest: fingerprint(catalogue) };
+      const current = { ...session, ...identity, registration: catalogue.revision };
+      const plan = { ...example.reviewed, ...identity };
       const document = { ...example.saved, text: saved.document.text, item: subject.item };
       const pins = selectionPins(subject.item, document, input);
       registerSession(cfg, { session: key, repo, issue: number, owner: actor });
       const approved = [releaseBinding(plan, "selection", pins.selectionPin),
         releaseBinding(plan, "instruction", pins.instructionPin)];
       const source = {
-        ...host.source, target: { ...host.source.target, resolve: () => subject.item },
+        ...host.source, target: { ...host.source.target, catalogue: adapter.catalogue, resolve: () => subject.item },
         reviewed: () => plan, saved: () => document,
         release: (binding: string) => approved.includes(binding) ? {
           binding, handling: example.reviewed.resources[0].handling, expiresAt: session.expiresAt,
@@ -89,13 +105,26 @@ export function conversationFixture(t?: TestContext) {
         return [root, origin];
       })];
       decideFossSession(cfg, actor, project, current, "adopt", f.now());
-      const authority = { ...f.host, assistance: { ...f.host.assistance!, session: () => current, resolve: () => subject.item } };
-      const prepared: SessionHost = { ...host, source, authority, session: () => current,
+      const authority = { ...f.host, assistance: { ...f.host.assistance!, catalogue: adapter.catalogue,
+        session: () => current, resolve: () => subject.item } };
+      const prepared: SessionHost = { ...host, source, adapter, authority, session: () => current,
+        policy(record) {
+          const p = host.policy(record);
+          return { ...p, inventory: { ...p.inventory, models: [current.provider + "/" + current.model] } };
+        },
+        guard(step) {
+          if (interrupt && step.operation === "model" && step.sources.length) {
+            interrupt = false;
+            return "interrupt";
+          }
+          return "allow";
+        },
         screen: facts => { f.checks.set(facts.record.request, screeningBinding(current, facts)); } };
       sessions.set(key, prepared);
       return prepared;
     },
   });
+  const worker = restart();
   const handler = () => createHandler(f.host.load, undefined, async () => [], {
     assistance: host.adapter.catalogue, conversation: worker.catalogue, reviews: worker.reviews,
     read: async (_, name) => name !== repo ? [] : [{ ...row, stage: "review", assignment: [actor], since: sourceRevision }],
@@ -104,5 +133,5 @@ export function conversationFixture(t?: TestContext) {
     }),
     historical: async () => null, clarification: async () => null,
   }, readPolicy, { now: f.now });
-  return { ...x, handler, worker, row, sessions };
+  return { ...x, handler, worker, row, sessions, restart, settings, parents, alternatives };
 }

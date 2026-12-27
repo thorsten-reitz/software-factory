@@ -25,6 +25,10 @@ export type SessionHost = {
   // pass from a clean-looking answer or a previous step's screening.
   screen: (facts: ActionFacts) => void;
   onProgress?: (event: SessionProgress) => void;
+  // Monotone controls are resolved on the runner, including under claim.
+  // Resource IDs always refer to the reviewed inventory. No raw queries.
+  guard?: (step: SessionOperation) => "allow" | "interrupt" | "stop" | "restricted";
+  onOperation?: (event: SessionOperation & { stage: "proposed" | "sent" | "confirmed"; evidence?: string }) => void;
   // Optional additional guard for an issue-bound Workbench request.
   current?: () => boolean;
   // Resolve verified citations together while the confirmed transcript
@@ -44,17 +48,37 @@ export type SessionProgress = { reference: string } & (
 export type SessionAnswer = LiveContent & { citations: string[] };
 type Read = { operation: "read" | "search"; id: string; query?: string };
 type Intent = Read | { operation: "model" };
+export type SessionOperation = {
+  operation: Intent["operation"]; source?: string; sources: string[];
+  destination?: string; audience?: string; provider?: string; model?: string;
+  request: string; effect: string; attempt: string;
+};
 type Completed = Extract<ModelEvent, { type: "completed" }>;
-export type Pending = { intent: Intent; request: string; effect: string; binding: string; payload: string; allowance: number };
+export type Pending = { intent: Intent; request: string; effect: string; binding: string; payload: string; allowance: number;
+  attempt?: number };
 export type Step = Pending & { evidence: string; result: Completed | SourceSnapshot };
 export type Reason = "waiting" | "received" | "checkpoint" | "uncertain" | "approval" | "permission" |
   "changed" | "unsupported" | "expired" | "budget" | "repeated" | "incomplete" | "refused" | "provider" |
-  "timeout" | "cancelled" | "invalid" | "unavailable";
+  "timeout" | "cancelled" | "invalid" | "unavailable" | "restricted";
 export type State = {
   task: SessionTask; session: FossSession; reference: string; sources: string; start: number; expires: number;
   status: "ready" | "running" | "review" | "held" | "stopped" | "confirmed" | "interrupted";
   reason: Reason; pending?: Pending; steps: Step[];
+  attempts?: number; sent?: boolean; controlled?: boolean;
 };
+
+// The first attempt retains the original identity for old checkpoints. A
+// continuation gets its own receipt identity, never a new logical effect.
+const attemptId = (reference: string, n = 1) => n === 1 ? reference : fingerprint(["session-attempt/v1", reference, n]);
+export function describe(state: State, step: Pending, index = state.steps.length): SessionOperation {
+  const { intent, effect, request, attempt } = step;
+  const base = { effect, request: fingerprint(request), attempt: fingerprint(attemptId(state.reference, attempt)) };
+  if (intent.operation !== "model") return { ...base, operation: intent.operation, source: intent.id, sources: [intent.id] };
+  const { provider, model, destination, audience } = state.session;
+  // A search contributes all inspected inputs, including non-matches.
+  const sources = state.steps.slice(0, index).flatMap(s => s.intent.operation === "model" ? [] : [s.intent.id]);
+  return { ...base, operation: "model", provider, model, destination, audience, sources: [...new Set(sources)] };
+}
 export type Prepared = {
   pending: Pending; record: ActionRecord; root: SourceRef; input?: ModelInput;
 };
@@ -82,7 +106,7 @@ export function initialState(host: SessionHost, task: SessionTask): State {
   const sources = fingerprint(host.source.reviewed());
   const reference = fingerprint(["supervised/v1", session, task, sources]);
   return { task, session, reference, sources, start, expires: Math.min(session.expiresAt, start + task.limits.durationMs),
-    status: "ready", reason: "waiting", steps: [] };
+    status: "ready", reason: "waiting", steps: [], ...(host.guard && { controlled: true }) };
 }
 
 // Validate the whole provider response before exposing even its text. The
@@ -118,7 +142,7 @@ export function transcript(host: SessionHost, state: State) {
   let prior: SourceRef | undefined, beforeRead = 0;
   const receipts = () => inspectHistory(host.authority.load(), executionItem(item.repo, item.number), host.authority.now()).rows;
 
-  function next(): Prepared {
+  function next(attempt = state.attempts ?? 1): Prepared {
     const intent: Intent = queue[0] ?? { operation: "model" };
     let payload: Buffer, root: SourceRef, input: ModelInput | undefined, access: string | undefined, allowance: number;
     if (intent.operation === "model") {
@@ -148,10 +172,11 @@ export function transcript(host: SessionHost, state: State) {
     requireStep(bytes + payload.length + allowance <= limits.bytes, "budget");
     const binding = fingerprint([reference, index, intent, root, access, allowance, prior, state.steps[index - 1]?.evidence]);
     const effect = fingerprint(["session-step/v1", reference, index]);
-    const request = fingerprint([effect, binding]);
-    const pending = { intent, request, effect, binding, payload: digest(payload), allowance };
+    const request = fingerprint(attempt === 1 ? [effect, binding] : [effect, binding, attempt]);
+    const pending = { intent, request, effect, binding, payload: digest(payload), allowance,
+      ...(attempt > 1 && { attempt }) };
     const record: ActionRecord = {
-      request, session: session.session, correlation: reference, attempt: reference,
+      request, session: session.session, correlation: reference, attempt: attemptId(reference, attempt),
       project: item.project, repo: item.repo, issue: item.number, sourceRevision: item.sourceRevision,
       binding: session.binding, service: session.service, initiator: { user: session.actor }, payload,
       ...(input ? { operation: "model", provider: session.provider, model: session.model,
@@ -237,7 +262,8 @@ export function transcript(host: SessionHost, state: State) {
     const { request, payload, effect } = step.pending;
     const evidence = "id" in result ? fingerprint([request, result]) :
       modelResultRef(step.record, result.result, result.providerRef);
-    const rows = available.filter(r => r.request === fingerprint(request) && r.payload === payload && r.effect === effect);
+    const rows = available.filter(r => r.request === fingerprint(request) && r.payload === payload && r.effect === effect &&
+      r.attempt === fingerprint(step.record.attempt) && r.run === reference);
     const confirmed = rows.find(row => row.kind === "observed" && row.result === evidence);
     requireStep(confirmed && rows.filter(r => r.kind === "dispatch").length === 1 &&
       rows.some(r => r.kind === "dispatch" && r.descriptor === confirmed.descriptor) &&
@@ -247,7 +273,7 @@ export function transcript(host: SessionHost, state: State) {
 
   const retained = state.steps.length ? receipts() : [];
   for (const saved of state.steps) {
-    const step = next();
+    const step = next(saved.attempt ?? 1);
     requireStep(fingerprint(confirm(step, saved.result, retained)) === fingerprint(saved), "checkpoint");
     accept(step, saved.result);
   }

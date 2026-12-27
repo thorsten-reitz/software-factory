@@ -3,6 +3,8 @@ import { randomUUID } from "node:crypto";
 import { test, type TestContext } from "node:test";
 import { adminSecret } from "../admin/main.ts";
 import { historyScope, workLinks } from "../admin/workspace-links.ts";
+import { registerSession } from "./agent-limits.ts";
+import { executionHeld } from "./execution-scope.ts";
 import { decideFossSession } from "./foss-assistance.ts";
 import { answerWindow } from "./workbench-conversation.ts";
 import { conversationFixture, roadDraft } from "./workbench-conversation-fixture.ts";
@@ -15,8 +17,8 @@ test("#231 verified answer windows preserve Unicode boundaries", () => {
   assert.deepEqual(answerWindow(text, first.cursor), { text });
 });
 
-async function setup(t: TestContext) {
-  const x = conversationFixture(t);
+async function setup(t: TestContext, interrupt = false) {
+  const x = conversationFixture(t, interrupt);
   const { f, handler, row, worker } = x;
   const { cfg, binding: revision, item: { project, generation } } = f;
   const { repo, type, number, sourceId, repoId, sourceRevision } = row;
@@ -42,7 +44,11 @@ async function setup(t: TestContext) {
     base: p.base, version: p.version, prompt, action, start: 0, end: roadDraft.length, selection: roadDraft,
     lang: "en", requestId: randomUUID(),
   });
-  const submit = (p: any, body = message(p), status = 200) => call("conversation", body, p.live.token, status);
+  const submit = (p: any, body: object = message(p), status = 200) => call("conversation", body, p.live.token, status);
+  const control = (p: any, action: string, extra = {}, status = 200) => {
+    const { requestId, reference } = p.live.pending;
+    return submit(p, { action, requestId, reference, ...extra }, status);
+  };
   const collect = (p: any, status = 200) => call("conversation",
     { action: "collect", requestId: p.live.pending.requestId }, p.live.token, status);
   const decide = (p: any, body: object, status = 200) => call("assistant",
@@ -50,7 +56,7 @@ async function setup(t: TestContext) {
   await worker.tick();
   const original = roadDraft + "\nPRIVATE_EXPERIMENT";
   await save(original);
-  return { ...x, original, call, save, page, message, submit, collect, decide };
+  return { ...x, original, call, save, page, message, submit, collect, decide, control };
 }
 
 test("#231 OFF question, verified citations, explicit decision, review across browsers and undo", async t => {
@@ -204,7 +210,10 @@ test("#231 a lost client observes proposed work and cannot retransmit or claim s
   try {
     await Promise.race([started.promise, run]);
     const p = await page();
-    assert.deepEqual(p.live.pending.steps, [{ operation: "model" }]);
+    const [step] = p.live.pending.steps;
+    assert.equal(step.operation, "model");
+    assert.equal(step.state, "sent");
+    assert.ok(step.destination.includes(f.session.model));
     await submit(before, input);
     await worker.tick();
     assert.equal(sends.length, 1);
@@ -218,4 +227,215 @@ test("#231 a lost client observes proposed work and cannot retransmit or claim s
   } finally { release.resolve(); }
   await run;
   assert.equal(sends.length, 1);
+});
+
+test("#232 a queued stop is private, durable, idempotent and cannot increase authority", async t => {
+  const { page, submit, control, call, restart, sends, sessions, original } = await setup(t);
+  const queued = await submit(await page());
+  const { requestId, reference, limits } = queued.live.pending;
+  assert.deepEqual(new Set(limits.map((l: any) => l.kind)), new Set(["source", "tool", "provider", "model", "destination"]));
+  const stop = { action: "stop", requestId, reference };
+  await call("conversation", stop, "", 403);
+  await call("conversation", stop, queued.live.token, 403, "contributor");
+  await control(queued, "restrict", { limit: "0".repeat(64) }, 412);
+  await control(queued, "stop", { override: true }, 400);
+  await control(queued, "stop");
+  await control(queued, "stop");
+  await control(queued, "resume", {}, 412);
+  await restart().tick();
+  assert.equal((await page()).live.pending.status, "cancelled");
+  assert.equal(sessions.size, 0);
+  assert.equal(sends.length, 0);
+  assert.equal((await call("document")).document.text, original);
+});
+
+test("#232 after one read only the verified original checkpoint can resume, once", async t => {
+  const { page, submit, control, worker, restart, sessions, reads, sends, collect, settings } = await setup(t, true);
+  await submit(await page());
+  await worker.tick();
+  const paused = await page(), p = paused.live.pending;
+  assert.equal(p.status, "interrupted", JSON.stringify(p));
+  assert.equal(p.canResume, true);
+  assert.deepEqual(p.settings, settings);
+  assert.equal(p.attempt, 1);
+  assert.equal(p.steps.at(-1).state, "confirmed");
+  assert.match(p.steps.at(-1).source, /coverage/);
+  assert.equal(p.retry.length, 2);
+  assert.equal(sends.length, 1);
+  const [[key, host]] = sessions;
+  sessions.delete(key);
+  assert.equal((await page()).live.pending.canResume, false);
+  await control(paused, "resume", {}, 412);
+  sessions.set(key, host);
+  await restart().tick();
+  assert.equal(reads.length, 1);
+  await control(paused, "resume", { settings: p.retry[1].id }, 400);
+  await control(paused, "resume");
+  await control(paused, "resume");
+  await Promise.all([restart().tick(), worker.tick()]);
+  const done = await page();
+  assert.equal(done.live.pending.status, "ready", JSON.stringify(done.live.pending));
+  assert.equal(done.live.pending.receipt, p.receipt);
+  assert.equal(done.live.pending.attempt, 2);
+  assert.equal(sessions.size, 1);
+  assert.equal(sends.length, 2);
+  assert.equal(reads.length, 1);
+  const stored = await collect(done);
+  assert.equal(stored.turns.length, 1);
+  assert.equal(stored.turns[0].live.steps[1].source, p.steps[1].source);
+  assert.equal(stored.turns[0].live.steps[0].destination, p.steps[0].destination);
+});
+
+test("#232 retry changes the reviewed model in a new session and transfers only the preview", async t => {
+  const { page, submit, message, worker, restart, control, sessions, parents, sends, collect, alternatives } = await setup(t, true);
+  const initial = await page();
+  await submit(initial, message(initial, "Old instruction"));
+  await worker.tick();
+  const paused = await page(), p = paused.live.pending;
+  const [old, next] = p.retry;
+  assert.equal(next.model, "review-model");
+  assert.equal(next.context, "Explain the selection with citations.\n\n" + roadDraft);
+  await control(paused, "retry", { reference: old.reference, settings: next.id, transfer: true }, 412);
+  const retry = { reference: next.reference, settings: next.id, transfer: true };
+  const queued = await control(paused, "retry", retry);
+  await control(paused, "retry", retry, 412);
+  assert.equal(queued.live.pending.parent, p.receipt);
+  assert.equal(queued.live.pending.settings.effort, "high");
+  assert.equal(sends.length, 1);
+  await restart().tick();
+  const done = await page();
+  assert.equal(done.live.pending.status, "ready", JSON.stringify(done.live.pending));
+  assert.notEqual(done.live.pending.receipt, p.receipt);
+  assert.equal(done.live.pending.attempt, 1);
+  assert.equal(sessions.size, 2);
+  assert.equal(parents.get([...sessions.keys()][1]), p.receipt);
+  assert.equal(sends.length, 3);
+  assert.ok(sends[1].includes("Explain the selection"));
+  assert.ok(sends.slice(1).every(s => !s.includes("Old instruction") && !s.includes("PRIVATE_")));
+  assert.equal((await collect(done)).turns[0].live.model, next.model);
+  alternatives.length = 0;
+  assert.deepEqual((await page()).turns, []);
+  assert.equal(sends.length, 3);
+});
+
+test("#232 omitted context waits for new input and source cuts survive the new registration", async t => {
+  const { page, submit, message, worker, restart, control, sends, reads, sessions, f } = await setup(t, true);
+  const initial = await page();
+  await submit(initial, message(initial, "Old instruction"));
+  await worker.tick();
+  const p = await page();
+  const source = p.live.pending.limits.find((l: any) => l.kind === "source" && l.label.includes("coverage"));
+  const narrowed = await control(p, "restrict", { limit: source.id });
+  assert.deepEqual(narrowed.live.pending.restrictions, [source.label]);
+  assert.equal(narrowed.live.pending.canResume, false);
+  assert.ok(!narrowed.live.sources.includes(source.label));
+  // Neither a delegated child nor its descendants can fall back to Legacy.
+  let parent = [...sessions.keys()][0];
+  for (const session of ["child", "grandchild"]) {
+    registerSession(f.cfg, { session, parent, issue: 42, repo: f.repo, owner: "owner" });
+    assert.ok(executionHeld(f.cfg, session));
+    parent = session;
+  }
+  const [option] = narrowed.live.pending.retry;
+  const waiting = await control(narrowed, "retry", { reference: option.reference, settings: option.id, transfer: false });
+  assert.equal(waiting.live.pending.status, "retry");
+  assert.equal(waiting.live.decision, undefined);
+  await restart().tick();
+  assert.equal(sends.length, 1);
+  await submit(waiting, message(waiting, "New instruction"));
+  await restart().tick();
+  const result = (await page()).live.pending;
+  assert.equal(result.status, "restricted", JSON.stringify(result));
+  assert.deepEqual(result.restrictions, [source.label]);
+  assert.equal(sends.length, 2);
+  assert.equal(reads.length, 1);
+  assert.ok(sends[1].includes("New instruction") && !sends[1].includes("Old instruction"));
+});
+
+test("#232 stopping during send signals the provider and preserves unknown across restart", async t => {
+  const { page, submit, control, worker, respond, restart, sends, reads, save, call } = await setup(t);
+  const started = Promise.withResolvers<void>();
+  let aborted = false;
+  respond.next = async (_body, _tools, signal, delta) => {
+    delta("PRIVATE_PARTIAL");
+    started.resolve();
+    await new Promise(resolve => signal.addEventListener("abort", resolve, { once: true }));
+    aborted = true;
+    throw Error("Lost reply");
+  };
+  const queued = await submit(await page());
+  const running = worker.tick();
+  await Promise.race([running, started.promise]);
+  assert.equal((await page()).live.pending.steps[0].state, "sent");
+  await control(queued, "stop");
+  await running;
+  assert.equal(aborted, true);
+  restart().recover();
+  await restart().tick();
+  const lost = await page(), p = lost.live.pending;
+  assert.equal(p.status, "uncertain", JSON.stringify(p));
+  assert.equal(p.steps[0].state, "unknown");
+  assert.equal(p.canResume, false);
+  assert.deepEqual(p.retry, []);
+  await control(lost, "resume", {}, 412);
+  await submit(lost, undefined, 412);
+  assert.doesNotMatch(JSON.stringify(lost), /PRIVATE_/);
+  assert.equal(sends.length, 1);
+  assert.equal(reads.length, 0);
+  await save("Manually revised");
+  assert.equal((await call("document")).document.text, "Manually revised");
+});
+
+test("#232 settings are pinned at submission and before pickup", async t => {
+  const { page, submit, control, restart, sends, settings, sessions } = await setup(t);
+  const initial = await page();
+  settings.effort = "high";
+  await submit(initial, undefined, 412);
+  await submit(await page());
+  settings.effort = "normal";
+  await restart().tick();
+  const stale = await page();
+  assert.equal(stale.live.pending.status, "stale");
+  assert.equal(stale.live.pending.settings.effort, "high");
+  await control(stale, "stop");
+  assert.equal(sends.length, 0);
+  assert.equal(sessions.size, 0);
+});
+
+test("#232 an expired checkpoint and revoked parent cannot authorise transfer", async t => {
+  const { page, submit, worker, control, f, sessions, sends, restart, call, original, task } = await setup(t, true);
+  await submit(await page());
+  await worker.tick();
+  const paused = await page();
+  assert.ok(paused.live.pending.canResume);
+  f.clock.now += task.limits.durationMs + 1;
+  const expired = await page();
+  assert.equal(expired.live.pending.canResume, false);
+  await control(expired, "resume", {}, 412);
+  const [option] = expired.live.pending.retry;
+  await control(expired, "retry", { settings: option.id, reference: option.reference, transfer: true });
+  const parent = [...sessions.values()][0].session();
+  decideFossSession(f.cfg, "owner", f.item.project, parent, "revoke", f.now());
+  assert.equal((await page()).live.mode, "unavailable");
+  await restart().tick();
+  assert.equal(sessions.size, 1);
+  assert.equal(sends.length, 1);
+  assert.equal((await call("document")).document.text, original);
+});
+
+test("#232 owner limits exclude model, provider, destination and tool before use", async t => {
+  for (const kind of ["model", "provider", "destination", "tool"]) {
+    const { page, submit, control, restart, sends, reads } = await setup(t, true);
+    const queued = await submit(await page());
+    const item = queued.live.pending.limits.find((l: any) => l.kind === kind);
+    const narrowed = await control(queued, "restrict", { limit: item.id });
+    await control(narrowed, "restrict", { limit: item.id }, 412);
+    assert.deepEqual(narrowed.live.pending.restrictions, [item.label]);
+    await restart().tick();
+    const result = (await page()).live.pending;
+    assert.equal(result.status, "restricted", JSON.stringify(result));
+    assert.equal(result.steps.at(-1).state, "refused");
+    assert.equal(sends.length, kind === "tool" ? 1 : 0);
+    assert.equal(reads.length, 0);
+  }
 });
