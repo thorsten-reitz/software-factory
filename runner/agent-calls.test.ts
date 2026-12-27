@@ -4,6 +4,11 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { historyScope } from "../admin/workspace-links.ts";
 import { recordingAgent } from "./agent-calls.ts";
+import { processLimits, projectCalls, registerSession, requestLimit } from "./agent-limits.ts";
+import { executionRunner, type ExecutionHost, type ExecutionSpec } from "./execution-runner.ts";
+import type { EffectClaim } from "./execution-effects.ts";
+import { fingerprint } from "./security-action-events.ts";
+import { policyWorkItem } from "./security-work-item.ts";
 import { resolveMandate, validExecution, type AgentJob, type AgentMandate } from "./agent-mandates.ts";
 import { agentRoutes, routeStatus, type AgentRoute } from "./agent-routes.ts";
 import { actionFixture } from "./security-action-fixture.ts";
@@ -243,4 +248,137 @@ test("#180 every supported route is a test recording, never an unmediated or liv
     assert.equal(routeStatus("recording", "staging", route), "unsupported");
     assert.equal(routeStatus("recording", "production", route), "unsupported");
   }
+});
+
+function execution(f: Awaited<ReturnType<typeof example>>) {
+  const plans = new Map<string, ExecutionSpec>();
+  const host: ExecutionHost = { ...f.host, queued: () => [...plans.keys()], work: key => plans.get(key)! };
+  function plan(key: string, patch: Partial<ExecutionSpec> = {}) {
+    plans.set(key, {
+      mode: "initial", runtime: "recording", role: "builder", model, verified: true,
+      task: "roads", head: "head-1", checkpoint: "checkpoint-1",
+      steps: f.steps.map(s => ({ ...s, step: s.key })), ...patch,
+    });
+  }
+  return { host, plan };
+}
+
+for (const lost of ["report", "handover"]) test("#182 reconcile a lost " + lost + " reply after restart without repeating either write", async t => {
+  const f = await example(t);
+  const report = f.add("report"), handover = f.add("handover");
+  const { host, plan } = execution(f);
+  plan("publish");
+  const destination: EffectClaim[] = [];
+  host.recorded = async claim => {
+    destination.push(claim);
+    if (claim.request === fingerprint("request-" + lost)) throw Error("Lost acknowledgement");
+  };
+  const runner = executionRunner(host);
+  assert.ok(runner.queue("publish"));
+  if (lost === "handover") assert.equal((await runner.dispatch("publish")).status, "queued");
+  const uncertain = await runner.dispatch("publish");
+  assert.equal(uncertain.status, "unknown");
+  assert.equal(uncertain.last?.operation, lost === "handover" ? "transfer" : undefined);
+  const restarted = executionRunner(host);
+  assert.equal((await restarted.dispatch("publish")).status, "unknown");
+  assert.equal((await restarted.investigate("publish")).status, "unknown");
+  host.observe = async query => {
+    const receipt = destination.find(d => d.effect === query.effect);
+    if (!receipt) return;
+    const { effect, attempt, binding } = receipt;
+    return { effect, attempt, binding, at: f.now(), evidence: fingerprint(receipt), final: true, result: "changed" };
+  };
+  const resolved = await restarted.investigate("publish");
+  assert.equal(resolved.status, lost === "report" ? "queued" : "confirmed");
+  const done = await restarted.dispatch("publish");
+  assert.equal(done.status, "confirmed");
+  assert.equal(done.last?.operation, "handover");
+  const calls = projectCalls(host, "owner", { repo: ra, workItem: policyWorkItem(ra, "issue", 42),
+    revision: f.revision }, new Map());
+  assert.deepEqual(calls?.map(c => c.group), ["changes", "changes"]);
+  assert.equal((await executionRunner(host).dispatch("publish")).status, "confirmed");
+  assert.deepEqual(destination.map(d => d.request), [report, handover].map(r => fingerprint(r.record.request)));
+  assert.equal(f.received.length, 0);
+});
+
+test("#182 revoking triage after analysis holds the recommendation while a separate improvement mandate still works", async t => {
+  const f = await example(t, job);
+  const { host, plan } = execution(f);
+  const analysis = f.add("model");
+  f.derive(f.add("triage"), "model-output", "recommendation", "Review the dependency.");
+  f.mandate.reads.push("recommendation");
+  plan("dependency", { job });
+
+  const other = { ...improve, session: "improvement-42" };
+  registerSession(f.cfg, { session: other.session!, repo: ra, issue: 42, owner: "owner" });
+  const proposal = f.add("improvement");
+  proposal.record = { ...proposal.record, session: other.session, attempt: "attempt-2", correlation: "proposal-42",
+    initiator: { job: other.job } };
+  f.derive(proposal, "summary", "approved-summary", "Checked connectivity.");
+  f.derive(proposal, "model-output", "proposal", "Review the proposal.");
+  const permission = grant(other, f.now());
+  permission.reads.push("approved-summary", "proposal");
+  f.cfg.agentExecution!.mandates.push(permission);
+  plan("improve", { job: other, steps: [{ key: "improvement", route: "improvement", step: "propose" }] });
+
+  const calls: string[] = [];
+  host.recorded = async claim => { calls.push(claim.request); };
+  const runner = executionRunner(host);
+  assert.ok(runner.queue("dependency"));
+  assert.ok(runner.queue("improve"));
+  assert.equal((await runner.dispatch("dependency")).status, "queued");
+  f.mandate.revoked = true;
+  runner.recheck();
+  assert.equal(runner.status("dependency").reason, "revoked");
+  assert.equal((await runner.dispatch("dependency")).status, "blocked");
+  assert.equal((await runner.dispatch("improve")).status, "confirmed");
+  assert.deepEqual(calls, [analysis, proposal].map(r => fingerprint(r.record.request)));
+});
+
+test("#182 an owner tool restriction during cooldown prevents the resumed call, including before request processing", async t => {
+  const f = await example(t);
+  const { host, plan } = execution(f);
+  const first = f.add("write-note", "first"), next = f.add("write-note", "next");
+  plan("initial");
+  const calls: string[] = [];
+  host.recorded = async claim => { calls.push(claim.effect); };
+  const runner = executionRunner(host);
+  assert.ok(runner.queue("initial"));
+  assert.equal((await runner.dispatch("initial")).status, "queued");
+  for (const facts of [first, next]) {
+    facts.record.attempt = "attempt-2";
+    facts.record.request += "-resume";
+  }
+  plan("resume", { mode: "resume", previous: "initial", notBefore: f.now() + 60_000 });
+  assert.ok(runner.queue("resume"));
+  assert.equal((await runner.dispatch("resume")).status, "queued");
+  const item = { repo: ra, workItem: policyWorkItem(ra, "issue", 42), revision: f.revision };
+  const history = projectCalls(host, "owner", item, new Map([["write-note", "OFF note"]]));
+  const tool = history?.flatMap(c => c.options).find(o => o.field === "tool");
+  assert.ok(tool && requestLimit(f.cfg, "owner", f.revision, ra, 42, tool.review));
+  runner.recheck();
+  assert.equal(runner.status("resume").reason, "permission");
+  processLimits(f.cfg);
+  f.clock.now += 60_000;
+  const held = await executionRunner(host).dispatch("resume");
+  assert.equal(held.status, "blocked");
+  assert.equal(held.last?.operation, "tool-write");
+  assert.equal(calls.length, 1);
+});
+
+test("#182 a replacement mandate cannot acquire an existing job on resume", async t => {
+  const f = await example(t, job);
+  const analysis = f.add("model");
+  const { host, plan } = execution(f);
+  plan("dependency", { job });
+  const runner = executionRunner(host);
+  assert.ok(runner.queue("dependency"));
+  analysis.record.attempt = "attempt-2";
+  analysis.record.request = "new-model-request";
+  plan("resume", { job, mode: "resume", previous: "dependency" });
+  f.cfg.agentExecution!.mandates = [{ ...f.mandate, revision: "replacement" }];
+  assert.equal(runner.queue("resume"), false);
+  f.cfg.agentExecution!.mandates = [f.mandate];
+  assert.ok(runner.queue("resume"));
+  assert.equal((await runner.dispatch("resume")).status, "confirmed");
 });

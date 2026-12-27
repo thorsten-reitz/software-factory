@@ -20,6 +20,7 @@ import { collectWork, historicalItem, projectWork, type QueueSources } from "./w
 import { workspaceFacts, type WorkspaceFacts } from "./workspace-facts.ts";
 import { csrfToken, postAllowed } from "./request-protection.ts";
 import { requestLimit } from "../runner/agent-limits.ts";
+import { projectExecutions, requestExecutionStop } from "../runner/execution-scope.ts";
 import { reviewDetail, type Submission } from "./workspace-review.ts";
 
 type Member = NonNullable<ReturnType<typeof workspacePrincipal>>;
@@ -297,7 +298,8 @@ export async function workspaceQuery(currentConfig: () => Config, req: Request, 
       });
       return { status: 202, body: result };
     }
-    if (url.pathname === "/workspace/security" || url.pathname === "/workspace/limits") {
+    if (["/workspace/security", "/workspace/limits", "/workspace/stop"].includes(url.pathname)) {
+      const stopping = url.pathname === "/workspace/stop";
       const limit = url.pathname === "/workspace/limits";
       const ref = param("ref"), stamp = param("stamp"), scope = param("scope"), preview = param("preview");
       const allowed = ["revision", "project", "repo", "scope", "ref", "stamp", "preview", "model", "scenario"];
@@ -306,12 +308,20 @@ export async function workspaceQuery(currentConfig: () => Config, req: Request, 
         if (option !== undefined && (!loadPolicy?.inspectAction || preview ||
             !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/.test(option))) throw new ScopeError("not-found");
       }
-      if (req.method !== (limit ? "POST" : "GET") || !revision || !project || !scope || (preview !== undefined && preview !== "1") ||
+      if (req.method !== (limit || stopping ? "POST" : "GET") || !revision || !project || !scope ||
+          (stopping && url.searchParams.size !== 5) || (preview !== undefined && preview !== "1") ||
           [...url.searchParams.keys()].some(key => !allowed.includes(key))) throw new ScopeError("not-found");
-      if (!limit && repo && ref === undefined && stamp === undefined)
+      if (!limit && !stopping && repo && ref === undefined && stamp === undefined)
         return { status: 200, body: reader.projectSecurity(project, repo, revision, scope, preview === "1", selection) };
       if (!ref || !stamp || repo !== undefined) throw new ScopeError("not-found");
       const login = req.headers.get("x-forwarded-user");
+      // A stop is scoped to a specific current item and host-generated
+      // reference. The browser cannot choose a session, actor or outcome.
+      const stopKey = (cfg: Config, stop: string) =>
+        secret(cfg) + "/workspace/stop/v1/" + revision + "/" + ref + "/" + stamp + "/" + stop;
+      const stop = stopping && /^\{"stop":"([a-f0-9]{64})"\}$/.exec(await readChoice(req) ?? "")?.[1];
+      if (stopping && (!stop || !login || !postAllowed(currentConfig(), req, stopKey(currentConfig(), stop), login)))
+        throw new ScopeError("denied");
       const key = (cfg: Config, review: string) =>
         secret(cfg) + "/workspace/limits/v1/" + revision + "/" + ref + "/" + stamp + "/" + review;
       const review = limit && /^\{"review":"([a-f0-9]{64})"\}$/.exec(await readChoice(req) ?? "")?.[1];
@@ -320,6 +330,20 @@ export async function workspaceQuery(currentConfig: () => Config, req: Request, 
       const body = await reader.work(secret, revision, queue, ref, {
         kind: "continue", stamp, scope, policy: { project, preview: preview === "1", selection },
       });
+      if (login && !limit && !preview && "repo" in body) {
+        const cfg = currentConfig(), target = workLinks(() => secret(cfg)).resolve(ref);
+        if (target?.type === "issue" && target.number) {
+          if (stop) {
+            if (!postAllowed(cfg, req, stopKey(cfg, stop), login) ||
+                !requestExecutionStop(cfg, login, revision, body.repo, target.number, stop, project)) throw new ScopeError("stale");
+            return { status: 202, body: { status: "requested" } };
+          }
+          const rows = projectExecutions(cfg, login, revision, body.repo, target.number, project);
+          if (rows.length) Object.assign(body, { executions: rows.map(row => row.stop
+            ? { ...row, token: csrfToken(stopKey(cfg, row.stop), login) } : row) });
+        }
+      }
+      if (stopping) throw new ScopeError("denied");
       if (login && "agent" in body && body.agent) {
         const cfg = currentConfig();
         const options = body.agent.calls?.flatMap(call => call.options.filter(o => !o.state)) ?? [];

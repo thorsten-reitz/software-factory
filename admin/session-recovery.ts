@@ -1,4 +1,5 @@
 import { runModel, type Config } from "../runner/config.ts";
+import { legacyGate } from "../runner/agent-gate.ts";
 import { getState, type IssueState } from "../runner/issues.ts";
 import { listContainers } from "../runner/jobs.ts";
 import { recoveryDecision, RecoveryError } from "../runner/recovery.ts";
@@ -21,6 +22,7 @@ const messages = {
   limited: ["Nutzungslimit erreicht, bis dahin startet nichts. Eine Anfrage wartet darauf:", "Usage limit reached, nothing starts until then. A request waits for it:"],
   held: ["Die Factory oder dieses Repo ist angehalten. Eine Anfrage wartet bis zur Freigabe.", "The factory or this repository is on hold. A request waits for the release."],
   on_hold: ["Nach dem Umzug angehalten. Zuerst das Issue auf dem Board freigeben.", "Held after the move. Release the issue on the board first."],
+  restricted: ["Dieser Runner darf die Sitzung nicht fortsetzen. Die Ausführungsrechte prüfen.", "This runner cannot continue the session. Check its execution permissions."],
   confirm_account: ["Die Anmeldung beim Anbieter war fehlgeschlagen. Fortsetzen bestätigt, dass dasselbe Konto wieder funktioniert.",
     "Provider authentication failed. Resume confirms that the same account works again."],
   stale: ["Status oder Pull Request passt nicht mehr. Issue und PR prüfen.", "This session is no longer current. Check the issue and pull request."],
@@ -68,8 +70,10 @@ async function controls(cfg: Config, store: SessionStore, s: Session, state: Iss
   if (state.delivery) return eligibility(lang, "waiting", "publishing");
   if (stopRequested(cfg, repo, issue)) return eligibility(lang, "waiting", "stopping");
   const pending = pendingRecovery(cfg, repo, issue);
-  if (pending) return { ...eligibility(lang, "queued"), queued: pending.sessionId === sessionId ?
+  const allowed = legacyGate(cfg, repo, sessionId, pending?.action).allowed;
+  if (pending) return { ...(allowed ? eligibility(lang, "queued") : eligibility(lang, "blocked", "restricted")), queued: pending.sessionId === sessionId ?
     { action: pending.action, model: pending.model, at: new Date(pending.at).toISOString() } : undefined };
+  if (!legacyGate(cfg, repo, sessionId, "retry").allowed) return eligibility(lang, "blocked", "restricted");
   const hold = recoveryHold(cfg, repo);
   try {
     const remote = await readRemote(repo, issue, true);
@@ -83,6 +87,7 @@ async function controls(cfg: Config, store: SessionStore, s: Session, state: Iss
     const retry = recoveryDecision(store, state, { ...request, action: "retry" });
     const models = retryModels(cfg, s, state);
     const canRetry = retry.action === "retry" && retry.parentSessionId === sessionId && !!models.length;
+    if (!allowed) return { ...eligibility(lang, "blocked", "restricted"), token, canRetry, models, defaultModel: runModel(cfg, phase, "retry").model };
     const decision = recoveryDecision(store, state, { ...request, action: "resume" });
     let view = eligibility(lang, "blocked", s.status === "failed" ? "failed" : decision.code);
     if (decision.action === "wait") {
@@ -136,7 +141,7 @@ export async function requestRecovery(cfg: Config, login: string, body: any) {
       Object.keys(body).some(k => !["repo", "issue", "sessionId", "action", "token", "model"].includes(k))) return false;
   const store = sessions(cfg);
   const s = store.load(sessionId);
-  if (s.repo !== repo || s.issue !== issue) return false;
+  if (s.repo !== repo || s.issue !== issue || !legacyGate(cfg, repo, sessionId, action).allowed) return false;
   if ((await listContainers()).some(c => c.repo === repo && c.issue === issue)) return false;
   const view = await controls(cfg, store, s, getState(cfg, repo, issue), "en");
   if (view.token !== token || !(action === "resume" ? view.canResume : view.canRetry && view.models.includes(model))) return false;
@@ -144,7 +149,7 @@ export async function requestRecovery(cfg: Config, login: string, body: any) {
     const state = getState(cfg, repo, issue);
     return current.status === s.status && current.attempts.at(-1) === s.attempts.at(-1) &&
       !state.active && !state.delivery && (state.resume?.sessionId ?? state.lastSession) === sessionId &&
-      !stopRequested(cfg, repo, issue) &&
+      !stopRequested(cfg, repo, issue) && legacyGate(cfg, repo, sessionId, action).allowed &&
       enqueueRecovery(cfg, { repo, issue, sessionId, token, phase: s.phase, action, model, login, at: Date.now() });
   });
 }

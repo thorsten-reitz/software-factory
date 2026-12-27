@@ -5,6 +5,8 @@ import { fossPolicy } from "../runner/security-foss.ts";
 import type { PolicyInspection } from "../runner/security-inspection.ts";
 import { resolvePolicy, type PolicyScope } from "../runner/security-policy.ts";
 import { createHandler } from "./main.ts";
+import { CALLS_JS } from "./workspace-calls-view.ts";
+import { EXECUTION_JS } from "./workspace-execution-view.ts";
 import { historyScope } from "./workspace-links.ts";
 import { host } from "./workspace-queue-tests.ts";
 import type { PolicyLoad } from "./workspace-security.ts";
@@ -224,4 +226,41 @@ test("#166 production defaults are read-only and distinguish missing, switched o
   assert.deepEqual(await get("audit", path, 503, failed), { error: "unavailable" });
   const drift = serve(() => { cfg.securityProfiles = { mode: "foss" }; return { now }; });
   await get("audit", path, 409, drift);
+});
+
+test("#182 all six execution states show safe guidance, including observation-only unknown results", () => {
+  const states = [
+    ["queued", "waiting", "Queued", "In der Warteschlange"],
+    ["stopped", "cancelled", "Stopped", "Gestoppt"],
+    ["blocked", "policy", "Blocked", "Gesperrt"],
+    ["in-flight", "running", "In flight", "In Ausführung"],
+    ["unknown", "uncertain", "Outcome unknown", "Ergebnis unbekannt"],
+    ["confirmed", "received", "Confirmed", "Bestätigt"],
+  ];
+  const at = Date.UTC(2027, 0, 1);
+  for (const lang of ["en", "de"]) {
+    const labels: string[] = [], values: string[] = [];
+    const el = (_tag: string, value: string, cls: string) => {
+      if (cls === "execution-status") labels.push(value);
+      return { dataset: {}, append() {}, setAttribute() {} };
+    };
+    const line = (_box: unknown, _field: string, value: string) => values.push(value);
+    const notes: string[] = [];
+    const show = new Function("el", "line", "note", "button", CALLS_JS + EXECUTION_JS + "; return executionPanel;")(
+      el, line, (message: string) => notes.push(message), () => assert.fail("no controls on read-only views"));
+    show(states.map(([status, reason]) => ({
+      status, reason, at, correlation: "1234abcd", stopRequested: status === "in-flight" || status === "unknown",
+      last: status === "queued" ? undefined : { operation: "tool-write", at, result: "changed" },
+    })), lang);
+    assert.deepEqual(labels, states.map(s => s[lang === "en" ? 2 : 3]));
+    assert.equal(notes.length, 2);
+    assert.match(notes[0], lang === "en" ? /Stop requested/ : /Stopp angefordert/);
+    assert.equal(values.length, 5 * states.length);
+    assert.ok(values.every(Boolean));
+    const details = values.join(" ");
+    assert.match(details, lang === "en" ? /No effect confirmed/ : /Keine Wirkung bestätigt/);
+    assert.match(details, lang === "en" ? /Tool write · Change confirmed/ : /Mit Werkzeug schreiben · Änderung bestätigt/);
+    assert.match(details, lang === "en" ? /Do not retry/ : /Keine Wiederholung starten/);
+    assert.match(details, /1234abcd/);
+  }
 });

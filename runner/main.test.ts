@@ -2,6 +2,9 @@
 // Ausführen: node --test runner/main.test.ts   (Node 22.6+; braucht kein GitHub, kein Docker, keine Tokens)
 
 import { recoveryDecision, RecoveryError, runtimeBinding, retryRequested } from "./recovery.ts";
+import { registerSession, registration, sessionKey } from "./agent-limits.ts";
+import { fingerprint } from "./security-action-events.ts";
+import { executionItem, runKey, saveRun } from "./execution-scope.ts";
 import { baseline, deliver, published, receipt, checkRemote, type Remote } from "./reconciliation.ts";
 import { retryAt, providerFailure } from "./limit.ts";
 import { SessionStore } from "./sessions.ts";
@@ -4052,6 +4055,50 @@ async function recoveryPage() {
   const run = () => tickGate({ dataDir: config.dataDir, labels: ["factory", "factory:paused"], extra: config });
   return { ...session, config, get, views, post, first, run };
 }
+
+function supervise(config: Config, session: string) {
+  const id = runKey(session);
+  registerSession(config, { session, repo: "a/b", issue: 7, owner: "operator" });
+  saveRun(config, { id, at: 1, session: sessionKey(session), attempt: id, item: executionItem("a/b", 7), principal: id,
+    project: id, repo: fingerprint("a/b"), correlation: id, checkpoint: id, plan: id, mode: "initial", limits: [],
+    registration: fingerprint(registration(config, sessionKey(session))),
+    steps: [{ operation: "model", route: "model", request: id, effect: id, basis: id }] });
+}
+
+test("#182 a newly supervised pause blocks queued and scheduled recovery, direct retries and deferred comments", async () => {
+  const { config, store, sessionId, views, post, run } = await recoveryPage();
+  assert.equal((await post()).status, 200);
+  supervise(config, sessionId);
+  const [view] = await views();
+  assert.deepEqual([view.eligibility, view.canResume, view.canRetry, view.token], ["blocked", false, false, ""]);
+  assert.equal((await run()).run, undefined);
+  assert.equal((await post({ action: "cancel" })).status, 200);
+  assert.equal((await post()).status, 409);
+  assert.equal((await post({ action: "retry", model: "haiku" })).status, 409);
+  assert.equal((await run()).run, undefined);
+  const state = getState(config, "a/b", 7);
+  for (const mode of ["resume", "retry"] as const)
+    await assert.rejects(launch(config, "a/b", issue([]), "build", mode), /per-call/);
+  assert.equal(store.load(sessionId).attempts.length, 1);
+  const delivery = { attempt: "one", stage: "failed", marker: "failed:build", text: "private" };
+  calls.length = 0;
+  await assert.rejects(deliver(config, "a/b", issue([]), { ...state, delivery }), /held/);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(getState(config, "a/b", 7), state);
+});
+
+test("#182 a running container without the protected reservation's label is interrupted and retained", async () => {
+  const config = cfg();
+  const { sessionId, revision } = await pausedSession(config);
+  const active = { sessionId, revision, attempt: "running" };
+  setState(config, "a/b", 7, { active });
+  supervise(config, sessionId);
+  const next = await tickGate({ dataDir: config.dataDir, labels: ["factory", "factory:working"], running: "build", extra: config });
+  assert.equal(next.killed, true);
+  assert.equal(next.run, undefined);
+  assert.deepEqual(next.posted, []);
+  assert.deepEqual(next.state.active, active);
+});
 
 test("#114 after cutover, a stale running label or queued answer cannot relaunch merged or uncertain work", async () => {
   for (const [reason, label] of [["merged", "factory:paused"], ["publication_unconfirmed", "factory:working"]]) {

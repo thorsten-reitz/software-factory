@@ -21,7 +21,7 @@ const operations = ["model", "source-read", "tool-read", "tool-write", "handover
 const purposes = ["build", "accept", "check", "export", "triage", "improvement"];
 const hash = (key: string) => typeof key === "string" && /^[a-f0-9]{64}$/.test(key);
 const fail = (): never => { throw Error("Session controls unavailable"); };
-const sessionKey = (id: string) => typeof id === "string" && id ? fingerprint(["session", id]) : fail();
+export const sessionKey = (id: string) => typeof id === "string" && id ? fingerprint(["session", id]) : fail();
 const itemKey = (repo: string, issue: number) => fingerprint(policyWorkItem(repo, "issue", issue));
 
 // Store only fixed vocabulary and protected references. Pin sources by
@@ -72,7 +72,7 @@ function publish(dir: string, name: string, value: unknown) {
   }
 }
 
-function registration(cfg: Config, key: string) {
+export function registration(cfg: Config, key: string) {
   const dir = folder(cfg, key);
   if (!exists(root(cfg), true) || !exists(dir, true)) return;
   const row = read<Registration>(join(dir, "session.json"));
@@ -163,7 +163,7 @@ export function sessionDenial(cfg: Config, r: ActionRecord, refs: SourceRef[]) {
   return restricted(cfg, call.session, call);
 }
 
-function owns(cfg: Config, row: Registration, actor: string, revision: string) {
+export function owns(cfg: Config, row: Registration, actor: string, revision: string) {
   if (row.owner.toLowerCase() !== actor.toLowerCase()) return false;
   const member = workspacePrincipal(cfg, actor);
   return member?.revision === revision && member.repositories.some(r => r.repo === row.repo && r.answer)
@@ -171,7 +171,7 @@ function owns(cfg: Config, row: Registration, actor: string, revision: string) {
 }
 
 function observed(cfg: Config, row: Registration, request: Request) {
-  const records = actionJournal(cfg.dataDir).records(itemKey(row.repo, row.issue))
+  const records = actionJournal(cfg.dataDir).resolved(itemKey(row.repo, row.issue))
     .filter(e => e.decision === request.decision && e.call?.session === row.key);
   const first = records.find(e => e.type === "decision" && e.status === "allow");
   return !!first && records.length === 3 && records.every(e => e.descriptor === first.descriptor &&
@@ -183,7 +183,7 @@ function observed(cfg: Config, row: Registration, request: Request) {
 // The workspace can only append an exact request selected from the fresh
 // projection. The runner independently resolves the session, owner and grant.
 export function requestLimit(cfg: Config, actor: string, revision: string, repo: string, issue: number, review: string) {
-  for (const event of actionJournal(cfg.dataDir).records(itemKey(repo, issue))) {
+  for (const event of actionJournal(cfg.dataDir).resolved(itemKey(repo, issue))) {
     if (event.type !== "outcome" || !event.call) continue;
     const row = registration(cfg, event.call.session);
     if (!row || row.repo !== repo || row.issue !== issue || !owns(cfg, row, actor, revision)) continue;
@@ -229,7 +229,7 @@ export function projectCalls(host: Pick<ActionHost, "load" | "visible">, reader:
     const cfg = host.load();
     const member = workspacePrincipal(cfg, reader);
     if (member?.revision !== item.revision || !member.repositories.some(r => r.repo === item.repo)) return;
-    const rows = actionJournal(cfg.dataDir).records(fingerprint(item.workItem));
+    const rows = actionJournal(cfg.dataDir).resolved(fingerprint(item.workItem));
     const grouped = new Map<string, typeof rows>();
     for (const row of rows) {
       const events = grouped.get(row.decision) ?? [];

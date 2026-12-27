@@ -2,7 +2,8 @@
 import { createHash, randomUUID } from "node:crypto";
 import { linkSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { isPaused, modelConfigErrors, runModel, type Comment, type Config, type Phase } from "./config.ts";
+import { currentConfig, isPaused, modelConfigErrors, runModel, type Comment, type Config, type Phase } from "./config.ts";
+import { legacyGate } from "./agent-gate.ts";
 import { containerName, heldUntil, stopRequests } from "./control.ts";
 import { boardComment, getState, GITHUB_LOGIN, isFactoryComment, isTrusted, loginOf, stageOf, type IssueState } from "./issues.ts";
 import { limitUntil } from "./limit.ts";
@@ -116,16 +117,22 @@ export function clearRequests(cfg: Config, repo: string, issue: number) {
 }
 
 /** Still valid as a request: well-formed and from someone who may ask. It has no expiry; the token decides at launch. */
-export function requestCurrent(cfg: Config, repo: string, issue: number, r: RecoveryRequest) {
-  return r.repo === repo && r.issue === issue && cfg.repos.includes(repo) && GITHUB_LOGIN.test(r.login) &&
-    cfg.admin?.users.some(u => u.toLowerCase() === r.login.toLowerCase()) && isTrusted(cfg, r.login, repo) &&
+export function recoveryOperator(cfg: Config, repo: string, login: string) {
+  return cfg.repos.includes(repo) && GITHUB_LOGIN.test(login) &&
+    cfg.admin?.users.some(u => u.toLowerCase() === login.toLowerCase()) && isTrusted(cfg, login, repo);
+}
+
+export function requestCurrent(snapshot: Config, repo: string, issue: number, r: RecoveryRequest) {
+  const cfg = currentConfig(snapshot);
+  return r.repo === repo && r.issue === issue && recoveryOperator(cfg, repo, r.login) &&
     ["build", "check", "accept"].includes(r.phase) && (r.action === "resume" || r.action === "retry") &&
     typeof r.sessionId === "string" && Number.isFinite(r.at);
 }
 
 // Re-read the local owner after asynchronous preparation, immediately before reserving a new attempt.
-export function checkRequest(cfg: Config, repo: string, issue: number, r: RecoveryRequest, remote: Remote, revision: string) {
-  if (!requestCurrent(cfg, repo, issue, r)) return false;
+export function checkRequest(snapshot: Config, repo: string, issue: number, r: RecoveryRequest, remote: Remote, revision: string) {
+  const cfg = currentConfig(snapshot);
+  if (!requestCurrent(cfg, repo, issue, r) || !legacyGate(cfg, repo, r.sessionId, r.action).allowed) return false;
   const state = getState(cfg, repo, issue);
   const s = sessions(cfg).load(r.sessionId);
   return s.repo === repo && s.issue === issue && s.phase === r.phase && !!r.token &&

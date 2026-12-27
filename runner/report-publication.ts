@@ -1,6 +1,6 @@
 import { legacyEffects, requireLegacy } from "./agent-gate.ts";
 import { randomUUID } from "node:crypto";
-import type { Comment, Config, Container, Issue } from "./config.ts";
+import { currentConfig, type Comment, type Config, type Container, type Issue } from "./config.ts";
 import { syncBoard } from "./board.ts";
 import { comment, factoryLoginFor, getState, lastFactoryComment, MARK, reworksSinceApproval, sameLogin, setStage, setState,
   stageOf, type IssueState, type Reservation } from "./issues.ts";
@@ -8,7 +8,7 @@ import { readRemote, receipt, RESEND_MS, type Delivery, type Remote } from "./re
 import { reportIdentity, requireReport, type ReportEvent } from "./report-events.ts";
 import { reportText } from "./report-text.ts";
 import { revisionOf } from "./session-work.ts";
-import { gh } from "./shell.ts";
+import { checkedEffects, gh } from "./shell.ts";
 
 export type Publication = {
   identity: string; revision: string; from: string; key: string; needs: number[];
@@ -48,7 +48,7 @@ export async function prepareReport(cfg: Config, c: Container, ref: Reservation,
   requireLegacy(cfg, repo, ref.sessionId);
   const issue = openIssue(cfg, repo, n, remote);
   const from = phase === "check" ? "checking" : phase === "build" ? "working" : "accepting";
-  if (stageOf(issue) !== from || reportIdentity(cfg, repo) !== r.identity) throw Error("Report superseded");
+  if (stageOf(issue) !== from || reportIdentity(currentConfig(cfg), repo) !== r.identity) throw Error("Report superseded");
   requireReport(!event.progress && !ref.stop && ref.attempt === event.attempt && event.phase === phase &&
     await revisionOf(cfg, repo, issue) === ref.revision);
   const publication: Publication = { identity: r.identity, from, revision: ref.revision, key: randomUUID(), needs: event.needs };
@@ -91,7 +91,10 @@ export function currentReport(cfg: Config, repo: string, issue: Issue, gate: Non
 // checks both receipts and the current target before making any remaining writes.
 export async function deliverReport(cfg: Config, repo: string, n: number, now = Date.now()) {
   const state = getState(cfg, repo, n);
-  return legacyEffects(cfg, repo, state.lastSession, () => publish(cfg, repo, n, state, now));
+  const identity = state.delivery?.report?.identity;
+  return legacyEffects(cfg, repo, state.resume?.sessionId ?? state.lastSession, () => checkedEffects(() => {
+    if (reportIdentity(currentConfig(cfg), repo) !== identity) throw Error("No matching controller publication");
+  }, () => publish(cfg, repo, n, state, now)));
 }
 
 async function publish(cfg: Config, repo: string, n: number, state: IssueState, now: number) {

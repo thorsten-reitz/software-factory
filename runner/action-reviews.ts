@@ -130,7 +130,7 @@ function recordedState(host: ActionHost, p: Plan, row: ReviewRow): ReviewState {
   const root = host.load().dataDir;
   const request = reviewStore(root).claimed(p.scope);
   if (!request) return state;
-  const events = actionJournal(root).records(row.request.item)
+  const events = actionJournal(root).resolved(row.request.item)
     .filter(e => e.request === request && e.approval === p.scope);
   const attempts = events.filter(e => e.type === "attempt");
   const outcomes = events.filter(e => e.type === "outcome");

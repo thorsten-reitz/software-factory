@@ -17,8 +17,9 @@ import { digest } from "./security-manifest.ts";
 import { localPolicy } from "./security-local.ts";
 import { resolvePolicy, type PolicyAction, type PolicyScope } from "./security-policy.ts";
 import type { Evidence } from "./security-evidence.ts";
-import { actionJournal, fingerprint, type Result } from "./security-action-events.ts";
+import { actionJournal, fingerprint, type ActionEvent, type Result } from "./security-action-events.ts";
 import { callContext, projectCalls, sessionDenial } from "./agent-limits.ts";
+import { executionHeld } from "./execution-scope.ts";
 import type { CallControl } from "./agent-calls.ts";
 import { resolveMandate } from "./agent-mandates.ts";
 
@@ -55,6 +56,14 @@ export type ActionFacts = {
 export type ActionHost = {
   load: () => Config; now: () => number;
   control?: CallControl;
+  // Trusted runner only. A session enrolled in execution recovery cannot
+  // be sent through an older, unguarded dispatch path.
+  execution?: {
+    reference?: ActionEvent["execution"];
+    check: (key: string, cfg: Config, facts: ActionFacts, basis: string, approval?: string, grant?: string) => boolean;
+    claim: (key: string, request: string) => boolean;
+    recorded: (key: string) => Promise<void>;
+  };
   review?: ReviewAuthority;
   lookup: (key: string) => ActionFacts;
   lineage: (request: ActionRecord) => Pick<ProvenanceRequest, "lookup" | "current" | "review">;
@@ -263,6 +272,9 @@ function assess(host: ActionHost, key: string) {
       }
     }
   }
+  if (host.execution && review.size && !plan) denied.add("unavailable");
+  if (host.execution ? !host.execution.check(key, cfg, facts, fingerprint({ descriptor, approval: plan?.scope }), plan?.scope, grant)
+      : executionHeld(cfg, r.session)) denied.add("authority");
   const status: "deny" | "review" | "allow" = denied.size ? "deny" : review.size ? "review" : "allow";
   const reasons = denied.size ? [...denied] : review.size ? [...review] : ["allowed"];
   const summary = {
@@ -337,6 +349,7 @@ export function actionService(host: ActionHost) {
         format: "factory-action-event/v1" as const, request: fingerprint(d.request),
         decision: randomUUID(), correlation: fingerprint(d.correlation),
         call: callContext(r, d.sources.refs, d.phase),
+        ...(host.execution?.reference && { execution: host.execution.reference }),
         ...(plan && { approval: plan.scope, grant: d.grant }),
         sources: d.sources.refs.map(ref => fingerprint(ref)),
         descriptor: fingerprint(d), actor: fingerprint(d.initiator), service: fingerprint(d.service),
@@ -353,6 +366,7 @@ export function actionService(host: ActionHost) {
       // A classification decision is evidence for the new derivative only.
       // It cannot be used as a publication or a call to a receiver.
       if (plan?.kind === "redaction") return summary;
+      if (host.execution && !host.execution.claim(key, references.request)) return stopped("claimed");
       if (plan?.kind === "exact" && !reviewStore(cfg.dataDir).claim(plan.scope, references.request))
         return stopped("claimed");
       try { append({ ...references, at, type: "attempt" }); }
