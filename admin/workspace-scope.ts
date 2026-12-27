@@ -18,6 +18,7 @@ import { workspacePrincipal } from "./workspace-access.ts";
 import { preferenceState } from "./workspace-preference-api.ts";
 import { deliveryRequest } from "./workspace-delivery-api.ts";
 import { assessmentRequest } from "./workspace-assessment-api.ts";
+import { documentRequest, documentSources } from "./workspace-document-api.ts";
 import { contributionRequest, resolveContribution } from "./workspace-contribution-api.ts";
 import { projectGenerations } from "./workspace-store.ts";
 import { historicalFact } from "./workspace-work-facts.ts";
@@ -154,12 +155,13 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
   }
 
   async function work(secret: (cfg: Config) => string, revision?: string, sources: QueueSources = {}, ref?: string,
-                      inspection?: Inspection) {
+                      inspection?: Inspection, workbench = false) {
     const { cfg, member } = current(revision);
     if (inspection && (!ref || !revision || inspection.scope !== historyScope(member.login, member.revision)))
       throw new ScopeError("not-found");
     const links = workLinks(() => secret(cfg));
     const target = ref === undefined ? null : links.resolve(ref);
+    if (workbench && (!revision || (target?.type !== "issue" && target?.type !== "pr"))) throw new ScopeError("not-found");
     if (target?.type === "spec" || (ref !== undefined && !target)) throw new ScopeError("not-found");
     if (inspection?.policy && target?.project !== inspection.policy.project) throw new ScopeError("not-found");
     if (inspection?.history && (target?.type !== "issue" || target.project !== inspection.history.project))
@@ -176,9 +178,17 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
     if (inspection?.review) throw new ScopeError("not-found");
     // A contribution locator also pins the repository node and project
     // lifetime. Check those even when the item appears in the live queue.
-    const reference = target?.binding && selectedRepo
+    const reference = target && (target.binding || workbench) && selectedRepo
       ? await resolveContribution(cfg, selectedRepo.repo, projectGenerations(cfg, member.revision).get(target.project)!,
-          target, () => repository(current(member.revision).member, lookup!), sources.contributions) : undefined;
+          target, () => repository(current(member.revision).member, lookup!),
+          sources.contributions ?? (workbench ? documentSources : undefined)) : undefined;
+    // A Workbench bookmark must survive the item leaving My Work. Seal the
+    // verified repository node and project lifetime just like a delivery link.
+    const requestedRef = workbench && target && !target.binding && reference ? ref : undefined;
+    if (requestedRef && target && reference) {
+      ref = links.linksFor([target.project], target.repo, target.type, target.number, target.id,
+        { repoId: reference.repoId, generation: projectGenerations(cfg, member.revision).get(target.project)! })[0].ref;
+    }
     const snapshotOnly = (incomplete: boolean): Awaited<ReturnType<typeof collectWork>> => ({
       facts: new Map(), incomplete, drafts: [], draftsAvailable: false, draftTarget: false, reviews: undefined,
     });
@@ -192,7 +202,7 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
     const scope = repository(fresh.member, lookup);
     const selection = selectionFor(queue.items, inputs.facts, target, ref);
     const { login, revision: active, projects, incomplete } = queue;
-    const response = { login, revision: active, projects, incomplete,
+    const response = { login, revision: active, projects, incomplete, ...(requestedRef && { requestedRef }),
       ...(!inspection && preferenceState(fresh.cfg, fresh.member, lookup.project)) };
     // The same projection drives presentation and a separate inspection.
     // Nothing from the browser can supply a destination, principal or role.
@@ -296,7 +306,11 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
     return contributionRequest(current, req, params, secret, sources);
   }
 
-  return { projects, item, work, projectSecurity, deliveries, contributions };
+  function document(req: Request, params: URLSearchParams, secret: (cfg: Config) => string, sources?: QueueSources) {
+    return documentRequest(current, req, params, secret, sources);
+  }
+
+  return { projects, item, work, projectSecurity, deliveries, contributions, document };
 }
 
 async function readChoice(req: Request) {
@@ -326,6 +340,8 @@ export async function workspaceQuery(currentConfig: () => Config, req: Request, 
     return values[0] as string | undefined;
   };
   try {
+    if (url.pathname === "/workspace/document")
+      return await reader.document(req, url.searchParams, secret, queue);
     if (url.pathname === "/workspace/deliveries" || url.pathname === "/workspace/delivery-assessment")
       return await reader.deliveries(req, url.searchParams, secret, queue);
     if (url.pathname === "/workspace/contributions" || url.pathname === "/workspace/delivery-sessions")
@@ -430,7 +446,7 @@ export async function workspaceQuery(currentConfig: () => Config, req: Request, 
       return { status: 200, body };
     }
     if (url.pathname === "/workspace/work") {
-      return { status: 200, body: await reader.work(secret, revision, queue, param("ref")) };
+      return { status: 200, body: await reader.work(secret, revision, queue, param("ref"), undefined, param("workbench") === "1") };
     }
     if (url.pathname === "/workspace/projects") {
       const body = await reader.projects({ project, repo, revision, q: param("q") });

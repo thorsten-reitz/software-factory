@@ -107,7 +107,7 @@ Open `/workspace` as a project member. Operators still land in the console at `/
 - **Assignment** filters the list using explicit issue assignees and PR review requests. A direct match takes precedence over co-assignees. Team requests appear under Others with a team label. Unknown assignments are separate from confirmed unassigned work. Assignment never grants access.
 - **Waiting** includes dependencies, CI, queued jobs and decisions requiring someone else. Missing wait times stay unknown. A hidden dependency is described generically. Clarifications require contributor or owner rights in every linked project and current runner trust.
 - **Delegated to the factory** includes all visible active jobs. **Only jobs I delegated** needs explicit evidence from the intake label, a confirmed handover or a matching running dependency review. Assignment and authorship do not establish who delegated a job.
-- **Recent drafts** shows whether a provider is connected. The current release exercises editable drafts with a synthetic provider only.
+- **Recent drafts** shows whether a separate draft provider is connected. To edit a shared document for a GitHub issue or pull request, open the item and choose [Open Workbench](workbench-documents.md). You can reopen the saved document from the same project and item or use **Copy link** in the Workbench.
 
 Use **Refresh** for a current overview. Visible tabs also refresh the queue after five minutes. An incomplete result marks missing data and offers a retry. A failed read clears the affected results.
 

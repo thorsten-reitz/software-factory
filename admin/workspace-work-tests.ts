@@ -34,6 +34,10 @@ function tab(initial = "https://factory.example.org/workspace", saved: unknown =
     parent?: Node;
     hidden = false;
     disabled = false;
+    readOnly = false;
+    selectionStart = 0;
+    selectionEnd = 0;
+    setSelectionRange(start: number, end: number) { this.selectionStart = start; this.selectionEnd = end; }
     checked = false;
     textContent = "";
     value = "";
@@ -46,7 +50,7 @@ function tab(initial = "https://factory.example.org/workspace", saved: unknown =
     setAttribute(key: string, value: string) { this.attributes.set(key, value); }
     getAttribute(key: string) { return this.attributes.get(key); }
     matches(key: string) {
-      if (key.startsWith(".")) return this.className === key.slice(1);
+      if (key.startsWith(".")) return this.className.split(" ").includes(key.slice(1));
       if (key === '[aria-pressed="true"]') return this.getAttribute("aria-pressed") === "true";
       if (key === "[data-action]") return !!this.dataset.action;
       if (key === "li[data-key]") return !!this.dataset.key;
@@ -89,7 +93,8 @@ function tab(initial = "https://factory.example.org/workspace", saved: unknown =
       entries.push({ state, url: location.href = String(url) });
     },
   };
-  const win = Object.assign(new EventTarget(), { history, scrollY: 250, scrollTo(_: number, top: number) { y = top; } });
+  const win = Object.assign(new EventTarget(), { history, scrollY: 250, scrollTo(_: number, top: number) { y = top; },
+    confirm: () => false });
   let clipboard = "";
   const projects = Object.assign(new Node("a"), {href:location.origin + "/workspace?view=projects"});
   const doc = {
@@ -102,12 +107,17 @@ function tab(initial = "https://factory.example.org/workspace", saved: unknown =
   const requests: ((r: Response) => void)[] = [];
   const urls: string[] = [];
   const decisions: RequestInit[] = [];
+  const documents: RequestInit[] = [];
   const fetch = (url: string, init: RequestInit = {}) => {
     urls.push(url);
-    if (url.startsWith("/workspace/review?")) {
+    if (url === "/workspace/session") return Promise.resolve(Response.json(identity));
+    if (url.startsWith("/workspace/document?")) {
+      assert.match(url, /^\/workspace\/document\?revision=v1&ref=[a-zA-Z0-9_-]+&scope=alice-v1(?:&version=\d+)?$/);
+      documents.push(init);
+    } else if (url.startsWith("/workspace/review?")) {
       assert.match(url, /^\/workspace\/review\?revision=v1&ref=[a-zA-Z0-9_-]+&scope=alice-v1$/);
       decisions.push(init);
-    } else assert.match(url, /^\/workspace\/(?:work\?revision=v1(?:&ref=[a-zA-Z0-9_-]+)?|answer\/(?:preview|confirm)|action\?revision=v1&ref=[a-zA-Z0-9_-]+&kind=\w+&stamp=[a-zA-Z0-9_-]+&scope=alice-v1)$/);
+    } else assert.match(url, /^\/workspace\/(?:work\?revision=v1(?:&ref=[a-zA-Z0-9_-]+(?:&workbench=1)?)?|answer\/(?:preview|confirm)|action\?revision=v1&ref=[a-zA-Z0-9_-]+&kind=\w+&stamp=[a-zA-Z0-9_-]+&scope=alice-v1)$/);
     return new Promise<Response>(resolve => requests.push(resolve));
   };
   const preferenceCalls: {url: string; body?: string}[] = [];
@@ -126,7 +136,7 @@ function tab(initial = "https://factory.example.org/workspace", saved: unknown =
   );
   return {
     get, requests, urls, history, location, projects, decisions, copied: () => clipboard, state: () => ({ active, y, restarts }),
-    back: history.back, preferenceCalls,
+    back: history.back, preferenceCalls, documents,
     event: (name: string) => win.dispatchEvent(new Event("session-" + name)),
     rows: (id = "decisions") => get(id).querySelectorAll("li[data-key]"),
     async fail(status: number) {
@@ -431,6 +441,139 @@ test("malformed links, mismatched contexts and a stale account never display oth
 });
 
 const sourceRevision = "2026-12-25T12:00:00Z";
+const workbenchItem = {selection:{...selection, source:"github", item:{...first, sourceRevision}}};
+const documentState = (version: number, text: string, changes = {}) => ({
+  ref:b.ref, project:"b", sourceRevision, editable:true, token:"csrf",
+  document:{version, text, sourceRevision}, history:[], ...changes,
+});
+
+test("Workbench link upgrades preserve this item's temporary settings and Back returns to its details", async () => {
+  const w = tab("https://factory.example.org/workspace?item=" + b.ref, null, "en", "priority");
+  const panel = w.get("detail");
+  const click = (action: string) => panel.querySelectorAll("button").find(n => n.dataset.action === action)!.fire("click");
+  const preferences = resolvePreferences(null, undefined, {});
+  await w.show([], {...workbenchItem, preferences});
+  click("temporary-language");
+  click("temporary-theme");
+  click("workbench");
+  assert.match(w.urls.at(-1)!, /&workbench=1$/);
+  const bound = {...b, ref:"D".repeat(120)};
+  await w.show([], {selection:{...workbenchItem.selection, ref:bound.ref,
+    item:{...workbenchItem.selection.item, contexts:[a,bound]}}, requestedRef:b.ref, preferences});
+  assert.ok(w.urls.at(-1)!.includes("ref=" + bound.ref));
+  await w.show([], documentState(0, "", {ref:bound.ref}));
+  assert.equal(panel.lang, "de");
+  assert.equal(panel.dataset.theme, "navy");
+  click("copy");
+  assert.equal(w.copied(), "https://factory.example.org/workspace?item=" + bound.ref + "#workbench");
+  click("back");
+  assert.equal(new URL(w.location.href).searchParams.get("item"), b.ref);
+  await w.show([], {...workbenchItem, preferences});
+  assert.equal(panel.lang, "de");
+  assert.equal(panel.dataset.theme, "navy");
+  assert.ok(panel.querySelector(".workbench-open"));
+});
+
+test("Workbench keeps later edits through a lost save response and checks a superseded replay", async () => {
+  const w = tab("https://factory.example.org/workspace?item=" + b.ref);
+  const control = (name: string) => w.get("detail").querySelector(".workbench-" + name)!;
+  await w.show([], workbenchItem);
+  control("open").fire("click");
+  await w.show([], workbenchItem);
+  await w.show([], documentState(0, ""));
+  assert.equal(control("state").dataset.state, "empty");
+  const editor = control("editor");
+  editor.value = "first draft";
+  editor.fire("input");
+  control("save").fire("click");
+  const sent = w.documents.at(-1)!;
+  assert.equal(new Headers(sent.headers).get("x-csrf-token"), "csrf");
+  assert.equal(JSON.parse(String(sent.body)).text, editor.value);
+  editor.value = "private later draft";
+  editor.fire("input");
+  assert.equal(control("state").dataset.state, "saving");
+  await w.fail(503);
+  assert.equal(control("state").dataset.state, "error");
+  control("retry").fire("click");
+  assert.equal(w.documents.at(-1)!.body, sent.body);
+  await w.show([], documentState(2, "newer draft", {replayed:true}));
+  assert.equal(control("state").dataset.state, "conflict");
+  assert.equal(control("latest").value, "newer draft");
+  assert.equal(editor.value, "private later draft");
+  w.back(); // cancel leaving with unsaved changes
+  assert.equal(new URL(w.location.href).hash, "#workbench");
+  assert.equal(editor.isConnected, true);
+  control("keep").fire("click");
+  control("save").fire("click");
+  const updated = JSON.parse(String(w.documents.at(-1)!.body));
+  assert.equal(updated.base, 2);
+  assert.equal(updated.text, editor.value);
+  assert.notEqual(updated.requestId, JSON.parse(String(sent.body)).requestId);
+  await w.show([], documentState(3, updated.text));
+  assert.equal(control("state").dataset.state, "saved");
+  assert.doesNotMatch(JSON.stringify([w.history.state,w.urls]), /draft|csrf/);
+});
+
+test("Workbench binds an explicit source update and restores interrupted edits only for the same grant", async () => {
+  const w = tab("https://factory.example.org/workspace?item=" + b.ref + "#workbench");
+  const control = (name: string) => w.get("detail").querySelector(".workbench-" + name)!;
+  const source = "2026-12-26T12:00:00Z";
+  await w.show([], workbenchItem);
+  await w.show([], documentState(1, "old"));
+  control("editor").value = "my notes";
+  control("editor").fire("input");
+  control("editor").setSelectionRange(2, 4);
+  w.event("unavailable");
+  assert.equal(w.get("detail").children.length, 0);
+  w.event("validated");
+  await w.show([], workbenchItem);
+  await w.show([], documentState(1, "old", {sourceRevision:source}));
+  assert.equal(control("editor").value, "my notes");
+  assert.equal(control("editor").selectionStart, 2);
+  assert.equal(control("state").dataset.state, "conflict");
+  assert.equal(control("save").disabled, true);
+  control("keep").fire("click");
+  control("save").fire("click");
+  const changed = JSON.parse(String(w.documents.at(-1)!.body));
+  assert.equal(changed.repin, true);
+  assert.equal(changed.sourceRevision, source);
+  w.event("ended");
+  await w.show([], documentState(2, "must never appear"));
+  assert.equal(w.get("detail").children.length, 0);
+});
+
+test("Workbench checks a stale initial selection and preserves unsaved text if the item closes", async () => {
+  const w = tab("https://factory.example.org/workspace?item=" + b.ref + "#workbench");
+  const control = (name: string) => w.get("detail").querySelector(".workbench-" + name)!;
+  const current = "2026-12-26T12:00:00Z";
+  const snapshot = documentState(1, "saved notes", {sourceRevision:current});
+  await w.show([], workbenchItem);
+  await w.show([], snapshot);
+  assert.equal(control("stale").hidden, false);
+  assert.equal(control("state").dataset.state, "conflict");
+  const revisions = control("conflict").querySelectorAll("p").map(p => p.textContent).join(" ");
+  assert.ok(revisions.includes(sourceRevision) && revisions.includes(current));
+  control("editor").value = "new local notes";
+  control("editor").fire("input");
+  control("save").fire("click");
+  assert.equal(w.documents.length, 1);
+  control("keep").fire("click");
+  assert.equal(control("state").dataset.state, "dirty");
+  control("save").fire("click");
+  const sent = JSON.parse(String(w.documents.at(-1)!.body));
+  assert.equal(sent.sourceRevision, current);
+  assert.equal(sent.repin, true);
+  await w.show([], {...snapshot, conflict:"source", editable:false, token:undefined}, 412);
+  assert.equal(control("editor").readOnly, true);
+  assert.equal(control("editor").value, "new local notes");
+  assert.equal(control("latest").value, "saved notes");
+  assert.equal(control("save").hidden, true);
+  assert.equal(control("state").dataset.state, "readonly");
+  control("use").fire("click");
+  assert.equal(control("editor").value, "saved notes");
+  assert.equal(control("conflict").hidden, true);
+});
+
 const actions = ["ask", "new", "continue", "handover"].map(kind => ({
   kind, principal:"alice", project:"a", ref:a.ref, revision:"v1", sourceRevision,
   stamp:"seen-" + kind, eligible:kind === "continue", reason:kind === "continue" ? "available" : "unregistered",

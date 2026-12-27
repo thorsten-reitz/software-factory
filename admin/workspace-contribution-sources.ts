@@ -5,7 +5,7 @@ import { REPO_NAME, type Config } from "../runner/config.ts";
 import { ghWithConfig } from "../runner/shell.ts";
 import { sourceTime } from "../runner/jobs.ts";
 import { safeTitle } from "./workspace-queue.ts";
-import { workSnapshot, type WorkFact } from "./workspace-work-facts.ts";
+import { factoryCompletion, workSnapshot, type WorkFact } from "./workspace-work-facts.ts";
 
 export type ContributionSource = {
   repo: string; repoId: string; number: number; type: "issue" | "pr";
@@ -40,13 +40,13 @@ function issueSince(repository: any, node: any) {
   if (since && since >= created && since >= repo) return since;
 }
 
-function lookup(repo: string, numbers?: number[], history = false) {
+function lookup(repo: string, numbers?: number[], history = false, document = false) {
   const [owner, name] = repo.split("/");
   const variables = numbers?.map((_, i) => `, $n${i}: Int!`).join("") ?? "";
   const fields = numbers ? numbers.map((_, i) => `
     item${i}: issueOrPullRequest(number: $n${i}) {
       __typename
-      ... on Issue { ${issue} ${history ? origin : ""} }
+      ... on Issue { ${issue} ${history ? origin : ""} ${document ? "labels(first: 100) { totalCount nodes { name } }" : ""} }
       ... on PullRequest { ${pull} }
     }`).join("") : recent("issues", issue) + recent("pullRequests", pull);
   const query = `query ContributionSources($owner: String!, $name: String!${variables}) {
@@ -62,7 +62,7 @@ const validId = (s: unknown) => typeof s === "string" && s.length > 0 && s.lengt
 // Omitted numbers request one recent page for the picker. An explicit empty
 // list costs nothing. Batch exact lookups sequentially within each repository.
 export async function contributionSources(cfg: Config, repo: string, numbers?: number[],
-    request: Request = (args, host) => ghWithConfig(host, args), history = false) {
+    request: Request = (args, host) => ghWithConfig(host, args), history = false, document = false) {
   if (!REPO_NAME.test(repo) || !cfg.repos.includes(repo) || (numbers && !numbers.every(validNumber)))
     throw new Error("Invalid contribution target");
   const unique = numbers && [...new Set(numbers)];
@@ -78,6 +78,11 @@ export async function contributionSources(cfg: Config, repo: string, numbers?: n
       incomplete = true;
       return;
     }
+    if (document && fact.type === "issue" && !fact.terminal) {
+      const completed = factoryCompletion(cfg, node.labels);
+      if (completed === null) { incomplete = true; return; }
+      if (completed) fact.terminal = "completed";
+    }
     sources.push({
       repo, repoId, number: fact.number, type: fact.type, sourceId: fact.sourceId,
       sourceRevision: fact.sourceRevision, title: safeTitle(fact.title, repo + "#" + fact.number),
@@ -91,7 +96,7 @@ export async function contributionSources(cfg: Config, repo: string, numbers?: n
     try {
       let raw: string;
       try {
-        raw = await request(lookup(repo, batch, history), cfg);
+        raw = await request(lookup(repo, batch, history, document), cfg);
       } catch (error) {
         // gh can discard partial GraphQL data on a nonzero exit. If it
         // names deleted numbers, retry the remaining subset once, together.
@@ -102,7 +107,7 @@ export async function contributionSources(cfg: Config, repo: string, numbers?: n
         if (rest.length === batch.length) throw error;
         if (!rest.length) continue;
         batch = rest;
-        raw = await request(lookup(repo, batch, history), cfg);
+        raw = await request(lookup(repo, batch, history, document), cfg);
       }
       const reply = JSON.parse(raw);
       const data = reply?.data?.repository;

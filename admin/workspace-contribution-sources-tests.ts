@@ -15,6 +15,18 @@ const pr = { __typename: "PullRequest", number: 8, repository, id: "PR_8", title
 const result = (fields: object, errors?: object[]) => JSON.stringify({ data: { repository: { ...repository, ...fields } }, errors });
 const page = (nodes: unknown[], hasNextPage = false) => ({ nodes, pageInfo: { hasNextPage } });
 
+test("#204 document lookup recognises completed issues and rejects partial label data", async () => {
+  const read = (names: string[], totalCount = names.length) => contributionSources(cfg, repo, [7], async args => {
+    const query = args.find(s => s.startsWith("query="))!;
+    assert.match(query, /labels\(first: 100\)/);
+    assert.doesNotMatch(query, /mutation|timeline|comments|body/);
+    return result({ item0: { ...issue(7), labels: { totalCount, nodes: names.map(name => ({ name })) } } });
+  }, false, true);
+  assert.equal((await read(["factory", "factory:done"])).sources[0].terminal, "completed");
+  assert.equal((await read([])).sources[0].terminal, undefined);
+  assert.deepEqual(await read(["factory"], 2), { incomplete: true, sources: [] });
+});
+
 test("#194 current and historical sources share a typed, repository-bound lookup without queue or history scans", async () => {
   const requests: string[][] = [];
   const read = await contributionSources(cfg, repo, [7, 8, 7, 4], async args => {

@@ -276,11 +276,12 @@ export const WORK_JS = `
     try {
       const params = new URLSearchParams({revision});
       if (showingDetail) params.set("ref", itemRef);
+      if (showingDetail && inWorkbench()) params.set("workbench", "1");
       const res = await fetch("/workspace/work?" + params, {
         cache:"no-store", redirect:"manual", signal:AbortSignal.timeout(30000)
       });
       if (current !== generation) return;
-      if (res.status === 409) { purge(); return location.reload(); }
+      if (res.status === 409) { clearWorkbench(); purge(); return location.reload(); }
       if (res.type === "opaqueredirect" || [401,403].includes(res.status)) return sessionGuard.restart();
       if (showingDetail && res.status === 404) return detailMessage(t.gone, false);
       if (!res.ok) throw new Error("Queue unavailable");
@@ -296,6 +297,12 @@ export const WORK_JS = `
         const label = name + " (" + id + ")";
         projects.set(id, label);
         if (!showingDetail) project.add(new Option(label, id));
+      }
+      if (showingDetail && inWorkbench() && body.requestedRef === itemRef && body.selection?.source === "github") {
+        itemRef = body.selection.ref;
+        const url = new URL(location.href);
+        url.searchParams.set("item", itemRef);
+        history.replaceState(history.state, "", url);
       }
       if (showingDetail) return showDetail(body);
       const initial = new URL(location.href).searchParams.getAll("project");

@@ -6,6 +6,7 @@ export const NAVIGATION_JS = `
   const page = get("detail");
   const navigation = document.querySelectorAll("nav a");
   const sharedUrl = id => location.origin + "/workspace?item=" + encodeURIComponent(id);
+  const inWorkbench = () => new URL(location.href).hash === "#workbench";
   const rows = () => [...results.querySelectorAll("li[data-key]")];
   let itemRef, pending, focusHeading, selectedProject, activeProject;
 
@@ -64,15 +65,22 @@ export const NAVIGATION_JS = `
     page.dataset.theme = document.documentElement.dataset.theme;
   }
   function closePanel() {
+    suspendWorkbench();
     leaveItem();
     if (page.open) page.close();
     page.classList.remove("maximized");
+    page.classList.remove("workbench");
     page.replaceChildren();
   }
   function route() {
     const leavingItem = itemRef != null;
     const refs = new URL(location.href).searchParams.getAll("item");
-    itemRef = refs.length > 1 ? "" : refs[0] ?? null;
+    const next = refs.length > 1 ? "" : refs[0] ?? null;
+    if ((next !== itemRef || !inWorkbench()) && !leaveWorkbench()) {
+      history.pushState(workbench.state, "", workbench.url);
+      return;
+    }
+    itemRef = next;
     if (history.state && history.state.scope !== scope) history.replaceState(null, "");
     pending = history.state?.list;
     activeProject = undefined;
@@ -90,9 +98,9 @@ export const NAVIGATION_JS = `
     updateLinks();
     load();
   }
-  function navigate(ref, replace = false) {
+  function navigate(ref, replace = false, editing = false) {
     const url = new URL(location.href);
-    url.hash = "";
+    url.hash = editing ? "workbench" : "";
     url.search = new URLSearchParams({view:"work"});
     if (ref !== null) url.searchParams.set("item", ref);
     else {
@@ -100,17 +108,26 @@ export const NAVIGATION_JS = `
       if (filter) url.searchParams.set("project", filter);
     }
     remember();
-    const state = {scope, list:history.state?.list};
+    const state = {scope, list:history.state?.list, editing};
     if (replace) history.replaceState(state, "", url);
     else history.pushState(state, "", url);
     route();
   }
   function back() {
     if (itemRef === null) { closePanel(); updateLinks(project.value); return; }
+    if (workbench && inWorkbench()) {
+      if (!leaveWorkbench()) return;
+      if (history.state?.editing) return history.back();
+      return navigate(itemRef, true);
+    }
     navigate(null, true);
   }
-  const controls = {back, open:id => navigate(id), switchProject:id => navigate(id, true), url:sharedUrl};
+  const controls = {back, open:id => navigate(id), switchProject:id => navigate(id, true), url:sharedUrl,
+    workbench:id => navigate(id, false, true)};
   function detailMessage(message, retry) {
+    if (retry) suspendWorkbench();
+    else clearWorkbench();
+    page.classList.remove("workbench");
     leaveItem();
     activeProject = undefined;
     const button = el("button", t.back);

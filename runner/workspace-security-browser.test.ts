@@ -100,6 +100,11 @@ async function browser(executable: string, home: string, children: ChildProcess[
     assert.equal(await evaluate("document.activeElement.value"), value);
   }
   const insertText = (text: string) => send("Input.insertText", { text });
+  async function saveShortcut() {
+    const event = { key: "s", code: "KeyS", windowsVirtualKeyCode: 83, modifiers: 2 };
+    await send("Input.dispatchKeyEvent", { ...event, type: "rawKeyDown" });
+    await send("Input.dispatchKeyEvent", { ...event, type: "keyUp" });
+  }
   async function click(selector: string) {
     await wait(selector);
     const point = await evaluate(`(() => {
@@ -128,7 +133,7 @@ async function browser(executable: string, home: string, children: ChildProcess[
     await send("Page.navigateToHistoryEntry", { entryId: entries[currentIndex - 1].id });
     await loaded;
   }
-  return { navigate, evaluate, wait, click, enter, key, tabTo, choose, insertText, clickAndWaitForLoad, back };
+  return { navigate, evaluate, wait, click, enter, key, tabTo, choose, insertText, saveShortcut, clickAndWaitForLoad, back };
 }
 
 async function stop(child: ChildProcess) {
@@ -152,7 +157,8 @@ async function walkthrough(t: TestContext, source: string, ...args: string[]) {
   const [line] = await once(demo.stdout, "data");
   const url = String(line).match(/http:\/\/127\.0\.0\.1:\d+\/workspace/)?.[0];
   assert.ok(url);
-  return { url, ...await browser(chrome!, home, children) };
+  const anotherBrowser = () => browser(chrome!, mkdtempSync(join(home, "second-")), children);
+  return { url, anotherBrowser, ...await browser(chrome!, home, children) };
 }
 
 test("#166 OFF workspace security by mouse and keyboard at 200% text size", options, async t => {
@@ -1165,4 +1171,249 @@ test("#197 revocation during the response clears protected checks and invalidate
   assert.equal(await evaluate('document.querySelector(".session-totals").textContent'), "1 session · 2 attempts");
   assert.doesNotMatch(await evaluate("document.body.innerHTML + JSON.stringify(history.state) + location.href"),
     /Topology check|off-demo\/s|shared-pilot|OFF_PRIVATE|off-initiator|off-preparer/);
+});
+
+const editor = "#workbench-editor";
+const documentState = (state: string) => '.workbench-state[data-state="' + state + '"]';
+const browserState = "location.href + JSON.stringify(history.state) + JSON.stringify(localStorage) + JSON.stringify(sessionStorage)";
+const draftValue = 'document.querySelector("#workbench-editor").value';
+const documentDemo = (t: TestContext, scenario = "workbench", role = "contributor") =>
+  walkthrough(t, "workspace-delivery-demo.ts", "0", role, scenario);
+
+async function openWorkbench(page: Awaited<ReturnType<typeof documentDemo>>, issue = "r/issue/7",
+    language = "en", theme = "light", keyboard = false) {
+  const { url, navigate, evaluate, wait, enter, click } = page;
+  const select = keyboard ? enter : click;
+  await navigate(url + "?view=work&project=road-network&lang=" + language + "&theme=" + theme);
+  const row = 'li[data-key="off-demo/' + issue + '"] .work-row';
+  await wait(row);
+  assert.equal(await evaluate('document.documentElement.style.fontSize = "200%", getComputedStyle(document.documentElement).fontSize'), "32px");
+  await select("#work-waiting > summary");
+  await select(row);
+  await wait("#work-detail[open] .workbench-open");
+  if (await evaluate('document.querySelector("#work-detail").lang') !== language)
+    await select('#work-detail button[data-action="temporary-language"]');
+  if (await evaluate('document.querySelector("#work-detail").dataset.theme') !== theme)
+    await select('#work-detail button[data-action="temporary-theme"]');
+  await select(".workbench-open");
+  await wait('#work-detail.workbench[open][lang="' + language + '"][data-theme="' + theme + '"] ' + editor);
+  const bookmark = new URL(await evaluate("location.href"));
+  assert.equal(bookmark.hash, "#workbench");
+  assert.match(bookmark.searchParams.get("item") ?? "", /^[A-Za-z0-9_-]{40,2048}$/);
+  return url + "?item=" + bookmark.searchParams.get("item") + "#workbench";
+}
+
+for (const language of ["en", "de"]) for (const theme of ["light", "navy"]) {
+  test("#204 write, fold panes, autosave and return to the Workbench at 200% (" + language + ", " + theme + ")", options, async t => {
+    const page = await documentDemo(t);
+    const { evaluate, wait, click, enter, key, tabTo, insertText, saveShortcut } = page;
+    const keyboard = theme === "light", select = keyboard ? enter : click, focus = keyboard ? tabTo : click;
+    const link = await openWorkbench(page, "r/issue/7", language, theme, keyboard);
+    await wait(documentState("empty"));
+    assert.equal(await evaluate(draftValue), "");
+    const shown = await evaluate('document.querySelector(".workbench-body").innerText');
+    for (const text of ["OFF Road network", "Publish roads", "Markdown", language === "en" ? "Not connected" : "Nicht verbunden"])
+      assert.ok(shown.includes(text), shown);
+    assert.equal(await evaluate('document.querySelectorAll(".workbench-assistant :is(button, a, input, textarea)").length'), 0);
+    await select(".workbench-context .contributions > summary");
+    await wait(".workbench-context .contribution-links a");
+    assert.match(await evaluate('document.querySelector(".contribution-links a").innerText'), /Road service release/);
+    await select(".workbench-context .sec-toggle");
+    await wait(".workbench-context .sec-action summary");
+    await key("Escape");
+    await wait('.workbench-context .sec-toggle[aria-expanded="false"]');
+    assert.equal(await evaluate("location.hash"), "#workbench");
+    assert.ok(await evaluate('Array.from(document.querySelectorAll("#work-detail,.workbench-grid")).every(p => p.scrollWidth <= p.clientWidth + 1)'));
+
+    const first = "# OFF_PRIVATE\n\n- [ ] Prüfen <b id=unsafe>roads</b>";
+    await focus(editor);
+    await insertText(first);
+    await wait(documentState("dirty"));
+    if (keyboard) await saveShortcut();
+    else await click(".workbench-save:enabled");
+    await wait(documentState("saved"));
+    assert.match(await evaluate('document.querySelector(".workbench-author").textContent'), /demo-contributor/);
+    assert.match(await evaluate('document.querySelector(".workbench-pin").textContent'), /2026-11-09/);
+    await focus(editor);
+    await evaluate('document.activeElement.selectionStart = document.activeElement.value.length');
+    await insertText("\n- [x] Finish");
+    await evaluate('document.activeElement.setSelectionRange(2, 13)');
+    for (const pane of [".workbench-context", ".workbench-assistant"]) {
+      await select(pane + " > summary");
+      await wait(pane + ":not([open])");
+      await select(pane + " > summary");
+      await wait(pane + "[open]");
+    }
+    await wait(documentState("saved"));
+    const saved = first + "\n- [x] Finish";
+    assert.equal(await evaluate(draftValue), saved);
+    assert.equal(await evaluate('((e) => e.value.slice(e.selectionStart,e.selectionEnd))(document.querySelector("#workbench-editor"))'), "OFF_PRIVATE");
+    assert.equal(await evaluate('document.querySelectorAll(".workbench-version").length'), 2);
+    assert.doesNotMatch(await evaluate(browserState), /OFF_PRIVATE|Finish|Publish roads/);
+    await key("Escape");
+    await wait("#work-detail[open] .workbench-open");
+    await select(".workbench-open");
+    await wait(documentState("saved"));
+    assert.equal(await evaluate(draftValue), saved);
+    assert.equal(await evaluate('document.querySelectorAll("#unsafe").length'), 0);
+    await page.navigate(link);
+    await wait(documentState("saved"));
+    assert.equal(await evaluate(draftValue), saved);
+  });
+}
+
+test("#204 an unassigned document survives edits in flight and concurrent saves from a new browser", options, async t => {
+  const page = await documentDemo(t, "workbench", "owner");
+  const { evaluate, wait, click, insertText, saveShortcut } = page;
+  const link = await openWorkbench(page, "r/issue/4");
+  await wait(documentState("empty"));
+  await click(".workbench-context .contributions > summary");
+  await wait(".workbench-context .contribution-links:empty");
+  // Hold the first real response until another edit has arrived, without a timer race.
+  await evaluate(`(() => {
+    const send = window.fetch;
+    window.fetch = async (url, options) => {
+      if (!String(url).startsWith("/workspace/document?") || options?.method !== "POST") return send(url, options);
+      window.fetch = send;
+      const response = send(url, options);
+      await new Promise(resolve => { window.releaseSave = resolve; });
+      return response;
+    };
+  })()`);
+  await click(editor);
+  await insertText("First draft");
+  await saveShortcut();
+  await wait(documentState("saving"));
+  await insertText(" with more text");
+  await evaluate("window.releaseSave()");
+  await wait(documentState("saved"));
+  const saved = "First draft with more text";
+  assert.equal(await evaluate(draftValue), saved);
+  assert.equal(await evaluate('document.querySelectorAll(".workbench-version").length'), 2);
+  const other = await page.anotherBrowser();
+  await other.navigate(link);
+  await other.wait(documentState("saved"));
+  assert.equal(await other.evaluate(draftValue), saved);
+  // At ordinary desktop sizing, all three panes are visible side by side.
+  assert.ok(await other.evaluate(`(() => {
+    const [left, center, right] = Array.from(document.querySelectorAll(".workbench-grid > *"), e => e.getBoundingClientRect());
+    return left.right <= center.left && center.right <= right.left;
+  })()`));
+  await other.click(".workbench-history > summary");
+  await other.click(".workbench-history li:last-child .workbench-version");
+  await other.wait(".workbench-previous[readonly]");
+  assert.equal(await other.evaluate('document.querySelector(".workbench-previous").value'), "First draft");
+  assert.equal(await other.evaluate(draftValue), saved);
+
+  async function replace(p: typeof other, text: string) {
+    await p.click(editor);
+    await p.evaluate("document.activeElement.select()");
+    await p.insertText(text);
+    await p.saveShortcut();
+  }
+  await replace(page, "Updated on first browser");
+  await wait(documentState("saved"));
+  await replace(other, "Proposed on second browser");
+  await other.wait(documentState("conflict"));
+  assert.equal(await other.evaluate(draftValue), "Proposed on second browser");
+  assert.equal(await other.evaluate('document.querySelector(".workbench-latest").value'), "Updated on first browser");
+  await other.click(".workbench-keep");
+  await other.wait(documentState("dirty"));
+  await other.click(".workbench-save:enabled");
+  await other.wait(documentState("saved"));
+  await replace(page, "Abandoned edit");
+  await wait(documentState("conflict"));
+  await click(".workbench-use");
+  await wait(documentState("saved"));
+  assert.equal(await evaluate(draftValue), "Proposed on second browser");
+  assert.equal(await evaluate('document.querySelectorAll(".workbench-version").length'), 4);
+});
+
+for (const scenario of ["unavailable-document", "failed-document", "lost-document"]) {
+  test("#204 retry a document read or unconfirmed save exactly once (" + scenario + ")", options, async t => {
+    const page = await documentDemo(t, scenario);
+    const { click, evaluate, wait, insertText, navigate } = page;
+    const link = await openWorkbench(page);
+    if (scenario === "unavailable-document") {
+      await wait(documentState("error"));
+      await wait(editor + ":disabled");
+      await click(".workbench-retry:not([hidden])");
+    }
+    await wait(documentState("empty"));
+    await click(editor);
+    await insertText("Recover this draft");
+    await click(".workbench-save:enabled");
+    if (scenario !== "unavailable-document") {
+      await wait(documentState("error"));
+      assert.equal(await evaluate(draftValue), "Recover this draft");
+      await click(".workbench-retry:not([hidden])");
+    }
+    await wait(documentState("saved"));
+    await navigate(link);
+    await wait(documentState("saved"));
+    assert.equal(await evaluate(draftValue), "Recover this draft");
+    assert.equal(await evaluate('document.querySelectorAll(".workbench-version").length'), 1);
+  });
+}
+
+test("#204 a changed source requires review and explicit save to update the pin", options, async t => {
+  const page = await documentDemo(t, "stale-document");
+  const { click, evaluate, wait, insertText, navigate } = page;
+  const link = await openWorkbench(page);
+  await wait(documentState("empty"));
+  assert.match(await evaluate('document.querySelector(".workbench-pin").textContent'), /2026-11-09/);
+  await click(editor);
+  await insertText("Review before repinning");
+  await click(".workbench-save:enabled");
+  await wait(documentState("conflict"));
+  assert.match(await evaluate('document.querySelector(".workbench-conflict").innerText'), /2026-11-10/);
+  assert.equal(await evaluate(draftValue), "Review before repinning");
+  await wait(".workbench-save:disabled");
+  await click(".workbench-keep");
+  await wait(documentState("dirty"));
+  assert.equal(await evaluate('document.querySelectorAll(".workbench-version").length'), 0);
+  await click(".workbench-save:enabled");
+  await wait(documentState("saved"));
+  await navigate(link);
+  await wait(documentState("saved"));
+  assert.match(await evaluate('document.querySelector(".workbench-pin").textContent'), /2026-11-10/);
+  assert.equal(await evaluate(draftValue), "Review before repinning");
+});
+
+for (const role of ["auditor", "mixed"]) {
+  test("#204 an auditor grant prevents editing the shared issue (" + role + ")", options, async t => {
+    const page = await documentDemo(t, "workbench", role);
+    if (role === "mixed") {
+      await openWorkbench(page);
+      await page.wait(documentState("empty"));
+      await page.click(editor);
+      await page.insertText("Private R#7 text");
+      await page.saveShortcut();
+      await page.wait(documentState("saved"));
+    }
+    await openWorkbench(page, "s/issue/7");
+    await page.wait(documentState("readonly"));
+    await page.wait(editor + "[readonly]");
+    await page.wait(".workbench-save[hidden]");
+    assert.equal(await page.evaluate(draftValue), "");
+    assert.equal(await page.evaluate('document.querySelector(".workbench-body h1").textContent'), "Review topology");
+  });
+}
+
+test("#204 revoke a shared grant during a save and revisit the old link", options, async t => {
+  const page = await documentDemo(t, "revoke-document");
+  const { wait, click, clickAndWaitForLoad, insertText, evaluate, navigate } = page;
+  const link = await openWorkbench(page, "s/issue/7");
+  await wait(documentState("empty"));
+  await click(editor);
+  await insertText("OFF_PRIVATE shared text");
+  await clickAndWaitForLoad(".workbench-save:enabled");
+  await wait('li[data-key="off-demo/r/issue/7"]');
+  const privateData = /OFF_PRIVATE|Review topology|off-demo\/s|shared-pilot/;
+  assert.doesNotMatch(await evaluate("document.body.innerHTML + " + browserState), privateData);
+  await navigate(link);
+  await wait("#work-detail[open] #item-title");
+  assert.match(await evaluate('document.querySelector("#item-title").innerText'), /unavailable/);
+  assert.equal(await evaluate('document.querySelectorAll(".workbench-body, #workbench-editor").length'), 0);
+  assert.doesNotMatch(await evaluate("document.body.innerHTML + " + browserState), privateData);
 });

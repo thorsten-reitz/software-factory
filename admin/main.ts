@@ -823,7 +823,7 @@ export function createHandler(getConfig: (strict?: boolean) => Config, github = 
                               adoptionOptions?: AdoptionOptions) {
   return async (req: Request): Promise<Response> => {
     const url = new URL(req.url);
-    if (url.pathname === "/workspace/deliveries" || url.pathname === "/workspace/contributions" ||
+    if (url.pathname === "/workspace/document" || url.pathname === "/workspace/deliveries" || url.pathname === "/workspace/contributions" ||
         url.pathname === "/workspace/delivery-sessions" || url.pathname === "/workspace/delivery-assessment" ||
         (req.method === "GET" && ["/workspace/projects", "/workspace/item", "/workspace/work", "/workspace/action",
         "/workspace/security", "/workspace/history", "/workspace/answer/status"].includes(url.pathname)) ||
