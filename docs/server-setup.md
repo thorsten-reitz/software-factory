@@ -281,7 +281,7 @@ When GitHub refuses a call for lack of rights, the agent asks a question naming 
 #### Rolling out host publication
 
 1. Rebuild the job image and any custom images based on it. Check the image you will run with `docker image inspect --format '{{ index .Config.Labels "software-factory.report" }}' IMAGE`. Expect `1`. An older runner leaves the new protocol unset, so the new image still publishes directly.
-2. Install the matching runner. It requires the image label before starting a new App job and sets `FACTORY_REPORT_PROTOCOL=1` for that attempt. An incompatible image blocks the launch. Rebuild it before retrying. In-flight jobs keep their original publication path. A paused session whose GitHub permissions changed needs a fresh retry.
+2. Install the matching runner. It requires the image label before starting a new App job and sets `FACTORY_REPORT_PROTOCOL=1` for that attempt. An incompatible image blocks the launch. Rebuild it before retrying. In-flight jobs keep their original publication path and their GitHub access until they end, including jobs started by 0.4.0. A paused session whose GitHub permissions changed needs a fresh retry.
 3. On a test issue, check that the board shows the active step, a question appears once and acceptance evidence reaches the correct PR. Verify the read-only grants for check and acceptance in `github:run-token` in the runner log.
 4. Before rolling back, stop new starts and let active jobs and pending publications finish on the new runner. Reverting while an App job still has an unpublished report can strand its evidence. Never rerun the CLI manually to recover a pending comment.
 
@@ -731,9 +731,10 @@ A new registry package may start private. Change visibility under **Packages →
 | --- | --- |
 | `factory-rollout` | Installs the newest release and restarts the runner and admin services |
 | `factory-rollout v1.2.0` | Installs a specific tag |
-| `factory-rollout --previous` | Restores the previous installation |
+| `factory-rollout --previous` | Restores the previous installation. Refused while jobs run |
 | `factory-rollout --main` | Updates from `main` and builds locally |
 | `factory-rollout --status` | Shows installed, previous and latest versions and local images |
+| `--force` with a version or `--previous` | Goes back to an older version although jobs run. Their results may be lost |
 
 The admin page also offers **Rollout** and **Roll back** when jobs are idle. Custom project job images rebuild against the new base on the next run. The previous version's image stays on the server until the next rollout. The installed state is recorded in `/var/lib/software-factory/release.json`. Setup and every rollout also reinstall the `factory-*` commands in `/usr/local/bin`, so new ones arrive with the version that adds them. Commit or remove local edits from the Factory checkout before rolling out.
 

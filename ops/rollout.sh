@@ -7,12 +7,14 @@
 #   factory-rollout --main       wie früher: main holen und das Job-Image auf dem Server bauen
 #                                (Entwicklung, Server ohne Zugang zur Registry)
 #   factory-rollout --status     installierter Stand, vorige Version, neueste Veröffentlichung, Images
+#   … --force                    auf eine ältere Version zurück, obwohl Läufe aktiv sind (ihre Meldungen können verloren gehen)
 #
 # Eine Version: erst das Job-Image laden (fehlt es, bleibt alles, wie es ist), dann den Code auschecken, das Image
 # unter dem Namen aus der Config bereitstellen, Units aktualisieren, Runner und Admin-Seite neu starten. Gebaut wird
 # dabei nichts; Projekt-Images (.factory/Dockerfile) baut der Runner beim nächsten Lauf auf dem neuen Image neu.
 # Das Image der vorigen Version bleibt bis zum nächsten Rollout auf dem Server, für den Weg zurück.
-# Ob Agent-Läufe aktiv sind, prüft dieser Befehl nicht (das tut die Admin-Seite): Ein Neustart beendet sie.
+# Aktive Agent-Läufe laufen beim Neustart in ihren Containern weiter, und eine neuere Version übernimmt sie. Eine ältere
+# kennt neue Meldungen und Zustände nicht: Der Weg zurück ist darum abgewiesen, solange Läufe aktiv sind (--force).
 set -Eeuo pipefail
 
 die() { echo "Fehler: $*" >&2; exit 1; }
@@ -24,7 +26,7 @@ CONFIG=${FACTORY_CONFIG:-/etc/software-factory/config.json}
 # shellcheck source=ops/release-lib.sh
 . "$DIR/release-lib.sh"
 
-usage() { sed -n '2,15p' "$0"; }
+usage() { sed -n '2,16p' "$0"; }
 
 # Tags > LOW bis einschließlich HIGH, aufsteigend
 tags_between() {
@@ -48,6 +50,29 @@ warn_not_reversible() { # VON NACH
       printf '%s\n' "$body" | awk '{ l = tolower($0) } l ~ /^#+[ \t]*not reversible/ { on = 1; next } on && /^#+[ \t]/ { on = 0 } on { print "    " $0 }'
     fi
   done
+}
+
+# Aktive Läufe: Issues, Triage und Verbesserungslauf, ohne Vorschauen
+active_runs() {
+  local l
+  for l in software-factory=1 sf.triage=1 sf.improve=1; do docker ps --filter "label=$l" --format '{{.Names}}'; done | sort -u
+}
+
+# Liegt NACH vor VON? Von main aus ist jede Veröffentlichung ein Weg zurück.
+is_way_back() { # VON NACH
+  is_release_tag "$1" || return 0
+  [ "$1" != "$2" ] && [ "$(printf '%s\n' "$1" "$2" | sort -V | head -1)" = "$2" ]
+}
+
+check_active_runs() { # VON NACH FORCE
+  local runs
+  runs=$(active_runs) || die "Aktive Läufe nicht feststellbar (docker ps). Nichts geändert."
+  [ -n "$runs" ] || return 0
+  if [ -z "$3" ] && is_way_back "$1" "$2"; then
+    die "$2 ist älter als $1, und es laufen noch: $(echo "$runs" | tr '\n' ' '). Nichts geändert.
+  Erst neue Starts pausieren und das Ende der Läufe abwarten, oder mit --force zurückgehen: Dann kann ihr Ergebnis verloren gehen."
+  fi
+  echo "  Diese Läufe gehen beim Neustart weiter: $(echo "$runs" | tr '\n' ' ')"
 }
 
 restart_all() {
@@ -91,11 +116,12 @@ rollout_main() {
   echo "Factory aktualisiert: main, $(git -C "$FACTORY_DIR" log -1 --format='%h %s')"
 }
 
-rollout_release() { # VERSION
+rollout_release() { # VERSION [FORCE]
   local target=$1 from prev reg
   release_exists "$target" || die "Version $target gibt es nicht. Vorhanden: $(git -C "$FACTORY_DIR" tag -l 'v*' | sort -V | tail -5 | tr '\n' ' ')"
   from=$(release_at_head); from=${from:-$(git -C "$FACTORY_DIR" rev-parse --short HEAD)}
   say "Factory auf $target (bisher: $from)"
+  check_active_runs "$from" "$target" "${2:-}"
   warn_not_reversible "$from" "$target"
   reg=$(registry_image) || die "Unbekannt, aus welcher Registry das Job-Image kommt: origin liegt nicht auf GitHub. releaseImage in $CONFIG setzen (z. B. ghcr.io/besitzer/software-factory/job)."
   fetch_image "$target" || die "Job-Image $reg:$target nicht ladbar. Nichts geändert. Mögliche Gründe:
@@ -113,7 +139,12 @@ rollout_release() { # VERSION
 
 main() {
   [ "$(id -u)" -eq 0 ] || die "Bitte als root ausführen (sudo factory-rollout …)"
-  local arg=${1:-} target=""
+  local arg="" target="" force="" a
+  for a in "$@"; do
+    if [ "$a" = --force ]; then force=1
+    elif [ -z "$arg" ]; then arg=$a
+    else usage; die "Zu viele Argumente: $*"; fi
+  done
   case "$arg" in
     -h|--help) usage; return 0 ;;
     --status) show_status; return 0 ;;
@@ -141,7 +172,7 @@ main() {
       return
     fi
   fi
-  rollout_release "$target"
+  rollout_release "$target" "$force"
 }
 
 # Erst alles einlesen, dann ausführen: Der Checkout ersetzt dieses Skript, während es läuft.

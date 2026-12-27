@@ -13,7 +13,7 @@
 import { chmodSync, chownSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { currentConfig, type Config, type Mode, type Phase } from "./config.ts";
-import { manualImprovementAllowed, requireLegacy } from "./agent-gate.ts";
+import { legacyGate, manualImprovementAllowed, requireLegacy } from "./agent-gate.ts";
 import { stopRequests } from "./control.ts";
 import { getState } from "./issues.ts";
 import { recoveryOperator } from "./session-actions.ts";
@@ -72,7 +72,8 @@ export const canPush = (p: TokenPermissions) => p.contents === "write";
 
 // ---------- Token-Dateien ----------
 
-type Meta = { repo: string; run: RunKind; identity: string; permissions: TokenPermissions; expires: number; createdAt: number; tokens: string[] };
+/** `run` and `identity` are missing for containers a runner up to 0.4.0 started. They keep running across the upgrade. */
+type Meta = { repo: string; run?: RunKind; identity?: string; permissions: TokenPermissions; expires: number; createdAt: number; tokens: string[] };
 export type RunTokenDeps = {
   mint: (cfg: Config, repo: string, permissions: TokenPermissions) => Promise<GitHubAuth | undefined>;
   revoke: (token: string) => Promise<void>;
@@ -144,8 +145,29 @@ function identity(cfg: Config, repo: string) {
   return app ? [app.appId, app.installationId, app.slug].join("/") : "login";
 }
 
-function checkGrant(cfg: Config, name: string, repo: string, run: RunKind, issuer: string, permissions: TokenPermissions, renewing = false) {
+/** The widest grant a runner up to 0.4.0 gave out. Its containers publish themselves and need it until they end. */
+const EARLIER_GRANT: TokenPermissions = { contents: "write", pull_requests: "write", issues: "write", actions: "write",
+  checks: "read", statuses: "read", workflows: "write" };
+
+/** A container from before the upgrade: nothing records its phase, but its repository, grant and stop still count. */
+function checkEarlierGrant(live: Config, name: string, repo: string, permissions: TokenPermissions) {
+  requireLegacy(live, repo);
+  if (stopRequests(live).has(name)) throw Error("GitHub run stopped");
+  if (!live.repos.includes(repo) && live.factoryRepo !== repo) throw Error("GitHub run scope changed");
+  checkMaximum(permissions, EARLIER_GRANT);
+}
+
+function checkMaximum(permissions: TokenPermissions, max: TokenPermissions) {
+  for (const [key, value] of Object.entries(permissions)) {
+    const grant = max[key as keyof TokenPermissions];
+    if (!grant || (value !== grant && !(value === "read" && grant === "write"))) throw Error("Invalid run grant");
+  }
+}
+
+function checkGrant(cfg: Config, name: string, repo: string, run: RunKind | undefined, issuer: string | undefined, permissions: TokenPermissions, renewing = false) {
   const live = currentConfig(cfg);
+  if (renewing && !run && issuer === undefined) return checkEarlierGrant(live, name, repo, permissions);
+  if (!run) throw Error("Invalid run grant");
   requireLegacy(live, repo, run.kind === "job" ? run.session : undefined);
   if (run.kind === "job") {
     if (stopRequests(live).has(name)) throw Error("GitHub run stopped");
@@ -160,11 +182,7 @@ function checkGrant(cfg: Config, name: string, repo: string, run: RunKind, issue
   if (identity(live, repo) !== issuer || (run.kind === "improve"
     ? live.factoryRepo !== repo || !manualImprovementAllowed(live)
     : !live.repos.includes(repo))) throw Error("GitHub run scope changed");
-  const max = runPermissions(run);
-  for (const [key, value] of Object.entries(permissions)) {
-    const grant = max[key as keyof TokenPermissions];
-    if (!grant || (value !== grant && !(value === "read" && grant === "write"))) throw Error("Invalid run grant");
-  }
+  checkMaximum(permissions, runPermissions(run));
 }
 
 // A fresh session only exists after credential preparation and reservation.
@@ -259,6 +277,8 @@ export async function maintainRunTokens(cfg: Config, deps = defaultDeps) {
       await endRunToken(cfg, name, deps);
       continue;
     }
+    // Undecided is not refused: an unreadable setting or map ends no run and revokes nothing. It only pauses the renewal.
+    if (legacyGate(cfg, meta.repo, meta.run?.kind === "job" ? meta.run.session : undefined).reason === "unavailable") continue;
     const current = async () => {
       try { checkGrant(cfg, name, meta.repo, meta.run, meta.identity, meta.permissions, true); return true; }
       catch {
