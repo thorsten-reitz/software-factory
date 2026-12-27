@@ -62,6 +62,39 @@ function archived(cfg: Host, id: string): Activation {
   return record;
 }
 
+// A removed project ID can be reused, including by rolling back a map. Only
+// an uninterrupted run of the same organisation and project identifies the
+// same plans. One walk per active revision, regardless of the number of plans.
+// Cache identity only, never roles or other authorisation facts.
+let generations: { dir: string; revision: string; ids: ReadonlyMap<string, string> } | undefined;
+export function projectGenerations(cfg: Host, revision: string): ReadonlyMap<string, string> {
+  const dir = directory(cfg);
+  if (generations?.revision === revision && generations.dir === dir) return generations.ids;
+  let record = readRecord(activePath(cfg), cfg.repos);
+  if (record.revision !== revision) throw new Error("Workspace changed");
+  const org = record.map.organisation.id;
+  const pending = new Set(record.map.projects.map(p => p.id));
+  const ids = new Map<string, string>();
+  const seen = new Set([revision]);
+  while (record.previous && pending.size) {
+    if (seen.has(record.previous)) throw new Error("Invalid workspace history");
+    seen.add(record.previous);
+    const before = archived(cfg, record.previous);
+    if (before.map.organisation.id !== org) break;
+    const projects = new Set(before.map.projects.map(p => p.id));
+    for (const id of pending) {
+      if (!projects.has(id)) {
+        ids.set(id, record.revision);
+        pending.delete(id);
+      }
+    }
+    record = before;
+  }
+  for (const id of pending) ids.set(id, record.revision);
+  generations = { dir, revision, ids };
+  return ids;
+}
+
 function writeRecord(path: string, record: Activation) {
   const tmp = path + "." + randomUUID() + ".tmp";
   try {

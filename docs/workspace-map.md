@@ -4,6 +4,8 @@ The factory host holds the authoritative copy of project memberships. The author
 
 For experiments, include [reviewed project facts](experiment-baselines.md) in the host map. These facts do not grant access.
 
+Use [delivery plans](project-deliveries.md) to describe a release or outcome in an existing project. Editing a plan leaves the reviewed map and policy adoption unchanged.
+
 ## Try the synthetic example
 
 The [example map](../workspace-map.example.json) uses two projects with the same display name, a shared repository and a third project without an offering. Use a disposable host configuration for the walkthrough. **Never enable the example accounts on a live host.** This exercise uses the same entry point as `factory-admin workspace` and makes no GitHub calls. Run it from the checkout on a host with Bun and jq.

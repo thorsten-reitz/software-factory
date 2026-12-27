@@ -20,6 +20,11 @@ export function workspacePrincipal(cfg: Config, login: string | null) {
   return {
     login, revision, memberships, organisation: map.organisation.id,
     repositories: permittedRepositories(map, login, cfg.repos),
+    // Only editors may choose an owner. Naming a person is never a grant.
+    deliveryOwners(project: string) {
+      if (!memberships.some(p => p.id === project && p.role !== "auditor")) return [];
+      return map.memberships.filter(g => g.project === project && g.role !== "auditor").map(g => g.login).sort();
+    },
     // Keep the full map private. Settings use the same revision as the grants.
     preferences(project: string | undefined, account: AccountPreferences) {
       if (project !== undefined && !memberships.some(p => p.id === project)) throw new Error("Unknown project");

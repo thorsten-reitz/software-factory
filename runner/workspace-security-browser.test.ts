@@ -70,21 +70,36 @@ async function browser(executable: string, home: string, children: ChildProcess[
     })`);
     assert.ok(found, "Expected " + selector);
   }
-  async function key(key: "Enter" | "Escape" | "Tab") {
-    const windowsVirtualKeyCode = { Enter: 13, Escape: 27, Tab: 9 }[key];
-    const event = { key, code: key, windowsVirtualKeyCode };
+  async function key(key: "Enter" | "Escape" | "Tab" | "Space" | "ArrowDown" | "ArrowUp") {
+    const windowsVirtualKeyCode = { Enter: 13, Escape: 27, Tab: 9, Space: 32, ArrowDown: 40, ArrowUp: 38 }[key];
+    const event = { key: key === "Space" ? " " : key, code: key, windowsVirtualKeyCode };
     const down = key === "Enter" ? { type: "keyDown", text: "\r" } : { type: "rawKeyDown" };
     await send("Input.dispatchKeyEvent", { ...event, ...down });
     await send("Input.dispatchKeyEvent", { ...event, type: "keyUp" });
   }
-  async function enter(selector: string) {
+  async function tabTo(selector: string) {
     await wait(selector);
     for (let i = 0; i < 35; i++) {
-      if (await evaluate("document.activeElement.matches(" + JSON.stringify(selector) + ")")) return key("Enter");
+      if (await evaluate("document.activeElement.matches(" + JSON.stringify(selector) + ")")) return;
       await key("Tab");
     }
     assert.fail("Tab did not reach " + selector);
   }
+  async function enter(selector: string) {
+    await tabTo(selector);
+    await key("Enter");
+  }
+  async function choose(selector: string, value: string) {
+    await tabTo(selector);
+    const offset = await evaluate(`(() => {
+      const field = document.activeElement;
+      const option = [...field.options].find(o => o.value === ${JSON.stringify(value)});
+      return option.index - field.selectedIndex;
+    })()`);
+    for (let i = 0; i < Math.abs(offset); i++) await key(offset > 0 ? "ArrowDown" : "ArrowUp");
+    assert.equal(await evaluate("document.activeElement.value"), value);
+  }
+  const insertText = (text: string) => send("Input.insertText", { text });
   async function click(selector: string) {
     await wait(selector);
     const point = await evaluate(`(() => {
@@ -102,7 +117,12 @@ async function browser(executable: string, home: string, children: ChildProcess[
     assert.ok(!result.errorText, result.errorText);
     await loaded;
   }
-  return { navigate, evaluate, wait, click, enter, key };
+  async function clickAndWaitForLoad(selector: string) {
+    const loaded = once(events, "load");
+    await click(selector);
+    await loaded;
+  }
+  return { navigate, evaluate, wait, click, enter, key, tabTo, choose, insertText, clickAndWaitForLoad };
 }
 
 async function stop(child: ChildProcess) {
@@ -542,3 +562,142 @@ for (const language of ["en", "de"]) for (const theme of ["light", "navy"]) {
     await wait('#work-detail[open] .sec-toggle:focus');
   });
 }
+
+const roads = 'article[data-project="road-network"]';
+const independent = 'article[data-project="independent"]';
+const viewing = '#delivery[open][data-state="view"]';
+
+for (const language of ["en", "de"]) for (const theme of ["light", "navy"]) {
+  test("#193 plan and revisit a delivery at 200% text size (" + language + ", " + theme + ")", options, async t => {
+    const release = language === "en", keyboard = theme === "light";
+    const { url, navigate, evaluate, wait, click, enter, key, tabTo, choose, insertText } = await walkthrough(
+      t, "workspace-delivery-demo.ts", "0", "contributor", release ? "lost-response" : "normal");
+    const select = keyboard ? enter : click;
+    const fill = async (selector: string, text: string) => {
+      await (keyboard ? tabTo : click)(selector);
+      await insertText(text);
+      assert.equal(await evaluate("document.activeElement.value"), text);
+    };
+    await navigate(url + "?view=projects&lang=" + language + "&theme=" + theme);
+    await wait(independent + " .delivery-new");
+    assert.equal(await evaluate("document.documentElement.lang"), language);
+    assert.equal(await evaluate("document.documentElement.dataset.theme"), theme);
+    assert.equal(await evaluate('document.documentElement.style.fontSize = "200%", getComputedStyle(document.documentElement).fontSize'), "32px");
+    assert.equal(await evaluate(`document.querySelectorAll('${independent} a[data-delivery]').length`), 0);
+    assert.match(await evaluate(`document.querySelector('${independent} .deliveries').innerText`),
+      release ? /No deliveries planned/ : /Noch keine Lieferungen geplant/);
+    if (release) {
+      await choose("#offering-filter", "validation");
+      await wait(independent + "[hidden]");
+    }
+    const card = release ? roads : independent;
+    const name = release ? "New road service" : "Routencheck";
+    const target = release ? "v2.1.0" : "Ein Team kann die Route prüfen.";
+    const criterion = release ? "The reviewer verifies the release notes." : "Ein Prüfer bestätigt die Route.";
+    await select(card + " .delivery-new");
+    await fill("#delivery-name", name);
+    await choose("#delivery-kind", release ? "release" : "outcome");
+    await fill("#delivery-target", target);
+    await choose("#delivery-owner", "demo-owner");
+    await fill(".criterion textarea", criterion);
+    const human = ".criterion input[type=checkbox]";
+    if (keyboard) { await tabTo(human); await key("Space"); }
+    else await click(human);
+    await wait(human + ":checked");
+    await evaluate('window.dispatchEvent(new Event("session-unavailable"))');
+    await wait("#delivery:not([open])");
+    await evaluate('window.dispatchEvent(new Event("session-validated"))');
+    await wait("#delivery[open] " + human + ":checked");
+    assert.equal(await evaluate('document.querySelector("#delivery-name").value'), name);
+    assert.ok(await evaluate('document.querySelector("#delivery").scrollWidth <= document.querySelector("#delivery").clientWidth + 1'));
+    await select("#delivery button[type=submit]");
+    if (release) await select('#delivery[data-state="uncertain"] .delivery-retry');
+    await wait(viewing + " .delivery-edit");
+    await wait(viewing + " .delivery-human");
+    const shown = await evaluate('document.querySelector("#delivery").innerText');
+    for (const text of [name, target, criterion, "demo-owner"]) assert.ok(shown.includes(text), shown);
+    if (release) assert.match(shown, /Already saved[\s\S]+Release evidence is unconfirmed/);
+    const bookmark = new URL(await evaluate("location.href"));
+    const id = bookmark.searchParams.get("delivery");
+    assert.match(id ?? "", /^[0-9a-f-]{36}$/);
+    assert.equal(bookmark.searchParams.get("project"), release ? "road-network" : "independent");
+    assert.doesNotMatch(await evaluate("location.href + JSON.stringify(history.state) + JSON.stringify(localStorage) + JSON.stringify(sessionStorage)"),
+      /New road service|Routencheck|demo-owner|v2\.1\.0|Ein Team/);
+    const link = card + ':not([hidden]) a[data-delivery="' + id + '"]';
+    if (keyboard) await key("Escape");
+    else await click(".delivery-close");
+    await wait(link);
+    if (release) {
+      await choose("#offering-filter", "publishing");
+      await select(link);
+      await wait(viewing);
+      assert.equal(new URL(await evaluate("location.href")).searchParams.get("delivery"), id);
+      await key("Escape");
+      await choose("#offering-filter", "");
+      await wait(independent + ":not([hidden])");
+    }
+    await fill("#project-filter", name);
+    await wait((release ? independent : roads) + "[hidden]");
+    await wait(link);
+    assert.equal(await evaluate(`document.querySelectorAll('${card} a[data-delivery]').length`), release ? 2 : 1);
+    await navigate(bookmark.href);
+    await wait(viewing + " .delivery-edit");
+    assert.ok(await evaluate('document.querySelector("#delivery").innerText.includes(' + JSON.stringify(criterion) + ')'));
+  });
+}
+
+test("#193 compare a stale draft, rename and reopen an assessed outcome", options, async t => {
+  const { url, navigate, evaluate, wait, click, insertText } = await walkthrough(t, "workspace-delivery-demo.ts", "0", "owner");
+  await navigate(url + "?view=projects&lang=en");
+  await click(roads + " a[data-delivery]");
+  await click(viewing + " .delivery-edit");
+  await click("#delivery-name");
+  await insertText("Draft ");
+  // A second editor changes the same name while the dialog is open.
+  assert.equal(await evaluate(`(async () => {
+    const path = "/workspace/deliveries?revision=" + document.body.dataset.revision;
+    const { projects } = await (await fetch(path)).json();
+    const { token, deliveries, project } = projects.find(p => p.project === "road-network");
+    const route = path + "&project=" + project;
+    const { delivery } = await (await fetch(route + "&id=" + deliveries[0].id)).json();
+    const { id, kind, owner, target, criteria, revision } = delivery;
+    return (await fetch(route, {
+      method:"POST", headers:{ "content-type":"application/json", "x-csrf-token":token },
+      body:JSON.stringify({ requestId:crypto.randomUUID(), id, kind, owner, target, criteria,
+        name:"Other editor", base:revision, reopen:false })
+    })).status;
+  })()`), 200);
+  await click("#delivery button[type=submit]");
+  await wait("#delivery .delivery-conflict");
+  assert.match(await evaluate('document.querySelector("#delivery").innerText'), /Other editor/);
+  await click(".delivery-rebase");
+  assert.match(await evaluate('document.querySelector("#delivery-name").value'), /Draft/);
+  await click("#delivery button[type=submit]");
+  await click(viewing + " .delivery-reopen");
+  await wait(viewing + ":not(:has(.delivery-reopen))");
+  await click("details.delivery-history summary");
+  const history = await evaluate('document.querySelector("details.delivery-history").innerText');
+  for (const term of ["Road review pilot", "Other editor", "Draft", "demo-owner"]) assert.ok(history.includes(term), history);
+});
+
+test("#193 an auditor recovers from a missing list without edit controls", options, async t => {
+  const { url, navigate, evaluate, click, wait } = await walkthrough(t, "workspace-delivery-demo.ts", "0", "auditor", "unavailable");
+  await navigate(url + "?view=projects");
+  await click(roads + " .deliveries button");
+  await click(roads + " a[data-delivery]");
+  await wait(viewing);
+  assert.match(await evaluate('document.querySelector("#delivery").innerText'), /Road review pilot/);
+  assert.equal(await evaluate('document.querySelectorAll(".delivery-new, .delivery-edit, .delivery-reopen").length'), 0);
+});
+
+test("#193 a detail delayed across grant revocation cannot restore the selection", options, async t => {
+  const { url, navigate, evaluate, wait, clickAndWaitForLoad } = await walkthrough(
+    t, "workspace-delivery-demo.ts", "0", "contributor", "revoke");
+  await navigate(url + "?view=projects");
+  // The demo publishes the narrowed map while the old detail is in flight.
+  // A fresh session check must invalidate it and return to the remaining scope.
+  await clickAndWaitForLoad(roads + " a[data-delivery]");
+  await wait(independent + " .delivery-new");
+  assert.doesNotMatch(await evaluate("document.body.innerHTML + JSON.stringify(history.state) + location.href"),
+    /road-network|Road review pilot|reviewer confirms|delivery=/);
+});
