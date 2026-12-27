@@ -10,6 +10,8 @@ import { ScopeError } from "./workspace-scope-error.ts";
 import { projectGenerations } from "./workspace-store.ts";
 import { deliveryStore } from "./workspace-delivery-store.ts";
 import { contributionSources, type ContributionSource } from "./workspace-contribution-sources.ts";
+import { contributionPaths, specificationLinks, type Path, type Spec } from "./workspace-specification-links.ts";
+import type { HandoverProvider } from "./workspace-handover.ts";
 import {
   contributionStore, linked, sourceKey, uuid, validSource, validRevision, type Association, type LinkChange,
 } from "./workspace-contribution-store.ts";
@@ -81,7 +83,7 @@ async function batches(requests: Lookup[], read: (query: Lookup) => ReturnType<R
 }
 
 export async function contributionRequest(current: Current, req: Request, params: URLSearchParams,
-    secret: (cfg: Config) => string, read: Reader = contributionSources) {
+    secret: (cfg: Config) => string, read: Reader = contributionSources, handovers?: HandoverProvider) {
   const revision = params.get("revision"), project = params.get("project");
   const ids = [...new Set(params.getAll("delivery"))];
   const q = params.get("q")?.trim().toLowerCase(), repo = params.get("repo"), ref = params.get("ref");
@@ -101,8 +103,10 @@ export async function contributionRequest(current: Current, req: Request, params
   const generation = projectGenerations(cfg, revision).get(project)!;
   const plans = deliveryStore(cfg.dataDir, project, generation);
   const store = contributionStore(cfg.dataDir, project, generation);
+  const specStore = contributionStore(cfg.dataDir, project, generation, "spec");
   const links = workLinks(() => secret(cfg));
   const access = permitted(member, project);
+  const specs = specificationLinks(handovers, login, project, generation, access);
   const delivery = ids[0];
   const key = (host: Config) => secret(host) + "/workspace/contributions/v1/" + revision + "/" + project + "/" + delivery;
   const editable = grant.role !== "auditor" && [...access.values()].some(r => r.answer);
@@ -128,19 +132,20 @@ export async function contributionRequest(current: Current, req: Request, params
   function locate(bookmark: string) {
     const target = links.resolve(bookmark);
     if (!target || target.project !== project || (write && !target.binding)) return notFound();
-    checkTarget(target, generation);
+    if (target.type !== "spec") checkTarget(target, generation);
     const scope = access.get(target.repo);
     if (!scope) return notFound();
     return { target, repo: scope.repo };
   }
-  function row(source: ContributionSource, edge?: Association) {
-    const { repo, repoId, number, type, sourceId, sourceRevision, terminal } = source;
+  function row(source: ContributionSource | Spec, edge?: Association) {
+    const { repo, repoId, number, type, sourceId, sourceRevision } = source;
     const [context] = links.linksFor([project!], repo, type, number, sourceId, { repoId, generation });
     return {
-      repo, number, type, sourceRevision, terminal, ref: context.ref,
-      title: safeTitle(source.title, repo + "#" + number),
+      repo, number, type, sourceRevision, ref: context.ref,
+      ...(source.type === "spec" ? { title: source.title } :
+        { title: safeTitle(source.title, repo + "#" + number), terminal: source.terminal }),
       linked: linked(edge), editable: editable && !!access.get(repo.toLowerCase())?.answer,
-      version: edge?.events.length ?? 0, history: edge ? store.history(edge) : [],
+      version: edge?.events.length ?? 0, history: edge ? (type === "spec" ? specStore : store).history(edge) : [],
     };
   }
 
@@ -148,91 +153,167 @@ export async function contributionRequest(current: Current, req: Request, params
     checked();
     const input = await readWorkspaceJson(req, 8192).catch(() => undefined);
     if (!change(input)) return invalid;
-    const target = locate(input.ref);
+    const { target, repo } = locate(input.ref);
+    checked(repo);
     catalogue();
-    const source = await resolveContribution(cfg, target.repo, generation, target.target, () => checked(target.repo), read);
+    const source = target.type === "spec" ? specs.resolve(target)
+      : await resolveContribution(cfg, repo, generation, target, () => checked(repo), read);
     const recheck = () => {
-      checked(target.repo);
+      checked(repo);
+      if (source.type === "spec") specs.resolve(target);
       return catalogue().get(delivery)!.revision;
     };
     recheck();
-    const result = store.save(login, revision, delivery, source, input, recheck);
+    const writer = source.type === "spec" ? specStore : store;
+    const result = writer.save(login, revision, delivery, source, input, recheck);
     if ("collision" in result) return { status: 422, body: { error: "replay" } };
     const item = row(source, result.edge);
     return response({ delivery, planRevision: recheck(), item, replayed: result.replayed });
   }
 
   catalogue();
-  const visible = () => store.index().filter(e => access.has(e.source.repo) &&
+  const visible = (log: typeof store) => log.index().filter(e => access.has(e.source.repo) &&
     (!ids.length || ids.includes(e.delivery)) && (ids.length < 2 || linked(e)));
+  const specEdges = () => handovers ? visible(specStore) : [];
   const search = q !== undefined || ref !== null;
-  let records: Map<string, ContributionSource>, incomplete = false;
-  if (ref !== null) {
-    const target = locate(ref);
-    const selected = await resolveContribution(cfg, target.repo, generation, target.target, () => checked(target.repo), read);
-    const key = sourceKey(selected);
-    if (!delivery) {
-      const currentPlans = catalogue();
-      const deliveries = visible().filter(e => currentPlans.has(e.delivery) && linked(e) && sourceKey(e.source) === key)
-        .map(e => ({ ...currentPlans.get(e.delivery), history: store.history(e) }));
-      checked();
+  const number = q !== undefined && /^#?(\d+)$/.exec(q)?.[1];
+  if (number && (+number < 1 || +number > 2147483647)) return invalid;
+  if (repo !== null && !access.has(repo.toLowerCase())) return notFound();
+  const selected = ref === null ? undefined : locate(ref);
+  const onlyRepo = selected?.repo ?? repo ?? undefined;
+  const specQuery = number ? undefined : q;
+  const records = new Map<string, ContributionSource>();
+  const candidates = new Set<string>();
+  let incomplete = false, selectedKey: string | undefined;
+
+  // Keep both routes in the same set of exact lookups. The destination is
+  // always checked independently, even with a verified observation receipt.
+  async function collect(requests: Lookup[], discovery = false) {
+    const result = await batches(requests, async ({ repo, numbers }) =>
+      checkedEffects(() => checked(repo), () => read(cfg, repo, numbers)));
+    for (const [id, source] of result.records) {
+      records.set(id, source);
+      if (discovery) candidates.add(id);
+    }
+    // Exact lookups are checked against the paths still visible after I/O.
+    // A failure on a revoked path must not leave even an incomplete flag.
+    if (discovery) incomplete ||= result.incomplete;
+  }
+  if (selected) {
+    const { target, repo } = selected;
+    if (target.type === "spec") {
+      if (delivery) return notFound();
+      const key = sourceKey(specs.resolve(target));
+      const plans = catalogue();
+      const deliveries = specEdges().filter(e => linked(e) && sourceKey(e.source) === key && plans.has(e.delivery))
+        .map(e => ({ ...plans.get(e.delivery), history: specStore.history(e) }));
+      checked(repo);
       return response({ deliveries, count: deliveries.length, incomplete: false });
     }
-    records = new Map([[key, selected]]);
+    const source = await resolveContribution(cfg, repo, generation, target, () => checked(repo), read);
+    selectedKey = sourceKey(source);
+    records.set(selectedKey, source);
   } else {
-    const requests: Lookup[] = [];
-    if (q !== undefined) {
-      if (repo !== null && !access.has(repo.toLowerCase())) return notFound();
-      const number = /^#?(\d+)$/.exec(q)?.[1];
-      if (number && (+number < 1 || +number > 2147483647)) return invalid;
-      for (const binding of access.values()) {
-        if (repo === null || binding.repo.toLowerCase() === repo.toLowerCase())
-          requests.push({ repo: binding.repo, numbers: number ? [+number] : undefined });
-      }
-    } else {
-      const wanted = new Map<string, Set<number>>();
-      for (const { source } of visible()) {
-        if (!wanted.has(source.repo)) wanted.set(source.repo, new Set());
-        wanted.get(source.repo)!.add(source.number);
-      }
-      for (const [key, numbers] of wanted) requests.push({ repo: access.get(key)!.repo, numbers: [...numbers] });
+    if (search) {
+      const requests = [...access.values()].filter(r => !repo || r.repo.toLowerCase() === repo.toLowerCase());
+      await collect(requests.map(r => ({ repo: r.repo, numbers: number ? [+number] : undefined })), true);
     }
-    // A large selection may need several GraphQL requests in one repo.
-    // Recheck before each page and again after acquiring app credentials.
-    ({ records, incomplete } = await batches(requests, async ({ repo, numbers }) =>
-      checkedEffects(() => checked(repo), () => read(cfg, repo, numbers))));
+    if (!number) {
+      const wanted = new Map<string, Set<number>>();
+      function want(repo: string, number: number) {
+        const key = repo.toLowerCase();
+        if (!wanted.has(key)) wanted.set(key, new Set());
+        wanted.get(key)!.add(number);
+      }
+      if (!search) for (const { source } of visible(store)) want(source.repo, source.number!);
+      if (handovers) {
+        checked();
+        const edges = specEdges().filter(linked);
+        const page = specs.read(edges, onlyRepo, specQuery);
+        for (const { issue } of page.refs.values()) {
+          if (issue && !records.has(sourceKey(issue))) want(issue.repo, issue.number);
+        }
+      }
+      if (wanted.size) await collect([...wanted].map(([key, numbers]) =>
+        ({ repo: access.get(key)!.repo, numbers: [...numbers] })));
+    }
   }
 
+  // Reload the map, associations and both independent permissions after
+  // provider I/O. A response arriving after an unlink cannot restore it.
   checked();
   const latest = catalogue();
-  // Reload after provider I/O so a concurrent unlink cannot reappear as
-  // active. A link created during lookup may need a further targeted read.
-  const associations = new Map<string, Association[]>();
-  for (const edge of visible()) {
-    const key = sourceKey(edge.source);
-    if (!associations.has(key)) associations.set(key, []);
-    associations.get(key)!.push(edge);
-    if (!search && !records.has(key)) incomplete = true;
+  const edges = specEdges();
+  const allowed = specs.read(edges, onlyRepo);
+  incomplete ||= allowed.incomplete;
+  const paths = contributionPaths(visible(store), edges, allowed.refs);
+  const route = ({ direct, via }: Path) => handovers ? { direct: linked(direct), via } : {};
+  if (!delivery && selectedKey) {
+    const deliveries = [];
+    for (const [id, { direct, via }] of paths.get(selectedKey) ?? []) {
+      if (!latest.has(id) || (!linked(direct) && !via.length)) continue;
+      deliveries.push({ ...latest.get(id), ...route({ direct, via }), history: direct ? store.history(direct) : [] });
+    }
+    checked();
+    return response({ deliveries, count: deliveries.length, incomplete });
   }
-  const items = [];
+
+  if (!search) for (const key of paths.keys()) if (!records.has(key)) incomplete = true;
+  const items = [], counted = new Set<string>();
   for (const [id, source] of records) {
-    const matches = associations.get(id);
+    if (q !== undefined && !candidates.has(id)) continue;
+    const matches = paths.get(id);
     if (!matches && !search) continue;
-    const item = row(source, ids.length === 1 ? matches?.[0] : undefined);
-    if (q && !/^#?\d+$/.test(q) && ![item.title, item.repo, "#" + item.number].join(" ").toLowerCase().includes(q)) continue;
+    const { direct, via = [] } = matches?.get(delivery) ?? {};
+    const item = row(source, ids.length === 1 ? direct : undefined);
+    if (q && !number && ![item.title, item.repo, "#" + item.number].join(" ").toLowerCase().includes(q)) continue;
     if (ids.length > 1) {
-      const contributions = matches!.map(edge => ({
-        delivery: edge.delivery, version: edge.events.length, history: store.history(edge),
+      const contributions = [...matches!].map(([delivery, { direct, via }]) => ({
+        delivery, ...route({ direct, via }), version: direct?.events.length ?? 0, history: direct ? store.history(direct) : [],
       }));
       const { history, version, ...common } = item;
       items.push({ ...common, editable: false, linked: true, contributions });
-    } else items.push(item);
+      counted.add(id);
+    } else {
+      const active = item.linked || via.length > 0;
+      if (active) counted.add(id);
+      items.push({ ...item, ...route({ direct, via }), linked: active });
+    }
+  }
+
+  const specifications = [];
+  if (handovers && !number && !selected) {
+    const page = search ? specs.read(edges, onlyRepo, specQuery) : allowed;
+    incomplete ||= page.incomplete;
+    const associations = new Map<string, Association[]>();
+    for (const edge of edges) {
+      const key = sourceKey(edge.source);
+      if (!associations.has(key)) associations.set(key, []);
+      associations.get(key)!.push(edge);
+    }
+    for (const [key, spec] of page.refs) {
+      const matches = associations.get(key);
+      const active = matches?.some(linked) ?? false;
+      const issue = spec.issue && (active || search) ? records.get(sourceKey(spec.issue)) : undefined;
+      if (active) counted.add(issue ? sourceKey(issue) : key);
+      if (spec.issue && (active || search) && !issue) incomplete = true;
+      const item = row(spec, matches?.[0]);
+      const result = issue && { repo: issue.repo, number: issue.number, ref: row(issue).ref };
+      if (ids.length === 1) specifications.push({ ...item, issue: result });
+      else if (matches) {
+        const { history, version, ...common } = item;
+        specifications.push({ ...common, editable: false, issue: result, contributions: matches.map(edge => ({
+          delivery: edge.delivery, version: edge.events.length, history: specStore.history(edge),
+        })) });
+      }
+    }
   }
   checked();
   return response({
     ...(ids.length === 1 ? { delivery, planRevision: latest.get(delivery)!.revision,
       ...(editable && { token: csrfToken(key(cfg), login) }) } : {}),
     repositories: [...access.values()].map(r => r.repo), items, incomplete,
-    count: items.filter(item => item.linked).length,
+    ...(handovers && { specifications }),
+    count: counted.size,
   });
 }

@@ -8,13 +8,14 @@ import { loadConfig } from "../runner/config.ts";
 import { adminSecret, createHandler } from "./main.ts";
 import type { ContributionSource } from "./workspace-contribution-sources.ts";
 import { deliveryStore } from "./workspace-delivery-store.ts";
+import { recordingHandover } from "./workspace-handover-fixture.ts";
 import { workLinks } from "./workspace-links.ts";
 import type { WorkspaceMap } from "./workspace-map.ts";
 import { activateWorkspace, previewWorkspace } from "./workspace-store.ts";
 
 const origin = "https://factory.example.org", r = "off/R", s = "off/S";
 const at = "2026-10-11T13:00:00.000Z";
-function fixture(t: TestContext, extra: string[] = []) {
+function fixture(t: TestContext, extra: string[] = [], withHandovers = false) {
   const root = mkdtempSync(join(tmpdir(), "sf-contributions-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const file = join(root, "config.json");
@@ -55,16 +56,18 @@ function fixture(t: TestContext, extra: string[] = []) {
     { repo: s, repoId: "repo-S", sourceId: "issue-S7", number: 7, type: "issue", title: "Topology", sourceRevision: at, terminal: "closed" },
     { repo: r, repoId: "repo-R", sourceId: "pull-R8", number: 8, type: "pr", title: "Fix", sourceRevision: "a".repeat(40) },
   ];
+  const recording = recordingHandover("roads", revision, "shared", sources);
   const calls: [string, number[] | undefined][] = [], queue: string[] = [];
-  const state = { fail: "", offline: false, after: () => {}, peak: 0, running: 0 };
+  const state = { fail: "", offline: false, emptyRecent: false, after: () => {}, peak: 0, running: 0 };
   const service = (load = () => cfg) => createHandler(load, undefined, async () => assert.fail("unexpected overview"), {
+    handovers: withHandovers ? recording.provider : undefined,
     contributions: async (_, repo, numbers) => {
       calls.push([repo, numbers]);
       state.peak = Math.max(state.peak, ++state.running);
       await Promise.resolve();
       state.running--;
       if (repo === state.fail) throw new Error("Provider diagnostics");
-      const rows = sources.filter(f => f.repo === repo && (!numbers || numbers.includes(f.number)));
+      const rows = sources.filter(f => f.repo === repo && (numbers ? numbers.includes(f.number) : !state.emptyRecent));
       state.after();
       return { sources: rows, incomplete: false };
     },
@@ -94,7 +97,7 @@ function fixture(t: TestContext, extra: string[] = []) {
       method: "POST", headers: { origin, "content-type": "application/json", "x-csrf-token": page.token, ...headers },
       body: JSON.stringify(change),
     }, revision, serve);
-  return { cfg, draft, publish, revision, service, state, calls, queue, plan, one, two, other, sources, call, path, work, pick, send };
+  return { cfg, draft, publish, revision, service, state, calls, queue, plan, one, two, other, sources, call, path, work, pick, send, recording };
 }
 
 function change(page: any, repo = r, action = "link") {
@@ -306,4 +309,179 @@ test("#194 bound concurrency, deduplicate per repository and keep unrelated link
   assert.equal(results.count, 2);
   assert.doesNotMatch(JSON.stringify(results), /Provider diagnostics|Topology/);
   assert.deepEqual(queue, []);
+});
+
+function specChange(page: any, repo: string, revision = "v1", action = "link") {
+  const { ref, version, sourceRevision } = page.specifications.find(row => row.repo === repo && row.sourceRevision === revision);
+  return { requestId: randomUUID(), ref, sourceRevision, base: version, planRevision: page.planRevision, action };
+}
+
+test("#195 follow both #7s, including a closed issue, without copying an issue association or submitting work", async t => {
+  const { cfg, call, path, work, calls, send, queue, recording, other } = fixture(t, [], true);
+  const page = await call("editor", path() + "&q=check");
+  assert.equal(page.count, 0);
+  assert.deepEqual(page.items, []);
+  assert.deepEqual(page.specifications.map(i => [i.repo, i.sourceRevision, i.issue?.number]),
+    [[r, "v1", 7], [r, "v2", undefined], [s, "v1", 7]]);
+  const first = specChange(page, r);
+  await send("editor", page, first);
+  await send("editor", page, specChange(page, s));
+  recording.replay();
+  recording.refs[0].title = "Renamed check";
+  calls.length = 0;
+  const list = await call("editor", path());
+  assert.deepEqual(calls, [[r, [7]], [s, [7]]]);
+  assert.deepEqual(queue, []);
+  assert.equal(list.count, 2);
+  assert.deepEqual(list.items.map(i => [i.repo, i.direct, i.via[0].title]),
+    [[r, false, "Renamed check"], [s, false, "Topology check"]]);
+  assert.equal((await call("editor", path() + "&q=renamed")).count, 1);
+  assert.equal((await call("editor", path(other, "shared"))).count, 0);
+  const closed = list.specifications.find(i => i.repo === s).issue;
+  assert.equal((await call("editor", work(closed.ref))).selection.item.reason, "closed");
+  const reverse = await call("audit", "&project=roads&ref=" + closed.ref);
+  assert.equal(reverse.count, 1);
+  assert.deepEqual(reverse.deliveries[0].via, [{ title: "Topology check", repo: s, sourceRevision: "v1" }]);
+  const fromSpec = await call("editor", "&project=roads&ref=" + first.ref);
+  assert.equal(fromSpec.deliveries[0].history[0].sourceRevision, "v1");
+  assert.equal((await send("editor", page, first)).item.history.length, 1);
+  assert.doesNotMatch(JSON.stringify([page, list, reverse, fromSpec]), /OFF_HANDOVER_SENTINEL|HANDOVER-10|features\/|issue-[RS]7|recordDigest|descriptor|commit|request|evidence/);
+  assert.deepEqual(readdirSync(cfg.dataDir).sort(), ["admin", "workspace-deliveries", "workspace-map", "workspace-specification-links"]);
+  const root = join(cfg.dataDir, "workspace-specification-links"), dir = join(root, readdirSync(root)[0]);
+  const stored = readdirSync(dir).map(name => readFileSync(join(dir, name), "utf8")).join("");
+  assert.doesNotMatch(stored, /OFF_HANDOVER_SENTINEL|HANDOVER-10|features\/|issue-[RS]7|Road check|Topology|descriptor|commit|evidence/);
+  assert.ok(!stored.includes(first.ref) && !stored.includes(page.token));
+});
+
+test("#195 late confirmation follows the exact submitted revision and cannot restore an unlinked path", async t => {
+  const { call, path, send, recording, two, service } = fixture(t, [], true);
+  const first = await call("editor", path() + "&q=road");
+  const second = await call("owner", path(two) + "&q=road");
+  const pending = specChange(first, r, "v2");
+  await send("editor", first, specChange(first, r));
+  await send("editor", first, pending);
+  await send("owner", second, specChange(second, r, "v2"));
+  const before = await call("editor", path());
+  assert.equal(before.count, 2);
+  assert.deepEqual(before.items.map(i => i.number), [7]);
+  await send("editor", before, specChange(before, r, "v2", "unlink"));
+  recording.confirm();
+  recording.replay();
+  const retry = await send("editor", first, pending, 200, {}, service());
+  assert.ok(retry.replayed && !retry.item.linked);
+  const current = await call("editor", path());
+  assert.equal(current.count, 1);
+  assert.deepEqual(current.items.map(i => [i.number, i.via[0].sourceRevision]), [[7, "v1"]]);
+  assert.deepEqual(current.specifications[1].history.map(h => h.action), ["link", "unlink"]);
+  assert.equal(current.specifications[1].issue, undefined);
+  const later = await call("owner", path(two));
+  assert.deepEqual(later.items.map(i => [i.number, i.via[0].sourceRevision]), [[4, "v2"]]);
+  const reverse = await call("editor", "&project=roads&ref=" + later.items[0].ref);
+  assert.deepEqual(reverse.deliveries.map(d => d.id), [two]);
+});
+
+test("#195 removing either path preserves independent attributions and counts each issue once across plans", async t => {
+  const { call, path, pick, send, one, two, calls } = fixture(t, [], true);
+  const page = await call("editor", path() + "&q=");
+  const spec = specChange(page, r);
+  await send("editor", page, spec);
+  const first = await pick();
+  assert.ok(first.items[0].linked && !first.items[0].direct);
+  await send("editor", first, { ...change(first), requestId: spec.requestId }, 422);
+  await send("editor", first, change(first));
+  const second = await pick("editor", two);
+  await send("editor", second, change(second));
+  calls.length = 0;
+  const both = await call("editor", path() + "&delivery=" + two);
+  assert.deepEqual(calls, [[r, [7]]]);
+  assert.equal(both.count, 1);
+  assert.deepEqual(both.items[0].contributions.map(c => [c.delivery, c.direct, c.via.length]), [[one, true, 1], [two, true, 0]]);
+  const current = await call("editor", path());
+  assert.equal(current.count, 1);
+  await send("editor", current, change(current, r, "unlink"));
+  const indirect = await call("editor", path());
+  assert.equal(indirect.count, 1);
+  assert.deepEqual(indirect.items.map(i => [i.direct, i.via.length]), [[false, 1]]);
+  await send("editor", indirect, change(indirect));
+  await send("editor", indirect, specChange(indirect, r, "v1", "unlink"));
+  const direct = await call("editor", path());
+  assert.equal(direct.count, 1);
+  assert.deepEqual(direct.items.map(i => [i.direct, i.via.length]), [[true, 0]]);
+  const reverse = await call("editor", "&project=roads&ref=" + direct.items[0].ref);
+  assert.equal(reverse.count, 2);
+  assert.doesNotMatch(JSON.stringify(reverse), /Road check/);
+});
+
+test("#195 check source, observation, destination identity and shared grants separately after lookups", async t => {
+  const { cfg, call, path, send, state, sources, calls, recording, publish, draft, service } = fixture(t, [], true);
+  const page = await call("editor", path() + "&q=topology");
+  const input = specChange(page, s);
+  const mixed = await call("mixed", path() + "&q=topology");
+  await send("mixed", mixed, specChange(mixed, s), 403);
+  await send("editor", page, { ...input, sourceRevision: "v2" }, 412);
+  await send("editor", page, { ...input, issue: { number: 7 } }, 400);
+  recording.access.source = () => !existsSync(join(cfg.dataDir, ".workspace-activating"));
+  await send("editor", page, input, 404, {}, service());
+  assert.ok(!existsSync(join(cfg.dataDir, "workspace-specification-links")));
+  recording.access.source = () => true;
+  await send("editor", page, input);
+  const linked = await call("editor", path());
+  const reverse = "&project=roads&ref=" + linked.items[0].ref;
+  const fromSpec = "&project=roads&ref=" + input.ref;
+  sources[2].sourceId = "other-issue";
+  const replaced = await call("editor", path());
+  assert.ok(replaced.incomplete && !replaced.specifications[0].issue);
+  assert.deepEqual(replaced.items, []);
+  sources[2].sourceId = "issue-S7";
+  state.after = () => { recording.access.decision = () => false; };
+  const noDecision = await call("editor", path());
+  assert.equal(noDecision.specifications[0].issue, undefined);
+  assert.deepEqual(noDecision.items, []);
+  assert.equal((await call("editor", reverse)).count, 0);
+  recording.access.decision = () => true;
+  state.after = () => { recording.access.source = login => login !== "editor"; };
+  const noSource = await call("editor", path());
+  assert.deepEqual([noSource.count, noSource.incomplete, noSource.items, noSource.specifications], [0, false, [], []]);
+  assert.equal((await call("editor", reverse)).count, 0);
+  assert.deepEqual(await call("editor", fromSpec, 404), { error: "not-found" });
+  await send("editor", page, input, 404);
+  assert.equal((await call("owner", path())).count, 1);
+  recording.access.source = () => true;
+  let revision = "";
+  state.after = () => {
+    state.after = () => {};
+    draft.memberships = draft.memberships.filter(m => m.login !== "editor" || m.project !== "shared");
+    revision = publish();
+  };
+  assert.deepEqual(await call("editor", path(), 409), { error: "scope-changed" });
+  calls.length = 0;
+  for (const suffix of [path(), path() + "&q=topology"]) {
+    const denied = await call("editor", suffix, 200, {}, revision);
+    assert.equal(denied.count, 0);
+    assert.doesNotMatch(JSON.stringify(denied), /Topology|off\/S|closed|v1/);
+  }
+  for (const suffix of [reverse, fromSpec]) await call("editor", suffix, 404, {}, revision);
+  assert.ok(calls.every(([repo]) => repo === r));
+});
+
+test("#195 an old destination outside recent results stays scoped to its permitted specification", async t => {
+  const { call, path, send, calls, state, recording } = fixture(t, [], true);
+  state.emptyRecent = true;
+  const query = path() + "&repo=off/R&q=road";
+  const page = await call("editor", query);
+  assert.deepEqual(calls, [[r, undefined], [r, [7]]]);
+  assert.deepEqual(page.items, []);
+  assert.equal(page.specifications[0].issue.number, 7);
+  calls.length = 0;
+  let decisions = 0;
+  recording.access.decision = () => { decisions++; return true; };
+  await send("editor", page, specChange(page, r));
+  assert.deepEqual(calls, []);
+  assert.equal(decisions, 0);
+  state.after = () => {
+    if (calls.length === 2) recording.access.source = () => false;
+  };
+  const revoked = await call("editor", query);
+  assert.deepEqual([revoked.items, revoked.specifications, revoked.count, revoked.incomplete], [[], [], 0, false]);
+  assert.equal(calls.length, 2);
 });

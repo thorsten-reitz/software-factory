@@ -10,7 +10,9 @@ import { shaOf, sourceTime } from "../runner/jobs.ts";
 import { ScopeError } from "./workspace-scope-error.ts";
 import type { ContributionSource } from "./workspace-contribution-sources.ts";
 
-type Source = Pick<ContributionSource, "repo" | "repoId" | "type" | "number" | "sourceId">;
+type GitHubSource = Pick<ContributionSource, "repo" | "repoId" | "type" | "number" | "sourceId">;
+export type SpecSource = { repo: string; repoId: string; type: "spec"; number: null; sourceId: string };
+type Source = GitHubSource | SpecSource;
 export type Association = {
   delivery: string; source: Source; events: string[];
   // A concurrent editor can observe the same transition. Acknowledge their
@@ -28,13 +30,15 @@ const digest = (s: unknown) => typeof s === "string" && /^[a-f0-9]{64}$/.test(s)
 export const uuid = (s: unknown): s is string =>
   typeof s === "string" && /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(s);
 const nodeId = (s: unknown) => typeof s === "string" && /^[^\s\x00-\x1f\x7f]{1,256}$/.test(s);
-export const validSource = (s: Source) => s && typeof s.repo === "string" && REPO_NAME.test(s.repo) &&
+export const validSource = (s: Source): s is GitHubSource => s && typeof s.repo === "string" && REPO_NAME.test(s.repo) &&
   (s.type === "issue" || s.type === "pr") && nodeId(s.repoId) && nodeId(s.sourceId) &&
   Number.isSafeInteger(s.number) && s.number > 0 && s.number <= 2147483647;
-export const validRevision = (type: Source["type"], revision: string) =>
-  typeof revision === "string" && !!(type === "pr" ? shaOf(revision) : sourceTime(revision));
+const validSpec = (s: Source) => s && s.type === "spec" && s.number === null && digest(s.sourceId) &&
+  typeof s.repo === "string" && REPO_NAME.test(s.repo) && nodeId(s.repoId);
+export const validRevision = (type: Source["type"], revision: string) => typeof revision === "string" &&
+  (type === "spec" ? /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(revision) : !!(type === "pr" ? shaOf(revision) : sourceTime(revision)));
 
-function identity({ repo, repoId, type, number, sourceId }: Source): Source {
+function identity({ repo, repoId, type, number, sourceId }: Source) {
   return { repo: repo.toLowerCase(), repoId, type, number, sourceId };
 }
 export const sourceKey = (s: Source) => JSON.stringify(identity(s));
@@ -49,9 +53,12 @@ const limit = 16 * 1024 * 1024;
 const read = (path: string, max: number) => JSON.parse(regular(path, max).data.toString("utf8"));
 const write = (path: string, data: string) => writeFileSync(path, data, { flag: "wx", mode: 0o600, flush: true });
 
-export function contributionStore(dataDir: string, project: string, generation: string) {
+export function contributionStore(dataDir: string, project: string, generation: string, kind: "github" | "spec" = "github") {
   check(uuid(generation));
-  const root = join(dataDir, "workspace-contributions");
+  // Older hosts can still load every GitHub link after a rollback. The
+  // separate attribution log holds only pins, never a specification index.
+  const root = join(dataDir, kind === "spec" ? "workspace-specification-links" : "workspace-contributions");
+  const valid = kind === "spec" ? validSpec : validSource;
   const dir = join(root, hash([project, generation]));
   const file = join(dir, "index.json");
   const binding = (edge: Association) => hash([project, generation, edgeKey(edge.delivery, edge.source)]);
@@ -66,7 +73,7 @@ export function contributionStore(dataDir: string, project: string, generation: 
     check(data.project === project && data.generation === generation && Array.isArray(data.edges));
     const keys = new Set<string>(), receipts = new Set<string>();
     for (const edge of data.edges) {
-      check(uuid(edge.delivery) && validSource(edge.source) && Array.isArray(edge.events) && edge.events.length);
+      check(uuid(edge.delivery) && valid(edge.source) && Array.isArray(edge.events) && edge.events.length);
       const id = edgeKey(edge.delivery, edge.source);
       check(!keys.has(id));
       keys.add(id);
@@ -95,12 +102,15 @@ export function contributionStore(dataDir: string, project: string, generation: 
   function history(edge: Association) {
     return edge.events.map((key, i) => event(edge, key, i + 1).entry);
   }
+  function receipt(key: string, edges = index()) {
+    return edges.find(e => e.events.includes(key) || e.duplicates?.some(d => d.key === key));
+  }
 
   // Recheck the plan, actor and all current repository bindings under the
   // same lock used by delivery saves and reviewed map activations.
-  function save(actor: string, mapRevision: string, delivery: string, source: ContributionSource,
+  function save(actor: string, mapRevision: string, delivery: string, source: Source & { sourceRevision: string },
                 change: LinkChange, recheck: () => number) {
-    check(uuid(delivery) && uuid(mapRevision) && validSource(source) && GITHUB_LOGIN.test(actor));
+    check(uuid(delivery) && uuid(mapRevision) && valid(source) && validRevision(source.type, source.sourceRevision) && GITHUB_LOGIN.test(actor));
     const { requestId, base, action, planRevision, sourceRevision } = change;
     const key = hash([actor.toLowerCase(), requestId]);
     const id = edgeKey(delivery, source);
@@ -110,12 +120,15 @@ export function contributionStore(dataDir: string, project: string, generation: 
     try {
       const current = recheck();
       const edges = index();
-      const original = edges.find(e => e.events.includes(key) || e.duplicates?.some(d => d.key === key));
+      const original = receipt(key, edges);
       if (original) {
         const saved = original.duplicates?.find(d => d.key === key) ?? event(original, key, original.events.indexOf(key) + 1);
         if (saved.request !== request) return { collision: true } as const;
         return { edge: original, replayed: true } as const;
       }
+      // Both kinds use one browser request namespace under the same lock.
+      const other = contributionStore(dataDir, project, generation, kind === "spec" ? "github" : "spec");
+      if (other.receipt(key)) return { collision: true } as const;
       if (current !== planRevision || source.sourceRevision !== sourceRevision) throw new ScopeError("stale");
       let edge = edges.find(e => edgeKey(e.delivery, e.source) === id);
       const version = edge?.events.length ?? 0;
@@ -125,7 +138,7 @@ export function contributionStore(dataDir: string, project: string, generation: 
       if (!duplicate && (base !== version || action !== operation(version + 1))) throw new ScopeError("stale");
       if (edge) history(edge); // Never append to an unreadable history.
       if (!edge) {
-        edge = { delivery, source: identity(source), events: [] };
+        edge = { delivery, source: identity(source) as Source, events: [] };
         edges.push(edge);
       }
       if (duplicate) (edge.duplicates ??= []).push({ key, request });
@@ -151,5 +164,5 @@ export function contributionStore(dataDir: string, project: string, generation: 
       return { edge, replayed: duplicate } as const;
     } finally { rmSync(lock, { recursive: true, force: true }); }
   }
-  return { index, history, save };
+  return { index, history, save, receipt };
 }

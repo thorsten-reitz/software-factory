@@ -7,7 +7,7 @@ import type { WorkItem } from "./workspace-queue.ts";
 const digest = (parts: string[]) => createHash("sha256").update(JSON.stringify(parts)).digest("base64url");
 type Binding = { repoId: string; generation: string };
 export type Target = {
-  project: string; repo: string; type: WorkItem["type"] | "review"; number: number | null; id: string;
+  project: string; repo: string; type: WorkItem["type"] | "review" | "spec"; number: number | null; id: string;
   binding?: Binding;
 };
 export type Context = { project: string; identity: string; ref: string };

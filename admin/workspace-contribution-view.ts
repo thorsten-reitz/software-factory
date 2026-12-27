@@ -6,6 +6,12 @@ const labels = {
     empty: "No linked work items.", none: "No linked deliveries.", search: "Find work", repo: "Repository",
     all: "All permitted repositories", query: "Title, number or workspace item link",
     hint: "Search recent issues and pull requests by title. Use a number to find older or closed work.",
+    specHint: "Search by title across up to 25 specification revisions, 25 issues and 25 pull requests per repository. Use a number for older or closed work.",
+    spec: "Specification", specs: "Specifications", github: "Issues and pull requests",
+    revision: "Revision", submitted: "Submitted revision", unconfirmed: "No confirmed handover",
+    via: "Via specification", direct: "Linked directly", linkDirect: "Link directly", unlinkDirect: "Remove direct link",
+    counting: "Each issue counts once. A specification counts separately until its handover is confirmed.",
+    refreshed: "Links refreshed.",
     result: "Search results", missing: "No matching work found.", history: "Link history",
     link: "Link", unlink: "Unlink", linked: "Linked", unlinked: "Unlinked", saving: "Saving link change…",
     retry: "Try again", refresh: "Refresh", failure: "Could not check links.",
@@ -24,6 +30,12 @@ const labels = {
     empty: "Keine zugeordneten Aufgaben.", none: "Keine verknüpften Lieferungen.", search: "Aufgaben suchen", repo: "Repository",
     all: "Alle zugänglichen Repositorys", query: "Titel, Nummer oder Link zur Aufgabe im Arbeitsbereich",
     hint: "Suche aktuelle Issues und Pull Requests nach Titel. Mit der Nummer findest du auch ältere oder geschlossene Aufgaben.",
+    specHint: "Die Titelsuche umfasst je Repository bis zu 25 Spezifikationsversionen, 25 Issues und 25 Pull Requests. Mit der Nummer findest du auch ältere oder geschlossene Aufgaben.",
+    spec: "Spezifikation", specs: "Spezifikationen", github: "Issues und Pull Requests",
+    revision: "Version", submitted: "Übergebene Version", unconfirmed: "Keine bestätigte Übergabe",
+    via: "Über Spezifikation", direct: "Direkt verknüpft", linkDirect: "Direkt verknüpfen", unlinkDirect: "Direkte Verknüpfung lösen",
+    counting: "Jedes Issue zählt einmal. Eine Spezifikation zählt separat, bis ihre Übergabe bestätigt ist.",
+    refreshed: "Verknüpfungen aktualisiert.",
     result: "Suchergebnisse", missing: "Keine passenden Aufgaben gefunden.", history: "Verlauf der Verknüpfungen",
     link: "Verknüpfen", unlink: "Verknüpfung lösen", linked: "Verknüpft", unlinked: "Verknüpfung gelöst", saving: "Änderung wird gespeichert…",
     retry: "Erneut versuchen", refresh: "Aktualisieren", failure: "Verknüpfungen konnten nicht geprüft werden.",
@@ -72,38 +84,61 @@ export const CONTRIBUTION_JS = `
       control.addEventListener("click", click);
       return control;
     }
-    const rowLabel = r => delivery ? x[r.type] + " · " + r.repo + "#" + r.number : x[r.kind] + " · " + r.name;
-    function rows(items, token, search) {
-      const list = el("ul", null, search ? "contribution-results" : "contribution-links");
+    const specLabel = r => [r.title, r.repo, x.revision + " " + r.sourceRevision].join(" · ");
+    const rowLabel = r => r.type === "spec" ? x.spec + " · " + specLabel(r)
+      : delivery ? x[r.type] + " · " + r.repo + "#" + r.number : x[r.kind] + " · " + r.name;
+    function routeLink(text, params, cls) {
+      const link = el("a", text, cls);
+      link.href = "/workspace?" + new URLSearchParams(params) + "#contributions";
+      return link;
+    }
+    function rows(items, token, search, specs = false) {
+      const list = el("ul", null, (specs ? "contribution-spec-" : "contribution-") + (search ? "results" : "links"));
       for (const r of items) {
         const li = el("li"), label = rowLabel(r);
-        const link = el("a", delivery ? label + " · " + r.title : label);
-        const route = delivery ? {item:r.ref} : {view:"projects", project, delivery:r.id};
-        link.href = "/workspace?" + new URLSearchParams(route) + "#contributions";
-        li.append(link);
+        if (specs) li.append(el("strong", r.title));
+        else if (delivery) li.append(routeLink(label + " · " + r.title, {item:r.ref}));
+        else li.append(routeLink(label, {view:"projects", project, delivery:r.id}));
+        const info = [];
         if (delivery) {
           li.dataset.repo = r.repo;
-          li.dataset.number = r.number;
-          const info = [r.terminal && x[r.terminal], x.source + " " + r.sourceRevision];
-          if (search && r.linked) info.push(x.linked);
-          else if (r.editable && token) {
-            const action = r.linked ? "unlink" : "link";
-            const control = button(x[action], action, () => {
+          if (specs) {
+            li.dataset.revision = r.sourceRevision;
+            info.push(r.repo, (r.issue ? x.submitted : x.revision) + " " + r.sourceRevision);
+          } else {
+            li.dataset.number = r.number;
+            info.push(r.terminal && x[r.terminal], x.source + " " + r.sourceRevision);
+          }
+          // Only the direct edge is editable here. Each specification has
+          // its own control, including when several point to the same issue.
+          const direct = r.direct ?? r.linked;
+          if (search && direct) info.push(x.linked);
+          else if (r.editable && token && (search || direct)) {
+            const action = direct ? "unlink" : "link";
+            const text = r.via?.length ? (direct ? x.unlinkDirect : x.linkDirect) : x[action];
+            const control = button(text, action, () => {
               const change = {action, requestId:crypto.randomUUID(), planRevision:delivery.revision,
                 ref:r.ref, sourceRevision:r.sourceRevision, base:r.version};
               run(null, change, token);
             });
-            control.setAttribute("aria-label", x[action] + " · " + label);
+            control.setAttribute("aria-label", text + " · " + label);
             li.append(control);
-          } else info.push(x.readOnly);
-          li.append(el("small", info.filter(Boolean).join(" · ")));
-        } else li.append(el("small", x[r.state]));
+          } else if (!r.editable || !token) info.push(x.readOnly);
+        } else info.push(x[r.state]);
+        if (r.direct && r.via?.length && !search) info.push(x.direct);
+        li.append(el("small", info.filter(Boolean).join(" · ")));
+        if (specs) {
+          if (r.issue) li.append(routeLink(x.issue + " " + r.issue.repo + "#" + r.issue.number,
+            {item:r.issue.ref}, "contribution-issue"));
+          else li.append(el("small", x.unconfirmed, "contribution-unconfirmed"));
+        }
+        for (const spec of r.via || []) li.append(el("small", x.via + " " + specLabel(spec), "contribution-via"));
         list.append(li);
       }
       return list;
     }
 
-    function searchForm(repos) {
+    function searchForm(repos, hasSpecs) {
       const form = el("form", null, "contribution-search");
       const field = (tag, id, text) => {
         const value = el(tag), label = el("label", text);
@@ -121,7 +156,7 @@ export const CONTRIBUTION_JS = `
       input.value = query;
       const submit = el("button", x.search);
       submit.type = "submit";
-      form.append(el("p", x.hint), submit);
+      form.append(el("p", hasSpecs ? x.specHint : x.hint), submit);
       form.addEventListener("input", () => {
         repository = select.value;
         query = input.value;
@@ -154,29 +189,42 @@ export const CONTRIBUTION_JS = `
 
     function display(data, search) {
       const all = delivery ? data.items : data.deliveries;
+      const specifications = data.specifications || [];
+      const items = delivery && !search ? all.filter(r => r.linked) : all;
+      const specs = search ? specifications : specifications.filter(r => r.linked);
       const incomplete = () => {
         const warning = el("div", null, "contribution-status");
         warning.setAttribute("role", "status");
         warning.append(el("span", x.incomplete), button(x.refresh, "refresh", () => run(search)));
         return warning;
       };
+      function groups(container) {
+        if (specs.length) {
+          const heading = search ? "h4" : "h3";
+          container.append(el(heading, x.specs), rows(specs, data.token, search, true));
+          if (items.length) container.append(el(heading, x.github));
+        }
+        if (items.length || !specs.length) container.append(rows(items, data.token, search));
+        if (!items.length && !specs.length && !data.incomplete)
+          container.append(el("p", search ? x.missing : delivery ? x.empty : x.none));
+      }
       if (search) {
         const title = el("h3", x.result);
         title.tabIndex = -1;
         results.replaceChildren(title);
         if (data.incomplete) results.append(incomplete());
-        results.append(rows(all, data.token, true));
-        if (!all.length && !data.incomplete) results.append(el("p", x.missing));
+        groups(results);
         title.focus();
         return;
       }
       count.textContent = data.count;
-      const active = delivery ? all.filter(r => r.linked) : all;
       if (data.incomplete) body.append(incomplete());
-      body.append(rows(active, data.token, false));
-      if (!active.length && !data.incomplete) body.append(el("p", delivery ? x.empty : x.none));
+      if (specs.length) body.append(el("p", x.counting));
+      groups(body);
+      if (specs.length && !data.incomplete)
+        body.append(button(x.refresh, "refresh", () => run(null, null, null, x.refreshed)));
       const events = el("ul");
-      for (const r of all) for (const event of r.history) {
+      for (const r of [...all, ...specifications]) for (const event of r.history) {
         const line = el("li");
         line.append(el("strong", rowLabel(r)), el("small", [
           event.action === "link" ? x.linked : x.unlinked, "@" + event.actor, new Date(event.at).toLocaleString(lang),
@@ -191,7 +239,7 @@ export const CONTRIBUTION_JS = `
       }
       if (delivery) {
         results.replaceChildren();
-        if (data.repositories.length) body.append(searchForm(data.repositories), results);
+        if (data.repositories.length) body.append(searchForm(data.repositories, !!data.specifications), results);
         else body.append(el("p", x.noRepos));
       }
     }
@@ -208,7 +256,7 @@ export const CONTRIBUTION_JS = `
       if (search) results.replaceChildren();
       else reset();
       status.textContent = change ? x.saving : x.loading;
-      if (change) status.focus();
+      if (change || notice === x.refreshed) status.focus();
       try {
         const options = {cache:"no-store", redirect:"manual", signal:AbortSignal.timeout(30000)};
         if (change) Object.assign(options, {method:"POST", body:JSON.stringify(change),

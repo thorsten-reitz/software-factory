@@ -816,3 +816,85 @@ test("#194 shared revocation suppresses an in-flight response and removes the st
   assert.doesNotMatch(await evaluate("document.body.innerHTML + JSON.stringify(history.state) + location.href"),
     /Review topology|off-demo\/s|shared-pilot/);
 });
+
+const specList = planLinks + " .contribution-spec-links";
+const specResults = planLinks + " .contribution-spec-results";
+const specR1 = ' li[data-repo="off-demo/r"][data-revision="v1"]';
+const specR2 = ' li[data-repo="off-demo/r"][data-revision="v2"]';
+const specS1 = ' li[data-repo="off-demo/s"][data-revision="v1"]';
+
+for (const language of ["en", "de"]) for (const theme of ["light", "navy"]) {
+  test("#195 link two specification revisions and keep the independent issue at 200% (" + language + ", " + theme + ")", options, async t => {
+    const { url, navigate, evaluate, wait, click, enter } = await walkthrough(
+      t, "workspace-delivery-demo.ts", "0", "contributor", "handover");
+    const select = theme === "light" ? enter : click;
+    const search = "form.contribution-search button[type=submit]:enabled";
+    const count = () => evaluate('document.querySelector("#delivery .contribution-count").textContent');
+    const label = (selector: string) => evaluate("document.querySelector(" + JSON.stringify(selector) + ").innerText");
+    await navigate(url + "?view=projects&lang=" + language + "&theme=" + theme);
+    assert.equal(await evaluate("document.documentElement.lang"), language);
+    assert.equal(await evaluate("document.documentElement.dataset.theme"), theme);
+    assert.equal(await evaluate('document.documentElement.style.fontSize = "200%", getComputedStyle(document.documentElement).fontSize'), "32px");
+    await select(roads + " a[data-delivery]");
+    await select(planLinks + " > summary");
+    await select(search);
+    await select(specResults + specR1 + " .contribution-link");
+    await wait(specList + specR1 + " .contribution-issue");
+    assert.match(await label(specList + specR1), /off-demo\/r#7/);
+    assert.match(await label(linked + r7 + " .contribution-via"), language === "en" ? /Via specification.*v1/ : /Über Spezifikation.*v1/);
+    assert.equal(await count(), "1");
+    await select(search);
+    await select(planLinks + " .contribution-results" + r7 + " .contribution-link");
+    await wait(linked + r7 + " .contribution-unlink");
+    assert.equal(await count(), "1");
+    await select(search);
+    await select(specResults + specR2 + " .contribution-link");
+    await wait(specList + specR2 + " .contribution-unconfirmed");
+    assert.match(await label(specList + specR2), language === "en" ? /No confirmed handover/ : /Keine bestätigte Übergabe/);
+    assert.doesNotMatch(await label(specList + specR2), /#7|#4/);
+    assert.equal(await count(), "2");
+    assert.ok(await evaluate('document.querySelector("#delivery").scrollWidth <= document.querySelector("#delivery").clientWidth + 1'));
+    await select(specList + specR1 + " .contribution-unlink");
+    await wait(specList + ":not(:has(" + specR1 + "))" + specR2);
+    await wait(linked + r7 + " .contribution-unlink");
+    assert.doesNotMatch(await label(linked + r7), /Road check/);
+    assert.equal(await count(), "2");
+    assert.doesNotMatch(await evaluate("document.body.innerHTML + location.href + JSON.stringify(history.state)"),
+      /OFF_HANDOVER_SENTINEL|HANDOVER-101|HANDOVER-102|features\/PROJ-/);
+  });
+}
+
+test("#195 follow a submitted revision to a closed issue and back without edit controls", options, async t => {
+  const { url, navigate, evaluate, wait, click, clickAndWaitForLoad } = await walkthrough(
+    t, "workspace-delivery-demo.ts", "0", "auditor", "handover");
+  await navigate(url + "?view=projects");
+  await click(roads + " a[data-delivery]");
+  await click(planLinks + " > summary");
+  await wait(specList + specS1 + " .contribution-issue");
+  assert.equal(await evaluate('document.querySelector("#delivery .contribution-count").textContent'), "2");
+  assert.equal(await evaluate('document.querySelectorAll(".contribution-unlink, .contribution-link").length'), 0);
+  const plan = await evaluate("location.href");
+  await clickAndWaitForLoad(specList + specS1 + " .contribution-issue");
+  await wait("#work-detail .contribution-links .contribution-via");
+  assert.match(await evaluate('document.querySelector("#item-title").innerText'), /Review topology/);
+  const reverse = await evaluate('document.querySelector("#work-detail .contribution-links").innerText');
+  assert.match(reverse, /Topology check.*v1/);
+  assert.doesNotMatch(reverse, /Road check|v2/);
+  await clickAndWaitForLoad("#work-detail .contribution-links li a");
+  await wait(specList + specS1 + " .contribution-issue");
+  assert.equal(await evaluate("location.href"), plan);
+});
+
+test("#195 losing shared access during resolution clears the specification and its issue", options, async t => {
+  const { url, navigate, evaluate, wait, click, clickAndWaitForLoad } = await walkthrough(
+    t, "workspace-delivery-demo.ts", "0", "contributor", "revoke-handover");
+  await navigate(url + "?view=projects");
+  await click(roads + " a[data-delivery]");
+  await clickAndWaitForLoad(planLinks + " > summary");
+  await click(roads + " a[data-delivery]");
+  await click(planLinks + " > summary");
+  await wait(specList + specR1 + " .contribution-issue");
+  assert.equal(await evaluate('document.querySelector("#delivery .contribution-count").textContent'), "1");
+  assert.doesNotMatch(await evaluate("document.body.innerHTML + JSON.stringify(history.state) + location.href"),
+    /Topology check|Review topology|off-demo\/s|shared-pilot/);
+});

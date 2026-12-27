@@ -9,6 +9,8 @@ In **Projects**, open a [delivery](project-deliveries.md) and expand **Contribut
 
 A contributor or owner must have write eligibility in every project using the repository. An auditor grant in any of them limits that repository to reading. Missing any required grant removes its items, history and counts. The operator allowlist confers no project role. A bookmark grants no access. Changing offerings, bindings, assignment or queue state never assigns work. Only explicit links in the selected project are returned.
 
+The [specification handover demo](delivery-handover.md) adds exact specification revisions and verified issue links to the same panel. It uses a recording provider. Ordinary installations continue to offer direct GitHub links only.
+
 ## Interface for other workspace views
 
 [PROJ-30 / #194](https://github.com/thorsten-reitz/software-factory/issues/194) consumes the [active map](workspace-map.md), project delivery summaries, scoped My Work bookmarks and read-only GitHub snapshots. Use `/workspace/contributions?revision=<active-map>&project=<id>` with the following parameters. All replies are private and uncached.
