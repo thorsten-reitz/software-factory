@@ -122,6 +122,13 @@ async function browser(executable: string, home: string, children: ChildProcess[
     assert.ok(!result.errorText, result.errorText);
     await loaded;
   }
+  // Navigating to the current #workbench fragment can stay in the same
+  // document. Explicitly reload when checking persistence at the same URL.
+  async function reload() {
+    const loaded = once(events, "load");
+    await send("Page.reload");
+    await loaded;
+  }
   async function clickAndWaitForLoad(selector: string) {
     const loaded = once(events, "load");
     await click(selector);
@@ -133,7 +140,7 @@ async function browser(executable: string, home: string, children: ChildProcess[
     await send("Page.navigateToHistoryEntry", { entryId: entries[currentIndex - 1].id });
     await loaded;
   }
-  return { navigate, evaluate, wait, click, enter, key, tabTo, choose, insertText, saveShortcut, clickAndWaitForLoad, back };
+  return { navigate, reload, evaluate, wait, click, enter, key, tabTo, choose, insertText, saveShortcut, clickAndWaitForLoad, back };
 }
 
 async function stop(child: ChildProcess) {
@@ -2119,7 +2126,7 @@ async function experimentDemo(t: TestContext, mode = "experiments", language = "
 
 for (const language of ["en", "de"]) for (const theme of ["light", "navy"]) {
   test("#209 fork twice, discard independently and review promotion at 200% (" + language + ", " + theme + ")", options, async t => {
-    const { page, link, select, text, fork, edit, compare, unchanged } = await experimentDemo(t, "experiments", language, theme);
+    const { page, select, text, fork, edit, compare, unchanged } = await experimentDemo(t, "experiments", language, theme);
     const { wait, evaluate } = page;
     await fork();
     await edit();
@@ -2136,7 +2143,7 @@ for (const language of ["en", "de"]) for (const theme of ["light", "navy"]) {
     assert.match(await text(experimentRow("discarded")), /Winter road pilot/);
     assert.match(await text(experimentRow("active")), /Visibility pilot/);
 
-    await page.navigate(link);
+    await openWorkbench(page, "r/issue/7", language, theme, theme === "light");
     await wait(documentState("saved"));
     await select(experimentPanel);
     await select(experimentRow("active"));
@@ -2159,7 +2166,7 @@ for (const language of ["en", "de"]) for (const theme of ["light", "navy"]) {
     assert.equal(await evaluate(versionCount), 2);
     assert.match(await text(".workbench-author"), /demo-contributor/);
     assert.equal(await evaluate('document.querySelectorAll("#experiment-unsafe,.experiment-promote,.experiment-confirm").length'), 0);
-    await page.navigate(link);
+    await page.reload();
     await wait(documentState("saved"));
     await select(experimentPanel);
     await wait(experimentRow("discarded"));
@@ -2209,7 +2216,7 @@ test("#209 another author sees no private branch and an intervening save require
   assert.equal(await text(".experiment-base"), assistantDraft);
   assert.equal(await text(".experiment-current"), current);
   assert.equal(await text(".experiment-alternative"), alternative);
-  await owner.navigate(ownerLink);
+  await owner.reload();
   await owner.wait(documentState("saved"));
   assert.equal(await owner.evaluate(draftValue), current);
   assert.equal(await owner.evaluate(versionCount), 2);
@@ -2217,7 +2224,7 @@ test("#209 another author sees no private branch and an intervening save require
   await select(".experiment-promote:enabled");
   await select(".experiment-confirm:enabled");
   await page.wait(decisionState("promoted"));
-  await owner.navigate(ownerLink);
+  await owner.reload();
   await owner.wait(documentState("saved"));
   assert.equal(await owner.evaluate(draftValue), alternative);
   assert.equal(await owner.evaluate(versionCount), 3);
