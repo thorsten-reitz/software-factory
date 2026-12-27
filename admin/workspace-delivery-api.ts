@@ -6,12 +6,14 @@ import { projectGenerations } from "./workspace-store.ts";
 import { deliveryStore, DeliveryError } from "./workspace-delivery-store.ts";
 import { csrfToken, postAllowed, readWorkspaceJson } from "./request-protection.ts";
 import { ScopeError } from "./workspace-scope-error.ts";
+import { assessmentReader } from "./workspace-assessment-reader.ts";
+import type { QueueSources } from "./workspace-queue.ts";
 
 type Member = NonNullable<ReturnType<typeof workspacePrincipal>>;
 type Current = (revision: string) => { cfg: Config; member: Member };
 
 export async function deliveryRequest(current: Current, req: Request, params: URLSearchParams,
-                                      secret: (cfg: Config) => string) {
+                                      secret: (cfg: Config) => string, sources: QueueSources = {}) {
   const fail = (status: number, error: string) => ({ status, body: { error } });
   const revision = params.get("revision"), project = params.get("project"), id = params.get("id");
   const write = req.method === "POST";
@@ -71,12 +73,31 @@ export async function deliveryRequest(current: Current, req: Request, params: UR
   authorised(fresh.cfg, fresh.member);
   if (!input) return fail(400, "invalid");
   try {
+    const change = input as { id?: string; base?: number; reopen?: boolean };
+    let archive;
+    if (change.reopen === true && change.id && sources.assessments) {
+      const prior = store(project).detail(change.id);
+      if (prior && prior.revision === change.base && prior.state !== "completed") {
+        const reader = await assessmentReader(cfg, {
+          login, revision, project, generation: ids.get(project)!, plan: prior,
+        }, sources, secret(cfg), () => {
+          const now = checked();
+          authorised(now.cfg, now.member);
+          return now.member;
+        });
+        archive = reader.archive;
+      }
+    }
     const { delivery, replayed, conflict } = store(project).save(login, revision, input, owner => {
       const latest = checked();
       if (!authorised(latest.cfg, latest.member).includes(owner)) throw new DeliveryError("invalid");
-    });
+    }, archive);
     return result({ project, delivery, replayed }, conflict ? 412 : 200);
   } catch (error) {
+    if (error instanceof ScopeError && error.message === "stale") {
+      const delivery = store(project).detail((input as { id: string }).id);
+      if (delivery) return result({ project, delivery }, 412);
+    }
     if (!(error instanceof DeliveryError)) throw error;
     return fail(error.code === "invalid" ? 400 : error.code === "replay" ? 422 : 404, error.code);
   }

@@ -57,6 +57,11 @@ const decisionId = (p: Plan, project: string) => fingerprint(["decision/v1", p.s
 const locator = (key: string) => fingerprint(["review-key/v1", key]);
 const reference = (row: ReviewRow, reader: string) => fingerprint([row.request, reader.toLowerCase()]);
 
+// Shared separation check. A delivery decision never supplies an action grant.
+export function independentReviewer(reader: string, initiator: string, service: string, preparer?: string) {
+  return ![initiator, service, preparer].some(name => name?.toLowerCase() === reader.toLowerCase());
+}
+
 export function eligible(host: ActionHost, plan: Plan, project: string, reader: string) {
   const r = plan.record, login = reader.toLowerCase();
   const member = workspacePrincipal(host.load(), reader);
@@ -64,7 +69,7 @@ export function eligible(host: ActionHost, plan: Plan, project: string, reader: 
       !member.memberships.some(m => m.id === project && m.role === "owner") ||
       !member.repositories.some(m => m.repo === r.repo && m.projects.includes(project))) return false;
   if ((plan.kind === "redaction" || plan.rule.independent !== false) &&
-      [r.initiator.user, r.service, plan.rule.preparer].some(name => name?.toLowerCase() === login)) return false;
+      !independentReviewer(login, r.initiator.user, r.service, plan.rule.preparer)) return false;
   return host.review?.inspect(reader, r) === true && plan.refs.every(ref => host.visible(reader, ref) === true);
 }
 

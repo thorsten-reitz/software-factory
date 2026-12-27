@@ -132,7 +132,8 @@ export function deliveryStore(dataDir: string, project: string, generation: stri
     return row && load(row).delivery;
   }
 
-  function save(actor: string, mapRevision: string, input: unknown, recheck: (owner: string) => void): Result {
+  function save(actor: string, mapRevision: string, input: unknown, recheck: (owner: string) => void,
+                archive?: (prior: Detail) => boolean): Result {
     check(login(actor) && uuid(mapRevision));
     const c = change(input), key = hash([actor.toLowerCase(), c.requestId]);
     // Serialise writers with host map activation. Readers use the old index
@@ -160,7 +161,8 @@ export function deliveryStore(dataDir: string, project: string, generation: stri
       if (c.id && !row) throw new DeliveryError("not-found");
       const prior = row && load(row).delivery;
       if (prior && prior.revision !== c.base) return { delivery: prior, replayed: false, conflict: true };
-      if ((prior && prior.kind !== c.kind) || (c.reopen && prior?.state !== "completed")) throw new DeliveryError("invalid");
+      const assessed = c.reopen && prior?.state !== "completed";
+      if ((prior && prior.kind !== c.kind) || (assessed && !archive)) throw new DeliveryError("invalid");
 
       const reset = !prior || c.reopen || prior.target !== c.target || !isDeepStrictEqual(prior.criteria, c.criteria);
       const snapshot: Snapshot = {
@@ -180,6 +182,9 @@ export function deliveryStore(dataDir: string, project: string, generation: stri
       write(join(staging, file), JSON.stringify(revision));
       write(join(staging, "index.json"), next);
       recheck(c.owner);
+      // Scoped evidence never goes in the shared plan index. Retain the
+      // prior assessment privately before publishing its reopened successor.
+      if (assessed && prior && !archive!(prior)) return { delivery: prior, replayed: false, conflict: true };
       if (!lstatSync(dir, { throwIfNoEntry: false })) {
         mkdirSync(root, { recursive: true, mode: 0o700 });
         renameSync(staging, dir);

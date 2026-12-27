@@ -13,6 +13,7 @@ import { workFacts, type WorkFacts, type WorkFact } from "./workspace-work-facts
 import type { contributionSources } from "./workspace-contribution-sources.ts";
 import type { HandoverProvider } from "./workspace-handover.ts";
 import type { sessionMetadata } from "../runner/sessions.ts";
+import type { AssessmentProvider } from "./workspace-assessment.ts";
 
 type Member = NonNullable<ReturnType<typeof workspacePrincipal>>;
 type Repository = Member["repositories"][number];
@@ -20,6 +21,7 @@ type Draft = {
   id: string; login: string; repo: string; issue?: number; title: string; updatedAt: string | null; editable: boolean;
 };
 export type QueueSources = {
+  assessments?: AssessmentProvider;
   observeSessionRead?: Parameters<typeof sessionMetadata>[1];
   // A read-only host adapter. Live submission belongs to the work item.
   handovers?: HandoverProvider;

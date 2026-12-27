@@ -17,6 +17,7 @@ import { ScopeError } from "./workspace-scope-error.ts";
 import { workspacePrincipal } from "./workspace-access.ts";
 import { preferenceState } from "./workspace-preference-api.ts";
 import { deliveryRequest } from "./workspace-delivery-api.ts";
+import { assessmentRequest } from "./workspace-assessment-api.ts";
 import { contributionRequest, resolveContribution } from "./workspace-contribution-api.ts";
 import { projectGenerations } from "./workspace-store.ts";
 import { historicalFact } from "./workspace-work-facts.ts";
@@ -285,8 +286,10 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
     return security.inspect({ project, repo, revision }, preview, undefined, selection);
   }
 
-  function deliveries(req: Request, params: URLSearchParams, secret: (cfg: Config) => string) {
-    return deliveryRequest(current, req, params, secret);
+  function deliveries(req: Request, params: URLSearchParams, secret: (cfg: Config) => string, sources: QueueSources = {}) {
+    if (new URL(req.url).pathname === "/workspace/delivery-assessment")
+      return assessmentRequest(current, req, params, secret, sources);
+    return deliveryRequest(current, req, params, secret, sources);
   }
 
   function contributions(req: Request, params: URLSearchParams, secret: (cfg: Config) => string, sources?: QueueSources) {
@@ -323,8 +326,8 @@ export async function workspaceQuery(currentConfig: () => Config, req: Request, 
     return values[0] as string | undefined;
   };
   try {
-    if (url.pathname === "/workspace/deliveries")
-      return await reader.deliveries(req, url.searchParams, secret);
+    if (url.pathname === "/workspace/deliveries" || url.pathname === "/workspace/delivery-assessment")
+      return await reader.deliveries(req, url.searchParams, secret, queue);
     if (url.pathname === "/workspace/contributions" || url.pathname === "/workspace/delivery-sessions")
       return await reader.contributions(req, url.searchParams, secret, queue);
     if (url.pathname.startsWith("/workspace/answer/")) {
