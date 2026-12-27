@@ -309,7 +309,7 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
   }
 
   function document(req: Request, params: URLSearchParams, secret: (cfg: Config) => string, sources?: QueueSources) {
-    if (new URL(req.url).pathname === "/workspace/assistant")
+    if (["/workspace/assistant", "/workspace/run"].includes(new URL(req.url).pathname))
       return assistantRequest(current, req, params, secret, security, sources);
     if (new URL(req.url).pathname === "/workspace/context")
       return contextRequest(current, req, params, secret, sources);
@@ -346,7 +346,7 @@ export async function workspaceQuery(currentConfig: () => Config, req: Request, 
     return values[0] as string | undefined;
   };
   try {
-    if (url.pathname === "/workspace/document" || url.pathname === "/workspace/context" || url.pathname === "/workspace/assistant")
+    if (["/workspace/document", "/workspace/context", "/workspace/assistant", "/workspace/run"].includes(url.pathname))
       return await reader.document(req, url.searchParams, secret, queue);
     if (url.pathname === "/workspace/deliveries" || url.pathname === "/workspace/delivery-assessment")
       return await reader.deliveries(req, url.searchParams, secret, queue);

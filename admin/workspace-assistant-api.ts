@@ -16,6 +16,7 @@ import { documentAccess, documentSources, type Current } from "./workspace-docum
 import { documentStore, validDocumentText, type BoundProject } from "./workspace-document-store.ts";
 import { historyScope, workLinks } from "./workspace-links.ts";
 import type { QueueSources } from "./workspace-queue.ts";
+import { runCommand, runRequest } from "./workspace-run-api.ts";
 import { ScopeError } from "./workspace-scope-error.ts";
 import type { workspaceSecurity } from "./workspace-security.ts";
 
@@ -37,13 +38,22 @@ export async function assistantRequest(current: Current, req: Request, params: U
   const { access, generation, projects, check, grant } = documentAccess(current, cfg, member, secret, target, write);
   if (target.binding.generation !== generation) return hidden();
   const item = { project, generation, repo, type, number, repoId: target.binding.repoId, sourceId: target.id };
-  const tokenKey = key + "/workspace/assistant/v1/" + JSON.stringify([revision, project, generation, sourceKey(item)]);
+  const running = new URL(req.url).pathname === "/workspace/run";
+  const tokenKey = key + (running ? "/workspace/run/v1/" : "/workspace/assistant/v1/") +
+    JSON.stringify([revision, project, generation, sourceKey(item)]);
   let input: AssistantChange | undefined;
+  let command: Parameters<typeof runRequest>[2];
+  let run: ReturnType<typeof runRequest> | undefined;
   if (write) {
     if (!access.answer || !postAllowed(cfg, req, tokenKey, login)) return denied();
     const value = await readWorkspaceJson(req, 128 * 1024).catch(() => undefined);
-    if (!assistantChange(value)) return invalid;
-    input = value;
+    if (running) {
+      if (!runCommand(value)) return invalid;
+      command = value;
+    } else {
+      if (!assistantChange(value)) return invalid;
+      input = value;
+    }
   }
 
   const store = documentStore(cfg.dataDir, item), context = contextStore(cfg.dataDir, item);
@@ -77,6 +87,7 @@ export async function assistantRequest(current: Current, req: Request, params: U
     recheck(scope, lineage);
     const fresh = offline();
     if (!allowed(fresh) || fresh.policyRevision !== policy) return denied();
+    run?.verify?.();
     if (req.signal.aborted) throw new ScopeError("unavailable");
   };
   function read() {
@@ -113,7 +124,14 @@ export async function assistantRequest(current: Current, req: Request, params: U
     return { state, events, turns, currentTurn, writable, base, response };
   }
 
-  const { state, events, turns, currentTurn, writable, base, response } = read();
+  const thread = read();
+  const { state, events, turns, currentTurn, writable, base, response } = thread;
+  if (running) {
+    run = runRequest({ cfg, item, login, ref, revision, context: contextVersion, policy,
+      token: csrfToken(tokenKey, login), catalogue: sources.workbench }, thread, command, () => beforeCommit(original));
+    if (run.result) return run.result;
+    input = run.change;
+  }
   if (!input) return response();
   if (!allowed(decision) || root.terminal) return denied();
   const id = fingerprint([item, login.toLowerCase(), input.requestId]), request = fingerprint(input);
@@ -136,15 +154,18 @@ export async function assistantRequest(current: Current, req: Request, params: U
         { ...receipt, action, turn: target, hunk: input.hunk };
     } else {
       if (conversationFull(turns.size, state.bytes)) return { status: 422, body: { error: "full" } };
-      event = { ...receipt, projects: original, message: proposal(item, pins, doc, input, id) };
+      event = { ...receipt, projects: original, message: proposal(item, pins, doc, input, id),
+        ...(run?.evidence && { execution: run.evidence }) };
     }
     const result = store.save(login, revision, original,
       { requestId: input.requestId, text, sourceRevision: doc.sourceRevision, base: doc.version, repin: false },
       beforeCommit, () => derived(item, pins, "document", String(doc.version + 1), text),
       { snapshot: state.snapshot, bytes: state.bytes, event, change: text !== doc.text });
-    return read().response(!!result.conflict);
+    const latest = read();
+    return run?.respond ? run.respond(!!result.conflict, latest.events) : latest.response(!!result.conflict);
   } catch (error) {
-    if (error instanceof ScopeError && error.message === "stale") return read().response(true);
+    if (error instanceof ScopeError && error.message === "stale")
+      return run?.respond ? run.respond(true) : read().response(true);
     throw error;
   }
 }

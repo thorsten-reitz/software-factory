@@ -1,3 +1,5 @@
+import { RUN_CSS, RUN_JS } from "./workspace-run-view.ts";
+
 // The Workbench owns the document and its save queue. This panel can only
 // request changes to a confirmed version and inspect the host's projection.
 const labels = {
@@ -45,6 +47,7 @@ const labels = {
 };
 
 export const ASSISTANT_CSS = `
+${RUN_CSS}
 .workbench-assistant { overflow-wrap:anywhere }
 .workbench-assistant :is(label,h2,h3,h4) { display:block; margin:.85rem 0 .35rem; font-size:.95rem; line-height:1.45; font-weight:650 }
 .workbench-assistant .assistant-prompt { height:6.5rem; padding:.6rem; font:inherit; margin-bottom:.3rem }
@@ -64,6 +67,7 @@ export const ASSISTANT_CSS = `
 `;
 
 export const ASSISTANT_JS = `
+  ${RUN_JS}
   function assistantPanel({panel, selection, editor, connections, live, draft, documentState, clean, reconcile}) {
     const x = ${JSON.stringify(labels)}[lang];
     const {ref, project} = selection;
@@ -75,6 +79,16 @@ export const ASSISTANT_JS = `
     status.tabIndex = -1;
     status.setAttribute("role", "status");
     const thread = el("div");
+    const syncRun = runPanel({
+      panel, selection, editor, connections, documentState, live,
+      clean:() => clean() && !local.pending,
+      onProposal(focus) {
+        // Fetch the confirmed proposal through the conversation boundary.
+        // Never replace a pending conversation write with a background read.
+        if (busy) refreshNeeded = true;
+        else if (!local.pending) request(null, focus);
+      }
+    });
     panel.append(first, content, status, thread);
     let sequence = 0, busy = false, version, data, updateControls, refreshNeeded = false;
     const visible = () => live() && panel.open && documentState()?.assistant;
@@ -108,6 +122,7 @@ export const ASSISTANT_JS = `
     function send(command) {
       if (!permitted()) return;
       local.pending = {token:data.token, body:{...command, requestId:crypto.randomUUID(), base:data.base, version:data.version}};
+      syncRun();
       request(local.pending, true);
     }
     function show() {
@@ -253,6 +268,7 @@ export const ASSISTANT_JS = `
         busy = false;
         version = documentState().document.version;
         data = next;
+        syncRun();
         if (refreshNeeded) {
           refreshNeeded = false;
           return request();
@@ -274,6 +290,7 @@ export const ASSISTANT_JS = `
 
     function sync() {
       first.hidden = !documentState() || !!documentState().assistant;
+      syncRun();
       if (!visible()) return;
       if (!busy && version !== documentState().document.version) return request();
       updateControls?.();
