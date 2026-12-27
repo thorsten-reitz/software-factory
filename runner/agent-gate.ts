@@ -2,8 +2,8 @@
 // admit a protected call to it, even after a map change or a disabled UI.
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
-import { activeWorkspace } from "../admin/workspace-store.ts";
-import { currentConfig, REPO_NAME, securitySettings, type Config } from "./config.ts";
+import { activeWorkspace, recordedWorkspace } from "../admin/workspace-store.ts";
+import { currentConfig, enforcedIn, enforcePolicies, REPO_NAME, securitySettings, type Config } from "./config.ts";
 import { managedAssignments } from "./security-experiments.ts";
 import { readJournal } from "./security-history.ts";
 import { sessionLimited } from "./agent-limits.ts";
@@ -12,49 +12,67 @@ import { checkedEffects } from "./shell.ts";
 import { routeStatus } from "./agent-routes.ts";
 import { resolveMandate, validExecution, type AgentJob } from "./agent-mandates.ts";
 
-const hold = (reason: string) => ({ allowed: false, reason });
-const legacy = { allowed: true, reason: "legacy" } as const;
+/** `would`: only observed. The reason a policy would hold this repository if it were enforced here (enforcePolicies) */
+export type Gate = { allowed: boolean; reason: string; would?: "policy" | "unavailable" };
+const hold = (reason: string): Gate => ({ allowed: false, reason });
 const present = (cfg: Config, name: string) =>
   !!lstatSync(join(cfg.dataDir, name), { throwIfNoEntry: false });
 
-export function legacyGate(snapshot: Config, repo: string, session?: string, recovery?: "resume" | "retry") {
+/**
+ * May this repository's work run without a supervised runtime? "unavailable" means the gate cannot tell right now:
+ * nothing starts or publishes, but callers let running work go on, so that one unreadable file does not end everything.
+ */
+export function legacyGate(snapshot: Config, repo: string, session?: string, recovery?: "resume" | "retry"): Gate {
   try {
     const cfg = currentConfig(snapshot);
     if (!REPO_NAME.test(repo) || !cfg.dataDir) return hold("unavailable");
     if (snapshot.repos?.includes(repo) && !cfg.repos.includes(repo)) return hold("detached");
     if (cfg.agentExecution !== undefined && !validExecution(cfg.agentExecution)) return hold("unavailable");
     if (cfg.agentExecution?.deployment === "test") return hold("recording-only");
-    const settings = securitySettings(cfg.securityProfiles);
+    const settings = securitySettings(cfg.securityProfiles), enforced = enforcedIn(cfg, repo);
     const required = (r: string) => Object.hasOwn(settings.requiredSources ?? {}, r.split("/")[0].toLowerCase());
-    if (settings.mode === "managed" || required(repo)) return hold("policy");
+    let would: Gate["would"] = settings.mode === "managed" || required(repo) ? "policy" : undefined;
+    if (would && enforced) return hold(would);
     if (session !== undefined) {
       // A fresh checkout drops temporary limits, never the requirement for
       // a supervised runtime. Only the host's retry path sets this flag.
-      if (executionHeld(cfg, session)) return hold("supervised");
-      if (recovery !== "retry" && sessionLimited(cfg, session)) return hold("session-limit");
+      // Unlike a map, an unreadable limit counts as a limit: it is about this session's own content.
+      try {
+        if (executionHeld(cfg, session)) return hold("supervised");
+        if (recovery !== "retry" && sessionLimited(cfg, session)) return hold("session-limit");
+      } catch { return hold("session-limit"); }
     }
+    would ??= mappedPolicy(cfg, repo, required);
+    if (!would) return { allowed: true, reason: "legacy" };
+    return enforced ? hold(would) : { allowed: true, reason: "observed", would };
+  } catch { return hold("unavailable"); }
+}
+
+/** Does the workspace map put this repository under a policy? "unavailable": it may, but the records cannot tell. */
+function mappedPolicy(cfg: Config, repo: string, required: (repo: string) => boolean): Gate["would"] {
+  try {
     if (!present(cfg, "workspace-map")) {
-      // Old hosts have no map. A lost managed installation is different.
-      if (cfg.admin?.workspace?.enabled || Object.keys(cfg.policySources ?? {}).length ||
-          present(cfg, "policy-adoption") || present(cfg, "policy-cache")) return hold("unavailable");
-      return legacy;
+      // Old hosts have no map, and the workspace can be switched on before the first one is activated.
+      // A lost managed installation is different: it left a source, an adoption or a cached release behind.
+      return Object.keys(cfg.policySources ?? {}).length || present(cfg, "policy-adoption") || present(cfg, "policy-cache")
+        ? "unavailable" : undefined;
     }
-    const bindings = activeWorkspace(cfg);
+    const bindings = recordedWorkspace(cfg);
     const linked = bindings.map.projects.filter(p =>
       p.repositories.some(r => r.toLowerCase() === repo.toLowerCase()));
-    if (linked.some(p => p.repositories.some(required))) return hold("policy");
-    if (!linked.length) return legacy;
+    if (linked.some(p => p.repositories.some(required))) return "policy";
+    if (!linked.length) return undefined;
     // Previously governed projects cannot revert to legacy by losing a
     // source, a binding revision, or access to the policy reader.
     const history = new Set(readJournal(cfg).events.map(event => event.project));
     const managed = managedAssignments(cfg, bindings, history);
-    if (linked.some(p => managed.includes(p.id))) return hold("policy");
-    return legacy;
-  } catch { return hold("unavailable"); }
+    return linked.some(p => managed.includes(p.id)) ? "policy" : undefined;
+  } catch { return "unavailable"; }
 }
 
 export function executionStatus(cfg: Config, repo: string) {
-  return legacyGate(cfg, repo).allowed ? "legacy" as const : "held" as const;
+  const gate = legacyGate(cfg, repo);
+  return !gate.allowed ? "held" as const : gate.would ? "observed" as const : "legacy" as const;
 }
 
 export function requireLegacy(cfg: Config, repo: string, session?: string) {
@@ -95,9 +113,12 @@ export function unattendedHold(snapshot: Config, job: AgentJob["job"], repo: str
 export function manualImprovementAllowed(snapshot: Config) {
   try {
     const cfg = currentConfig(snapshot);
-    return !!cfg.factoryRepo && !cfg.agentExecution && !Object.keys(cfg.policySources ?? {}).length &&
-      !Object.keys(cfg.securityProfiles?.requiredSources ?? {}).length &&
-      !["policy-adoption", "policy-cache", "agent-limits", "execution-runs", "execution-effects"].some(name => present(cfg, name)) &&
+    const scope = enforcePolicies(cfg.enforcePolicies);
+    const observing = Array.isArray(scope) ? !scope.length : !scope;
+    return !!cfg.factoryRepo && !cfg.agentExecution &&
+      (observing || !Object.keys(cfg.policySources ?? {}).length && !Object.keys(cfg.securityProfiles?.requiredSources ?? {}).length &&
+        !["policy-adoption", "policy-cache"].some(name => present(cfg, name))) &&
+      !["agent-limits", "execution-runs", "execution-effects"].some(name => present(cfg, name)) &&
       [cfg.factoryRepo, ...cfg.repos].every(repo => legacyGate(cfg, repo).allowed);
   } catch { return false; }
 }

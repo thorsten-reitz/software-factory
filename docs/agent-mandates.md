@@ -15,7 +15,7 @@ Use the [route checks](../runner/agent-routes.ts) to distinguish a recording fro
 | Hooks, subprocesses, arbitrary tools, local continuation and deployment | Unsupported | Held |
 | Session export | Separate [explicit export review](sessions.md), outside the adapter | Held on a protected source or destination |
 
-The current Claude Code container has independent credentials and network access. Ordinary eligible FOSS and Off workflows run as **Legacy**. Mandatory policy, session limits and unattended execution require enforceable call controls. A valid mandate alone cannot start that container for an unattended job. Keep branch protections, human merge decisions and production approvals in place. No new GitHub App grant is required for these checks.
+The current Claude Code container has independent credentials and network access. Ordinary eligible FOSS and Off workflows run as **Legacy**. Mandatory policy, session limits and unattended execution require enforceable call controls. A host can [observe a policy](security-policy.md#opt-in-step-by-step) before it enforces it. A valid mandate alone cannot start that container for an unattended job. Keep branch protections, human merge decisions and production approvals in place. No new GitHub App grant is required for these checks.
 
 ## Configure the host
 

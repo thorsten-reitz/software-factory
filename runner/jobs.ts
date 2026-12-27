@@ -184,12 +184,13 @@ export async function launch(...params: Parameters<typeof start>) {
   const mode = params[4], manual = params[8]?.recovery;
   const session = state.resume?.sessionId ?? (mode === "resume" || mode === "retry" ? state.lastSession : undefined);
   const check = () => {
-    if (!legacyGate(cfg, repo, session, mode === "retry" ? "retry" : undefined).allowed)
-      throw new RecoveryError({ action: "wait", code: "held", reason: "Runtime lacks per-call controls" });
+    const gate = legacyGate(cfg, repo, session, mode === "retry" ? "retry" : undefined);
+    if (!gate.allowed) throw new RecoveryError({ action: "wait", code: "held", reason: "Runtime lacks per-call controls" });
     if (stopRequested(cfg, repo, issue.number) || (manual && !requestCurrent(cfg, repo, issue.number, manual)))
       throw new RecoveryError({ action: "wait", code: "denied", reason: "Recovery stopped or no longer authorised." });
+    return gate.would;
   };
-  check();
+  const would = check();
   if (state.delivery) throw new Error("Pending publication");
   if (launching.has(key) || state.active) throw new Error("Attempt already reserved");
   launching.add(key);
@@ -197,6 +198,8 @@ export async function launch(...params: Parameters<typeof start>) {
     if ((await listContainers()).some(c => c.name === containerName(repo, issue.number) || (c.repo === repo && c.issue === issue.number))) throw new Error("Container already exists");
     checkOwner(cfg, repo, issue.number, state);
     await checkedEffects(check, () => legacyEffects(cfg, repo, undefined, () => start(...params)));
+    // One line per run that enforcePolicies would have held, to see the effect before switching it on
+    if (would) log("policy:observed", { repo, issue: issue.number, phase: params[3], would });
   } finally { launching.delete(key); }
 }
 

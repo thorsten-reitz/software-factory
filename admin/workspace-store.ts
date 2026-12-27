@@ -46,6 +46,15 @@ export function activeWorkspace(cfg: Host): { revision: string; map: WorkspaceMa
   return { revision, map };
 }
 
+/**
+ * The active map as it was reviewed, including repositories that were detached since. Only for deciding whether a policy
+ * covers a repository: one detached repository must not leave that question open for all others. Grants use activeWorkspace.
+ */
+export function recordedWorkspace(cfg: Host): { revision: string; map: WorkspaceMap } {
+  const { revision, map } = readRecord(activePath(cfg));
+  return { revision, map };
+}
+
 function archived(cfg: Host, id: string): Activation {
   if (!validId(id)) throw new Error("Expected a previous workspace revision UUID");
   const record = readRecord(join(directory(cfg), id + ".json"));

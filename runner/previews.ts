@@ -113,7 +113,7 @@ async function writeCaddy(cfg: Config, previews: Preview[]) {
   if (!cfg.preview) return;
   if (!caddyHash) caddyHash = (await docker(["run", "--rm", "caddy:2-alpine", "caddy", "hash-password", "--plaintext", cfg.preview.password])).trim();
   mkdirSync(SITES_DIR, { recursive: true, mode: 0o755 });
-  const slots = previews.filter(p => cfg.repos.includes(p.repo) && legacyGate(cfg, p.repo).allowed).map(p => p.slot);
+  const slots = previews.filter(p => !previewEnds(cfg, p.repo)).map(p => p.slot);
   const signature = sitesSignature();
   // `import` nur, wenn es Site-Dateien gibt – dann immer vorher geprüft. Fremde Site-Dateien dürfen die
   // Vorschauen nie lahmlegen: Ist das Ganze ungültig (z. B. dieselbe Domain doppelt), geht es ohne sie weiter.
@@ -140,6 +140,12 @@ async function writeCaddy(cfg: Config, previews: Preview[]) {
   }
 }
 
+/** A policy or the end of the repository ends its previews. A map that cannot be read right now does not (agent-gate.ts). */
+function previewEnds(cfg: Config, repo: string) {
+  const gate = legacyGate(cfg, repo);
+  return !cfg.repos.includes(repo) || !gate.allowed && gate.reason !== "unavailable";
+}
+
 const previewDir = (cfg: Config, name: string) => join(cfg.dataDir, "previews", name);
 
 /**
@@ -147,7 +153,7 @@ const previewDir = (cfg: Config, name: string) => join(cfg.dataDir, "previews", 
  * mehr, in dem syncPreviews sie aufräumen würde. Vorschauen pausierter Repos bleiben (sie stehen noch in `repos`).
  */
 export async function pruneDetachedPreviews(cfg: Config) {
-  const gone = (await listPreviews()).filter((p) => !cfg.repos.includes(p.repo) || !legacyGate(cfg, p.repo).allowed);
+  const gone = (await listPreviews()).filter((p) => previewEnds(cfg, p.repo));
   if (!gone.length) return;
   for (const p of gone) {
     await docker(["rm", "-f", p.name]).catch(() => {});

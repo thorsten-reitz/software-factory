@@ -44,6 +44,24 @@ export function securitySettings(value: unknown): SecurityProfiles {
   return { ...settings, requiredSources: sources };
 }
 
+/**
+ * Where policies stop unsupervised runs. `true` (default): everywhere. `false`: nowhere, the factory only shows and logs
+ * what it would hold. A list of repositories: only there. This allows one repository after the other to opt in.
+ * Session limits, stops, detached repositories and test installations are not policies and always apply.
+ */
+export type EnforcePolicies = boolean | string[];
+export function enforcePolicies(value: unknown): EnforcePolicies {
+  if (value === undefined) return true;
+  if (typeof value === "boolean") return value;
+  if (!Array.isArray(value) || value.some(r => typeof r !== "string" || !REPO_NAME.test(r)))
+    throw new Error("enforcePolicies must be true, false or a list of repositories (owner/name)");
+  return value;
+}
+export const enforcedIn = (cfg: Pick<Config, "enforcePolicies">, repo: string) => {
+  const scope = enforcePolicies(cfg.enforcePolicies);
+  return typeof scope === "boolean" ? scope : scope.some(r => r.toLowerCase() === repo.toLowerCase());
+};
+
 export function historyDays(value: unknown): number {
   if (value === undefined) return 0;
   if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)
@@ -56,6 +74,7 @@ export type Config = {
   actionHistoryDays?: number;
   agentExecution?: { deployment: "test" | "staging" | "production"; target: string; mandates: AgentMandate[] };
   securityProfiles?: SecurityProfiles;
+  enforcePolicies?: EnforcePolicies;
   policySources?: Record<string, PolicySource>;
   /** Host-owned authentication policy, indexed by GitHub owner. */
   githubApps?: Record<string, GitHubAppConfig>;
@@ -301,6 +320,7 @@ export function loadConfig(path = CONFIG_PATH): Config {
   const c = JSON.parse(readFileSync(path, "utf8"));
   if (c.actionHistoryDays !== undefined) historyDays(c.actionHistoryDays);
   if (c.securityProfiles !== undefined) c.securityProfiles = securitySettings(c.securityProfiles);
+  if (c.enforcePolicies !== undefined) enforcePolicies(c.enforcePolicies);
   if (c.githubApps !== undefined) {
     if (!c.githubApps || typeof c.githubApps !== "object" || Array.isArray(c.githubApps)) {
       throw new Error("githubApps must map GitHub owners to app settings");

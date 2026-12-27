@@ -19,7 +19,7 @@ The [route tests](../runner/agent-calls.test.ts) compare this matrix with the [r
 
 The [review tests](../runner/action-reviews.test.ts) distinguish an unused session approval from two separate calls under that approval, for both model and local issue read. A host test double also exercises a continuation and a separately approved exact export. The [shared repository tests](../runner/action-review-shared.test.ts) verify that both projects approve an offline redaction and no publication occurs. These three host operations have no supervised agent route. The [session export](sessions.md) and [recovery](execution-recovery.md) procedures retain their own gates.
 
-The [runtime tests](../runner/agent-gate.test.ts) check that the existing Claude Code image cannot run mandatory or restricted work. Eligible Off and FOSS workflows remain **Legacy**. The recording adapter rejects staging and production, arbitrary hooks and subprocesses, general tool access, approval, merge and deployment. Never enable a live path on the strength of a recording. Verify the actual adapter's authority, pre-dispatch writes, observations and failure recovery independently first.
+The [runtime tests](../runner/agent-gate.test.ts) check that the existing Claude Code image cannot run mandatory or restricted work where the host [enforces policies](security-policy.md#opt-in-step-by-step). Eligible Off and FOSS workflows remain **Legacy**. The recording adapter rejects staging and production, arbitrary hooks and subprocesses, general tool access, approval, merge and deployment. Never enable a live path on the strength of a recording. Verify the actual adapter's authority, pre-dispatch writes, observations and failure recovery independently first.
 
 ## Reproduce the checks
 

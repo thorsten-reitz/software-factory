@@ -993,7 +993,8 @@ test("tick: Heartbeat vor dem Intake, Intake nur wenn eingeschaltet", async () =
 
 // ---------- Start des Runners: Job-Image und Version ----------
 
-import { EXIT_CONFIG, ConfigError, checkOutdated, factoryBehind, factoryVersion, inspectJobImage, startupFailed } from "./main.ts";
+import { EXIT_CONFIG, ConfigError, checkOutdated, factoryBehind, factoryVersion, inspectJobImage, nextConfig, startupFailed } from "./main.ts";
+import { EFFORTS, loadConfig } from "./config.ts";
 
 /** Fängt die Log-Zeilen (JSON auf stdout) während fn ab */
 async function captureLog(fn: () => unknown): Promise<any[]> {
@@ -1969,6 +1970,62 @@ test("Gemeldeter Commit überholt: Der Durchlauf wiederholt die Abnahme für den
     const other = await tickGate({ labels: ACCEPTING, comments: built, dataDir: bound({ pr: "https://x/pull/5" }) });
     assert.ok(other.posted[0].startsWith("<!-- software-factory:failed:build -->"), other.posted[0]);
   } finally { recoveryComments = []; resetCi(); }
+});
+
+test("Ungültige Konfiguration: Neues wartet, aber Stopps und Zeitlimits gelten weiter, und das Lebenszeichen bleibt aus", async () => {
+  const dataDir = tmp(), path = join(dataDir, "config.json");
+  const save = (change: object) => writeFileSync(path, JSON.stringify({ ...cfg({ dataDir, repos: ["a/b"], heartbeatUrl: "https://hc.example/x" }), ...change }));
+  save({});
+  const valid = loadConfig(path);
+  save({ enforcePolicies: "false" });                                  // Tippfehler: Text statt false
+  let next!: Config;
+  const lines = await captureLog(async () => { next = nextConfig(valid, EFFORTS, () => loadConfig(path)); });
+  assert.equal(next, valid);
+  assert.ok(lines.some((l) => l.event === "config:error" && /enforcePolicies/.test(l.error)), JSON.stringify(lines));
+  const pass = async (change: Partial<Config> = {}) => {
+    Object.assign(valid, change);
+    runningContainers = { "sf-a-b-7": ["a/b", 7, "build"] };
+    listIssues = JSON.stringify([{ ...issue([]), number: 8, labels: [{ name: "factory" }, { name: "factory:approved" }] }]);
+    calls.length = 0;
+    const orig = globalThis.fetch;
+    let pings = 0;
+    (globalThis as any).fetch = async () => { pings++; return new Response("ok"); };
+    let failed = "";
+    try { await captureLog(() => tick(valid)).catch((e) => { failed = String(e); }); }
+    finally { globalThis.fetch = orig; runningContainers = {}; listIssues = "[]"; }
+    return { pings, failed, killed: calls.some((x) => x.cmd[0] === "docker" && x.cmd[1] === "kill"), started: calls.some((x) => x.cmd[0] === "docker" && x.cmd[1] === "run" && x.cmd.includes("software-factory=1")) };
+  };
+  const idle = await pass();
+  assert.deepEqual([idle.killed, idle.started, idle.pings], [false, false, 0]);
+  assert.match(idle.failed, /enforcePolicies/);
+  mkdirSync(stopDir(valid), { recursive: true });
+  writeFileSync(join(stopDir(valid), "sf-a-b-7.json"), JSON.stringify({ login: "alex" }));
+  assert.equal((await pass()).killed, true);
+  assert.equal((await pass({ jobTimeoutMinutes: -1 })).killed, true);
+  save({});
+  assert.notEqual(nextConfig(valid, EFFORTS, () => loadConfig(path)), valid);
+});
+
+test("Nicht lesbare Workspace-Map beendet keinen laufenden Lauf; Stopp und Zeitlimit gelten weiter", async () => {
+  const broken = () => {
+    const dataDir = tmp();
+    mkdirSync(join(dataDir, "workspace-map"));
+    writeFileSync(join(dataDir, "workspace-map", "active.json"), "{");
+    return dataDir;
+  };
+  const kept = await tickGate({ labels: ["factory", "factory:working"], dataDir: broken(), running: "build" });
+  assert.equal(kept.killed, false);
+  assert.ok(kept.logged.some((l) => l.event === "agent:undecided"));
+  const stopped = broken();
+  mkdirSync(stopDir({ dataDir: stopped } as Config), { recursive: true });
+  writeFileSync(join(stopDir({ dataDir: stopped } as Config), "sf-a-b-7.json"), JSON.stringify({ login: "alex" }));
+  assert.equal((await tickGate({ labels: ["factory", "factory:working"], dataDir: stopped, running: "build" })).killed, true);
+  assert.equal((await tickGate({ labels: ["factory", "factory:working"], dataDir: broken(), running: "build", extra: { jobTimeoutMinutes: -1 } })).killed, true);
+  // Der Stopp steht auch im Zustand des Issues: Er gilt weiter, wenn die Anfrage nach einem missglückten Versuch weg ist
+  const again = broken();
+  mkdirSync(join(again, "state"));
+  writeFileSync(join(again, "state", "a__b__7.json"), JSON.stringify({ active: { attempt: "x", stop: true } }));
+  assert.equal((await tickGate({ labels: ["factory", "factory:working"], dataDir: again, running: "build" })).killed, true);
 });
 
 test("CI-Gate: bestandene Abnahme und grüne Pflicht-Checks → Review; laufend oder rot nie", async () => {
@@ -3182,6 +3239,12 @@ test("Abhängen: Vorschauen von Repos, die nicht mehr in repos stehen, beendet d
     const lines = await captureLog(() => pruneDetachedPreviews(cfg({ repos: ["a/b"] })));
     assert.deepEqual(removed, ["sf-preview-x-y-3"], "nur die Vorschau des abgehängten Repos");
     assert.ok(lines.some((l) => l.event === "preview:stopped" && l.repo === "x/y"));
+    const unreadable = tmp();
+    mkdirSync(join(unreadable, "workspace-map"));
+    writeFileSync(join(unreadable, "workspace-map", "active.json"), "{");
+    await pruneDetachedPreviews(cfg({ dataDir: unreadable, repos: ["a/b"] }));
+    await pruneDetachedPreviews(cfg({ repos: ["a/b"], securityProfiles: { mode: "managed" }, enforcePolicies: false }));
+    assert.deepEqual(removed, ["sf-preview-x-y-3"], "nicht lesbar oder nur beobachtet: Die Vorschau bleibt");
     const held = await captureLog(() => pruneDetachedPreviews(cfg({ repos: ["a/b"], securityProfiles: { mode: "managed" } })));
     assert.deepEqual(removed, ["sf-preview-x-y-3", "sf-preview-a-b-4"]);
     assert.ok(held.some(l => l.event === "preview:stopped" && l.repo === "a/b" && l.reason === "policy"));
@@ -3238,6 +3301,14 @@ test("repo-control.sh: pausieren, fortsetzen, abhängen; unbekannte Schlüssel b
   assert.equal(gone.config.paused, undefined);
   assert.deepEqual(gone.config.somethingNew, { keep: true });
   assert.match(gone.out, /incidents\.projects ordnet noch zu: app/);
+  // Nennt die Workspace-Map das Repo noch, sagt der Befehl, was zu tun ist
+  const dataDir = tmp();
+  mkdirSync(join(dataDir, "workspace-map"));
+  const map = (repositories: string[]) => writeFileSync(join(dataDir, "workspace-map", "active.json"), JSON.stringify({ map: { projects: [{ id: "p", repositories }] } }));
+  map(["A/b", "c/d"]);
+  assert.match(repoControl(["detach", "a/b"], { ...base, dataDir })!.out, /Workspace-Map nennt a\/b noch/);
+  map(["c/d"]);
+  assert.doesNotMatch(repoControl(["detach", "a/b"], { ...base, dataDir })!.out, /Workspace-Map/);
   const forged = repoControl(["pause", "a/b; touch /tmp/x"], base)!;
   assert.equal(forged.status, 2);
   const unknown = repoControl(["pause", "x/y"], base)!;

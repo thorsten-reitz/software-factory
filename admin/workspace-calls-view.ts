@@ -3,6 +3,7 @@
 const text = {
   en: {
     runtime: { legacy: "Legacy runtime. It cannot enforce limits on individual calls.",
+      observed: "Observed only. This policy would put agent work here on hold, but the host does not enforce it for this repository yet.",
       held: "Agent work on this runtime is on hold. Individual calls require a supported adapter and current authorisation." },
     groups: { reads: "Reads", sends: "Sends", changes: "Changes", refusals: "Refusals", held: "Awaiting review", unknown: "Unconfirmed" },
     purposes: { check: "Specification check", build: "Build", accept: "Acceptance", export: "Export", triage: "Triage",
@@ -20,6 +21,7 @@ const text = {
   },
   de: {
     runtime: { legacy: "Bisherige Laufzeitumgebung. Einzelne Aufrufe lassen sich damit nicht einschränken.",
+      observed: "Nur beobachtet. Diese Richtlinie würde die Arbeit der Agenten hier anhalten, der Server setzt sie für dieses Repository aber noch nicht durch.",
       held: "Agentenarbeit in dieser Laufzeitumgebung angehalten. Einzelne Aufrufe erfordern einen unterstützten Adapter und eine gültige Berechtigung." },
     groups: { reads: "Lesezugriffe", sends: "Übertragungen", changes: "Änderungen", refusals: "Ablehnungen", held: "Prüfung ausstehend", unknown: "Unbestätigt" },
     purposes: { check: "Spezifikationsprüfung", build: "Umsetzung", accept: "Abnahme", export: "Export", triage: "Triage",

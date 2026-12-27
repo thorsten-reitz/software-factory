@@ -1267,7 +1267,7 @@ function setupButton(c) {
 /** Eine Zeile je beobachtetem Repo: Name, Zustand, Aktionen, Checkliste */
 function executionNotice(c) {
   return c.execution ? el("span", { class: c.execution === "held" ? "warn" : "muted" },
-    c.execution === "held" ? T.executionHeld : T.executionLegacy) : null;
+    c.execution === "held" ? T.executionHeld : c.execution === "observed" ? T.executionObserved : T.executionLegacy) : null;
 }
 function repoItem(s, c) {
   const state = c.error ? ["bad", T.repoState_error] : c.paused ? ["warn", T.repoState_paused] : ["ok", T.repoState_active];
