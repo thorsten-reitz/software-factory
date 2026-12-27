@@ -1,9 +1,11 @@
 import { DELIVERY_JS } from "./workspace-delivery-view.ts";
+import { ROUTE_JS } from "./workspace-route-view.ts";
 
 // Render only the server's projection for this principal and map revision.
 // Search is local and ephemeral. No repository names or filters go into storage.
 export const PROJECTS_JS = `
 (() => {
+  ${ROUTE_JS}
   const t = document.documentElement.lang === "de" ? {
     loading: "Repositorys und offene Aufgaben werden geladen…",
     unavailable: "Die Projektübersicht ist momentan nicht verfügbar.",
@@ -72,6 +74,7 @@ export const PROJECTS_JS = `
   function overview(project) {
     const summary = [];
     if (project.baseline) summary.push(window.workspaceSecurity.baseline(project.baseline, document.documentElement.lang));
+    if (project.assistance) summary.push(element("p", routeText(document.documentElement.lang, "assistance", project.assistance)));
     summary.push(element("h3", t.heading));
     if (!Array.isArray(project.repositories)) throw new Error("Missing repositories");
     if (!project.repositories.length) return [...summary, element("p", t.empty)];
@@ -84,6 +87,7 @@ export const PROJECTS_JS = `
       row.append(element("strong", repo.repo));
       if (!unreadable) row.append(counts("span", repo.counts));
       row.append(element("small", unreadable ? t.unreadable : t[repo.reason]));
+      if (repo.engineering) row.append(element("small", routeText(document.documentElement.lang, "engineering", repo.engineering)));
       window.workspaceSecurity?.mount(row, { project:project.id, repo:repo.repo }, document.documentElement.lang);
       list.append(row);
     }

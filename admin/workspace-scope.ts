@@ -1,6 +1,7 @@
 // Project, repository and issue reads for the workspace. A reader retains only
 // the authenticated login and data sources, never a grant or a previous result.
 import { policyWorkItem } from "../runner/security-work-item.ts";
+import { assistanceStatus, engineeringStatus } from "../runner/workbench-routing.ts";
 import type { Config } from "../runner/config.ts";
 import { adoption, type BaselineStatus } from "../runner/security-adoption.ts";
 import { readRunnerState } from "../runner/control.ts";
@@ -74,7 +75,7 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
     return { ...checked, runnerLogin: readRunnerState(checked.cfg).login };
   }
 
-  async function projects(filter: Filter = {}) {
+  async function projects(filter: Filter = {}, catalogue?: QueueSources["assistance"]) {
     const { cfg, member } = current(filter.revision);
     const q = filter.q?.trim().toLowerCase();
     const matches = (text: string) => !q || text.toLowerCase().includes(q);
@@ -112,21 +113,24 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
       current(member.revision);
     }
     const checkedAt = Date.now();
+    const engineering = new Map(repos.map(repo => [repo, engineeringStatus(fresh.cfg, repo)]));
     const projects = selected.map(({ id, name, visible }) => {
       const total = { open: 0, clarifications: 0 };
       const repositories = visible.map(({ repo }) => {
         const scope = repository(fresh.member, { project: id, repo });
         const work = counts.get(repo);
-        if (!work) return { repo, actions: ["read"], reason: "unavailable" };
+        const route = engineering.get(repo);
+        if (!work) return { repo, engineering: route, actions: ["read"], reason: "unavailable" };
         total.open += work.open;
         total.clarifications += work.clarifications;
         const reason = answerReason(fresh.cfg, fresh.runnerLogin, member.login, scope, work.clarifications > 0);
-        return { repo, counts: work, actions: reason === "allowed" ? ["read", "answer"] : ["read"], reason };
+        return { repo, engineering: route, counts: work, actions: reason === "allowed" ? ["read", "answer"] : ["read"], reason };
       });
       const actions = repositories.some(r => r.reason === "allowed") ? ["read", "answer"] : ["read"];
       // Only this member's own repositories were read, so the mark never hints at one they cannot see.
       const incomplete = visible.some(r => !counts.has(r.repo));
-      const card = { id, name, counts: total, ...(incomplete && { incomplete }), actions, repositories };
+      const assistance = assistanceStatus(fresh.cfg, catalogue, { member: fresh.member, project: id });
+      const card = { id, name, counts: total, ...(incomplete && { incomplete }), actions, repositories, assistance };
       if (!baselines) return { ...card, baseline: { status: "unavailable", checkedAt } };
       const baseline = baselines.get(id);
       if (!baseline) return card;
@@ -459,7 +463,7 @@ export async function workspaceQuery(currentConfig: () => Config, req: Request, 
       return { status: 200, body: await reader.work(secret, revision, queue, param("ref"), undefined, param("workbench") === "1") };
     }
     if (url.pathname === "/workspace/projects") {
-      const body = await reader.projects({ project, repo, revision, q: param("q") });
+      const body = await reader.projects({ project, repo, revision, q: param("q") }, queue?.assistance);
       return { status: 200, body };
     }
     const raw = param("issue"), action = param("action") ?? "read";

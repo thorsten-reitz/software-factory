@@ -1,12 +1,14 @@
 import { RUN_CSS, RUN_JS } from "./workspace-run-view.ts";
 import { CONTINUATION_CSS, CONTINUATION_JS } from "./workspace-continuation-view.ts";
+import { ROUTE_JS } from "./workspace-route-view.ts";
 
 // The Workbench owns the document and its save queue. This panel can only
 // request changes to a confirmed version and inspect the host's projection.
 const labels = {
   en: {
     empty: "Save the document to ask about a selection or suggest changes.",
-    preview: "Local preview", scope: "Messages are shared with authorised readers of this work item. No live model is connected.",
+    preview: "Local preview", locked: "Local preview unavailable",
+    scope: "Authorised readers of this work item can see these messages. The preview calls no model.",
     full: "This conversation is full. You can still review existing changes and edit the document.",
     behaviour: "Choose “Ask” to quote the selection or “Suggest edits” to preview the first and last words in bold. You decide which changes to keep.",
     prompt: "Question or instruction", select: "Select up to 16,000 characters in the saved document.",
@@ -26,7 +28,8 @@ const labels = {
   },
   de: {
     empty: "Speichere das Dokument, um eine Frage zu einer Auswahl zu stellen oder Änderungen vorzuschlagen.",
-    preview: "Lokale Vorschau", scope: "Wer diese Aufgabe lesen darf, kann die Nachrichten sehen. Kein KI-Modell ist verbunden.",
+    preview: "Lokale Vorschau", locked: "Lokale Vorschau nicht verfügbar",
+    scope: "Wer diese Aufgabe lesen darf, kann die Nachrichten sehen. Die Vorschau ruft kein KI-Modell auf.",
     full: "Diese Unterhaltung ist voll. Du kannst vorhandene Vorschläge weiter prüfen und das Dokument bearbeiten.",
     behaviour: "Mit „Fragen“ erhältst du ein Zitat der Auswahl. „Änderungen vorschlagen“ zeigt das erste und letzte Wort in Fettschrift. Du entscheidest über jede Änderung.",
     prompt: "Frage oder Anweisung", select: "Markiere bis zu 16.000 Zeichen im gespeicherten Dokument.",
@@ -51,6 +54,7 @@ export const ASSISTANT_CSS = `
 ${RUN_CSS}
 ${CONTINUATION_CSS}
 .workbench-assistant { overflow-wrap:anywhere }
+.workbench-assistant .assistant-routes p { color:var(--fg); margin:.5rem 0 }
 .workbench-assistant :is(label,h2,h3,h4) { display:block; margin:.85rem 0 .35rem; font-size:.95rem; line-height:1.45; font-weight:650 }
 .workbench-assistant .assistant-prompt { height:6.5rem; padding:.6rem; font:inherit; margin-bottom:.3rem }
 .workbench-assistant .assistant-actions { display:flex; flex-wrap:wrap; gap:.45rem; margin-top:.55rem }
@@ -69,6 +73,7 @@ ${CONTINUATION_CSS}
 `;
 
 export const ASSISTANT_JS = `
+  ${ROUTE_JS}
   ${RUN_JS}
   ${CONTINUATION_JS}
   function assistantPanel({panel, selection, editor, connections, live, draft, documentState, clean, reconcile}) {
@@ -82,6 +87,9 @@ export const ASSISTANT_JS = `
     status.tabIndex = -1;
     status.setAttribute("role", "status");
     const thread = el("div");
+    const routes = el("div", null, "assistant-routes");
+    routes.setAttribute("role", "status");
+    panel.append(routes);
     const shared = {panel, selection, editor, connections, documentState, live, clean:() => clean() && !local.pending};
     const syncContinuation = continuationPanel(shared);
     const syncRun = runPanel({
@@ -119,6 +127,7 @@ export const ASSISTANT_JS = `
     }
     function reset() {
       data = updateControls = undefined;
+      routes.replaceChildren();
       content.replaceChildren();
       thread.replaceChildren();
       status.replaceChildren();
@@ -133,7 +142,15 @@ export const ASSISTANT_JS = `
     function show() {
       const decisions = [];
       const writable = data.editable && data.token && !data.stale && documentState().editable && current();
-      content.append(el("strong", x.preview), el("p", x.scope));
+      if (data.routes) {
+        for (const service of ["assistance", "engineering"])
+          routes.append(el("p", routeText(lang, service, data.routes[service]), "assistant-" + service));
+      }
+      const preview = el("strong", data.routes?.local === false ? x.locked : x.preview, "assistant-preview");
+      const audience = el("p", x.scope);
+      preview.id = "assistant-preview";
+      audience.id = "assistant-audience";
+      content.append(preview, audience);
       const blocked = el("p", x.dirty, "assistant-warning");
       content.append(blocked);
       const prompt = el("textarea", null, "assistant-prompt");
@@ -145,7 +162,7 @@ export const ASSISTANT_JS = `
       prompt.value = local.prompt || "";
       const range = el("small", null, "assistant-selection");
       range.id = "assistant-selection";
-      prompt.setAttribute("aria-describedby", range.id);
+      prompt.setAttribute("aria-describedby", [preview.id, audience.id, range.id].join(" "));
       const submit = action => {
         const start = editor.selectionStart, end = editor.selectionEnd;
         const selection = editor.value.slice(start, end);

@@ -2,7 +2,7 @@
 // Polls, restoration and reconnects can read progress but never dispatch.
 const labels = {
   en: {
-    heading: "Controlled run", offline: "No supported runner is available for this item.",
+    heading: "Controlled run", offline: "No test recording plan is available for this item.",
     loading: "Checking the plan and progress.", sending: "Checking your request.",
     error: "Status unavailable. Refresh to check the existing run before taking another action.",
     version: "Document version", actor: "Requested by", service: "Acting service", destination: "Destination",
@@ -45,7 +45,7 @@ const labels = {
     },
   },
   de: {
-    heading: "Kontrollierter Lauf", offline: "Für diese Aufgabe ist kein unterstützter Runner verfügbar.",
+    heading: "Kontrollierter Lauf", offline: "Für diese Aufgabe liegt kein Plan für eine Testaufzeichnung vor.",
     loading: "Plan und Fortschritt werden geprüft.", sending: "Anfrage wird geprüft.",
     error: "Status nicht verfügbar. Aktualisiere den Fortschritt und prüfe den laufenden Auftrag, bevor du fortfährst.",
     version: "Dokumentversion", actor: "Angefordert von", service: "Ausführender Dienst", destination: "Ziel",

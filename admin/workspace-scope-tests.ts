@@ -79,7 +79,8 @@ test("alternating sessions, search and exact filters never fetch or count hidden
     const actions = ["read", "answer"];
     assert.deepEqual(await get("alice", list, 200, serve), {
       login: "alice", revision, projects: [{ id: a, name: "Alpha", counts: one, actions,
-        repositories: [{ repo: ra, counts: one, actions, reason: "allowed" }] }],
+        assistance: { mode: "unavailable", reason: "off" },
+        repositories: [{ repo: ra, counts: one, actions, reason: "allowed", engineering: { mode: "legacy", reason: "legacy" } }] }],
     });
     assert.deepEqual((await get("alice", list + "?q=shared")).projects, []);
     assert.deepEqual((await get("alice", list + "?q=BRAVO")).projects, []);
@@ -116,7 +117,9 @@ test("one unreadable repository stays unavailable by itself, only for people who
     ], cause);
     for (const project of projects) {
       assert.equal(project.repositories.length, 2);
-      assert.deepEqual(project.repositories.find(r => r.repo === shared), { repo: shared, actions: ["read"], reason: "unavailable" });
+      assert.deepEqual(project.repositories.find(r => r.repo === shared), {
+        repo: shared, actions: ["read"], reason: "unavailable", engineering: { mode: "legacy", reason: "legacy" },
+      });
     }
     assert.doesNotMatch(JSON.stringify(projects), /private|outage|renamed/);
     // Alice has no access to the shared repository. Nothing tells her that something is missing.
@@ -277,12 +280,12 @@ test("Projects names an unavailable repository, keeps the counts of the others a
   const lost = { repo: shared, actions: ["read"], reason: "unavailable" };
   const readable = { repo: ra, counts, actions: ["read"], reason: "read-only" };
   let repositories: object[] = [readable, lost];
-  const load = async (lang: string) => {
+  const load = async (lang: string, assistance?: object) => {
     const document = { documentElement: { lang }, body: { dataset: identity }, createElement: node, querySelectorAll: () => [card],
       getElementById: (id: string) => id === "project-filter" ? search : id === "project-retry" ? retry : status };
     const total = repositories.includes(readable) ? counts : { open: 0, clarifications: 0 };
     new Function("document", "window", "fetch", "sessionGuard", PROJECTS_JS)(document, new EventTarget(), async () =>
-      Response.json({ ...identity, projects: [{ id: a, counts: total, incomplete: true, repositories }] }), { restart: assert.fail });
+      Response.json({ ...identity, projects: [{ id: a, counts: total, incomplete: true, repositories, assistance }] }), { restart: assert.fail });
     await new Promise(resolve => setImmediate(resolve));
     assert.ok(!card.hidden && !search.disabled && !retry.hidden);
     return rows.map(text).join("\n");
@@ -295,6 +298,13 @@ test("Projects names an unavailable repository, keeps the counts of the others a
   const german = await load("de");
   assert.match(german, /example\/shared Momentan nicht verfügbar/);
   assert.doesNotMatch(german, /Factory-Issues/, "no zero stands for an unread repository");
+  // Availability comes from the host, independently of GitHub counts.
+  repositories = [{ ...lost, engineering: { mode: "held", reason: "recording-only" } }];
+  const recording = { mode: "recording", reason: "recording" };
+  assert.match(await load("en", recording), /test recording only.*test plan.*example\/shared.*Engineering · held.*test host/s);
+  assert.match(await load("de", recording), /nur Testaufzeichnung.*Testplan.*example\/shared.*Entwicklung · gesperrt.*Testserver/s);
+  repositories = [];
+  assert.match(await load("en", { mode: "unavailable", reason: "off" }), /Live assistance · unavailable.*No repositories/s);
 });
 
 // Exercise the script sent to the browser with delayed responses and a

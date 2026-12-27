@@ -602,6 +602,10 @@ for (const language of ["en", "de"]) for (const theme of ["light", "navy"]) {
     assert.equal(await evaluate("document.documentElement.lang"), language);
     assert.equal(await evaluate("document.documentElement.dataset.theme"), theme);
     assert.equal(await evaluate('document.documentElement.style.fontSize = "200%", getComputedStyle(document.documentElement).fontSize'), "32px");
+    await wait(roads + " .repositories li small");
+    const routes = await evaluate(`document.querySelector('${roads} .repositories').innerText`);
+    assert.match(routes, release ? /Live assistance · unavailable/ : /Live-Assistenz · nicht verfügbar/);
+    assert.match(routes, release ? /Engineering · Legacy/ : /Entwicklung · Legacy/);
     assert.equal(await evaluate(`document.querySelectorAll('${independent} a[data-delivery]').length`), 0);
     assert.match(await evaluate(`document.querySelector('${independent} .deliveries').innerText`),
       release ? /No deliveries planned/ : /Noch keine Lieferungen geplant/);
@@ -1662,6 +1666,13 @@ for (const language of ["en", "de"]) for (const theme of ["light", "navy"]) {
     assert.equal(await evaluate('document.querySelectorAll(".run-start,.run-diff,.run-stop").length'), 0);
     await wait('.assistant-status[role="status"]');
     await wait('label[for="assistant-prompt"]');
+    // #226. A local question and independent engineering use different services.
+    await wait('.assistant-routes[role="status"] .assistant-assistance');
+    assert.match(await evaluate('document.querySelector(".assistant-assistance").textContent'),
+      language === "en" ? /Live assistance · unavailable/ : /Live-Assistenz · nicht verfügbar/);
+    assert.match(await evaluate('document.querySelector(".assistant-engineering").textContent'), /Legacy/);
+    assert.equal(await evaluate('document.querySelector(".assistant-preview").textContent'),
+      language === "en" ? "Local preview" : "Lokale Vorschau");
     await (keyboard ? tabTo : click)(".assistant-prompt");
     await insertText("What needs checking? <b id=unsafe>OFF_PRIVATE</b>");
     await select(".assistant-ask:enabled");
@@ -1795,6 +1806,9 @@ for (const language of ["en", "de"]) for (const theme of ["light", "navy"]) {
     await wait(runState("ready"));
     await wait(".run-review");
     await wait(".run-effect");
+    await wait(".assistant-routes .assistant-engineering");
+    assert.match(await text(".assistant-assistance"), language === "en" ? /test recording only/ : /nur Testaufzeichnung/);
+    assert.match(await text(".assistant-engineering"), language === "en" ? /Engineering · held/ : /Entwicklung · gesperrt/);
     assert.match(await text(".run-status"), language === "en" ? /Ready to request/ : /Bereit zur Anforderung/);
     assert.match(await text(".run-recording"), language === "en" ? /simulated operations/ : /simulierte Aktionen/);
     assert.match(await text(".run-review"), language === "en" ? /independent reviewer/ : /unabhängige Person/);

@@ -97,7 +97,7 @@ function fixture(t: TestContext, extra: QueueSources = {}) {
     if (status >= 400 && status !== 412) assert.deepEqual(Object.keys(result), ["error"]);
     return result;
   }
-  return { cfg, draft, publish, generation, single, shared, pr, calls, state, link, item, call };
+  return { cfg, file, draft, publish, generation, single, shared, pr, calls, state, link, item, call };
 }
 
 test("#204 My Work, bookmarked and delivery links reopen the same project document and its history", async t => {
@@ -533,8 +533,8 @@ test("#205 the original shared scope holds before the first document, even witho
 });
 
 const selected = "Check the roads", paragraph = "🛣️ Zürich\n" + selected + " · " + selected;
-async function assistant(t: TestContext, initial = paragraph) {
-  const host = workbench(t);
+async function assistant(t: TestContext, initial = paragraph, extra?: QueueSources) {
+  const host = workbench(t, extra);
   const { call, ref } = host;
   const document = (login = "editor") => call(login, 200, { ref });
   const { token } = await document();
@@ -552,6 +552,50 @@ async function assistant(t: TestContext, initial = paragraph) {
   };
   return { ...host, document, manual, get, send, change };
 }
+
+test("#226 a live capability never repurposes a local question, an old token or a direct request", async t => {
+  const provider = "private-canary";
+  let available = true;
+  const f = await assistant(t, paragraph, { assistance: () => available ? {
+    version: 1, deployment: "staging", target: "pilot", provider, model: provider, revision: "r1",
+    routes: { model: { audience: provider, destination: provider } },
+  } : undefined });
+  const opts = { enabled: true, deployment: "staging", target: "pilot", provider,
+    projects: [{ id: "roads", generation: f.generation, members: ["editor"] }] };
+  const original = readFileSync(f.file, "utf8");
+  const configure = (workbenchAssistant: unknown) =>
+    writeFileSync(f.file, JSON.stringify({ ...JSON.parse(original), workbenchAssistant }));
+  const before = await f.get();
+  assert.deepEqual(before.routes, { local: true, assistance: { mode: "unavailable", reason: "off" },
+    engineering: { mode: "legacy", reason: "legacy" } });
+  configure(opts);
+  const ready = await f.get();
+  assert.deepEqual(ready.routes.assistance, { mode: "live", reason: "live" });
+  assert.equal(ready.routes.engineering.mode, "legacy");
+  assert.doesNotMatch(JSON.stringify(ready), /private-canary|pilot/);
+  assert.equal((await f.get("owner")).routes.assistance.reason, "access");
+  assert.equal((await f.get("audit")).routes.local, false);
+  await f.get("narrow", 404, f.link(f.shared, true));
+  const ask = f.change(before, "ask");
+  for (const field of ["actor", "service", "project", "provider", "destination", "audience", "route", "operation", "authority"])
+    await f.send(ready, { ...ask, [field]: provider }, 400);
+  await f.send(ready, { ...ask, action: "live" }, 400);
+  assert.deepEqual((await f.get()).turns, []);
+  const local = await f.send(before, ask);
+  assert.ok(local.turns[0].answer.includes(selected));
+  available = false;
+  assert.equal((await f.get()).routes.assistance.reason, "provider");
+  configure({ ...opts, destination: provider });
+  assert.equal((await f.get()).routes.assistance.reason, "invalid");
+  configure(undefined);
+  const restored = await f.get();
+  assert.deepEqual(restored.routes, before.routes);
+  assert.deepEqual(restored.turns, local.turns);
+  assert.equal((await f.send(before, ask)).replayed, true);
+  assert.equal((await f.manual(1, "Still editable")).document.version, 2);
+  for (const path of ["state", "execution-runs", "execution-effects", "actions"])
+    assert.equal(existsSync(join(f.cfg.dataDir, path)), false);
+});
 
 test("#206 ask and edit are distinct, only an approved hunk creates a version and undo preserves the full history", async t => {
   const { get, send, change, document, call, ref, read, post, find } = await assistant(t);

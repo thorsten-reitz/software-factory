@@ -4,6 +4,7 @@ import type { Config } from "../runner/config.ts";
 import { fingerprint } from "../runner/security-action-storage.ts";
 import type { ProvenanceRecord } from "../runner/security-provenance.ts";
 import { policyWorkItem } from "../runner/security-work-item.ts";
+import { assistantPlan, assistanceStatus, itemEngineering } from "../runner/workbench-routing.ts";
 import { csrfToken, postAllowed, readWorkspaceJson } from "./request-protection.ts";
 import {
   assistantChange, conversationFull, decide, proposal, reviews, type AssistantChange, type AssistantEvent, type Review,
@@ -115,8 +116,19 @@ export async function assistantRequest(current: Current, req: Request, params: U
       turn.policy === policy && turn.sourceRevision === sourceRevision;
     function response(conflict = false, replayed = false) {
       recheck(state.projects);
+      const { cfg: fresh, member } = current(revision);
+      // The local conversation remains local even when a live host is ready.
+      // Resolve against this verified item, never against browser-supplied scope.
+      const assistance = fresh.agentExecution?.deployment === "test" ? assistanceStatus(fresh) :
+        !writable ? { mode: "held", reason: stale ? "stale" : !allowed(decision) ? "policy" : "access" } :
+        assistantPlan({
+          load: () => fresh, catalogue: sources.assistance, actor: login, project, binding: revision,
+          resolve: () => ({ ...item, sourceRevision, revision: base }),
+        }, "model").assistance;
+      const engineering = itemEngineering(fresh, access.repo, item, member.memberships.map(p => p.id));
+      const routes = { local: writable, assistance, engineering };
       return { status: conflict ? 412 : 200, body: {
-        login, revision, project, ref, version, sourceRevision, base, stale, editable: writable,
+        login, revision, project, ref, version, sourceRevision, base, stale, editable: writable, routes,
         full: conversationFull(turns.size, state.bytes),
         ...(writable && { token: csrfToken(tokenKey, login) }),
         ...(conflict && { conflict: true }), ...(replayed && { replayed: true }),
