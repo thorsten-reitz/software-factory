@@ -29,7 +29,7 @@ The type and project are fixed. A target or criterion change starts a new assess
 | `POST /workspace/deliveries?revision=<map>&project=<project>` | Same-origin JSON and `X-CSRF-Token` bound to actor, project and map revision. Send a new UUID `requestId`, numeric `base` (0 for creation, otherwise the current plan revision), `id` for updates only, `name`, `kind`, `target`, `owner`, `criteria` and boolean `reopen`. A criterion has a stable UUID `id`, `text` and boolean `human`. |
 | Save results | 200 returns the current plan and replay flag. 412 includes the current version for comparison. 422 rejects a conflicting replay. 400 rejects malformed plans. 403 or 409 requires an identity or access refresh. 503 leaves the result unconfirmed. |
 
-The list reads one summary index per visible project. No plan lookup queries GitHub, sessions or evidence. Later work can attach several explicit contribution links per item (#194), resolve handovers (#195), include permitted session history (#196) and assess evidence on demand (#197). Existing work remains unassigned. No human acceptance or protected execution is implemented here, so live action decisions, release gates and their policy evidence are outside this check.
+The list reads one summary index per visible project. No plan lookup queries GitHub, sessions or evidence. Open **Contributing work** to [find, link and unlink issues and pull requests](delivery-contributions.md). Existing work remains unassigned until explicitly linked. Handovers (#195), session history (#196) and evidence assessment (#197) are separate steps. No human acceptance or protected execution is implemented here, so live action decisions, release gates and their policy evidence are outside this check.
 
 ## Verify with isolated OFF data
 

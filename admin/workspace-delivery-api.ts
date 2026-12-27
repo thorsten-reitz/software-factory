@@ -4,29 +4,11 @@ import type { Config } from "../runner/config.ts";
 import type { workspacePrincipal } from "./workspace-access.ts";
 import { projectGenerations } from "./workspace-store.ts";
 import { deliveryStore, DeliveryError } from "./workspace-delivery-store.ts";
-import { csrfToken, postAllowed } from "./request-protection.ts";
+import { csrfToken, postAllowed, readWorkspaceJson } from "./request-protection.ts";
 import { ScopeError } from "./workspace-scope-error.ts";
 
 type Member = NonNullable<ReturnType<typeof workspacePrincipal>>;
 type Current = (revision: string) => { cfg: Config; member: Member };
-
-async function readPlan(req: Request): Promise<unknown> {
-  if (req.headers.get("content-type")?.split(";")[0].trim().toLowerCase() !== "application/json") return;
-  const reader = req.body?.getReader();
-  if (!reader) return;
-  const chunks: Uint8Array[] = [];
-  let size = 0;
-  for (;;) {
-    const { value, done } = await reader.read();
-    if (done) break;
-    if ((size += value.byteLength) > 192 * 1024) {
-      await reader.cancel();
-      return;
-    }
-    chunks.push(value);
-  }
-  return JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(Buffer.concat(chunks)));
-}
 
 export async function deliveryRequest(current: Current, req: Request, params: URLSearchParams,
                                       secret: (cfg: Config) => string) {
@@ -84,7 +66,7 @@ export async function deliveryRequest(current: Current, req: Request, params: UR
     return owners;
   }
   authorised(cfg, member);
-  const input = await readPlan(req).catch(() => undefined);
+  const input = await readWorkspaceJson(req, 192 * 1024).catch(() => undefined);
   const fresh = checked();
   authorised(fresh.cfg, fresh.member);
   if (!input) return fail(400, "invalid");

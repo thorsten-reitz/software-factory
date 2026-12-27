@@ -17,6 +17,8 @@ import { ScopeError } from "./workspace-scope-error.ts";
 import { workspacePrincipal } from "./workspace-access.ts";
 import { preferenceState } from "./workspace-preference-api.ts";
 import { deliveryRequest } from "./workspace-delivery-api.ts";
+import { contributionRequest, resolveContribution } from "./workspace-contribution-api.ts";
+import { projectGenerations } from "./workspace-store.ts";
 import { historicalFact } from "./workspace-work-facts.ts";
 import { collectWork, historicalItem, projectWork, type QueueSources } from "./workspace-queue.ts";
 import { workspaceFacts, type WorkspaceFacts } from "./workspace-facts.ts";
@@ -171,7 +173,17 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
       return reviewDetail(cfg, member, selectedRepo, links.linksFor, ref, target, sources.reviews, secret(cfg), inspection?.review);
     }
     if (inspection?.review) throw new ScopeError("not-found");
-    const inputs = await collectWork(cfg, member, sources, inspection ? selectedRepo : undefined);
+    // A contribution locator also pins the repository node and project
+    // lifetime. Check those even when the item appears in the live queue.
+    const reference = target?.binding && selectedRepo
+      ? await resolveContribution(cfg, selectedRepo.repo, projectGenerations(cfg, member.revision).get(target.project)!,
+          target, () => repository(current(member.revision).member, lookup!), sources.contributions) : undefined;
+    const snapshotOnly = (incomplete: boolean): Awaited<ReturnType<typeof collectWork>> => ({
+      facts: new Map(), incomplete, drafts: [], draftsAvailable: false, draftTarget: false, reviews: undefined,
+    });
+    const inputs = reference?.terminal ? snapshotOnly(false)
+      : reference ? await collectWork(cfg, member, sources, selectedRepo).catch(() => snapshotOnly(true))
+      : await collectWork(cfg, member, sources, inspection ? selectedRepo : undefined);
     const fresh = refresh(member.revision, cfg.label);
     const queue = projectWork(fresh.member, scope =>
       answerReason(fresh.cfg, fresh.runnerLogin, fresh.member.login, scope, true) === "allowed", inputs, links.linksFor, !!target);
@@ -240,7 +252,15 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
       }
       return { ...result, question: { text, comment, reply }, answer };
     };
-    if (selection) return present(selection, fresh);
+    if (selection && !reference?.terminal) return present(selection, fresh);
+
+    // An open source need not be actionable. A verified issue or PR outside
+    // the queue is still a navigable, read-only record.
+    if (reference) {
+      const item = historicalItem(scope, { ...reference, assignment: null, since: null }, links.linksFor);
+      item.contexts.find(c => c.project === target.project)!.ref = ref;
+      return present({ ref, project: target.project, source: "github", item, related: [] }, fresh);
+    }
 
     // At most one additional read, only for a previously issued GitHub link
     // in an eligible repository. Never turn a partial result into a deletion.
@@ -269,7 +289,11 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
     return deliveryRequest(current, req, params, secret);
   }
 
-  return { projects, item, work, projectSecurity, deliveries };
+  function contributions(req: Request, params: URLSearchParams, secret: (cfg: Config) => string, sources?: QueueSources) {
+    return contributionRequest(current, req, params, secret, sources?.contributions);
+  }
+
+  return { projects, item, work, projectSecurity, deliveries, contributions };
 }
 
 async function readChoice(req: Request) {
@@ -301,6 +325,8 @@ export async function workspaceQuery(currentConfig: () => Config, req: Request, 
   try {
     if (url.pathname === "/workspace/deliveries")
       return await reader.deliveries(req, url.searchParams, secret);
+    if (url.pathname === "/workspace/contributions")
+      return await reader.contributions(req, url.searchParams, secret, queue);
     if (url.pathname.startsWith("/workspace/answer/")) {
       return await answerRequest(currentConfig, req, url, secret, (input, submit) =>
         reader.work(secret, input.revision, queue, input.ref, {

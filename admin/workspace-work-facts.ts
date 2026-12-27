@@ -84,6 +84,20 @@ const title = (node: any) => typeof node.title === "string" ? redact(node.title)
 const complete = (connection: any) => Array.isArray(connection?.nodes) && connection.nodes.length === connection.totalCount;
 type RequestPage = (args: string[], cfg: Config) => Promise<string>;
 
+// A single snapshot has no scoped dependency graph. Apply the same identity,
+// revision and title checks to a bookmark and a batch of contribution targets.
+export function workSnapshot(node: any): WorkFact | null {
+  const type = node?.__typename === "Issue" ? "issue" : node?.__typename === "PullRequest" ? "pr" : null;
+  if (!type || !positive(node.number) || node.number > 2147483647 || !sourceId(node.id)) return null;
+  const fact: WorkFact = { type, number: node.number, title: title(node), sourceId: node.id,
+    sourceRevision: (type === "issue" ? sourceTime(node.updatedAt) : shaOf(node.headRefOid)) ?? undefined,
+    assignment: null, since: sourceTime(node.closedAt) };
+  if (type === "issue" && node.issueDependenciesSummary?.totalBlockedBy !== 0) fact.title = "";
+  if (node.state === "CLOSED") return { ...fact, terminal: "closed" };
+  if (type === "pr" && node.state === "MERGED") return { ...fact, terminal: "merged", since: sourceTime(node.mergedAt) };
+  return node.state === "OPEN" ? fact : null;
+}
+
 // One selected GitHub target after scope resolution. The caller also compares
 // the returned node ID with the bookmark and rechecks the current grants.
 export async function historicalFact(cfg: Config, repo: string, type: "issue" | "pr", number: number,
@@ -125,18 +139,10 @@ export async function historicalFact(cfg: Config, repo: string, type: "issue" | 
   if (data === null) return null;
   check(typeof data?.nameWithOwner === "string" && Object.hasOwn(data, "issueOrPullRequest"));
   const node = data.issueOrPullRequest;
-  if (data.nameWithOwner.toLowerCase() !== repo.toLowerCase() || node?.__typename !== kind ||
-      node.number !== number || !sourceId(node.id)) return null;
-
-  const fact: WorkFact = { type, number, title: title(node), sourceId: node.id,
-    sourceRevision: (type === "issue" ? sourceTime(node.updatedAt) : shaOf(node.headRefOid)) ?? undefined,
-    assignment: null, since: sourceTime(node.closedAt) };
-  // A historical snapshot has no scoped dependency graph. Never use free
-  // text as a substitute for missing or potentially restricted relationships.
-  if (type === "issue" && node.issueDependenciesSummary?.totalBlockedBy !== 0) fact.title = "";
-  if (node.state === "CLOSED") return { ...fact, terminal: "closed" };
-  if (type === "pr" && node.state === "MERGED") return { ...fact, terminal: "merged", since: sourceTime(node.mergedAt) };
-  if (type !== "issue" || node.state !== "OPEN" || !complete(node.labels)) return null;
+  if (data.nameWithOwner.toLowerCase() !== repo.toLowerCase() || node?.__typename !== kind || node.number !== number) return null;
+  const fact = workSnapshot(node);
+  if (!fact || fact.terminal) return fact;
+  if (type !== "issue" || !complete(node.labels)) return null;
   const names = node.labels.nodes.map((label: any) => label?.name);
   if (!names.every((name: unknown) => typeof name === "string") || !names.includes(cfg.label) ||
       !names.includes("factory:done") || names.filter((name: string) => name.startsWith("factory:")).length !== 1) return null;

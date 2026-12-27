@@ -10,6 +10,7 @@ import type { Context, LinkBuilder } from "./workspace-links.ts";
 import { ATTENTION, PROGRESS } from "./board.ts";
 import type { workspacePrincipal } from "./workspace-access.ts";
 import { workFacts, type WorkFacts, type WorkFact } from "./workspace-work-facts.ts";
+import type { contributionSources } from "./workspace-contribution-sources.ts";
 
 type Member = NonNullable<ReturnType<typeof workspacePrincipal>>;
 type Repository = Member["repositories"][number];
@@ -17,6 +18,7 @@ type Draft = {
   id: string; login: string; repo: string; issue?: number; title: string; updatedAt: string | null; editable: boolean;
 };
 export type QueueSources = {
+  contributions?: (cfg: Config, repo: string, numbers?: number[]) => ReturnType<typeof contributionSources>;
   read?: WorkFacts;
   reviews?: ReviewProvider;
   destinations?: Destinations;
@@ -84,7 +86,7 @@ function assignmentFor(fact: WorkFact, login: string): Assignment {
   return fact.assignment.length ? "others" : "unassigned";
 }
 
-function safeTitle(title: string, fallback: string) {
+export function safeTitle(title: string, fallback: string) {
   // A title can itself cite a dependency or an actor outside this workspace.
   // Omit those references from the browser and its search index.
   if (/(?:^|[^\w])@[a-z\d-]+|github\.com\/|[\w-]+\/[\w.-]+#\d+/i.test(title)) return fallback;
@@ -232,7 +234,7 @@ export function historicalItem(scope: Repository, fact: WorkFact, linksFor: Link
     key: repo + "/" + type + "/" + number, projects, repo, type, number,
     title: fact.blockers ? fallback : safeTitle(fact.title, fallback),
     stage: fact.stage === "done" ? "done" : null,
-    group: "history", reason: terminal, actor: "none", since: time(fact.since),
+    group: "history", reason: terminal ?? "open", actor: "none", since: time(fact.since),
     assignment: "unknown", assignmentSource: "unknown", delegatedByMe: false,
     actions: ["github"], url: "https://github.com/" + repo + (type === "pr" ? "/pull/" : "/issues/") + number,
     contexts: linksFor(projects, repo, type, number, sourceId), sourceRevision: sourceRevision ?? null,

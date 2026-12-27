@@ -1,3 +1,5 @@
+import { CONTRIBUTION_CSS, CONTRIBUTION_JS } from "./workspace-contribution-view.ts";
+
 // The project catalogue already knows the permitted projects and offerings.
 // Only list rows are fetched up front. An opened plan and its revisions are
 // held in the current dialog, never in the bookmark or browser storage.
@@ -75,6 +77,7 @@ export const DELIVERY_JS = `
   status.setAttribute("role", "status");
   dialog.append(row(title, close), status, content);
   document.getElementById("app").append(dialog);
+  ${CONTRIBUTION_JS}
 
   async function request(params, live, change, token) {
     const options = {cache:"no-store", redirect:"manual", signal:AbortSignal.timeout(20000)};
@@ -90,15 +93,7 @@ export const DELIVERY_JS = `
     const body = await response.json();
     if (!live()) return;
     if (body.login !== login || body.revision !== revision) return sessionGuard.restart();
-    // A scope can be revoked while a valid response is in transit. Check
-    // once per response, including the combined list, before exposing it.
-    const check = await fetch("/workspace/session", {cache:"no-store", redirect:"manual", signal:AbortSignal.timeout(10000)});
-    if (!live()) return;
-    if (check.type === "opaqueredirect" || [401,403,404].includes(check.status)) return sessionGuard.restart();
-    if (!check.ok) throw new Error();
-    const identity = await check.json();
-    if (!live()) return;
-    if (identity.login !== login || identity.revision !== revision) return sessionGuard.restart();
+    if (!await currentWorkspaceScope(live)) return;
     if (params.project && (body.project !== params.project || !body.delivery?.id ||
         (params.id || change?.id) && body.delivery.id !== (params.id || change.id))) throw new Error();
     return {status:response.status, body};
@@ -193,6 +188,7 @@ export const DELIVERY_JS = `
     const card = byId.get(selected?.project), id = selected?.id;
     const dest = new URL(location.href);
     if (dest.searchParams.has("delivery")) {
+      dest.hash = "";
       const active = document.getElementById("app").dataset.project;
       dest.searchParams.delete("delivery");
       if (active) dest.searchParams.set("project", active);
@@ -280,6 +276,7 @@ export const DELIVERY_JS = `
       actions.append(button(x.reopen, () => save(d, fields(d), true), "delivery-reopen"));
     }
     if (actions.childElementCount) parts.push(actions);
+    parts.push(contributionPanel(selected.project, d, null, openDetail));
     if (d.history.length) {
       const earlier = el("details", null, "delivery-history");
       earlier.append(el("summary", x.history + " (" + d.history.length + ")"));
@@ -444,6 +441,7 @@ export const DELIVERY_JS = `
 `;
 
 export const DELIVERY_CSS = `
+${CONTRIBUTION_CSS}
 .deliveries { border-top:1px solid var(--line); padding-block:1rem; margin-top:1rem }
 .deliveries h3 { font-size:1rem; margin:0 }
 .delivery-list ul { list-style:none; padding:0 }

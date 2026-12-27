@@ -1,4 +1,4 @@
-// Disposable OFF workspace. Only delivery plans can be changed. No runner,
+// Disposable OFF workspace. Only plans and their links can change. No runner,
 // production map, GitHub access or operator surface is attached.
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -6,29 +6,44 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { createHandler } from "../admin/main.ts";
+import type { ContributionSource } from "../admin/workspace-contribution-sources.ts";
 import { completeFixture } from "../admin/workspace-delivery-fixture.ts";
 import { deliveryStore } from "../admin/workspace-delivery-store.ts";
 import type { WorkspaceMap } from "../admin/workspace-map.ts";
 import { activateWorkspace, previewWorkspace, projectGenerations } from "../admin/workspace-store.ts";
 import { loadConfig } from "../runner/config.ts";
 
+// R#7 and S#7 are distinct. Closed S#7 is absent from the actionable queue.
+const r = "off-demo/r", s = "off-demo/s";
+function issue(repo: string, number: number, title: string, closed = false): ContributionSource {
+  return {
+    repo, number, title, type: "issue", repoId: "repo-" + repo.slice(-1),
+    sourceId: "issue-" + repo.slice(-1) + "-" + number, sourceRevision: "2026-11-09T09:00:00.000Z",
+    ...(closed && { terminal: "closed" as const }),
+  };
+}
+
 if (import.meta.main) {
   const [port = "0", role = "contributor", scenario = "normal", extra] = process.argv.slice(2);
-  const roles = ["contributor", "owner", "auditor", "operator"];
-  const scenarios = ["normal", "lost-response", "revoke", "unavailable"];
+  const roles = ["contributor", "owner", "auditor", "operator", "mixed"];
+  const scenarios = ["normal", "lost-response", "revoke", "unavailable", "links", "lost-link", "revoke-shared"];
   if (!/^\d{1,5}$/.test(port) || Number(port) > 65535 || !roles.includes(role) || !scenarios.includes(scenario) || extra)
     throw new Error("Expected [port] [" + roles.join("|") + "] [" + scenarios.join("|") + "]");
 
   const login = "demo-" + role;
+  const linking = ["links", "lost-link", "revoke-shared"].includes(scenario);
+  const sources = linking ? [
+    issue(r, 4, "Validate geometry"), issue(r, 7, "Publish roads"), issue(s, 7, "Review topology", true),
+  ] : [];
   const root = mkdtempSync(join(tmpdir(), "sf-delivery-demo-"));
   process.on("exit", () => rmSync(root, { recursive: true, force: true }));
   const file = join(root, "config.json");
   writeFileSync(file, JSON.stringify({
-    dataDir: root, language: "en", repos: ["off-demo/road-network"],
+    dataDir: root, language: "en", repos: linking ? [r, s] : ["off-demo/road-network"],
     admin: { domain: "demo.invalid", users: ["demo-operator"], workspace: { enabled: true } },
   }));
   const cfg = loadConfig(file);
-  const roads = "road-network";
+  const roads = "road-network", shared = "shared-pilot";
   const draft: WorkspaceMap = {
     organisation: { id: "off", name: "OFF Demo", defaults: { language: "en", theme: "light" } },
     offerings: [{ id: "validation", name: "Validation" }, { id: "publishing", name: "Publishing" }],
@@ -39,17 +54,58 @@ if (import.meta.main) {
     memberships: [roads, "independent"].flatMap(project =>
       (["owner", "contributor", "auditor"] as const).map(role => ({ login: "demo-" + role, project, role }))),
   };
+  if (linking) {
+    draft.projects.push({ id: shared, name: "Shared pilot", offerings: [], repositories: [s] });
+    draft.memberships.push(
+      { project: shared, login: "demo-contributor", role: "contributor" },
+      { project: shared, login: "demo-owner", role: "owner" },
+      { project: shared, login: "demo-auditor", role: "auditor" },
+      { project: roads, login: "demo-mixed", role: "contributor" },
+      { project: shared, login: "demo-mixed", role: "auditor" },
+    );
+  }
   const publish = () => activateWorkspace(cfg, { draft }, previewWorkspace(cfg, { draft }).approval, "DEMO-1", "demo");
   const { revision } = publish();
   const generation = projectGenerations(cfg, revision).get(roads)!;
   const { delivery } = deliveryStore(root, roads, generation).save("demo-owner", revision, {
-    requestId: randomUUID(), base: 0, name: "Road review pilot", kind: "outcome", owner: "demo-owner",
-    target: "A reviewer can publish and check a road network.", reopen: false,
+    requestId: randomUUID(), base: 0, owner: "demo-owner", reopen: false,
+    ...(linking ? { name: "Road service release", kind: "release", target: "v2.1.0" } :
+      { name: "Road review pilot", kind: "outcome", target: "A reviewer can publish and check a road network." }),
     criteria: [{ id: randomUUID(), text: "A reviewer confirms the route is connected.", human: true }],
   }, () => {});
-  completeFixture(root, roads, generation, delivery.id);
-  const handle = createHandler(() => cfg, undefined, async () => [], { read: async () => [], historical: async () => null });
-  const plans = "/workspace/deliveries";
+  if (!linking) completeFixture(root, roads, generation, delivery.id);
+  const open = (repo: string) => sources.filter(f => f.repo === repo && !f.terminal);
+  const handle = createHandler(() => cfg, undefined,
+    async (_, repo) => open(repo).map(f => ({ number: f.number, clarification: false })), {
+      contributions: async (_, repo, numbers) => ({
+        sources: sources.filter(f => f.repo === repo && (!numbers || numbers.includes(f.number))), incomplete: false,
+      }),
+      read: async (_, repo) => open(repo).map(f => ({ ...f, stage: "review", assignment: [], since: f.sourceRevision })),
+      historical: async (_, repo, type, number) => {
+        const f = sources.find(f => f.repo === repo && f.type === type && f.number === number && f.terminal);
+        return f ? { ...f, assignment: null, since: f.sourceRevision } : null;
+      },
+    });
+  const plans = "/workspace/deliveries", links = "/workspace/contributions";
+  // Populate read-only examples through the same service used by an editor.
+  // This is fixture setup before the browser connects. The HTTP adapter
+  // below always binds requests to the role supplied on the command line.
+  if (linking && (role === "auditor" || role === "mixed" || scenario === "revoke-shared")) {
+    const path = "https://demo.invalid" + links + "?revision=" + revision + "&project=" + roads + "&delivery=" + delivery.id;
+    const headers = { "x-forwarded-user": "demo-owner" };
+    for (const repo of [r, s]) {
+      const search = await handle(new Request(path + "&q=7", { headers }));
+      const { token, items, planRevision } = await search.json();
+      const item = items?.find((i: { repo: string }) => i.repo === repo);
+      if (!item) throw new Error("Demo source unavailable");
+      const response = await handle(new Request(path, {
+        method: "POST", headers: { ...headers, origin: "https://demo.invalid", "x-csrf-token": token, "content-type": "application/json" },
+        body: JSON.stringify({ requestId: randomUUID(), planRevision, ref: item.ref,
+          sourceRevision: item.sourceRevision, base: item.version, action: "link" }),
+      }));
+      if (!response.ok) throw new Error("Demo link unavailable");
+    }
+  }
   let simulate = true;
   const server = createServer(async (req, res) => {
     try {
@@ -65,7 +121,7 @@ if (import.meta.main) {
       const headers = new Headers({ "x-forwarded-user": login });
       let body: string | undefined;
       if (req.method === "POST") {
-        if (url.pathname !== plans || req.headers.origin !== origin) return res.writeHead(403).end();
+        if (![plans, links].includes(url.pathname) || req.headers.origin !== origin) return res.writeHead(403).end();
         headers.set("origin", "https://" + cfg.admin!.domain);
         headers.set("x-csrf-token", String(req.headers["x-csrf-token"] ?? ""));
         headers.set("content-type", String(req.headers["content-type"] ?? ""));
@@ -76,6 +132,17 @@ if (import.meta.main) {
         }
       } else if (req.method !== "GET") return res.writeHead(403).end();
       const response = await handle(new Request(url, { method: req.method, headers, body }));
+      if (simulate && response.ok && url.pathname === links) {
+        if (scenario === "lost-link" && req.method === "POST") {
+          simulate = false;
+          return res.writeHead(503).end();
+        }
+        if (scenario === "revoke-shared" && url.searchParams.has("delivery")) {
+          simulate = false;
+          draft.memberships = draft.memberships.filter(m => m.login !== login || m.project !== shared);
+          publish();
+        }
+      }
       if (simulate && response.ok && url.pathname === plans) {
         if ((scenario === "lost-response" && req.method === "POST") || scenario === "unavailable") {
           simulate = false;
