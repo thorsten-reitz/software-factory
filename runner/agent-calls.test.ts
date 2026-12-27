@@ -9,6 +9,7 @@ import { executionRunner, type ExecutionHost, type ExecutionSpec } from "./execu
 import type { EffectClaim } from "./execution-effects.ts";
 import { fingerprint } from "./security-action-events.ts";
 import { policyWorkItem } from "./security-work-item.ts";
+import { inspectHistory } from "./action-history.ts";
 import { resolveMandate, validExecution, type AgentJob, type AgentMandate } from "./agent-mandates.ts";
 import { agentRoutes, routeStatus, type AgentRoute } from "./agent-routes.ts";
 import { actionFixture } from "./security-action-fixture.ts";
@@ -381,4 +382,80 @@ test("#182 a replacement mandate cannot acquire an existing job on resume", asyn
   f.cfg.agentExecution!.mandates = [f.mandate];
   assert.ok(runner.queue("resume"));
   assert.equal((await runner.dispatch("resume")).status, "confirmed");
+});
+
+const coverage: { task?: AgentJob; routes: AgentRoute[] }[] = [
+  { routes: ["source", "model", "read-issue", "write-note", "report", "handover"] },
+  { task: job, routes: ["source", "model", "read-issue", "triage"] },
+  { task: improve, routes: ["source", "model", "improvement"] },
+];
+
+test("#183 the tested history matrix includes every recording route", () => {
+  assert.deepEqual([...new Set(coverage.flatMap(c => c.routes))].sort(), Object.keys(agentRoutes).sort());
+});
+
+for (const { task, routes } of coverage) test("#183 denied and received calls for " + (task?.job ?? "delegated work"), async t => {
+  const f = await example(t, task);
+  if (task === job) {
+    f.mandate.tools.push("read-issue");
+    f.mandate.operations.push("tool-read");
+    f.mandate.reads.push("argument");
+  }
+  if (task === improve) f.mandate.reads.push("approved-summary");
+  if (task) f.mandate.reads.push("proposal");
+  const steps = routes.map(route => {
+    const facts = f.add(route);
+    if (task === improve) f.derive(facts, "summary", "approved-summary", "OFF_SUMMARY_SENTINEL");
+    if (route === task?.job) f.derive(facts, "model-output", "proposal", "OFF_PROPOSAL_SENTINEL");
+    return { route, facts };
+  });
+  const agent = f.start();
+  for (const route of Object.keys(agentRoutes) as AgentRoute[]) {
+    if (routes.includes(route)) continue;
+    f.add(route);
+    assert.equal(recordingAgent(f.host, [{ key: route, route }], task).ready, false, route);
+  }
+  const history = () => inspectHistory(f.cfg, fingerprint(policyWorkItem(ra, "issue", 42)), f.now());
+  assert.deepEqual(history().rows, []);
+  for (const { route, facts } of steps) {
+    // Remove the resource grant after preflight. Even a matching mandate
+    // cannot make an inaccessible input usable for this route.
+    facts.resourceAccess = false;
+    assert.equal((await agent.dispatch(route)).status, "deny", route);
+    facts.resourceAccess = true;
+  }
+  assert.deepEqual(agent.receipts(), []);
+  assert.deepEqual(history().rows.map(e => e.kind), routes.map(() => "blocked"));
+  for (const route of routes) assert.equal((await agent.dispatch(route)).status, "allow", route);
+  const received = agent.receipts(), { status, rows } = history();
+  assert.equal(status, "verified");
+  assert.deepEqual(received.map(r => r.route), routes);
+  assert.equal(f.received.length, 0);
+  for (const [index, receipt] of received.entries()) {
+    const { record } = steps[index].facts;
+    const events = rows.filter(e => e.request === fingerprint(receipt.request));
+    const operation = agentRoutes[receipt.route];
+    const result = ["source-read", "tool-read", "model"].includes(operation) ? "observed" : "changed";
+    assert.deepEqual(events.map(e => e.kind), ["blocked", "allowed", "dispatch", result], receipt.route);
+    const [denial, decision, dispatch, outcome] = events;
+    assert.equal(denial.reason, "authority");
+    assert.equal(outcome.operation, operation);
+    assert.equal(outcome.actor, fingerprint(record.initiator));
+    assert.equal(outcome.correlation, fingerprint(record.correlation));
+    assert.equal(outcome.attempt, fingerprint(record.attempt));
+    assert.equal(outcome.payload, receipt.digest);
+    assert.equal(receipt.bytes, record.payload.length);
+    assert.deepEqual(outcome.projects, [fingerprint(a)]);
+    assert.equal(outcome.service, fingerprint(service));
+    assert.equal(outcome.mandate, task ? fingerprint(f.mandate) : undefined);
+    assert.equal(outcome.descriptor, decision.descriptor);
+    assert.equal(outcome.descriptor, dispatch.descriptor);
+    for (const field of [outcome.policy, outcome.evidence, outcome.source, outcome.result])
+      assert.match(field!, /^[a-f0-9]{64}$/);
+    if (!["source-read", "tool-read"].includes(operation)) {
+      assert.ok(outcome.audience && outcome.target);
+    }
+  }
+  assert.doesNotMatch(JSON.stringify(rows),
+    /OFF_(SUMMARY|PROPOSAL)_SENTINEL|road-network guide|road-guide|session-42|engine-team|SEC-42|example-model|example-review-space|number/);
 });

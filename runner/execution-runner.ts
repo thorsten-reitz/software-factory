@@ -1,6 +1,7 @@
 // Host-only queue. Keys locate trusted records, never executable plans from
 // the browser, a repository, a restored transcript or a model response.
 import { resolve } from "node:path";
+import { linkedProjects, observationReceipt, witnessedHold } from "./action-lifecycle.ts";
 import { recordingAgent } from "./agent-calls.ts";
 import { registration, sessionKey } from "./agent-limits.ts";
 import { resolveMandate, type AgentJob } from "./agent-mandates.ts";
@@ -8,7 +9,7 @@ import type { AgentRoute } from "./agent-routes.ts";
 import type { EffectClaim, EffectProof } from "./execution-effects.ts";
 import {
   blockRun, currentEffects, executionItem, hasReviewed, interruption, lineage, loadRun,
-  markReviewed, runKey, saveRun, viewRun, watchRun, type Hold, type Restrictions, type Run,
+  markReviewed, recordHolds, runKey, saveRun, viewRun, watchRun, type Hold, type Restrictions, type Run,
 } from "./execution-scope.ts";
 import { fingerprint } from "./security-action-events.ts";
 import type { ActionFacts, ActionHost, ActionRecord } from "./security-actions.ts";
@@ -109,6 +110,8 @@ export function executionRunner(host: ExecutionHost) {
         item: executionItem(r.repo, r.issue), repo: fingerprint(r.repo), project: fingerprint(r.project),
         principal: fingerprint([r.initiator, r.service, r.project, installation.deployment, installation.target, mandate ?? null]),
         registration: fingerprint(grant), correlation: fingerprint(r.correlation),
+        authority: { actor: fingerprint(r.initiator), service: fingerprint(r.service),
+          projects: linkedProjects(cfg, r.repo, r.project), ...(mandate && { mandate: fingerprint(mandate) }) },
         plan: fingerprint(spec), checkpoint: fingerprint({ role, runtime, model, task, head, checkpoint }),
         ...(prior && { previous: prior.id }), limits: facts.flatMap(f => f.limits.map(pin)), steps: [],
       };
@@ -166,19 +169,20 @@ export function executionRunner(host: ExecutionHost) {
     } catch { return false; }
   }
 
-  function prepare(key: string, run: Run, index: number, send = false) {
+  function prepare(key: string, run: Run, index: number, mode: "preview" | "recheck" | "dispatch" = "preview") {
     const spec = specFor(key, run), s = spec.steps[index], step = run.steps[index];
     let claim: EffectClaim | undefined, sent = false;
     const execution: Guard = {
-      reference: { run: run.id, effect: step.effect, binding: step.basis, attempt: run.attempt },
+      reference: { run: run.id, effect: step.effect, binding: step.basis, attempt: run.attempt,
+        ...(run.previous && { parent: run.previous }) },
       check(k, fresh, f, basis, approval, grant) {
         specFor(key, run);
         if (k !== s.key || step.basis !== basis || approval !== step.approval ||
             fresh.dataDir !== cfg.dataDir || interruption(fresh, run) ||
             !within(lineage(fresh, run).flatMap(row => row.limits), f.record)) return false;
         if (approval) {
-          if (grant) markReviewed(cfg, step);
-          else if (hasReviewed(cfg, approval)) return false;
+          if (!grant && hasReviewed(cfg, approval)) return false;
+          if (grant && mode !== "preview") markReviewed(cfg, step);
         }
         if (claim) {
           const entry = ledger.read(step.effect);
@@ -188,7 +192,7 @@ export function executionRunner(host: ExecutionHost) {
       },
       claim(k, request) {
         const at = host.now();
-        if (!send || claim || s.key !== k || step.request !== request || interruption(load(), run) ||
+        if (mode !== "dispatch" || claim || s.key !== k || step.request !== request || interruption(load(), run) ||
             at < (specFor(key, run).notBefore ?? 0)) return false;
         const candidate = { effect: step.effect, request, attempt: run.attempt, binding: step.basis, at };
         if (!ledger.claim(candidate)) return false;
@@ -207,7 +211,7 @@ export function executionRunner(host: ExecutionHost) {
     };
     const agent = recordingAgent({ ...host, load, execution }, [s], spec.job);
     if (!agent.ready) {
-      blockRun(cfg, run, holdReason(agent.reason), host.now());
+      if (mode !== "preview") blockRun(cfg, run, holdReason(agent.reason), host.now());
       return;
     }
     return {
@@ -229,12 +233,12 @@ export function executionRunner(host: ExecutionHost) {
   }
   function inspect(key: string) {
     const run = find(key);
-    if (interruption(cfg, run)) return;
+    if (interruption(cfg, run)) return recordHolds(cfg, run);
     try {
       specFor(key, run);
       for (const [index, step] of run.steps.entries()) {
         if (finished(ledger.read(step.effect)?.state)) continue;
-        if (!prepare(key, run, index)) break;
+        if (!prepare(key, run, index, "recheck")) break;
       }
     } catch { blockRun(cfg, run, "checkpoint", host.now()); }
   }
@@ -265,8 +269,14 @@ export function executionRunner(host: ExecutionHost) {
     try {
       const index = pending(run);
       if (index < 0 || interruption(cfg, run) || uncertain(status(key).status)) return status(key);
+      // Restoring only local run files cannot erase an independently
+      // witnessed cancellation or revocation, even after receipt deletion.
+      if (lineage(cfg, run).some(r => witnessedHold(cfg, r))) {
+        blockRun(cfg, run, "unavailable", host.now());
+        return status(key);
+      }
       const spec = specFor(key, run);
-      const agent = prepare(key, run, index, true);
+      const agent = prepare(key, run, index, "dispatch");
       if (agent && host.now() >= (spec.notBefore ?? 0)) await agent.dispatch();
     } catch { blockRun(cfg, run, "checkpoint", host.now()); }
     return status(key);
@@ -280,7 +290,9 @@ export function executionRunner(host: ExecutionHost) {
       if (entry?.state !== "unknown" || entry.claim.binding !== step.basis) continue;
       try {
         const proof = await host.observe?.({ ...entry.claim });
-        if (proof && proof.at <= host.now()) ledger.observe(entry.claim, proof);
+        const at = host.now();
+        if (proof && proof.at <= at) ledger.observe(entry.claim, proof,
+          () => observationReceipt(load(), run, step, entry.claim, proof, at));
       } catch { /* No trustworthy resolution. Leave the claim closed. */ }
     }
     return status(key);

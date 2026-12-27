@@ -1,7 +1,7 @@
 // The only untrusted input to inspection is a locator. The runner reconstructs
 // the request, capability, bytes, policy, evidence and acting identity locally.
 // An inspection is neither a dispatch ticket nor a reservation.
-import { requestReview, reviewDesk, reviewGrant, type ReviewAuthority, type Plan } from "./action-reviews.ts";
+import { expireReviews, requestReview, reviewDesk, reviewGrant, type ReviewAuthority, type Plan } from "./action-reviews.ts";
 import { prepareReview } from "./action-review-scope.ts";
 import { reviewStore } from "./action-review-store.ts";
 import { randomUUID } from "node:crypto";
@@ -17,6 +17,7 @@ import { digest } from "./security-manifest.ts";
 import { localPolicy } from "./security-local.ts";
 import { resolvePolicy, type PolicyAction, type PolicyScope } from "./security-policy.ts";
 import type { Evidence } from "./security-evidence.ts";
+import { verifyIntent } from "./action-history.ts";
 import { actionJournal, fingerprint, type ActionEvent, type Result } from "./security-action-events.ts";
 import { callContext, projectCalls, sessionDenial } from "./agent-limits.ts";
 import { executionHeld } from "./execution-scope.ts";
@@ -251,6 +252,7 @@ function assess(host: ActionHost, key: string) {
       workItem: scope?.workItem, projects: scope?.projects.map(p => p.id) },
     sources, phase, inputs, expiresAt: deadline, target,
     authority: fingerprint([facts.workflow, facts.limits, control, inventory]),
+    mandate: control?.grant, rule: rule && fingerprint(rule),
     policy: policies.map(p => ({ action: p.action, mode: p.mode, revision: p.policyRevision })),
     evidence: fingerprint([evidence, sourceGrants]),
   };
@@ -295,7 +297,7 @@ export function actionService(host: ActionHost) {
   function inspection(key: string) {
     try {
       const { cfg, descriptor, summary } = assess(host, key);
-      const activity = actionJournal(cfg.dataDir).activity(fingerprint(descriptor.scope.workItem ?? null));
+      const activity = actionJournal(cfg, host.now).activity(fingerprint(descriptor.scope.workItem ?? null));
       return { view: { ...summary, ...activity }, descriptor };
     } catch {
       return { view: { ...stopped("unavailable"), inherited: [], modes: [], evaluatedAt: 0, validUntil: new Date(0).toISOString() } };
@@ -343,35 +345,53 @@ export function actionService(host: ActionHost) {
   async function dispatch(key: string) {
     let attempted = false;
     try {
+      if (host.review) expireReviews(host, key);
       const { cfg, descriptor: d, summary, record: r, plan } = assess(host, key);
-      const { append } = actionJournal(cfg.dataDir);
+      // Even a revoked actor's denial belongs to the original work item.
+      // Keep all audience projects, never a grant inferred from the denial.
+      const projects = d.scope.projects ?? activeWorkspace(cfg).map.projects
+        .filter(p => p.repositories.some(repo => repo.toLowerCase() === r.repo.toLowerCase())).map(p => p.id);
+      const { append } = actionJournal(cfg, host.now);
       const references = {
         format: "factory-action-event/v1" as const, request: fingerprint(d.request),
         decision: randomUUID(), correlation: fingerprint(d.correlation),
         call: callContext(r, d.sources.refs, d.phase),
+        detail: {
+          attempt: fingerprint(r.attempt), projects: sorted([r.project, ...projects]).map(fingerprint),
+          payload: d.inputs.payloadDigest, mandate: d.mandate, rule: d.rule,
+          target: fingerprint([r.repo, r.issue, r.destination, r.provider, r.model, r.tool]),
+          ...(r.audience && { audience: fingerprint(r.audience) }),
+        },
         ...(host.execution?.reference && { execution: host.execution.reference }),
-        ...(plan && { approval: plan.scope, grant: d.grant }),
+        ...(plan && { approval: plan.scope, grant: d.grant, exact: plan.kind === "exact" }),
         sources: d.sources.refs.map(ref => fingerprint(ref)),
         descriptor: fingerprint(d), actor: fingerprint(d.initiator), service: fingerprint(d.service),
-        item: fingerprint(d.scope.workItem ?? null), scope: fingerprint(d.scope), policy: fingerprint(d.policy), evidence: d.evidence,
+        item: fingerprint(policyWorkItem(r.repo, "issue", r.issue)), scope: fingerprint(d.scope), policy: fingerprint(d.policy), evidence: d.evidence,
       };
       const at = summary.evaluatedAt;
       const { status, reasons } = summary;
       append({ ...references, at, type: "decision", status, reasons });
       if (status === "review") {
-        if (plan) requestReview(host, plan);
         append({ ...references, at, type: "review", status: "required" });
+        if (plan) requestReview(host, plan);
       }
       if (status !== "allow") return summary;
       // A classification decision is evidence for the new derivative only.
       // It cannot be used as a publication or a call to a receiver.
       if (plan?.kind === "redaction") return summary;
-      if (host.execution && !host.execution.claim(key, references.request)) return stopped("claimed");
-      if (plan?.kind === "exact" && !reviewStore(cfg.dataDir).claim(plan.scope, references.request))
+      // The policy may allow a request while a separate one-use claim
+      // prevents it. Record that denial without suggesting a second call.
+      const claimed = () => {
+        append({ ...references, decision: randomUUID(), at: host.now(), type: "decision",
+          status: "deny", reasons: ["claimed"] });
         return stopped("claimed");
+      };
+      if (host.execution && !host.execution.claim(key, references.request)) return claimed();
+      if (plan?.kind === "exact" && !reviewStore(cfg.dataDir).claim(plan.scope, references.request))
+        return claimed();
       try { append({ ...references, at, type: "attempt" }); }
       catch (error) {
-        return stopped((error as NodeJS.ErrnoException).code === "EEXIST" ? "claimed" : "unavailable");
+        return (error as NodeJS.ErrnoException).code === "EEXIST" ? claimed() : stopped("unavailable");
       }
       const fresh = assess(host, key);
       let result: Result = "stopped";
@@ -379,7 +399,8 @@ export function actionService(host: ActionHost) {
           fingerprint(fresh.descriptor) === references.descriptor) {
         const record = structuredClone(fresh.record);
         const now = host.now();
-        if (time(now) && fresh.summary.evaluatedAt <= now && now < fresh.descriptor.expiresAt) {
+        if (time(now) && fresh.summary.evaluatedAt <= now && now < fresh.descriptor.expiresAt &&
+            verifyIntent(fresh.cfg, references.decision, references.descriptor, references.request, now)) {
           attempted = true;
           try {
             const outcome = await host.receive(record);

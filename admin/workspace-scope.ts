@@ -10,6 +10,7 @@ import { describeActions, kinds, reachable } from "./workspace-actions.ts";
 import { answerTarget } from "../runner/answer-request.ts";
 import { answerForm, answerRequest, type Submit } from "./workspace-answer.ts";
 import { readClarification } from "./workspace-clarification.ts";
+import { itemHistory, type HistoryQuery } from "./workspace-history.ts";
 import { historyScope, selectionFor, workLinks } from "./workspace-links.ts";
 import { workspaceSecurity, type PolicyLoad, type ActionSelection } from "./workspace-security.ts";
 import { ScopeError } from "./workspace-scope-error.ts";
@@ -27,7 +28,7 @@ type Member = NonNullable<ReturnType<typeof workspacePrincipal>>;
 type Repository = Member["repositories"][number];
 type Action = "read" | "answer";
 type Target = { project: string; repo: string; issue: number };
-type Inspection = { kind: string; stamp: string; scope: string; review?: Submission; submit?: Submit; policy?: { project: string; preview: boolean; selection?: ActionSelection } };
+type Inspection = { kind: string; stamp: string; scope: string; history?: HistoryQuery; review?: Submission; submit?: Submit; policy?: { project: string; preview: boolean; selection?: ActionSelection } };
 type Filter = { project?: string; repo?: string; q?: string; revision?: string };
 
 export { ScopeError };
@@ -152,6 +153,8 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
     const target = ref === undefined ? null : links.resolve(ref);
     if (ref !== undefined && !target) throw new ScopeError("not-found");
     if (inspection?.policy && target?.project !== inspection.policy.project) throw new ScopeError("not-found");
+    if (inspection?.history && (target?.type !== "issue" || target.project !== inspection.history.project))
+      throw new ScopeError("not-found");
     // Preserve the configured spelling when passing a verified locator to GitHub.
     const lookup = target && {
       project: target.project, repo: member.repositories.find(r => r.repo.toLowerCase() === target.repo)?.repo ?? "",
@@ -184,6 +187,11 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
       if (!inspection) return { ...response, selection: selected, actions };
       const action = actions.find(a => a.kind === inspection.kind);
       if (!action || inspection.stamp !== action.stamp) throw new ScopeError("stale");
+      if (inspection.history) {
+        if (!target.number || !selected.item.sourceRevision) throw new ScopeError("not-found");
+        const result = itemHistory(authority.cfg, login, active, binding.repo, target.number, inspection.history);
+        return { ...result, login, revision: active, stamp: action.stamp, ...lookup };
+      }
       if (inspection.policy) {
         // Reuse the signed-in user's freshly rebuilt Continue stamp only for
         // freshness. Inspecting policy never opens a clarification or a draft.
@@ -195,7 +203,9 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
         if (!key) throw new ScopeError("not-found");
         const workItem = policyWorkItem(target.repo, target.type, key);
         const result = security.inspect({ ...lookup, revision: active, workItem }, inspection.policy.preview, sourceRevision, inspection.policy.selection);
-        return { ...result, stamp: action.stamp };
+        const history = !inspection.policy.preview && target.type === "issue" && target.number
+          ? itemHistory(currentConfig(), login, active, binding.repo, target.number) : undefined;
+        return { ...result, stamp: action.stamp, ...(history && { history }) };
       }
       const result = { login, revision: active, action };
       if (action.target !== "clarification" || !target.number) return result;
@@ -286,6 +296,17 @@ export async function workspaceQuery(currentConfig: () => Config, req: Request, 
         }));
     }
     const project = param("project"), repo = param("repo"), revision = param("revision");
+    if (url.pathname === "/workspace/history") {
+      const ref = param("ref"), stamp = param("stamp"), scope = param("scope");
+      const receipt = param("receipt"), before = param("before");
+      if (req.method !== "GET" || !revision || !project || !ref || !stamp || !scope ||
+          (receipt !== undefined && before !== undefined) || [receipt, before].some(v => v !== undefined && !/^[0-9a-f]{64}$/.test(v)) ||
+          url.searchParams.size !== (receipt || before ? 6 : 5)) throw new ScopeError("not-found");
+      const body = await reader.work(secret, revision, queue, ref, {
+        kind: "continue", scope, stamp, history: { project, receipt, before },
+      });
+      return { status: 200, body };
+    }
     if (url.pathname === "/workspace/review") {
       const ref = param("ref"), scope = param("scope");
       if (req.method !== "POST" || !revision || !ref || !scope || url.searchParams.size !== 3)

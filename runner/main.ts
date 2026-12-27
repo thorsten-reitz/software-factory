@@ -1,5 +1,6 @@
 import { legacyEffects, legacyGate } from "./agent-gate.ts";
 import { recheckExecutions } from "./execution-runner.ts";
+import { sweepHistory } from "./action-history.ts";
 import { processLimits } from "./agent-limits.ts";
 import { appFor } from "./github-app.ts";
 // Software Factory – Runner
@@ -564,6 +565,7 @@ async function tick(cfg: Config) {
 
 async function runTick(cfg: Config) {
   configureGitHub(cfg, true);
+  sweepHistory(cfg, () => log("agent:history-unavailable", {}));
   try { processLimits(cfg); } catch { log("agent:limits-unavailable"); }
   // Board (#77): nur neu einrichten, wenn sich project in der Config geändert hat; ohne Board nichts
   if (cfg.agentExecution?.deployment !== "test") await ensureBoard(cfg).catch((e) => log("board:error", { error: String(e).slice(0, 500) }));

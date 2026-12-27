@@ -135,7 +135,7 @@ export function effectLedger(dataDir: string) {
     return true;
   }
 
-  function record(c: EffectClaim, result: Resolution) {
+  function record(c: EffectClaim, result: Resolution, beforeCommit?: () => void) {
     check(valid(c));
     const pin = fingerprint(c);
     try {
@@ -147,6 +147,9 @@ export function effectLedger(dataDir: string) {
       // Only the worker holding the unsent call can prove a pre-dispatch
       // stop. A timeout or a restart cannot become permission to send again.
       if (result.state === "stopped" && latest.state !== "in-flight") return false;
+      // Only a validated proof for this outstanding request can be
+      // recorded. A failing independent write leaves the claim unresolved.
+      beforeCommit?.();
       if (result.state === "unknown") late.set(c, pin);
       return publish(dir, count + (result.state === "unknown" ? ".unknown" : ".final"), result, pin);
     } finally {
@@ -161,13 +164,13 @@ export function effectLedger(dataDir: string) {
   // Trusted destination adapter only. A final absence proof must also fence
   // the earlier attempt against all late delivery. A bare 404, an empty
   // response or an operator's assertion is never such a proof.
-  function observe(c: EffectClaim, proof: EffectProof) {
+  function observe(c: EffectClaim, proof: EffectProof, beforeCommit?: () => void) {
     check(valid(c));
     if (!fields(proof, ["effect", "attempt", "binding", "result", "evidence", "at", "final"]) ||
         proof.final !== true || proof.effect !== c.effect || proof.attempt !== c.attempt ||
         proof.binding !== c.binding || !hash(proof.evidence) || !time(proof.at) || proof.at < c.at ||
         !["observed", "changed", "absent"].includes(proof.result)) return false;
-    return record(c, { state: proof.result, at: proof.at, evidence: proof.evidence });
+    return record(c, { state: proof.result, at: proof.at, evidence: proof.evidence }, beforeCommit);
   }
   return { claim, finish, read, observe };
 }
