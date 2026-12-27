@@ -1,5 +1,7 @@
 # Review changes to a saved selection
 
+For a supervised host, see [Ask about project evidence and review a draft](workbench-conversation.md). The following instructions cover the local preview.
+
 Open a [working document](workbench-documents.md) and save some Markdown. **Assistant** shows [assistance and engineering availability](workbench-routing.md) separately. **Ask** quotes your selection in the local preview. **Suggest edits** proposes bold emphasis on the first and last words, regardless of your instruction. The preview has no live model or tools. Messages are shared with authorised readers of this project and work item. Keep secrets out of prompts.
 
 For a registered test runner, see [Follow a controlled Workbench run](workbench-execution.md) to inspect a file, review a tool request and bring its confirmed suggestion into this same comparison.

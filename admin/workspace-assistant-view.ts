@@ -1,6 +1,7 @@
 import { RUN_CSS, RUN_JS } from "./workspace-run-view.ts";
 import { CONTINUATION_CSS, CONTINUATION_JS } from "./workspace-continuation-view.ts";
 import { ROUTE_JS } from "./workspace-route-view.ts";
+import { conversationLabels, CONVERSATION_CSS, CONVERSATION_JS } from "./workspace-conversation-view.ts";
 
 // The Workbench owns the document and its save queue. This panel can only
 // request changes to a confirmed version and inspect the host's projection.
@@ -53,6 +54,7 @@ const labels = {
 export const ASSISTANT_CSS = `
 ${RUN_CSS}
 ${CONTINUATION_CSS}
+${CONVERSATION_CSS}
 .workbench-assistant { overflow-wrap:anywhere }
 .workbench-assistant .assistant-routes p { color:var(--fg); margin:.5rem 0 }
 .workbench-assistant :is(label,h2,h3,h4) { display:block; margin:.85rem 0 .35rem; font-size:.95rem; line-height:1.45; font-weight:650 }
@@ -77,16 +79,21 @@ export const ASSISTANT_JS = `
   ${RUN_JS}
   ${CONTINUATION_JS}
   function assistantPanel({panel, selection, editor, connections, live, draft, documentState, clean, reconcile}) {
-    const x = ${JSON.stringify(labels)}[lang];
+    const x = {...${JSON.stringify(labels)}[lang], ...${JSON.stringify(conversationLabels)}[lang]};
     const {ref, project} = selection;
     // Unconfirmed prompts and exact retry requests live in this tab only.
     const local = draft.assistantInput ??= {};
-    draft.dirtyAssistant = () => !!(local.pending || local.prompt);
+    local.prompts ??= {};
+    local.replies ??= {};
+    draft.dirtyAssistant = () => !!(local.pending || Object.values(local.prompts).some(Boolean) ||
+      Object.values(local.replies).some(Boolean));
     const first = el("p", x.empty), content = el("div");
     const status = el("div", null, "assistant-status");
     status.tabIndex = -1;
     status.setAttribute("role", "status");
     const thread = el("div");
+    const progress = el("div", null, "assistant-progress");
+    progress.setAttribute("role", "status");
     const routes = el("div", null, "assistant-routes");
     routes.setAttribute("role", "status");
     panel.append(routes);
@@ -101,8 +108,8 @@ export const ASSISTANT_JS = `
         else if (!local.pending) request(null, focus);
       }
     });
-    panel.append(first, content, status, thread);
-    let sequence = 0, busy = false, version, data, updateControls, refreshNeeded = false;
+    panel.append(first, content, status, progress, thread);
+    let sequence = 0, busy = false, version, data, updateControls, refreshNeeded = false, timer, submitted;
     const visible = () => live() && panel.open && documentState()?.assistant;
     const current = () => data && data.version === documentState()?.document.version &&
       data.sourceRevision === documentState()?.sourceRevision;
@@ -126,22 +133,32 @@ export const ASSISTANT_JS = `
       if (document.activeElement === status) status.scrollIntoView({block:"nearest"});
     }
     function reset() {
+      clearTimeout(timer);
       data = updateControls = undefined;
       routes.replaceChildren();
       content.replaceChildren();
       thread.replaceChildren();
       status.replaceChildren();
+      progress.replaceChildren();
     }
-    function send(command) {
+    ${CONVERSATION_JS}
+    function send(command, conversation = false) {
       if (!permitted()) return;
-      local.pending = {token:data.token, body:{...command, requestId:crypto.randomUUID(), base:data.base, version:data.version}};
+      const body = {...command, requestId:crypto.randomUUID(), base:data.base, version:data.version};
+      if (conversation) submitted = body.requestId;
+      local.pending = {conversation, mode:local.mode, token:conversation ? data.live.token : data.token, body};
       syncContinuation();
       syncRun();
       request(local.pending, true);
     }
-    function show() {
-      const decisions = [];
+    function collectAnswer(source) {
+      request({conversation:true, token:source.token, body:{action:"collect",requestId:source.pending.requestId}});
+    }
+    function show(inspect) {
+      const view = data, decisions = [], updates = [];
       const writable = data.editable && data.token && !data.stale && documentState().editable && current();
+      const collect = progressView(data.live);
+      if (collect) decisions.push(collect);
       if (data.routes) {
         for (const service of ["assistance", "engineering"])
           routes.append(el("p", routeText(lang, service, data.routes[service]), "assistant-" + service));
@@ -150,39 +167,48 @@ export const ASSISTANT_JS = `
       const audience = el("p", x.scope);
       preview.id = "assistant-preview";
       audience.id = "assistant-audience";
-      content.append(preview, audience);
+      const behaviour = el("p", x.behaviour);
+      const prompt = el("textarea", null, "assistant-prompt");
+      const mode = modeControls(data.live, preview, audience, behaviour, prompt);
+      if (!mode) {
+        local.mode = "local";
+        content.append(preview, audience);
+      }
       const blocked = el("p", x.dirty, "assistant-warning");
       content.append(blocked);
-      const prompt = el("textarea", null, "assistant-prompt");
       const label = el("label", x.prompt);
       prompt.id = label.htmlFor = "assistant-prompt";
       prompt.maxLength = 4000;
       prompt.spellcheck = false;
       prompt.autocomplete = "off";
-      prompt.value = local.prompt || "";
+      prompt.value = local.prompts[local.mode] || "";
       const range = el("small", null, "assistant-selection");
       range.id = "assistant-selection";
       prompt.setAttribute("aria-describedby", [preview.id, audience.id, range.id].join(" "));
       const submit = action => {
+        if (data !== view) return;
         const start = editor.selectionStart, end = editor.selectionEnd;
         const selection = editor.value.slice(start, end);
         if (!prompt.value.trim() || !selection.trim() || end - start > 16000) return;
-        send({action, prompt:prompt.value, start, end, selection, lang});
+        if (mode?.enabled() && mode.blocked()) return updateControls();
+        send({action, prompt:prompt.value, start, end, selection, lang}, mode?.enabled());
       };
       const ask = button("ask", () => submit("ask")), edit = button("edit", () => submit("edit"));
       const discard = button("discard", () => {
-        prompt.value = local.prompt = "";
+        prompt.value = local.prompts[local.mode] = "";
         updateControls();
         prompt.focus();
       });
+      const required = el("small", x.promptRequired);
       if (data.full) content.append(el("p", x.full));
-      if (writable && !data.full || local.prompt) {
+      if (writable && !data.full || Object.values(local.prompts).some(Boolean)) {
         prompt.readOnly = !writable || data.full;
-        content.append(el("p", x.behaviour), label, prompt, range, row(ask, edit, discard));
+        content.append(behaviour, label, prompt, range, required, row(ask, edit, discard));
         prompt.addEventListener("input", () => {
-          local.prompt = prompt.value;
+          local.prompts[local.mode] = prompt.value;
           updateControls();
         });
+        otherDrafts(updates);
       }
       if (!writable && !data.stale && current()) content.append(el("p", x.readonly));
       content.append(row(button("refresh", () => request(null, true))));
@@ -197,6 +223,7 @@ export const ASSISTANT_JS = `
         article.append(el("h3", x[turn.action] + " · " + x.version + " " + turn.version),
           el("small", by(turn)), el("small", original, "assistant-range"), el("p", turn.prompt, "assistant-message"),
           el("p", turn.answer, "assistant-answer"));
+        if (turn.live) reviewLiveTurn(article, turn, by, stale, writable, inspect, updates);
         const citations = el("dl");
         citations.append(el("dt", x.citations), el("dd", turn.sourceRevision));
         for (const source of turn.citations)
@@ -204,7 +231,9 @@ export const ASSISTANT_JS = `
         article.append(citations);
         if (stale && turn.action === "edit") article.append(el("p", x.stale, "assistant-warning"));
         const action = (name, hunk, label) => {
-          const control = button(name, () => send({action:name, turn:turn.id, hunk}), [label, original].filter(Boolean).join(" · "));
+          const control = button(name, () => {
+            if (data === view) send({action:name, turn:turn.id, hunk});
+          }, [label, original].filter(Boolean).join(" · "));
           decisions.push(control);
           return control;
         };
@@ -213,6 +242,7 @@ export const ASSISTANT_JS = `
           change.dataset.state = h.state;
           const title = x.change + " " + (index + 1);
           change.append(el("h4", title + " · " + x[h.state]));
+          if (turn.live) change.append(el("small", x.attribution + " · " + provider(turn.live)));
           if (h.author) change.append(el("small", by(h) + " · " + x.version + " " + h.version));
           if (!stale) {
             change.append(el("small", x.before), el("del", h.before, "assistant-before"),
@@ -230,51 +260,112 @@ export const ASSISTANT_JS = `
       updateControls = () => {
         const allowed = permitted();
         const length = editor.selectionEnd - editor.selectionStart;
-        const selected = length > 0 && length <= 16000 && editor.value.slice(editor.selectionStart, editor.selectionEnd).trim();
+        const selection = length > 0 && length <= 16000 && editor.value.slice(editor.selectionStart, editor.selectionEnd);
+        const selected = selection && selection.trim();
+        mode?.update(selected && selection);
         const hint = selected ? x.selection + " · " + length : x.select;
         if (range.textContent !== hint) range.textContent = hint;
         blocked.hidden = !writable || clean();
-        ask.disabled = edit.disabled = !!data.full || !allowed || !selected || !prompt.value.trim();
+        required.hidden = !!prompt.value.trim();
+        ask.disabled = edit.disabled = !!data.full || !allowed || !selected || !prompt.value.trim() ||
+          !!(mode?.enabled() && mode.blocked());
         discard.hidden = !prompt.value;
         for (const control of decisions) control.disabled = !allowed;
+        for (const update of updates) update();
       };
       updateControls();
+      inspect?.target?.focus();
     }
 
-    async function request(change, interacted = false, notice) {
+    async function request(change, interacted = false, notice, inspect, poll = false) {
       if (!visible()) return;
       const serial = ++sequence;
       const active = () => serial === sequence && visible();
-      busy = true;
-      version = documentState().document.version;
-      reset();
-      state(change ? "saving" : "loading", change ? x.saving : x.loading);
-      if (interacted) status.focus();
+      let restore;
+      clearTimeout(timer);
+      if (!poll) {
+        if (!interacted) restore = preserveControl();
+        busy = true;
+        version = documentState().document.version;
+        reset();
+        state(change ? "saving" : "loading", change?.conversation && change.body.action !== "collect"
+          ? x.connecting : change ? x.saving : x.loading);
+        if (interacted) status.focus();
+      }
       try {
         const options = {cache:"no-store", redirect:"manual", signal:AbortSignal.timeout(30000)};
         if (change) Object.assign(options, {method:"POST", body:JSON.stringify(change.body),
           headers:{"content-type":"application/json", "x-csrf-token":change.token}});
-        const response = await fetch("/workspace/assistant?" + new URLSearchParams({revision, ref, scope}), options);
+        const path = change?.conversation ? "/workspace/conversation?" : "/workspace/assistant?";
+        const params = new URLSearchParams({revision, ref, scope});
+        if (poll) params.set("progress", String(data?.live?.pending?.cursor || 0));
+        const response = await fetch(path + params, options);
         if (!active()) return;
-        if (response.type === "opaqueredirect" || [401,403,409].includes(response.status)) return sessionGuard.restart();
+        if (response.type === "opaqueredirect" || [401,403,409].includes(response.status)) {
+          reset();
+          return sessionGuard.restart();
+        }
         if (response.status === 404) {
           // A missing source can make the conversation unavailable without
           // revoking access to the draft. Only the document check can tell.
-          local.pending = local.prompt = undefined;
+          local.pending = submitted = undefined;
+          local.prompts = {};
+          local.replies = {};
           await reconcile(active);
           throw new Error();
         }
         if (change && [400,422].includes(response.status)) {
-          local.pending = undefined;
+          local.pending = submitted = undefined;
           return request(null, true, x.invalid);
         }
         if (!response.ok && response.status !== 412) throw new Error();
         const next = await response.json();
         if (!active()) return;
         if (!Array.isArray(next.turns) || (response.status === 412 && !next.conflict)) throw new Error();
-        if (next.login !== login || next.revision !== revision || next.project !== project || next.ref !== ref)
+        if (next.login !== login || next.revision !== revision || next.project !== project || next.ref !== ref) {
+          reset();
           return sessionGuard.restart();
-        if (!await currentWorkspaceScope(active)) return;
+        }
+        if (!await currentWorkspaceScope(active)) {
+          if (active()) reset();
+          return;
+        }
+        if (!active()) return;
+        const pending = next.live?.pending;
+        // Confirm the exact prompt even after a lost POST reply. Refusal
+        // keeps it editable and a newly typed follow-up is never cleared.
+        const sent = local.pending;
+        if (sent?.conversation && !next.conflict && pending?.requestId === sent.body.requestId &&
+            ["running","review","ready"].includes(pending.status) && sent.body.prompt === local.prompts[sent.mode])
+          delete local.prompts[sent.mode];
+        // A progress read can only finish a request explicitly made in this
+        // instance. A restored tab can inspect it and choose to collect.
+        if (pending?.status === "ready" && next.live.token && submitted && submitted === pending.requestId &&
+            !next.conflict && !next.stale && clean() && documentState().document.version === next.version) {
+          local.pending = submitted = undefined;
+          return collectAnswer(next.live);
+        }
+        // Leave keyboard focus, selections and draft replies alone while the
+        // same scoped request is in flight. Replace any revoked view in full.
+        const watch = () => {
+          if (pending?.status === "running")
+            timer = setTimeout(() => { if (active()) request(null, false, null, null, true); }, pending.cursor ? 0 : 1000);
+        };
+        if (poll && data && pending?.status === "running" && data.live?.pending?.requestId === pending.requestId &&
+            next.base === data.base && next.editable === data.editable && !next.stale && current() &&
+            next.live.token === data.live.token && next.turns.length === data.turns.length) {
+          if (JSON.stringify(pending) !== JSON.stringify(data.live.pending)) {
+            data.live.pending = pending;
+            progressView(data.live);
+          }
+          watch();
+          return;
+        }
+        if (poll) {
+          restore = preserveControl();
+          busy = true;
+          reset();
+        }
         if (next.version !== documentState().document.version) {
           const turn = change && !next.conflict && next.turns.find(turn => turn.id === change.body.turn);
           await reconcile(active, turn);
@@ -282,11 +373,14 @@ export const ASSISTANT_JS = `
         }
         // Repainting a tab must never trigger another write. Retry only the
         // exact request, including after a successful but lost acceptance.
-        if (!change && local.pending) throw new Error();
-        if (change) {
-          if (!next.conflict && change.body.prompt === local.prompt) local.prompt = "";
-          local.pending = undefined;
-        }
+        if (!change && local.pending && !local.pending.conversation) throw new Error();
+        if (change && !change.conversation && !next.conflict && change.body.prompt &&
+            change.body.prompt === local.prompts[change.mode]) delete local.prompts[change.mode];
+        local.pending = undefined;
+        if (pending?.status !== "running") submitted = undefined;
+        for (const id of Object.keys(local.replies))
+          if (!next.turns.some(turn => turn.id === id && turn.live?.question && !turn.live.decision))
+            delete local.replies[id];
         busy = false;
         version = documentState().document.version;
         data = next;
@@ -296,18 +390,26 @@ export const ASSISTANT_JS = `
           refreshNeeded = false;
           return request();
         }
-        show();
+        show(inspect);
+        restore?.();
+        watch();
         if (next.conflict || !current()) state("stale", x.changed);
         else if (next.stale) state("stale", x.staleSources);
         else if (notice) state("error", notice);
+        else if (change?.conversation && pending) state(pending.status);
+        else if (change?.body.action === "collect") state("saved", x.collected);
         else if (change) state("saved", next.replayed ? x.replayed : x.saved);
         else state("ready", interacted ? x.refreshed : "");
       } catch {
         if (!active()) return;
         busy = false;
         reset();
-        state("error", local.pending ? x.uncertain : x.failed);
-        status.append(row(button("retry", () => request(local.pending, true))));
+        submitted = undefined;
+        // A transport failure is not permission to repeat a provider send.
+        // Recheck the journal through a read, even if the POST reply was lost.
+        const readOnly = local.pending?.conversation || change?.conversation || poll;
+        state("error", readOnly ? x.uncertainLive : local.pending ? x.uncertain : x.failed);
+        status.append(row(button("retry", () => request(readOnly ? null : local.pending, true))));
       }
     }
 
@@ -330,6 +432,7 @@ export const ASSISTANT_JS = `
       if (panel.open) sync();
       else {
         ++sequence;
+        submitted = undefined;
         busy = refreshNeeded = false;
         version = undefined;
         reset();

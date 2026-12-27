@@ -39,7 +39,7 @@ if (import.meta.main) {
 
 // Both synthetic walkthroughs keep the scheduler independent of HTTP.
 export async function serveWorkbench({ port, mode, domain, endpoint, handle, step }: {
-  port: number; mode: string; domain: string; endpoint: "/workspace/run" | "/workspace/continuation";
+  port: number; mode: string; domain: string; endpoint: "/workspace/run" | "/workspace/continuation" | "/workspace/conversation";
   handle: (request: Request) => Promise<Response>; step: () => Promise<void>;
 }) {
   let closing = false, loseReply = mode === "lost";

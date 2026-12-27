@@ -59,9 +59,9 @@ async function browser(executable: string, home: string, children: ChildProcess[
     assert.ok(!data.exceptionDetails, data.exceptionDetails?.exception?.description);
     return data.result.value;
   };
-  async function wait(selector: string) {
+  async function wait(selector: string, timeout = 10000) {
     const found = await evaluate(`new Promise(resolve => {
-      const timer = setTimeout(() => resolve(false), 10000);
+      const timer = setTimeout(() => resolve(false), ${timeout});
       function check() {
         if (document.querySelector(${JSON.stringify(selector)})) { clearTimeout(timer); resolve(true); }
         else requestAnimationFrame(check);
@@ -1789,6 +1789,77 @@ for (const language of ["en", "de"]) for (const theme of ["light", "navy"]) {
     assert.equal(await evaluate(versionCount), 3);
   });
 }
+
+for (const [language, theme] of [["en", "light"], ["de", "navy"]])
+test("#231 ask, inspect a citation and review across browsers at 200% (" + language + ", " + theme + ")", options, async t => {
+  const page = await walkthrough(t, "workspace-conversation-demo.ts", "0", "owner");
+  const { wait, evaluate, insertText } = page;
+  const keyboard = language === "de";
+  const focus = keyboard ? page.tabTo : page.click;
+  const select = reviewControl(page, keyboard);
+  const link = await openWorkbench(page, "engine/issue/42", language, theme, keyboard, "off-engine");
+  const draft = "Match endpoints. Check connectivity.";
+  await wait(documentState("empty"));
+  await focus(editor);
+  await insertText(draft);
+  await page.saveShortcut();
+  await wait(documentState("saved"));
+  await wait(".assistant-mode:enabled");
+  await focus(editor);
+  await evaluate("document.activeElement.select()");
+  await page.choose(".assistant-mode", "test");
+  await (keyboard ? page.enter : page.click)(".assistant-scope summary");
+  await wait(".assistant-scope[open] .assistant-sources");
+  assert.equal(await evaluate('document.querySelector(".assistant-context").textContent'), draft);
+  assert.ok(await evaluate('document.querySelector(".assistant-excluded").textContent.trim()'));
+
+  await focus(".assistant-prompt:enabled");
+  await insertText("What is checked?");
+  await select(".assistant-ask:enabled");
+  await wait(".assistant-turn .assistant-question", 30000);
+  assert.match(await evaluate('document.querySelector(".assistant-source").textContent'), /checks\/endpoints\.md/);
+  await (keyboard ? page.enter : page.click)(".assistant-source");
+  await wait(".assistant-passage:focus");
+  assert.match(await evaluate('document.querySelector(".assistant-passage").textContent'),
+    /Each road endpoint must match a neighbouring endpoint within one metre\./);
+  await select(".assistant-back");
+  await wait(editor + ":focus");
+  assert.deepEqual(await evaluate("[document.activeElement.selectionStart, document.activeElement.selectionEnd]"),
+    [0, draft.length]);
+  await focus(".assistant-decision");
+  await insertText("Measure components");
+  await select(".assistant-record:enabled");
+  await wait(".assistant-turn .assistant-recorded");
+  assert.equal(await evaluate(draftValue), draft);
+  assert.equal(await evaluate(versionCount), 1);
+
+  await focus(".assistant-prompt:enabled");
+  await insertText("Draft two criteria");
+  await select(".assistant-edit:enabled");
+  await wait(pendingHunk + " .assistant-accept:enabled", 30000);
+  assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".assistant-hunk"), h => ' +
+    '[h.querySelector("del").textContent, h.querySelector("ins").textContent])'),
+    [["Match endpoints.", "Match endpoints within one metre."], ["Check connectivity.", "Measure connected components."]]);
+  assert.equal(await evaluate(draftValue), draft);
+  await select(pendingHunk + " .assistant-accept:enabled");
+  await wait(acceptedHunk);
+  await select(pendingHunk + " .assistant-reject:enabled");
+  await wait(rejectedHunk);
+  assert.doesNotMatch(await evaluate(browserState), /Match endpoints|Measure components|What is checked/);
+
+  const other = await page.anotherBrowser();
+  await other.navigate(link);
+  await other.wait(acceptedHunk + " .assistant-undo:enabled");
+  await other.wait(rejectedHunk);
+  assert.equal(await other.evaluate('document.querySelector(".assistant-turn .assistant-recorded").textContent'),
+    "Measure components");
+  assert.equal(await other.evaluate(draftValue), "Match endpoints within one metre. Check connectivity.");
+  assert.equal(await other.evaluate(versionCount), 2);
+  await reviewControl(other, keyboard)(acceptedHunk + " .assistant-undo:enabled");
+  await other.wait('.assistant-hunk[data-state="undone"]');
+  assert.equal(await other.evaluate(draftValue), draft);
+  assert.equal(await other.evaluate(versionCount), 3);
+});
 
 test("#206 an edit in another browser invalidates a pending proposal before acceptance", options, async t => {
   const page = await documentDemo(t, "assistant");

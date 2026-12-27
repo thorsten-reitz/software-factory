@@ -10,15 +10,16 @@ import { actionService, type ActionFacts, type ActionHost } from "./security-act
 import { sessionStore } from "./workbench-session-store.ts";
 import {
   failure, initialState, requireStep, transcript,
-  type Prepared, type Reason, type SessionHost, type SessionTask, type State, type Step,
+  type Prepared, type Reason, type SessionAnswer, type SessionHost, type SessionProgress, type SessionTask, type State, type Step,
 } from "./workbench-session-plan.ts";
 
-export type { SessionHost, SessionTask } from "./workbench-session-plan.ts";
+export type { SessionAnswer, SessionHost, SessionProgress, SessionTask } from "./workbench-session-plan.ts";
 type Progress = { operation: Step["intent"]["operation"]; evidence: string };
 export type SessionView = {
   reference: string; status: State["status"]; reason: Reason; steps: Progress[]; last?: Progress;
   next?: "reviewer" | "operator" | "owner";
-  answer?: { text: string; citations: string[] };
+  answer?: SessionAnswer;
+  passages?: { path: string; revision: string; start: number; end: number; text: string }[];
 };
 type Transcript = ReturnType<typeof transcript>;
 
@@ -31,7 +32,8 @@ export function workbenchSession(host: SessionHost) {
   function access(state: State, reference: string) {
     const target = host.source.target, s = state.session;
     const actor = workspacePrincipal(currentConfig(authority.load()), target.actor);
-    return state.reference === reference && target.actor === s.actor && target.project === s.item.project &&
+    return (!host.current || host.current()) && state.reference === reference &&
+      target.actor === s.actor && target.project === s.item.project &&
       actor?.revision === s.binding && actor.repositories.some(r => r.repo === s.item.repo && r.answer) &&
       target.binding === s.binding && authority.load().dataDir === cfg.dataDir &&
       sessionKey(host.session().session) === key && fingerprint(target.resolve()) === fingerprint(s.item);
@@ -48,9 +50,14 @@ export function workbenchSession(host: SessionHost) {
     if (view.status === "held") view.next = view.reason === "uncertain" ? "operator" : "owner";
     if (view.status === "review") view.next = "reviewer";
     if (view.status === "confirmed") {
-      const id = context?.answer(), answer = id && context?.sources.answer(id);
-      requireStep(answer, "permission");
-      view.answer = { text: answer.text, citations: answer.citations };
+      const answer = context?.answer(), verified = answer && context?.sources.answer(answer.id);
+      requireStep(answer && verified, "permission");
+      view.answer = { ...answer.value, citations: verified.citations };
+      if (host.includePassages) view.passages = verified.citations.map(token => {
+        const passage = context?.sources.open(answer.id, token);
+        requireStep(passage, "permission");
+        return passage;
+      });
     }
     return view;
   }
@@ -74,8 +81,8 @@ export function workbenchSession(host: SessionHost) {
     try {
       const state = store.read()?.value;
       if (!state || state.status !== "confirmed" || !access(state, reference)) return;
-      const context = transcript(host, state), id = context.answer();
-      if (id) return context.sources.open(id, token);
+      const context = transcript(host, state), answer = context.answer();
+      if (answer) return context.sources.open(answer.id, token);
     } catch { return; }
   }
 
@@ -176,17 +183,28 @@ export function workbenchSession(host: SessionHost) {
       const state = saved.value;
       if (active.has(reference) || (resume ? !["interrupted", "review"].includes(state.status) : state.status !== "ready"))
         return view(reference);
-      let version = saved.version;
+      let version = saved.version, published = state.steps.length;
+      const remaining = state.expires - authority.now();
+      const timeout = AbortSignal.timeout(Math.max(0, Math.min(remaining, state.task.limits.durationMs)));
+      const stop = signal ? AbortSignal.any([signal, timeout]) : timeout;
+      // Never stream raw provider deltas, tool arguments or partial edits.
+      const emit = (event: SessionProgress) => {
+        if (!host.onProgress || stop.aborted || !access(state, reference)) return;
+        try { host.onProgress(event); } catch { /* detached observer */ }
+      };
       const commit = (status: State["status"], reason: Reason) => {
         state.status = status;
         state.reason = reason;
         if (!store.append(version, state, authority.now())) return false;
         version++;
+        if (status === "running" && state.pending)
+          emit({ reference, type: "proposed", operation: state.pending.intent.operation });
+        if (state.steps.length > published) {
+          const { intent, evidence } = state.steps[published++];
+          emit({ reference, type: "confirmed", operation: intent.operation, evidence });
+        }
         return true;
       };
-      const remaining = state.expires - authority.now();
-      const timeout = AbortSignal.timeout(Math.max(0, Math.min(remaining, state.task.limits.durationMs)));
-      const stop = signal ? AbortSignal.any([signal, timeout]) : timeout;
       active.add(reference);
       try {
         const context = transcript(host, state);
@@ -207,7 +225,10 @@ export function workbenchSession(host: SessionHost) {
           requireStep(authority.now() < state.expires && !timeout.aborted, "expired");
           if (context.answer()) {
             if (!commit("confirmed", "received")) return view(reference);
-            return project(state, context);
+            if (!access(state, reference)) return;
+            const result = project(state, context);
+            if (result.answer) emit({ reference, type: "answer", text: result.answer.text });
+            return result;
           }
           // The next operation does not exist until this prefix is durable.
           // After process loss only explicit continuation can advance it.
@@ -218,7 +239,7 @@ export function workbenchSession(host: SessionHost) {
         const status = reason === "approval" ? "review" : reason === "cancelled" && !state.pending ? "interrupted" :
           ["budget", "expired", "repeated", "refused", "timeout", "cancelled"].includes(reason) ? "stopped" : "held";
         if (!commit(status, reason)) return view(reference);
-        return project(state);
+        if (access(state, reference)) return project(state);
       } finally { active.delete(reference); }
     } catch { return; }
   }

@@ -4,16 +4,18 @@ import type { Config } from "../runner/config.ts";
 import { fingerprint } from "../runner/security-action-storage.ts";
 import type { ProvenanceRecord } from "../runner/security-provenance.ts";
 import { policyWorkItem } from "../runner/security-work-item.ts";
+import { conversationBase, conversationInbox, currentObjective, followUp } from "../runner/workbench-conversation.ts";
 import { assistantPlan, assistanceStatus, itemEngineering } from "../runner/workbench-routing.ts";
 import { csrfToken, postAllowed, readWorkspaceJson } from "./request-protection.ts";
 import {
-  assistantChange, conversationFull, decide, proposal, reviews, type AssistantChange, type AssistantEvent, type Review,
+  assistantChange, conversationFull, decide, decisionEvent, proposal, reviews,
+  type AssistantChange, type AssistantEvent, type LiveReply, type Review,
 } from "./workspace-assistant.ts";
 import { contextSources } from "./workspace-context-sources.ts";
 import { contextStore, contributors, derived } from "./workspace-context-store.ts";
 import { continuationCommand, requestContinuation } from "./workspace-continuation-api.ts";
 import { resolveContribution } from "./workspace-contribution-api.ts";
-import { sourceKey } from "./workspace-contribution-store.ts";
+import { sourceKey, uuid } from "./workspace-contribution-store.ts";
 import { documentAccess, documentSources, type Current } from "./workspace-document-api.ts";
 import { documentStore, validDocumentText, type BoundProject } from "./workspace-document-store.ts";
 import { historyScope, workLinks } from "./workspace-links.ts";
@@ -31,7 +33,10 @@ export async function assistantRequest(current: Current, req: Request, params: U
   const write = req.method === "POST";
   if (!write && req.method !== "GET") return denied();
   const revision = params.get("revision"), ref = params.get("ref"), scope = params.get("scope");
-  if (!revision || !ref || !scope || params.size !== 3) return invalid;
+  const offset = params.get("progress");
+  if (!revision || !ref || !scope || params.size !== (offset === null ? 3 : 4) ||
+      (offset !== null && (write || new URL(req.url).pathname !== "/workspace/assistant" ||
+        !/^\d{1,4}$/.test(offset) || Number(offset) > 4000))) return invalid;
   const { cfg, member } = current(revision), { login } = member;
   if (scope !== historyScope(login, revision)) return hidden();
   const key = secret(cfg), target = workLinks(() => key).resolve(ref);
@@ -42,14 +47,17 @@ export async function assistantRequest(current: Current, req: Request, params: U
   const item = { project, generation, repo, type, number, repoId: target.binding.repoId, sourceId: target.id };
   const path = new URL(req.url).pathname;
   const running = path === "/workspace/run", continuing = path === "/workspace/continuation";
-  const tokenKey = key + path + "/v1/" +
-    JSON.stringify([revision, project, generation, sourceKey(item)]);
+  const conversation = path === "/workspace/conversation";
+  const binding = "/v1/" + JSON.stringify([revision, project, generation, sourceKey(item)]);
+  const tokenKey = key + path + binding;
+  let collect: string | undefined, reply: LiveReply | undefined, verifyLive: (() => void) | undefined;
   let continuation: Parameters<typeof requestContinuation>[2];
   let input: AssistantChange | undefined;
   let command: Parameters<typeof runRequest>[2];
   let run: ReturnType<typeof runRequest> | undefined;
   if (write) {
-    if (!access.answer || !postAllowed(cfg, req, tokenKey, login)) return denied();
+    if (!access.answer || (conversation ? !req.headers.get("x-csrf-token") ||
+        req.headers.get("origin") !== "https://" + cfg.admin?.domain : !postAllowed(cfg, req, tokenKey, login))) return denied();
     const value = await readWorkspaceJson(req, 128 * 1024).catch(() => undefined);
     if (continuing) {
       if (!continuationCommand(value)) return invalid;
@@ -57,8 +65,11 @@ export async function assistantRequest(current: Current, req: Request, params: U
     } else if (running) {
       if (!runCommand(value)) return invalid;
       command = value;
+    } else if (conversation && value && typeof value === "object" && "action" in value && value.action === "collect") {
+      if (Object.keys(value).length !== 2 || !("requestId" in value) || !uuid(value.requestId)) return invalid;
+      collect = value.requestId;
     } else {
-      if (!assistantChange(value)) return invalid;
+      if (!assistantChange(value) || (conversation && "turn" in value)) return invalid;
       input = value;
     }
   }
@@ -95,6 +106,7 @@ export async function assistantRequest(current: Current, req: Request, params: U
     const fresh = offline();
     if (!allowed(fresh) || fresh.policyRevision !== policy) return denied();
     run?.verify?.();
+    verifyLive?.();
     if (req.signal.aborted) throw new ScopeError("unavailable");
   };
   function read() {
@@ -109,15 +121,40 @@ export async function assistantRequest(current: Current, req: Request, params: U
     const scopes = events.flatMap(e => "message" in e ? e.projects : []);
     const inherited = [...new Map(scopes.map(p => [p.id + "/" + p.generation, p])).values()];
     const writable = check(inherited, pins) && editable;
-    const base = fingerprint([state.snapshot, contextVersion, policy, root.sourceRevision]);
+    const base = conversationBase(state.snapshot, contextVersion, policy, root.sourceRevision);
     const turns = reviews(events);
+    const subject = { actor: login.toLowerCase(), binding: revision, item: { ...item, sourceRevision, revision: base } };
+    function capability() {
+      if (!writable || type !== "issue" || !sources.conversation) return;
+      try {
+        const plan = assistantPlan({ load: () => current(revision).cfg, catalogue: sources.assistance,
+          actor: login, project, binding: revision, resolve: () => subject.item }, "model").scope;
+        const offer = plan && sources.conversation(subject);
+        if (offer && offer.provider === plan.provider && offer.model === plan.model &&
+            check(offer.projects, pins)) return offer;
+      } catch { /* A disconnected runner must not disable the editor. */ }
+    }
+    const offer = capability();
+    const visible = (turn: Review) => !turn.live || (offer?.authority === turn.live.authority &&
+      turn.author.toLowerCase() === subject.actor && currentObjective(cfg, turn.live.session));
     const currentTurn = (turn: Review) =>
-      !stale && allowed(decision) && turn.head === version && turn.pins === pinSet &&
+      visible(turn) && !stale && allowed(decision) && turn.head === version && turn.pins === pinSet &&
       turn.policy === policy && turn.sourceRevision === sourceRevision;
+    const prior = offer && followUp(events, turns, offer.authority, version);
+    const answer = prior && currentObjective(cfg, prior.session) ? prior.answer : undefined;
+    const liveKey = key + "/workspace/conversation" + binding + base + fingerprint([offer?.authority, answer]);
+    const inbox = () => offer && conversationInbox(cfg, subject, offer.authority, answer);
+    function projection(reason: string) {
+      if (offer) try {
+        const { authority, projects, ...details } = offer;
+        return { ...details, private: true, token: csrfToken(liveKey, login),
+          decision: answer, pending: inbox()?.pending(offset === null ? undefined : Number(offset)) };
+      } catch { /* Never turn a broken checkpoint into a new request. */ }
+      return { mode: "unavailable", reason: reason === "live" ? "unavailable" : reason };
+    }
     function response(conflict = false, replayed = false) {
       recheck(state.projects);
       const { cfg: fresh, member } = current(revision);
-      // The local conversation remains local even when a live host is ready.
       // Resolve against this verified item, never against browser-supplied scope.
       const assistance = fresh.agentExecution?.deployment === "test" ? assistanceStatus(fresh) :
         !writable ? { mode: "held", reason: stale ? "stale" : !allowed(decision) ? "policy" : "access" } :
@@ -126,26 +163,48 @@ export async function assistantRequest(current: Current, req: Request, params: U
           resolve: () => ({ ...item, sourceRevision, revision: base }),
         }, "model").assistance;
       const engineering = itemEngineering(fresh, access.repo, item, member.memberships.map(p => p.id));
-      const routes = { local: writable, assistance, engineering };
+      const routes = { local: writable, assistance: offer?.mode === "test" ?
+        { mode: "recording", reason: "recording" } : assistance, engineering };
       return { status: conflict ? 412 : 200, body: {
         login, revision, project, ref, version, sourceRevision, base, stale, editable: writable, routes,
         full: conversationFull(turns.size, state.bytes),
-        ...(writable && { token: csrfToken(tokenKey, login) }),
+        live: projection(assistance.reason),
+        ...(writable && { token: csrfToken(key + "/workspace/assistant" + binding, login) }),
         ...(conflict && { conflict: true }), ...(replayed && { replayed: true }),
-        turns: [...turns.values()].map(turn => {
+        turns: [...turns.values()].filter(visible).map(turn => {
           const stale = !currentTurn(turn);
-          const { head, pins, policy, hunks, ...visible } = turn;
-          return { ...visible, stale, hunks: stale ? hunks.map(({ before, after, ...summary }) => summary) : hunks };
+          const { head, pins, policy, hunks, live, ...summary } = turn;
+          const { authority, session, ...details } = live ?? {};
+          return { ...summary, ...(live && { live: details }), stale,
+            hunks: stale ? hunks.map(({ before, after, ...rest }) => rest) : hunks };
         }),
       } };
     }
-    return { state, events, turns, currentTurn, writable, stale, base, response };
+    return { state, events, turns, currentTurn, writable, stale, base, response, offer, inbox, liveKey,
+      verify: (session?: string) => {
+        if (!offer || capability()?.authority !== offer.authority ||
+            (session && !currentObjective(cfg, session))) throw new ScopeError("stale");
+      } };
   }
 
   const thread = read();
   if (continuing) return requestContinuation({ cfg, item, login, ref, revision, context: contextVersion, policy,
     token: csrfToken(tokenKey, login), catalogue: sources.continuation }, thread, continuation, () => beforeCommit(original));
   const { state, events, turns, currentTurn, writable, base, response } = thread;
+  if (conversation && write) {
+    if (!thread.offer) return denied();
+    if (!postAllowed(cfg, req, thread.liveKey, login)) return response(true);
+    verifyLive = thread.verify;
+    if (collect) {
+      const pending = thread.inbox()?.current;
+      if (!pending || pending.change.requestId !== collect || pending.saved?.value.status !== "ready" ||
+          pending.saved.value.reply?.authority !== thread.offer.authority ||
+          !currentObjective(cfg, pending.saved.value.reply.session)) return response(true);
+      input = pending.change;
+      reply = pending.saved.value.reply;
+      verifyLive = () => thread.verify(reply!.session);
+    }
+  }
   if (running) {
     run = runRequest({ cfg, item, login, ref, revision, context: contextVersion, policy,
       token: csrfToken(tokenKey, login), catalogue: sources.workbench }, thread, command, () => beforeCommit(original));
@@ -154,7 +213,8 @@ export async function assistantRequest(current: Current, req: Request, params: U
   }
   if (!input) return response();
   if (!allowed(decision) || root.terminal) return denied();
-  const id = fingerprint([item, login.toLowerCase(), input.requestId]), request = fingerprint(input);
+  const id = fingerprint([item, login.toLowerCase(), input.requestId]);
+  const request = fingerprint(conversation ? ["conversation", input] : input);
   const previous = events.find(e => e.id === id);
   if (previous) return previous.request === request ? response(false, true) :
     { status: 422, body: { error: "replay" } };
@@ -163,21 +223,29 @@ export async function assistantRequest(current: Current, req: Request, params: U
   const receipt = { id, request, author: login, revision, at: new Date().toISOString(), policy,
     pins: pinSet, version: doc.version };
   let event: AssistantEvent, text = doc.text;
+  let restrictions = original;
   try {
     if ("turn" in input) {
       const turn = turns.get(input.turn);
       if (!turn || !currentTurn(turn)) return response(true);
+      if (turn.live) {
+        verifyLive = () => thread.verify(turn.live!.session);
+        if (input.action === "accept") restrictions = [...original, ...thread.offer!.projects];
+      }
       text = decide(doc, turn, input);
       if (!validDocumentText(text)) return { status: 422, body: { error: "size" } };
-      const { action, turn: target } = input;
-      event = action === "cancel" ? { ...receipt, action, turn: target } :
-        { ...receipt, action, turn: target, hunk: input.hunk };
+      event = { ...receipt, ...decisionEvent(input) };
     } else {
       if (conversationFull(turns.size, state.bytes)) return { status: 422, body: { error: "full" } };
-      event = { ...receipt, projects: original, message: proposal(item, pins, doc, input, id),
+      if (conversation && !reply) {
+        if (doc.text.slice(input.start, input.end) !== input.selection) return response(true);
+        beforeCommit(original);
+        return response(!thread.inbox()?.submit(input));
+      }
+      event = { ...receipt, projects: original, message: proposal(item, pins, doc, input, id, reply),
         ...(run?.evidence && { execution: run.evidence }) };
     }
-    const result = store.save(login, revision, original,
+    const result = store.save(login, revision, restrictions,
       { requestId: input.requestId, text, sourceRevision: doc.sourceRevision, base: doc.version, repin: false },
       beforeCommit, () => derived(item, pins, "document", String(doc.version + 1), text),
       { snapshot: state.snapshot, bytes: state.bytes, event, change: text !== doc.text });

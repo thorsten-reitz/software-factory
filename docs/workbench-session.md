@@ -1,5 +1,7 @@
 # Run a supervised read-only Workbench session
 
+For the browser interface and the optional Ask and Suggest edits response formats, see [Workbench conversation](workbench-conversation.md).
+
 A host can now follow a question through a model call, a proposed read or search, and a cited answer. Each resource has its own decision, claim and receipt. The model can suggest what to inspect. The trusted host decides whether to fetch it and what can enter the next request.
 
 This interface is for [#230](https://github.com/thorsten-reitz/software-factory/issues/230). Live assistance stays off by default. There is no new admin write or browser endpoint. The [fixed recording](workbench-execution.md), local editor, saved drafts and separately eligible Legacy work retain their existing routes. No session can invoke a shell, modify a repository, create an issue or hand work to engineering.

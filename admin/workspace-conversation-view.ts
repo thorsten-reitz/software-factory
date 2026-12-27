@@ -1,0 +1,319 @@
+// Extra controls for the existing Assistant. All content, including source
+// passages and model output, is displayed as text. Only the host can grant
+// access to a route, approve an operation or confirm a result.
+export const conversationLabels = {
+  en: {
+    mode: "Assistant mode", local: "Local preview", live: "Live assistance", test: "Test assistant",
+    testNotice: "This test uses synthetic data. No live provider is called.",
+    scopeTitle: "Provider, sources and limits", provider: "Provider", model: "Model",
+    sources: "Permitted sources", expires: "Expires", readers: "Audience", limits: "Session limits",
+    turns: "Model calls", tools: "Source operations", bytes: "Bytes", tokens: "Tokens", durationMs: "Time (ms)",
+    context: "Selected text in the shared document", excluded: "Excluded", noneExcluded: "No additional exclusions",
+    privacy: "Your private experiments stay separate. Only explicit promotion changes the shared document.",
+    restricted: "Leave withheld material out. Choose an independent, permitted input and ask again.",
+    intended: "Ask sends your question and selected text to the model. Suggest edits sends the instruction and selection for proposed changes. You decide which edits to accept.",
+    boundary: "Repositories are read-only. This assistant cannot publish, open issues or start engineering.",
+    private: "Only your account can see this conversation. Accepted edits become part of the shared document.",
+    shared: "Authorised readers of this work item can see the conversation.",
+    progress: "Session progress", proposed: "Proposed", confirmed: "Confirmed",
+    operations: { model: "Send to model", read: "Read source", search: "Search source" },
+    running: "Working on your request. You can keep editing.",
+    review: "An independent project owner must review the exact operation in My Work.",
+    refused: "This request was refused. Your draft is unchanged.",
+    uncertainLive: "The outcome is unknown. Check progress with an operator before sending another request.",
+    ready: "The answer is ready to check against the saved selection.", collect: "Check answer",
+    collected: "Answer and sources added to the conversation.", shorter: "Shorten the instruction to fit the recorded decision.",
+    expired: "The session has expired. Refresh the conversation to check access.",
+    connecting: "Checking the request. No operation has been confirmed yet.",
+    unavailable: "Assistance is unavailable for this input. You can keep editing or use local preview.",
+    off: "The operator has disabled live assistance.", providerOff: "No approved provider is ready.",
+    access: "Check your project access.", unsupported: "This work item does not support live assistance.",
+    policy: "The current policy prevents this action. Check Security.",
+    refusedScope: "Another repository or provider is outside this session. Use the approved sources and provider.",
+    customer: "The customer excerpt was withheld.", budget: "The session reached its limit.",
+    exclusions: {customer:"Customer material",experiments:"Private experiments"},
+    unsent: "Unsent message in another mode", discardOther: "Discard unsent message",
+    includedDecision: "Decision included with your request",
+    evidence: "Source passages", source: "Inspect source", back: "Return to selection",
+    uncertainty: "Missing evidence and uncertainties", attribution: "Suggested by", question: "Question for you",
+    partial: "This answer covers only the inspected passages. Checks elsewhere may be missing from the evidence.",
+    decision: "Your decision", record: "Record decision", recorded: "Recorded decision",
+    saveDecision: "Record your answer in this conversation. The document stays unchanged.",
+    discardDecision: "Discard reply", promptRequired: "Enter a question or instruction to continue.",
+  },
+  de: {
+    mode: "Assistenzmodus", local: "Lokale Vorschau", live: "Live-Assistenz", test: "Testassistenz",
+    testNotice: "Dieser Test nutzt synthetische Daten. Es wird kein produktiver Anbieter aufgerufen.",
+    scopeTitle: "Anbieter, Quellen und Grenzen", provider: "Anbieter", model: "Modell",
+    sources: "Erlaubte Quellen", expires: "Gültig bis", readers: "Leserkreis", limits: "Sitzungsgrenzen",
+    turns: "Modellaufrufe", tools: "Quellenzugriffe", bytes: "Bytes", tokens: "Tokens", durationMs: "Dauer (ms)",
+    context: "Markierter Text im gemeinsamen Dokument", excluded: "Ausgeschlossen", noneExcluded: "Keine weiteren Ausschlüsse",
+    privacy: "Deine privaten Experimente bleiben getrennt. Nur die ausdrückliche Übernahme ändert das gemeinsame Dokument.",
+    restricted: "Lass zurückgehaltenes Material weg. Wähle eine unabhängige, zulässige Eingabe und frage erneut.",
+    intended: "„Fragen“ sendet deine Frage und den markierten Text an das Modell. „Änderungen vorschlagen“ sendet Anweisung und Auswahl für Vorschläge. Du entscheidest über jede Änderung.",
+    boundary: "Repositorys sind schreibgeschützt. Die Assistenz kann nichts veröffentlichen, keine Issues anlegen und keine Entwicklung starten.",
+    private: "Nur dein Konto sieht diese Unterhaltung. Angenommene Änderungen werden Teil des gemeinsamen Dokuments.",
+    shared: "Wer diese Aufgabe lesen darf, sieht auch die Unterhaltung.",
+    progress: "Sitzungsverlauf", proposed: "Vorgeschlagen", confirmed: "Bestätigt",
+    operations: { model: "An Modell senden", read: "Quelle lesen", search: "Quelle durchsuchen" },
+    running: "Deine Anfrage wird bearbeitet. Du kannst weiter am Dokument arbeiten.",
+    review: "Eine unabhängige Projektverantwortliche oder ein Projektverantwortlicher muss den genauen Vorgang unter „Meine Arbeit“ prüfen.",
+    refused: "Diese Anfrage wurde abgelehnt. Dein Entwurf bleibt unverändert.",
+    uncertainLive: "Das Ergebnis ist unklar. Kläre den Stand mit dem Betrieb, bevor du erneut anfragst.",
+    ready: "Die Antwort kann mit der gespeicherten Auswahl abgeglichen werden.", collect: "Antwort prüfen",
+    collected: "Antwort und Quellen wurden zur Unterhaltung hinzugefügt.", shorter: "Kürze die Anweisung, damit die Entscheidung mitgesendet werden kann.",
+    expired: "Die Sitzung ist abgelaufen. Aktualisiere die Unterhaltung, um den Zugriff zu prüfen.",
+    connecting: "Die Anfrage wird geprüft. Bisher wurde kein Vorgang bestätigt.",
+    unavailable: "Für diese Eingabe ist die Assistenz nicht verfügbar. Du kannst weiterarbeiten oder die lokale Vorschau nutzen.",
+    off: "Der Betrieb hat die Live-Assistenz deaktiviert.", providerOff: "Kein freigegebener Anbieter ist bereit.",
+    access: "Prüfe deinen Projektzugriff.", unsupported: "Diese Aufgabe unterstützt keine Live-Assistenz.",
+    policy: "Die aktuelle Richtlinie verhindert diese Aktion. Prüfe die Einstellungen unter „Sicherheit“.",
+    refusedScope: "Ein anderes Repository oder ein anderer Anbieter ist in dieser Sitzung nicht zulässig. Nutze die freigegebenen Quellen und den freigegebenen Anbieter.",
+    customer: "Der Kundenauszug wurde zurückgehalten.", budget: "Die Sitzungsgrenze ist erreicht.",
+    exclusions: {customer:"Kundenmaterial",experiments:"Private Experimente"},
+    unsent: "Ungesendete Nachricht in einem anderen Modus", discardOther: "Ungesendete Nachricht verwerfen",
+    includedDecision: "Mitgesendete Entscheidung",
+    evidence: "Quellenauszüge", source: "Quelle prüfen", back: "Zurück zur Auswahl",
+    uncertainty: "Fehlende Belege und Unsicherheiten", attribution: "Vorgeschlagen von", question: "Rückfrage",
+    partial: "Diese Antwort bezieht sich nur auf die geprüften Auszüge. Prüfungen an anderen Stellen könnten in den Belegen fehlen.",
+    decision: "Deine Entscheidung", record: "Entscheidung festhalten", recorded: "Festgehaltene Entscheidung",
+    saveDecision: "Halte deine Antwort in dieser Unterhaltung fest. Das Dokument bleibt unverändert.",
+    discardDecision: "Antwort verwerfen", promptRequired: "Gib eine Frage oder Anweisung ein, um fortzufahren.",
+  },
+};
+
+export const CONVERSATION_CSS = `
+.workbench-assistant .assistant-mode { width:100%; min-height:2.75rem; padding:.45rem;
+  font:inherit; color:var(--fg); background:var(--tile); border:1px solid var(--muted); border-radius:.5rem }
+.workbench-assistant :is(.assistant-scope,.assistant-steps) { margin:.65rem 0; font-size:.875rem }
+.workbench-assistant summary { cursor:pointer; color:var(--accent); padding-block:.35rem; font-weight:600 }
+.workbench-assistant :is(.assistant-mode,summary,pre):focus-visible { outline:2px solid var(--accent); outline-offset:2px }
+.workbench-assistant :is(.assistant-context,.assistant-passage) { overflow:auto; max-height:13rem;
+  margin:.4rem 0; padding:.65rem; background:var(--tile); color:var(--fg); border:1px solid var(--line);
+  border-radius:.5rem; font:.875rem/1.5 ui-monospace,monospace; white-space:pre-wrap; overflow-wrap:anywhere; unicode-bidi:plaintext }
+.workbench-assistant :is(.assistant-steps,.assistant-uncertainties) { padding-inline-start:1.4rem }
+.workbench-assistant :is(.assistant-excluded,.assistant-scope dd,.assistant-recorded,.assistant-included) { white-space:pre-wrap; color:var(--fg) }
+.workbench-assistant .assistant-progress:not(:empty) { padding:.65rem; border-inline-start:.2rem solid var(--accent); background:var(--tile); margin-top:.65rem }
+.workbench-assistant .assistant-progress p { margin:.25rem 0 }
+.workbench-assistant .assistant-progress .assistant-answer { color:var(--fg) }
+.workbench-assistant .assistant-decision { height:5rem; font:inherit; padding:.6rem }
+.workbench-assistant [hidden] { display:none }
+`;
+
+// Embedded inside assistantPanel to share one draft, selection and request
+// sequence with local previews, decisions and the existing hunk review.
+export const CONVERSATION_JS = `
+    const reasons = {
+      off:x.off, access:x.access, stale:x.changed, provider:x.providerOff, unavailable:x.unavailable,
+      full:x.full, policy:x.policy, unsupported:x.unsupported, scope:x.refusedScope,
+      excluded:x.customer + " " + x.restricted, approval:x.review, uncertain:x.uncertainLive,
+      expired:x.expired, budget:x.budget, invalid:x.invalid, permission:x.access
+    };
+    const explain = reason => Object.hasOwn(reasons, reason) ? reasons[reason] : x.unavailable;
+    const provider = source => [source.mode === "test" ? x.test : x.live, source.provider, source.model].join(" · ");
+    function preserveControl() {
+      const node = document.activeElement;
+      if (!node?.id || !content.contains(node) && !thread.contains(node)) return;
+      const {id, selectionStart, selectionEnd, selectionDirection, scrollTop} = node;
+      return () => {
+        // Never pull focus out of the editor after a background response.
+        if (document.activeElement !== document.body) return;
+        const next = document.getElementById(id);
+        if (!next) return;
+        next.focus({preventScroll:true});
+        next.setSelectionRange?.(selectionStart, selectionEnd, selectionDirection);
+        next.scrollTop = scrollTop;
+      };
+    }
+    function steps(list) {
+      const items = el("ol", null, "assistant-steps");
+      for (const step of list) {
+        if (!Object.hasOwn(x.operations,step.operation)) continue;
+        const state = step.evidence ? "confirmed" : "proposed";
+        const item = el("li", x[state] + " · " + x.operations[step.operation], "assistant-step");
+        item.dataset.state = state;
+        items.append(item);
+      }
+      return items;
+    }
+    const activeRequest = request => request && request.status !== "refused";
+    function progressView(source) {
+      const pending = source?.pending;
+      progress.replaceChildren();
+      delete progress.dataset.state;
+      if (!pending) return;
+      const status = pending.status;
+      const note = {running:x.running,ready:x.ready,refused:x.refused,review:x.review,uncertain:x.uncertainLive,stale:x.changed};
+      progress.dataset.state = status;
+      progress.append(el("p", Object.hasOwn(note,status) ? note[status] : x.unavailable,
+        ["running","ready"].includes(status) ? "" : "assistant-warning"), steps(pending.steps));
+      if (pending.reason && explain(pending.reason) !== note[status])
+        progress.append(el("p", explain(pending.reason), "assistant-warning"));
+      if (pending.text && (status === "ready" || status === "running" && pending.cursor))
+        progress.append(el("p", pending.text, "assistant-answer"));
+      if (status === "ready" && source.token) {
+        const collect = button("collect", () => {
+          if (permitted() && data.live?.pending === pending) collectAnswer(source);
+        });
+        progress.append(row(collect));
+        return collect;
+      }
+    }
+
+    // A private message never becomes a shared local preview on fallback.
+    // Keep unsent text inspectable and discardable even with the provider off.
+    function otherDrafts(updates) {
+      for (const mode of ["local","live","test"]) {
+        const stored = el("details"), text = el("p", null, "assistant-stored");
+        stored.append(el("summary", x.unsent + " · " + x[mode]), text, row(button("discardOther", () => {
+          delete local.prompts[mode];
+          updateControls();
+        }, x[mode])));
+        content.append(stored);
+        updates.push(() => {
+          stored.hidden = mode === local.mode || !local.prompts[mode];
+          text.textContent = stored.hidden ? "" : local.prompts[mode];
+        });
+      }
+    }
+    function modeControls(source, preview, audience, behaviour, prompt) {
+      if (!source) return;
+      if (!["test","live"].includes(source.mode) || !source.token) {
+        if (source.reason !== data.routes?.assistance?.reason || source.reason === "unavailable")
+          content.append(el("p", explain(source.reason), "assistant-warning"));
+        return;
+      }
+      const mode = el("select", null, "assistant-mode"), title = el("label", x.mode);
+      mode.id = title.htmlFor = "assistant-mode";
+      for (const value of ["local",source.mode]) {
+        const option = el("option", x[value]);
+        option.value = value;
+        mode.append(option);
+      }
+      mode.value = local.mode === source.mode ? source.mode : "local";
+      const info = el("div", null, "assistant-disclosure");
+      const details = el("details", null, "assistant-scope"), list = el("dl");
+      details.append(el("summary", x.scopeTitle), list);
+      const field = (key, text) => list.append(el("dt", x[key]), el("dd", text, "assistant-" + key));
+      field("provider",source.provider);
+      field("model",source.model);
+      field("sources",source.sources.join("\\n"));
+      field("readers",source.audience.join("\\n"));
+      field("limits",["turns","tools","bytes","tokens","durationMs"].map(key => x[key] + " · " + source.limits[key]).join("\\n"));
+      field("expires",new Date(source.expires).toLocaleString(lang));
+      const excerpt = el("pre", null, "assistant-context");
+      excerpt.tabIndex = 0;
+      if (source.mode === "test") info.append(el("p", x.testNotice));
+      info.append(el("p", x.boundary), details, el("h3", x.context), excerpt);
+      if (source.decision) info.append(el("h3", x.includedDecision), el("p", source.decision, "assistant-included"));
+      const excluded = source.excluded.map(key => Object.hasOwn(x.exclusions,key) ? x.exclusions[key] : key);
+      info.append(el("h3", x.excluded), el("p", excluded.join("\\n") || x.noneExcluded, "assistant-excluded"),
+        el("p", x.privacy));
+      if (source.excluded.includes("customer")) info.append(el("p", x.restricted));
+      const warning = el("p", x.expired, "assistant-warning");
+      const shorter = el("p", x.shorter, "assistant-warning");
+      info.append(warning, shorter);
+      content.append(title, mode, preview, audience, info);
+      const enabled = () => mode.value === source.mode;
+      function switchMode() {
+        local.mode = mode.value;
+        prompt.value = local.prompts[local.mode] || "";
+        info.hidden = !enabled();
+        preview.textContent = enabled() ? provider(source) : x.preview;
+        audience.textContent = enabled() ? source.private ? x.private : x.shared : x.scope;
+        behaviour.textContent = enabled() ? x.intended : x.behaviour;
+      }
+      const tooLong = () => source.decision &&
+        JSON.stringify({instruction:prompt.value,decision:source.decision}).length > 4000;
+      mode.addEventListener("change", () => { switchMode(); updateControls(); });
+      switchMode();
+      return {
+        enabled,
+        blocked: () => activeRequest(source.pending) || Date.now() >= source.expires || tooLong(),
+        update(selection) {
+          warning.hidden = Date.now() < source.expires;
+          shorter.hidden = !tooLong();
+          const text = enabled() && selection ? selection : x.select;
+          if (excerpt.textContent !== text) excerpt.textContent = text;
+        }
+      };
+    }
+
+    // Reopen through the conversation boundary on every inspection. A stale
+    // tab must never show a cached passage after its source was restricted.
+    function reviewLiveTurn(article, turn, by, stale, writable, inspect, updates) {
+      const source = turn.live, view = data;
+      article.append(el("small", provider(source), "assistant-attribution"), el("small", x.private));
+      if (source.steps.length) {
+        const history = el("details");
+        history.append(el("summary", x.progress), steps(source.steps));
+        article.append(history);
+      }
+      if (source.uncertainties?.length) {
+        const list = el("ul", null, "assistant-uncertainties");
+        for (const text of source.uncertainties) list.append(el("li", text));
+        article.append(el("h4", x.uncertainty), list);
+      } else article.append(el("small", x.partial, "assistant-partial"));
+      article.append(el("h4", x.evidence));
+      for (const [index, citation] of source.citations.entries()) {
+        const open = button("source", () => {
+          if (!visible() || data !== view || busy) return;
+          request(null, true, null, {turn:turn.id, index, anchor:documentState().anchor,
+            value:editor.value, scroll:editor.scrollTop,
+            position:[editor.selectionStart,editor.selectionEnd,editor.selectionDirection]});
+        });
+        open.textContent += " · " + citation.label;
+        article.append(row(open));
+        if (inspect?.turn !== turn.id || inspect.index !== index) continue;
+        const passage = el("pre", citation.text, "assistant-passage");
+        passage.tabIndex = 0;
+        const back = button("back", () => {
+          if (!visible() || data !== view) return;
+          passage.hidden = back.hidden = true;
+          editor.focus();
+          if (documentState().anchor !== inspect.anchor || editor.value !== inspect.value) return;
+          editor.setSelectionRange(...inspect.position);
+          editor.scrollTop = inspect.scroll;
+        });
+        article.append(passage, row(back));
+        inspect.target = passage;
+      }
+      if (!source.question) return;
+      article.append(el("h4", x.question), el("p", source.question, "assistant-question"));
+      if (source.decision) {
+        const decision = source.decision;
+        article.append(el("h4", x.recorded), el("p", decision.answer, "assistant-recorded"),
+          el("small", by(decision) + " · " + x.version + " " + decision.version));
+        return;
+      }
+      const available = writable && !stale;
+      if (stale) article.append(el("p", x.changed, "assistant-warning"));
+      if (!available && !local.replies[turn.id]) return;
+      const input = el("textarea", null, "assistant-decision"), label = el("label", x.decision);
+      input.id = label.htmlFor = "assistant-decision-" + turn.id;
+      input.maxLength = 1024;
+      input.readOnly = !available;
+      input.autocomplete = "off";
+      input.spellcheck = false;
+      input.value = local.replies[turn.id] || "";
+      const enabled = () => available && data === view && permitted() && !!input.value.trim();
+      const record = button("record", () => {
+        if (enabled()) send({action:"answer", turn:turn.id, answer:input.value});
+      }, source.question);
+      const discard = button("discardDecision", () => {
+        input.value = "";
+        delete local.replies[turn.id];
+        updateControls();
+        input.focus();
+      });
+      input.addEventListener("input", () => {
+        local.replies[turn.id] = input.value;
+        updateControls();
+      });
+      updates.push(() => {
+        record.disabled = !enabled();
+        discard.hidden = !input.value;
+      });
+      article.append(label, input, el("small", x.saveDecision), row(record, discard));
+    }
+`;

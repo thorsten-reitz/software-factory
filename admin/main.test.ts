@@ -170,6 +170,7 @@ await import("./workspace-document-store-tests.ts");
 await import("./workspace-document-api-tests.ts");
 await import("./workspace-context-view-tests.ts");
 await import("./workspace-assistant-view-tests.ts");
+await import("./workspace-assistant-tests.ts");
 await import("./workspace-run-api-tests.ts");
 await import("./workspace-run-view-tests.ts");
 await import("./workspace-continuation-api-tests.ts");
