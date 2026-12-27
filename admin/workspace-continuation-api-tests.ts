@@ -211,3 +211,42 @@ test("#208 a lost host acknowledgement is unknown until a matching result exists
   assert.equal(finished.sessions.length, 2);
   assert.equal(f.claims.length, 2);
 });
+
+for (const change of ["closed issue", "withdrawn reader access"]) {
+  test("#208 " + change + " invalidates an approved transfer even while the service retains access", async t => {
+    const f = await fixture(t);
+    await f.request(f.retry);
+    if (change === "closed issue") f.source.terminal = true;
+    else f.host.visible = () => false;
+    assert.ok(f.records[0].resourceAccess);
+    const pending = await f.call();
+    assert.equal(pending.sessions.length, 0);
+    assert.equal(pending.decision, undefined);
+    assert.equal(pending.statement, undefined);
+    assert.equal(pending.handover, undefined);
+    await f.broker.tick();
+    const after = await f.call();
+    assert.equal(after.status, "blocked");
+    assert.ok(after.reasons.includes(change === "closed issue" ? "source" : "permission"));
+    assert.equal(f.store.list().sessions.length, 1);
+    assert.equal(f.claims.length, 1);
+  });
+}
+
+test("#208 a withdrawn preview is hidden and a stale tab cannot submit the previously visible guide", async t => {
+  const f = await fixture(t);
+  assert.ok(f.page.handover);
+  const visible = f.host.visible;
+  f.host.visible = (reader, ref) => ref.id !== "road-guide" && visible(reader, ref);
+  const denied = await f.call();
+  assert.equal(denied.status, "blocked");
+  assert.equal(denied.handover, undefined);
+  assert.equal(denied.canRetry, false);
+  assert.equal(denied.token, undefined);
+  assert.deepEqual(denied.sessions, []);
+  const stale = await f.request(f.retry, 412);
+  assert.equal(stale.handover, undefined);
+  await f.broker.tick();
+  assert.equal(f.slots.read(), undefined);
+  assert.equal(f.claims.length, 1);
+});

@@ -41,7 +41,7 @@ The [continuation broker](../runner/workbench-continuation.ts) consumes the save
 
 ## Recovery, upgrade and rollback
 
-A refresh reads the existing request. Only one scheduler can claim it. A stale checkpoint, changed worktree, changed permission, new source revision or changed document can invalidate an earlier choice. A refused request stays held. Review current evidence and prepare a newly authorised interruption before proceeding. Never edit an old approval to point at new material.
+A refresh reads the existing request. Only one scheduler can claim it. A stale checkpoint, changed worktree, closed issue, new source revision or changed document can invalidate an earlier choice. The reader and the acting service must both retain access to the released sources through dispatch. A refused request stays held. Review current evidence and prepare a newly authorised interruption before proceeding. Never edit an old approval to point at new material.
 
 After a crash, restore the same trusted registry. For a claimed request the scheduler calls only `result(request)`. An unknown outcome remains held until the retained attempt, protected effect and corresponding verified receipt agree. If the evidence is missing, ask an operator to follow [destination investigation](execution-recovery.md#operator-investigation). Never delete a claim to make the button reappear.
 

@@ -19,11 +19,12 @@ export async function recordingPlan(t?: TestContext) {
   host.now = t ? f.now : Date.now;
   const source = {
     repo: ra, repoId: "repo-off-engine", type: "issue" as const, number: issue, sourceId: "issue-42",
-    title: "Check the OFF road network", sourceRevision,
+    title: "Check the OFF road network", sourceRevision, terminal: false,
   };
   const target = {
     generation: f.revision, repoId: source.repoId, sourceId: source.sourceId, file: "guides/road-network.md", preview: guide,
-    current: () => source.repo === ra && source.type === "issue" && source.number === issue && source.sourceRevision === sourceRevision &&
+    current: () => !source.terminal && source.repo === ra && source.type === "issue" && source.number === issue &&
+      source.sourceRevision === sourceRevision &&
       source.repoId === target.repoId && source.sourceId === target.sourceId,
   };
   spec.head = sourceRevision;

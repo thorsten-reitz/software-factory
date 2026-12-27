@@ -106,6 +106,9 @@ export async function continuationRecording(t?: TestContext) {
     return facts;
   }));
   const catalogue = [records[0], ...variants];
+  // A service's permission to read a payload does not release it to the
+  // author. Repeat the reader check under the destination claim as well.
+  const visible = () => catalogue.every(row => host.visible(owner, row.root));
   const lookup = (k: string) => {
     const facts = catalogue.find(row => row.record.request === k);
     requireState(facts);
@@ -168,7 +171,7 @@ export async function continuationRecording(t?: TestContext) {
     const reasons: string[] = [];
     const live = documents.live.get("road-guide");
     if (!target.current() || source.title !== title || live?.revision !== release.revision) reasons.push("source");
-    if (!live?.access || !records[0].resourceAccess || !records[2].resourceAccess) reasons.push("permission");
+    if (!visible() || !live?.access || !records[0].resourceAccess || !records[2].resourceAccess) reasons.push("permission");
     const current = inputs();
     if (current !== expected && !reasons.length) reasons.push("settings");
     const basis = assess();
@@ -240,7 +243,7 @@ export async function continuationRecording(t?: TestContext) {
       if (k !== token) return originalWork(k);
       // Rechecked by the executor under the effect claim, including the
       // source operation already confirmed in the earlier attempt.
-      requireState(target.current() && source.title === title && inputs() === expected && unchanged() &&
+      requireState(target.current() && source.title === title && inputs() === expected && visible() && unchanged() &&
         (!resume || checkpointState().state === "current") && assess());
       return plan;
     };

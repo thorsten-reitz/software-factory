@@ -36,12 +36,12 @@ const reason = (value: string) => holds.has(value) ? value : "unavailable";
 export function workbenchContinuation(host: ExecutionHost, key: string, target: Target, adapter: ContinuationAdapter) {
   const cfg = host.load(), spec = structuredClone(host.work(key));
   if (spec.runtime !== "recording" || spec.job || !spec.steps.length) throw Error("Unsupported continuation");
-  const first = structuredClone(host.lookup(spec.steps[0].key).record);
+  const { record: first, root } = structuredClone(host.lookup(spec.steps[0].key));
   const { actor, item, matches, currentDraft } = workbenchScope(host, first, target);
   const id = fingerprint(["workbench-continuation/v1", first.session, first.attempt]);
   const slots = continuationSlots(cfg, id);
   const actorKey = fingerprint(actor.toLowerCase());
-  const original = fingerprint([first, spec, cfg.agentExecution, item]);
+  const original = fingerprint([first, root, spec, cfg.agentExecution, item]);
   let running = false;
 
   function inspect() {
@@ -49,8 +49,10 @@ export function workbenchContinuation(host: ExecutionHost, key: string, target: 
     if (!matches(fresh, actor, first.binding, item)) throw Error("Grant unavailable");
     const current = host.work(key);
     const reasons = new Set<string>();
-    if (!current.verified || fingerprint([host.lookup(current.steps[0].key).record, current, fresh.agentExecution, item]) !== original)
+    const input = host.lookup(current.steps[0].key);
+    if (!current.verified || fingerprint([input.record, input.root, current, fresh.agentExecution, item]) !== original)
       reasons.add("settings");
+    if (!host.visible(actor, root)) reasons.add("permission");
     if (!target.current()) reasons.add("source");
     let draft: string | undefined;
     if (!reasons.size) {
