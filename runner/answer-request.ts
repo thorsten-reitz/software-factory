@@ -1,7 +1,7 @@
 // Each actor submits independently. This format never enters the
 // operator action directory or its dispatcher.
 import { createHash, createHmac, randomUUID, timingSafeEqual } from "node:crypto";
-import { linkSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
+import { linkSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { Config } from "./config.ts";
 import type { Clarification } from "./clarification.ts";
@@ -51,9 +51,11 @@ export function buildAnswer(cfg: Config, target: AnswerTarget, options: string[]
 }
 
 export type Answer = NonNullable<ReturnType<typeof buildAnswer>["request"]>;
-type Decision = { at: string; status: "requested" | "refused" | "unknown" | "posted"; reason: string };
+/** `by`: the operator on the host who released the answer. Never sent to the browser. */
+export type Decision = { at: string; status: "requested" | "refused" | "unknown" | "posted"; reason: string; by?: string };
+/** `tries`: posts that certainly failed. `lookups`: searches for a comment that may exist. `due`: not again before. */
 export type RecordEntry = Omit<Answer, "text" | "option"> & {
-  text?: string; option?: string; decisions: Decision[]; url?: string;
+  text?: string; option?: string; decisions: Decision[]; url?: string; tries?: number; lookups?: number; due?: string;
 };
 export const decision = (status: Decision["status"], reason: string): Decision =>
   ({ at: new Date().toISOString(), status, reason });
@@ -66,6 +68,21 @@ export const claimFile = (cfg: Config, a: AnswerTarget) => join(cfg.dataDir, "wo
 export const pendingDir = (cfg: Config) => join(cfg.dataDir, "workspace-answers", "pending");
 export const pendingFile = (cfg: Config, slot: string) => join(pendingDir(cfg), slot + ".json");
 export const recordFile = (cfg: Config, id: string) => join(cfg.dataDir, "workspace-answers", "records", id + ".json");
+
+const releaseDir = (cfg: Config) => join(cfg.dataDir, "workspace-answers", "releases");
+export const releaseFile = (cfg: Config, id: string) => join(releaseDir(cfg), id + ".json");
+
+export function answerKey(cfg: Config) {
+  const key = readFileSync(join(cfg.dataDir, "admin", "secret"), "utf8").trim();
+  if (key.length < 32) throw new Error("Workspace key unavailable");
+  return key;
+}
+
+/** Files of the requests that are not settled yet */
+export function pendingNames(cfg: Config) {
+  try { return readdirSync(pendingDir(cfg)).filter(file => /^[0-9a-f]{64}\.json$/.test(file)); }
+  catch (e) { if ((e as NodeJS.ErrnoException).code === "ENOENT") return []; throw e; }
+}
 
 export function entryAt(file: string, key: string): RecordEntry | null {
   let raw: string;
@@ -101,4 +118,32 @@ export function reserve(cfg: Config, key: string, request: Answer) {
   const entry = { ...request, decisions: [decision("requested", "confirmed")] };
   if (saveEntry(file, key, entry, true)) return entry;
   return entryAt(file, key);
+}
+
+/** For the operator on the host: what is still open, and how to find its comment on GitHub. Never the reply itself. */
+export function openAnswers(cfg: Config) {
+  const files = pendingNames(cfg);
+  const key = files.length ? answerKey(cfg) : "";
+  return files.flatMap(file => {
+    try {
+      const pending = entryAt(join(pendingDir(cfg), file), key);
+      if (!pending) return [];
+      const entry = entryAt(recordFile(cfg, pending.id), key) ?? pending;
+      const { id, login, project, repo, issue, comment, tries, lookups } = entry, { at, status, reason } = entry.decisions.at(-1)!;
+      return [{ id, status, reason, since: at, login, project, repo, issue, question: comment, marker: boardMarker(login, id),
+        tries, lookups, ...(entryAt(releaseFile(cfg, id), key) && { release: "requested" }) }];
+    } catch { return [{ file, status: "invalid" }]; }
+  });
+}
+
+/**
+ * Only the runner writes records, so this leaves it the final decision to apply. It looks on GitHub once more first:
+ * an answer that is there counts as posted, whatever the operator saw.
+ */
+export function releaseAnswer(cfg: Config, id: string, by: string) {
+  const key = answerKey(cfg), record = REQUEST_ID.test(id) ? entryAt(recordFile(cfg, id), key) : null;
+  if (record?.decisions.at(-1)!.status !== "unknown")
+    throw new Error("Only an answer with the status unknown can be released. List them with: factory-admin workspace answers");
+  saveEntry(releaseFile(cfg, id), key, { ...record, decisions: [...record.decisions, { ...decision("refused", "released"), by }] });
+  return { id, repo: record.repo, issue: record.issue, release: "requested" };
 }

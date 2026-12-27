@@ -12,6 +12,8 @@ export const PROJECTS_JS = `
     "read-only": "Nur Lesezugriff.",
     "runner-trust": "Für Antworten fehlt die Freigabe durch den Runner.",
     "no-clarification": "Keine offenen Rückfragen.",
+    unreadable: "Momentan nicht verfügbar. Die offenen Aufgaben ließen sich nicht von GitHub lesen.",
+    incomplete: "Unvollständig: Nicht verfügbare Repositorys sind nicht mitgezählt.",
   } : {
     loading: "Loading repositories and work counts…",
     unavailable: "The project overview is temporarily unavailable.",
@@ -22,6 +24,8 @@ export const PROJECTS_JS = `
     "read-only": "Read-only access.",
     "runner-trust": "Replies require runner trust for this account.",
     "no-clarification": "No open clarifications.",
+    unreadable: "Temporarily unavailable. Its open work could not be read from GitHub.",
+    incomplete: "Incomplete: unavailable repositories are not counted.",
   };
   const { login, revision } = document.body.dataset;
   const cards = [...document.querySelectorAll("article[data-project]")];
@@ -66,14 +70,19 @@ export const PROJECTS_JS = `
     if (!project.repositories.length) return [...summary, element("p", t.empty)];
     const list = document.createElement("ul");
     for (const repo of project.repositories) {
-      if (typeof repo.repo !== "string" || !["allowed", "read-only", "runner-trust", "no-clarification"].includes(repo.reason))
+      const unreadable = repo.reason === "unavailable";
+      if (typeof repo.repo !== "string" || !unreadable && !["allowed", "read-only", "runner-trust", "no-clarification"].includes(repo.reason))
         throw new Error("Invalid repository");
       const row = document.createElement("li");
-      row.append(element("strong", repo.repo), counts("span", repo.counts), element("small", t[repo.reason]));
+      row.append(element("strong", repo.repo));
+      if (!unreadable) row.append(counts("span", repo.counts));
+      row.append(element("small", unreadable ? t.unreadable : t[repo.reason]));
       window.workspaceSecurity?.mount(row, { project:project.id, repo:repo.repo }, document.documentElement.lang);
       list.append(row);
     }
-    return [...summary, counts("p", project.counts), list];
+    if (project.repositories.some(repo => repo.counts)) summary.push(counts("p", project.counts));
+    if (project.incomplete) summary.push(element("p", t.incomplete));
+    return [...summary, list];
   }
   async function load() {
     if (sessionGuard.closed) return;
@@ -97,8 +106,9 @@ export const PROJECTS_JS = `
       const summaries = cards.map(card => overview(projects.get(card.dataset.project)));
       cards.forEach((card, i) => card.querySelector(".repositories").replaceChildren(...summaries[i]));
       search.disabled = false;
-      if (document.activeElement === retry) search.focus();
-      retry.hidden = true;
+      const incomplete = body.projects.some(p => p.incomplete);
+      if (document.activeElement === retry && !incomplete) search.focus();
+      retry.hidden = !incomplete;
       filter();
     } catch {
       if (current !== generation) return;

@@ -91,6 +91,12 @@ async function* pages(cfg: Config, repo: string, number: number, query: string, 
   }
 }
 
+// What the publisher adds below the text: the attempt, and for an App also the stamp of this one publication.
+const ATTEMPT = /\r?\n<!-- factory-attempt:[A-Za-z0-9._-]{1,200} -->$/;
+const STAMP = /\r?\n<!-- factory-publication:[0-9a-f-]{36} -->$/;
+/** An App posts its stamped question first and sets the label afterwards. All others set the label first. */
+const stamped = (body: string) => STAMP.test(body.trimEnd().replace(ATTEMPT, ""));
+
 // Use only the question and its offered choices. Never return summaries,
 // internal receipts or raw comment bodies to the workspace.
 const unsafeLine = (s: string) => /[\r\n<>@]|\/\/|github\.com|[\w.-]+\/[\w.-]+/i.test(s);
@@ -121,8 +127,8 @@ function questionText(body: string) {
       /(?:\*\*[A-D]\*\*|\b[A-D][):.] |recommend|empfehl|empfohlen|options?:|optionen:)/i.test(ask)) return null;
   const text = redact(ask);
   // A shortened or redacted question can still be shown read-only. The
-  // attempt receipt is the only hidden content allowed after the marker.
-  const unmarked = body.slice(body.indexOf("\n") + 1).trimEnd().replace(/\n<!-- factory-attempt:[A-Za-z0-9._-]{1,200} -->$/, "");
+  // publisher's own trailer is the only hidden content allowed after the marker.
+  const unmarked = body.slice(body.indexOf("\n") + 1).trimEnd().replace(ATTEMPT, "").replace(STAMP, "");
   const complete = text === question.trim() && unmarked.trim() === commentText(body);
   return { text, complete, list, recommended: parts[0].endsWith("Rückfrage") ? "(empfohlen)" : "(recommended)" };
 }
@@ -141,7 +147,8 @@ function verifiedOptions(cfg: Config, repo: string, number: number, list: string
 export async function readClarification(cfg: Config, repo: string, number: number,
   request: RequestPage = requestPage): Promise<Clarification | null> {
   const runner = readRunnerState(cfg).login ?? "";
-  let question: (Comment & { url: string }) | undefined;
+  type Label = { id: string; createdAt: string };
+  let question: (Comment & { url: string }) | undefined, label: Label | undefined;
   // A question from an earlier cycle must never stand in for a missing
   // comment after re-labelling. Only the current open issue is actionable.
   for await (const { issue, updated, nodes, repoId, visibility } of pages(cfg, repo, number, questionQuery, request)) {
@@ -152,34 +159,40 @@ export async function readClarification(cfg: Config, repo: string, number: numbe
     for (const entry of nodes) {
       if (!sourceTime(entry?.createdAt)) return null;
       if (entry.__typename === "LabeledEvent") {
-        const label = entry.label?.name;
-        if (typeof label !== "string") return null;
-        if (!label.startsWith("factory:")) continue;
-        if (label !== "factory:question" || !question) return null;
-        const prompt = questionText(question.body);
-        if (!prompt) return null;
-        const result: Clarification = { sourceId: issue.id, sourceRevision: updated, comment: question.url, text: prompt.text };
-        if (!prompt.complete || !validId(repoId) ||
-            (visibility !== "PUBLIC" && visibility !== "PRIVATE" && visibility !== "INTERNAL")) return result;
-        const choices = verifiedOptions(cfg, repo, number, prompt.list, prompt.recommended);
-        if (choices) {
-          const fingerprint = hash(JSON.stringify([entry.id, entry.createdAt, question.url, question.author?.login,
-            question.createdAt, question.updatedAt, question.body, choices.options, choices.recommend]));
-          result.details = { ...choices, repoId, visibility, fingerprint };
+        const name = entry.label?.name;
+        if (typeof name !== "string") return null;
+        if (!name.startsWith("factory:")) continue;
+        // Exactly one status label belongs to the question, on either side of it.
+        if (name !== "factory:question" || label) return null;
+        label = entry;
+      } else {
+        if (entry.__typename !== "IssueComment") return null;
+        if (question) continue;
+        if (typeof entry.body !== "string" || typeof entry.author?.login !== "string" || !sourceTime(entry.updatedAt)) return null;
+        if (isFactoryComment(entry, cfg, repo, runner)) {
+          if (isIntakeComment(entry)) continue;
+          if (entry.isMinimized !== false || !commentUrl(repo, number, entry.url)) return null;
+          // Only the stamp shows that this comment belongs to the label that followed it.
+          if (label && !stamped(entry.body)) return null;
+          question = entry;
+        } else if (!entry.body.includes(MARK) && trustedByRunner(cfg, speakerOf(entry, cfg, repo, runner), repo, runner)) {
+          // This includes an authorised reply posted through the operator board.
+          return null;
         }
-        return result;
       }
-      if (entry.__typename !== "IssueComment") return null;
-      if (question) continue;
-      if (typeof entry.body !== "string" || typeof entry.author?.login !== "string" || !sourceTime(entry.updatedAt)) return null;
-      if (isFactoryComment(entry, cfg, repo, runner)) {
-        if (isIntakeComment(entry)) continue;
-        if (entry.isMinimized !== false || !commentUrl(repo, number, entry.url)) return null;
-        question = entry;
-      } else if (!entry.body.includes(MARK) && trustedByRunner(cfg, speakerOf(entry, cfg, repo, runner), repo, runner)) {
-        // This includes an authorised reply posted through the operator board.
-        return null;
+      if (!question || !label) continue;
+      const prompt = questionText(question.body);
+      if (!prompt) return null;
+      const result: Clarification = { sourceId: issue.id, sourceRevision: updated, comment: question.url, text: prompt.text };
+      if (!prompt.complete || !validId(repoId) ||
+          (visibility !== "PUBLIC" && visibility !== "PRIVATE" && visibility !== "INTERNAL")) return result;
+      const choices = verifiedOptions(cfg, repo, number, prompt.list, prompt.recommended);
+      if (choices) {
+        const fingerprint = hash(JSON.stringify([label.id, label.createdAt, question.url, question.author?.login,
+          question.createdAt, question.updatedAt, question.body, choices.options, choices.recommend]));
+        result.details = { ...choices, repoId, visibility, fingerprint };
       }
+      return result;
     }
   }
   return null;

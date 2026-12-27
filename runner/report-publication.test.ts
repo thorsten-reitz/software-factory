@@ -9,6 +9,7 @@ import { gateRed } from "./ci.ts";
 import type { Comment, Config, Container, Phase } from "./config.ts";
 import { waitingFor } from "./dependencies.ts";
 import { getState, lastFactoryMarker, setState, type Reservation } from "./issues.ts";
+import { readClarification } from "./clarification.ts";
 import { setContainerUid } from "./jobfiles.ts";
 import { finish, reconcile, runningStage } from "./jobs.ts";
 import { parseEvent, reportEvents, reportIdentity, reportProtocol } from "./report-events.ts";
@@ -33,6 +34,8 @@ async function fixture(t: TestContext, phase: Phase, mode: "new" | "update" = "n
   const task = { number: 7, state: "OPEN", updatedAt: when, title: "Task", body: "Work", url: "https://github.com/one/tool/issues/7",
     labels: [{ name: "factory" }, { name: "factory:" + runningStage(phase) }], comments: [] as Comment[] };
   const evidence: Comment[] = [], labels: string[] = [], board: string[] = [];
+  // The issue's timeline as GitHub keeps it, written only by the publication code itself.
+  const timeline: object[] = [{ __typename: "LabeledEvent", id: "label-0", createdAt: when, label: task.labels[1] }];
   const change = { outage: false, drop: "", behind: 0, sha: head, diff: "", cross: false, uploaded: "", diffs: 0, rotate: false, merges: "", state: "OPEN" };
   const old = (globalThis as any).Bun;
   t.after(() => { (globalThis as any).Bun = old; resetBoardForTests(); });
@@ -52,6 +55,8 @@ async function fixture(t: TestContext, phase: Phase, mode: "new" | "update" = "n
     if (call === "gh issue edit") {
       const label = cmd[cmd.indexOf("--add-label")+1];
       labels.push(label);
+      if (!task.labels.some(l => l.name === label))
+        timeline.push({ __typename: "LabeledEvent", id: "label-" + timeline.length, createdAt: when, label: { name: label } });
       task.labels[1] = { name: label };
       return "";
     }
@@ -82,7 +87,10 @@ async function fixture(t: TestContext, phase: Phase, mode: "new" | "update" = "n
         const input = await opts.stdin.text();
         if (target === "pr") assert.ok(cmd.includes("repos/one/tool/issues/12/comments"));
         else assert.equal(cmd[3], "7");
-        (target === "issue" ? task.comments : evidence).push({ author, body: target === "issue" ? input : JSON.parse(input).body, createdAt: when });
+        const written = { author, body: target === "issue" ? input : JSON.parse(input).body, createdAt: when };
+        (target === "issue" ? task.comments : evidence).push(written);
+        if (target === "issue") timeline.push({ __typename: "IssueComment", ...written, updatedAt: when, isMinimized: false,
+          url: task.url + "#issuecomment-" + (timeline.length + 1) });
         if (change.rotate) cfg.githubApps = { one: { ...app, installationId: 3 } };
       }
       if (target && change.drop === target) { change.drop = ""; return 1; }
@@ -110,7 +118,11 @@ async function fixture(t: TestContext, phase: Phase, mode: "new" | "update" = "n
     writeFileSync(join(work, file), JSON.stringify(file.startsWith("report-") ? { sequence: Number(file.slice(7, 13)), ...data } : data));
   const run = async () => finish(cfg, c);
   const state = () => getState(cfg, repo, 7);
-  return { cfg, c, task, ref, write, work, raw, run, state, board, labels, evidence, change };
+  // What the workspace shows for this issue, read from that timeline
+  const clarification = (events = timeline) => readClarification(cfg, repo, 7, async () => JSON.stringify({ data: { repository: {
+    id: "repo-id", nameWithOwner: repo, visibility: "PRIVATE", issue: { ...task, id: "issue-seven", labels: conn(task.labels),
+      timelineItems: { nodes: [...events], pageInfo: { hasPreviousPage: false } } } } } }));
+  return { cfg, c, task, ref, write, work, raw, run, state, board, labels, evidence, change, timeline, clarification };
 }
 
 test("login mode skips inspection, an App requires v1 on the pinned image before minting", async () => {
@@ -138,6 +150,44 @@ for (const stage of ["question", "waiting", "approved", "rejected"]) test(stage 
   if (stage === "question") assert.deepEqual(questionOptions(f.cfg, repo, 7), { options: ["A", "B"], recommend: 2 });
   if (stage === "waiting") assert.deepEqual(waitingFor(f.task, f.cfg, repo), [8, 11]);
   if (["approved", "waiting"].includes(stage)) assert.equal(f.state().scenarios?.revision, f.ref.revision);
+});
+
+for (const phase of ["check", "build", "accept"] as const) for (const drop of ["", "issue", "label"])
+  test(`the workspace offers an answer to a question published by the App (${phase}${drop && ", lost " + drop + " response"})`, async t => {
+    const f = await fixture(t, phase);
+    f.write(f.raw("question", "question", { question: "Which format?", options: ["CSV", "JSON"], recommend: 2 }));
+    f.change.drop = drop;
+    if (drop) {
+      await assert.rejects(f.run(), /lost response/);
+      assert.ok(await reconcile(f.cfg, repo, f.task, []));
+    } else await f.run();
+    const question = await f.clarification();
+    assert.equal(question?.text, "Which format?");
+    assert.deepEqual(question.details?.options, ["CSV", "JSON"]);
+    assert.equal(question.details.recommend, 2);
+    assert.match(question.comment, /\/issues\/7#issuecomment-\d+$/);
+  });
+
+test("only the App's own question directly before its label is offered in the workspace", async t => {
+  const f = await fixture(t, "check");
+  f.cfg.allowedUsers = ["alice"];
+  f.write(f.raw("question", "question", { question: "Which format?" }));
+  await f.run();
+  const [start, comment, label] = f.timeline as [object, Comment, object];
+  assert.deepEqual((await f.clarification())?.details?.options, []);
+  const by = (login: string) => ({ ...comment, author: { login }, body: "CSV, please." });
+  // GitHub orders events of the same second as it likes.
+  assert.ok((await f.clarification([start, label, comment]))?.details);
+  assert.ok((await f.clarification([start, comment, by("stranger"), label, by("stranger")]))?.details);
+  for (const [why, events] of Object.entries({
+    "answered before the label": [start, comment, by("alice"), label],
+    "answered after the label": [start, comment, label, by("alice")],
+    "another status since": [start, comment, start, label],
+    "labelled again": [start, comment, label, label],
+    "no stamp": [start, { ...comment, body: comment.body.replace(/<!-- factory-publication:.*-->\n/, "") }, label],
+    "another author": [start, { ...comment, author: { login: "stranger" } }, label],
+    "missing comment": [start, label],
+  })) assert.equal(await f.clarification(events), null, why);
 });
 
 for (const stage of ["accepted", "unresolved", "rework", "update"]) test(stage + " preserves evidence and the CI handoff", async t => {

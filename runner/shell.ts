@@ -18,12 +18,27 @@ export function log(event: string, data: Record<string, unknown> = {}) {
   console.log(JSON.stringify({ t: new Date().toISOString(), event, ...data }));
 }
 
+const unstarted = new WeakSet<Error>();
+function notStarted(e: unknown) {
+  const error = e instanceof Error ? e : new Error(String(e));
+  unstarted.add(error);
+  return error;
+}
+/** Did the call fail before the command even ran, e.g. for want of a token? Then nothing can have reached GitHub. */
+export const neverStarted = (e: unknown) => e instanceof Error && unstarted.has(e);
+
+function start(cmd: string[], input: string | undefined, env: Record<string, string> | undefined) {
+  try {
+    return Bun.spawn(cmd, {
+      stdin: input !== undefined ? new Blob([input]) : "ignore",
+      stdout: "pipe", stderr: "pipe",
+      env: { ...process.env, ...env },
+    });
+  } catch (e) { throw notStarted(e); }
+}
+
 export async function run(cmd: string[], opts: { input?: string; env?: Record<string, string>; timeoutMs?: number } = {}): Promise<string> {
-  const proc = Bun.spawn(cmd, {
-    stdin: opts.input !== undefined ? new Blob([opts.input]) : "ignore",
-    stdout: "pipe", stderr: "pipe",
-    env: { ...process.env, ...opts.env },
-  });
+  const proc = start(cmd, opts.input, opts.env);
   // Kein Aufruf darf den Runner dauerhaft blockieren
   let timedOut = false;
   const timer = setTimeout(() => { timedOut = true; proc.kill(); }, opts.timeoutMs ?? 5 * 60_000);
@@ -79,10 +94,13 @@ export async function gh(args: string[], input?: string, target = githubTarget(a
 
 // Keep every page of one request on its own host configuration.
 export async function ghWithConfig(cfg: typeof githubConfig, args: string[], input?: string, target = githubTarget(args)) {
-  const guard = checks.getStore();
-  guard?.(target);
-  const auth = target ? await issueAppToken(cfg, target) : undefined;
-  if (target) guard?.(target);
+  let auth: GitHubAuth | undefined;
+  try {
+    const guard = checks.getStore();
+    guard?.(target);
+    auth = target ? await issueAppToken(cfg, target) : undefined;
+    if (target) guard?.(target);
+  } catch (e) { throw notStarted(e); }
   if (!auth) return run(["gh", ...args], { input });
   try {
     return await run(["gh", ...args], { input, env: {
@@ -90,7 +108,8 @@ export async function ghWithConfig(cfg: typeof githubConfig, args: string[], inp
       GH_HOST: "github.com", GH_DEBUG: "", GH_PROMPT_DISABLED: "1",
     } });
   } catch (e) {
-    throw new Error(redact(String(e).replaceAll(auth.token, "[removed]")));
+    const error = new Error(redact(String(e).replaceAll(auth.token, "[removed]")));
+    throw neverStarted(e) ? notStarted(error) : error;
   }
 }
 
