@@ -335,3 +335,59 @@ test("#179 follow source restrictions through an item, branch and export at 200%
     await wait('#work-detail[open] .sec-toggle:focus');
   }
 });
+
+// A fresh recording per language lets each owner independently review,
+// cancel and confirm the same restriction without resetting host state.
+for (const [language, theme] of [["en", "light"], ["de", "navy"]]) {
+  test("#180 inspect calls and restrict the recorded session at 200% text size (" + language + ")", options, async t => {
+    const { url, navigate, evaluate, wait, click, enter, key } = await walkthrough(t, "workspace-action-demo.ts", "0", "recorded");
+    const en = language === "en", select = en ? enter : click;
+    await navigate(url + "?view=work&project=off-engine&lang=" + language + "&theme=" + theme);
+    await wait('#app[data-view="work"]');
+    assert.equal(await evaluate('document.documentElement.style.fontSize = "200%", getComputedStyle(document.documentElement).fontSize'), "32px");
+    await select('li[data-key$="/issue/42"] .work-row');
+    await wait("#work-detail[open] .item-card");
+    if (await evaluate('document.querySelector("#work-detail").lang') !== language)
+      await select('#work-detail button[data-action="temporary-language"]');
+    if (await evaluate('document.querySelector("#work-detail").dataset.theme') !== theme)
+      await select('#work-detail button[data-action="temporary-theme"]');
+    await wait('#work-detail[lang="' + language + '"][data-theme="' + theme + '"] .item-card');
+    await select(".item-card .sec-toggle");
+    await wait('.sec-agent[data-status="allow"]');
+    const bookmark = await evaluate("location.href");
+    const sends = 'summary[data-key="calls-sends"]';
+    const refusals = 'summary[data-key="calls-refusals"]';
+    await select(sends);
+    await wait(".sec-calls details[open] > " + sends);
+    const details = await evaluate('document.querySelector(".sec-calls details[open] .sec-check").innerText');
+    assert.match(details, en ? /Model call/ : /Modellaufruf/);
+    assert.match(details, en ? /Send confirmed/ : /Übertragung bestätigt/);
+    assert.match(details, /example-review-space/);
+    const choice = '.sec-limits button[data-field="model"]';
+    await select(choice);
+    await wait(".limit-confirm:focus");
+    assert.match(await evaluate('document.querySelector(".sec-limit-review p").innerText'),
+      en ? /child sessions, including on resume/ : /Untersitzungen.*Fortsetzung/);
+    if (en) await key("Escape");
+    else await click(".sec-limit-review button:last-child");
+    await wait(choice + ":focus");
+    assert.equal(await evaluate('document.querySelectorAll(".sec-limits [data-state]").length'), 0);
+    await select(choice);
+    await select(".limit-confirm");
+    await wait('.sec-calls details[open] .sec-limits [data-state="active"]');
+    await wait('.sec-agent[data-status="deny"]');
+    assert.match(await evaluate('document.querySelector(".sec-agent-result").innerText'),
+      en ? /This session restricts/ : /Diese Sitzung/);
+    assert.match(await evaluate('document.querySelector(".sec-limits [data-state=active]").innerText'), /example-model/);
+    await select(refusals);
+    await wait(".sec-calls details[open] > " + refusals);
+    assert.match(await evaluate('document.querySelector(".sec-calls").innerText'),
+      en ? /Blocked before dispatch/ : /Vor Ausführung gesperrt/);
+    assert.equal(await evaluate('document.querySelectorAll(".sec-calls details[open] .sec-check").length'), 2);
+    assert.ok(await evaluate('Array.from(document.querySelectorAll(".sec-calls, .sec-panel")).every(p => p.scrollWidth <= p.clientWidth + 1)'));
+    assert.equal(await evaluate("location.href"), bookmark);
+    assert.doesNotMatch(await evaluate("document.body.innerHTML + JSON.stringify(history.state)"), /session-42|OFF_CUSTOMER_SENTINEL/);
+    await key("Escape");
+    await wait('#work-detail[open] .sec-toggle:focus');
+  });
+}

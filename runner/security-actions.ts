@@ -15,6 +15,9 @@ import { localPolicy } from "./security-local.ts";
 import { resolvePolicy, type PolicyAction, type PolicyScope } from "./security-policy.ts";
 import type { Evidence } from "./security-evidence.ts";
 import { actionJournal, fingerprint, type Result } from "./security-action-events.ts";
+import { callContext, projectCalls, sessionDenial } from "./agent-limits.ts";
+import type { CallControl } from "./agent-calls.ts";
+import { resolveMandate } from "./agent-mandates.ts";
 
 const checks = {
   "source-read": ["review-access"], "tool-read": ["review-access"],
@@ -26,9 +29,6 @@ type Operation = keyof typeof checks;
 type Authority = { user: string; job?: never } | { job: string; user?: never };
 type Limits = {
   operations: Operation[]; models: string[]; tools: string[]; destinations: string[]; audiences: string[];
-};
-type Mandate = Limits & {
-  reviewed: true; job: string; service: string; repo: string; projects: string[]; expiresAt: number;
 };
 export type ActionRecord = {
   request: string; correlation: string; attempt: string; session: string; service: string;
@@ -42,7 +42,7 @@ export type ActionFacts = {
   // The top-level pin covers the actual bytes, including generated prompts.
   root: SourceRef; argumentRoot?: SourceRef; phase: NonNullable<ProvenanceRequest["target"]>;
   // Verified resource ACLs and workflow authority are separate from project roles.
-  resourceAccess: boolean; workflow: boolean; mandate?: Mandate;
+  resourceAccess: boolean; workflow: boolean;
   inventory: Pick<Limits, "models" | "tools" | "destinations">;
   limits: Limits[]; evidence: Evidence[];
   // Absent for local operations. The target adapter supplies the real audience,
@@ -51,6 +51,7 @@ export type ActionFacts = {
 };
 export type ActionHost = {
   load: () => Config; now: () => number;
+  control?: CallControl;
   lookup: (key: string) => ActionFacts;
   lineage: (request: ActionRecord) => Pick<ProvenanceRequest, "lookup" | "current" | "review">;
   visible: (reader: string, ref: SourceRef) => boolean;
@@ -101,7 +102,7 @@ function within(bounds: Limits, r: ActionRecord) {
 function assess(host: ActionHost, key: string) {
   const cfg = host.load();
   const facts = host.lookup(key);
-  const { record: r, inventory, target, mandate } = facts;
+  const { record: r, inventory, target } = facts;
   const now = host.now();
   const denied = new Set<string>(), review = new Set<string>();
   let deadline = facts.expiresAt;
@@ -115,14 +116,7 @@ function assess(host: ActionHost, key: string) {
       !(r.payload instanceof Uint8Array) || !r.payload.length) denied.add("unavailable");
   const scope = scopeFor(cfg, r);
   if (!scope || facts.resourceAccess !== true) denied.add("authority");
-  if (r.initiator.user !== undefined) {
-    if (facts.workflow !== true) denied.add("authority");
-  } else {
-    if (!mandate || mandate.reviewed !== true || mandate.job !== r.initiator.job ||
-        mandate.service !== r.service || mandate.repo !== r.repo ||
-        !list(mandate.projects) || !scope?.projects.every(p => mandate.projects.includes(p.id)) || !within(mandate, r)) denied.add("mandate");
-    if (mandate) cut(mandate.expiresAt);
-  }
+  if (r.initiator.user !== undefined && facts.workflow !== true) denied.add("authority");
   if (!Array.isArray(facts.limits) || !facts.limits.every(limit => within(limit, r))) denied.add("session-limit");
   const supported = typeof operation === "string" && Object.hasOwn(checks, operation);
   const sends = supported && (checks[operation] as PolicyAction[]).includes("send");
@@ -154,6 +148,21 @@ function assess(host: ActionHost, key: string) {
     target: operation === "export" ? "export" : phase,
     lookup, current, review: verify, ...(sends && { audience, destination }),
   });
+  if (sessionDenial(cfg, r, sources.refs)) denied.add("session-limit");
+  const control = host.control?.(key, cfg, facts);
+  if (control?.reason) denied.add(control.reason);
+  if (r.initiator.job !== undefined) {
+    // The adapter can supply only a launch pin and the observed trigger.
+    // Resolve the current mandate here from the actual request and host.
+    const { job } = r.initiator, env = cfg.agentExecution;
+    const mandate = control?.trigger && env && (job === "triage" || job === "improvement")
+      ? resolveMandate(env.mandates, { job, trigger: control.trigger, deployment: env.deployment,
+        target: env.target, projects: scope?.projects.map(p => p.id) ?? [], service: r.service,
+        repo: r.repo, session: r.session }, now) : undefined;
+    if (!mandate || fingerprint(mandate) !== control?.grant || !within(mandate, r) ||
+        !sources.refs.length || !sources.refs.every(ref => mandate.reads.includes(ref.id))) denied.add("mandate");
+    if (mandate) cut(mandate.expiresAt);
+  }
   if (scope && facts.resourceAccess === true) {
     if (root?.fingerprint && root.fingerprint !== payloadDigest) denied.add("source-changed");
     if (args && !argumentRoot) denied.add("source-unavailable");
@@ -215,7 +224,7 @@ function assess(host: ActionHost, key: string) {
     scope: { project: r.project, issue: r.issue, repo: r.repo, binding: r.binding,
       workItem: scope?.workItem, projects: scope?.projects.map(p => p.id) },
     sources, phase, inputs, expiresAt: deadline, target,
-    authority: fingerprint([facts.workflow, facts.limits, mandate, inventory]),
+    authority: fingerprint([facts.workflow, facts.limits, control, inventory]),
     policy: policies.map(p => ({ action: p.action, mode: p.mode, revision: p.policyRevision })),
     evidence: fingerprint(evidence),
   };
@@ -271,6 +280,7 @@ export function actionService(host: ActionHost) {
     const provenance = disclose ? current.sources.view : undefined;
     return {
       ...view, provenance, classification: provenance?.categories ?? [],
+      calls: projectCalls(host, reader, item, labels, current?.sources.refs),
       user: label(current?.initiator.user), service: label(current?.service),
       provider: label(current?.inputs.provider), model: label(current?.inputs.model),
       sources: disclose ? visible(allowed.flatMap(d => d.sources.refs.map(r => r.id))) : [],
@@ -285,11 +295,12 @@ export function actionService(host: ActionHost) {
   async function dispatch(key: string) {
     let attempted = false;
     try {
-      const { cfg, descriptor: d, summary } = assess(host, key);
+      const { cfg, descriptor: d, summary, record: r } = assess(host, key);
       const { append } = actionJournal(cfg.dataDir);
       const references = {
         format: "factory-action-event/v1" as const, request: fingerprint(d.request),
         decision: randomUUID(), correlation: fingerprint(d.correlation),
+        call: callContext(r, d.sources.refs, d.phase),
         sources: d.sources.refs.map(ref => fingerprint(ref)),
         descriptor: fingerprint(d), actor: fingerprint(d.initiator), service: fingerprint(d.service),
         item: fingerprint(d.scope.workItem ?? null), scope: fingerprint(d.scope), policy: fingerprint(d.policy), evidence: d.evidence,

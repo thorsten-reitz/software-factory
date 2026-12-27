@@ -26,7 +26,7 @@ const realFetch = globalThis.fetch;
 
 const tmp = () => mkdtempSync(join(tmpdir(), "sf-test-"));
 const cfg = (extra: Partial<Config> = {}): Config => ({
-  repos: [], label: "factory", maxParallel: 1, model: "opus", workflow: "starter-kit", pollSeconds: 60,
+  repos: ["a/b"], label: "factory", maxParallel: 1, model: "opus", workflow: "starter-kit", pollSeconds: 60,
   jobTimeoutMinutes: 90, image: "x", dataDir: tmp(), containerMemory: "3g", maxReworks: 2, ...extra,
 });
 const c = (login: string, body: string) => ({ author: { login }, body, createdAt: "2026-11-11T10:00:00Z" });
@@ -684,7 +684,7 @@ test("Fortsetzung übergibt RESUME=1 und verweist im Prompt auf den Arbeitsstand
 
 test("Englisches Projekt: FACTORY_LANGUAGE und Prompt auf Englisch, Kommentare der Factory auf Englisch", async () => {
   setupFiles["en/app"] = '{"language": "en", "install": "npm ci"}';
-  const config = cfg();
+  const config = cfg({ repos: ["en/app"] });
   calls.length = 0;
   await launch(config, "en/app", issue([]) as any, "check", "new");
   const run = calls.find((x) => x.cmd[0] === "docker" && x.cmd[1] === "run");
@@ -707,7 +707,7 @@ test("Englisches Projekt: FACTORY_LANGUAGE und Prompt auf Englisch, Kommentare d
 });
 
 test("Projekt ohne Sprachangabe bleibt deutsch", async () => {
-  const config = cfg();
+  const config = cfg({ repos: ["alt/projekt"] });
   calls.length = 0;
   await launch(config, "alt/projekt", issue([]) as any, "check", "new");
   assert.ok(calls.find((x) => x.cmd[0] === "docker" && x.cmd[1] === "run")?.cmd.includes("FACTORY_LANGUAGE=de"));
@@ -2583,7 +2583,7 @@ test("Triage: nimmt nie einen Platz, den ein Issue braucht; läuft nur mit Plät
 
 /** Beendet einen Triage-Lauf mit dieser Urteilsdatei (oder ohne) und gibt Kommentare, Zustände und Messung zurück */
 async function finishTriageWith(verdict: string | null, extra: Partial<TriageContainer> = {}, reason?: any) {
-  const config = cfg({ repos: ["a/b"] });
+  const config = cfg({ repos: ["a/b"], allowedUsers: ["alex"] });
   const work = triageWorkDir(config, "a/b");
   mkdirSync(work, { recursive: true });
   mkdirSync(triageStateDir(config), { recursive: true });
@@ -3150,6 +3150,9 @@ test("Abhängen: Vorschauen von Repos, die nicht mehr in repos stehen, beendet d
     const lines = await captureLog(() => pruneDetachedPreviews(cfg({ repos: ["a/b"] })));
     assert.deepEqual(removed, ["sf-preview-x-y-3"], "nur die Vorschau des abgehängten Repos");
     assert.ok(lines.some((l) => l.event === "preview:stopped" && l.repo === "x/y"));
+    const held = await captureLog(() => pruneDetachedPreviews(cfg({ repos: ["a/b"], securityProfiles: { mode: "managed" } })));
+    assert.deepEqual(removed, ["sf-preview-x-y-3", "sf-preview-a-b-4"]);
+    assert.ok(held.some(l => l.event === "preview:stopped" && l.repo === "a/b" && l.reason === "policy"));
   } finally { (globalThis as any).Bun.spawn = spawn; }
 });
 

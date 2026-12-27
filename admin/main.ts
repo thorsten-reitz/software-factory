@@ -20,6 +20,7 @@ import { getState, setFactoryLogin } from "../runner/issues.ts";
 import { requestRecovery, sessionViews } from "./session-recovery.ts";
 import { exportFailure, exportGitHub, exportHistory, sessionExport } from "./session-export.ts";
 import { listPreviews, previewLink } from "../runner/previews.ts";
+import { executionStatus, manualImprovementAllowed } from "../runner/agent-gate.ts";
 import { REPO_NAME, isPaused, loadConfig, type Config } from "../runner/config.ts";
 import { redact } from "../runner/jobfiles.ts";
 import { configureGitHub, run } from "../runner/shell.ts";
@@ -397,6 +398,7 @@ export async function requestRepoAction(cfg: Config, login: string, body: any, n
 
 export function requestImprove(cfg: Config, login: string): Outcome {
   if (!cfg.factoryRepo) return { status: 409, body: { error: "no-factory-repo" } };
+  if (!manualImprovementAllowed(cfg)) return { status: 409, body: { error: "agent-held" } };
   mkdirSync(cfg.dataDir, { recursive: true });
   writeFileSync(join(cfg.dataDir, "improve-requested"), "");
   log("admin:action", { login, action: "improve", result: "requested" });
@@ -445,6 +447,7 @@ export async function requestTriage(cfg: Config, login: string, body: any): Prom
     log("admin:action", { login, action: "triage", repo, result: "refused", reason: "paused" });
     return { status: 409, body: { error: "paused" } };
   }
+  if (executionStatus(cfg, repo) === "held") return { status: 409, body: { error: "agent-held" } };
   const all = body?.all === true;
   const pr = body?.pr;
   if (!all && (!Number.isSafeInteger(pr) || pr <= 0)) return { status: 400, body: { error: "bad-pr" } };
@@ -659,7 +662,7 @@ export function withProgress(cfg: Config, card: RepoCard, runs: Run[], data: { m
 export function withRepoState(cfg: Config, card: RepoCard): RepoCard {
   const p = isPaused(cfg, card.repo) ? cfg.paused![card.repo] : null;
   const incidentProjects = Object.entries(cfg.incidents?.projects ?? {}).filter(([, r]) => r === card.repo).map(([name]) => name);
-  return { ...card, paused: p ? { by: typeof p?.by === "string" ? p.by : null, at: typeof p?.at === "string" ? p.at : null } : null, incidentProjects };
+  return { ...card, execution: executionStatus(cfg, card.repo), paused: p ? { by: typeof p?.by === "string" ? p.by : null, at: typeof p?.at === "string" ? p.at : null } : null, incidentProjects };
 }
 
 // ---------- Statistik und Zeitleiste ----------
@@ -717,6 +720,8 @@ export async function status(cfg: Config, login: string) {
     runner: { ...runner, pid: state.pid ?? null, startedAt: state.startedAt ?? null, tickAt: state.tickAt ?? null, pollSeconds: cfg.pollSeconds },
     version, repos: cfg.repos, statDays: STAT_DAYS, dockerError, slots: cfg.maxParallel,
     runs: active.runs.map((r) => ({ ...r, stopping: stopping.has(r.name) })), improve: active.improve, triage: active.triage,
+    improvementHeld: !!cfg.factoryRepo && !manualImprovementAllowed(cfg),
+    scheduleHeld: !!cfg.improve?.everyDays,
     board: { total: cards.total, repos: cards.repos.map((c) => withLanes(withRepoState(cfg, withHealth(withActions(cfg, withTriage(cfg, withProgress(cfg, withHolds(cfg, withPreviews(cfg, c, previews)), active.runs, progressData))))))) },
     health: {
       githubApps: Object.entries(cfg.githubApps ?? {}).map(([owner, app]) => ({
@@ -736,7 +741,7 @@ export async function status(cfg: Config, login: string) {
     incidents: !!cfg.incidents?.enabled,
     action,
     can: {
-      rollout: idle && !busy, back: idle && !busy && !!version.back, restart: idle && !busy, improve: !!cfg.factoryRepo,
+      rollout: idle && !busy, back: idle && !busy && !!version.back, restart: idle && !busy, improve: manualImprovementAllowed(cfg),
       stop: runner.health === "running",
       // Triage-Knöpfe nur für Logins, denen der Runner vertraut (#79)
       triage: triageAllowed(cfg, login),
@@ -820,7 +825,7 @@ export function createHandler(getConfig: (strict?: boolean) => Config, github = 
     const url = new URL(req.url);
     if ((req.method === "GET" && ["/workspace/projects", "/workspace/item", "/workspace/work", "/workspace/action",
         "/workspace/security", "/workspace/answer/status"].includes(url.pathname)) ||
-        (req.method === "POST" && ["/workspace/answer/preview", "/workspace/answer/confirm"].includes(url.pathname))) {
+        (req.method === "POST" && ["/workspace/answer/preview", "/workspace/answer/confirm", "/workspace/limits"].includes(url.pathname))) {
       const result = await workspaceQuery(() => getConfig(true), req, url, readIssues, adminSecret, queue, loadPolicy);
       return json(result.status, result.body);
     }

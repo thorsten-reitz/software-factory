@@ -1,3 +1,4 @@
+import { legacyEffects } from "./agent-gate.ts";
 import { createHash } from "node:crypto";
 import type { Config, Comment, Container, Issue, Phase } from "./config.ts";
 import { comment, isFactoryComment, MARK, setStage, setState, stageOf, type IssueState } from "./issues.ts";
@@ -134,6 +135,9 @@ export type Delivery = { attempt: string; stage: string; marker: string; text: s
   report?: import("./report-publication.ts").Publication };
 export const RESEND_MS = 3 * 60_000;
 export async function deliver(cfg: Config, repo: string, issue: Issue, state: IssueState, now = Date.now()) {
+  return legacyEffects(cfg, repo, state.active?.sessionId ?? state.lastSession, () => send(cfg, repo, issue, state, now));
+}
+async function send(cfg: Config, repo: string, issue: Issue, state: IssueState, now: number) {
   const d = state.delivery!;
   if (d.report) throw Error("Report requires guarded delivery");
   const save = () => setState(cfg, repo, issue.number, state);

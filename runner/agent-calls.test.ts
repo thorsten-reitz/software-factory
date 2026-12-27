@@ -1,0 +1,246 @@
+import assert from "node:assert/strict";
+import { renameSync } from "node:fs";
+import { join } from "node:path";
+import { test, type TestContext } from "node:test";
+import { historyScope } from "../admin/workspace-links.ts";
+import { recordingAgent } from "./agent-calls.ts";
+import { resolveMandate, validExecution, type AgentJob, type AgentMandate } from "./agent-mandates.ts";
+import { agentRoutes, routeStatus, type AgentRoute } from "./agent-routes.ts";
+import { actionFixture } from "./security-action-fixture.ts";
+import { a, b, ra } from "./security-adoption-fixture.ts";
+import { guide } from "./security-source-fixture.ts";
+import { digest } from "./security-manifest.ts";
+import { derivativeRecord, sourceRef } from "./security-provenance.ts";
+import type { ActionFacts } from "./security-actions.ts";
+
+const installation = { deployment: "test" as const, target: "off-east" };
+const model = "example-model";
+const service = "recording-assistant";
+const job: AgentJob = { ...installation, job: "triage", trigger: "dependency-update", service,
+  repo: ra, projects: [a], session: "session-42" };
+const improve: AgentJob = { ...job, job: "improvement", trigger: "schedule" };
+function grant(job: AgentJob, now: number): AgentMandate {
+  return {
+    ...job, revision: "1", review: "SEC-42", validFrom: now, expiresAt: now + 5000,
+    reads: ["road-guide"], operations: ["source-read", "model", "transfer"], tools: [],
+    models: ["example-assistant/example-model"], destinations: ["example-review-space"], audiences: ["engine-team"],
+  };
+}
+
+test("#180 unique job and deployment match, all linked projects, narrower repository and session bounds", () => {
+  const m = grant(job, 1000);
+  assert.deepEqual(resolveMandate([m], job, 1000), m);
+  assert.equal(resolveMandate([], job, 1000), undefined);
+  assert.equal(resolveMandate([m, { ...m, revision: "2" }], job, 1000), undefined);
+  for (const patch of [
+    { service: "operator" }, { job: "improvement" }, { trigger: "schedule" }, { deployment: "production" },
+    { target: "off-west" }, { repo: "off-demo/portal" }, { session: "session-43" }, { projects: [a, b] },
+  ]) assert.equal(resolveMandate([m], { ...job, ...patch } as AgentJob, 1000), undefined);
+  for (const patch of [
+    { validFrom: 1001 }, { expiresAt: 1000 }, { revoked: true }, { review: "" },
+    { operations: ["merge"] }, { operations: ["deploy"] }, { models: ["*"] }, { tools: ["shell"] },
+    { reads: ["*"] }, { projects: [a, a] }, { unexpected: true }, { audiences: undefined },
+  ]) assert.equal(resolveMandate([{ ...m, ...patch }] as AgentMandate[], job, 1000), undefined);
+  const { repo, session, ...project } = m;
+  assert.deepEqual(resolveMandate([project], { ...job, session: "new" }, 1000), project);
+  assert.equal(validExecution({ ...installation, mandates: [m], credentials: true }), false);
+  assert.equal(validExecution({ ...installation, mandates: [m, grant(improve, 1000)] }), true);
+});
+
+async function example(t: TestContext, independent?: AgentJob) {
+  const f = await actionFixture(t);
+  const mandate = grant(independent ?? job, f.now());
+  f.cfg.agentExecution = { ...installation, mandates: independent ? [mandate] : [] };
+  const steps: { key: string; route: AgentRoute }[] = [];
+  const records = new Map<string, ActionFacts>();
+  const lookup = f.host.lookup;
+  f.host.lookup = key => records.get(key) ?? lookup(key);
+  const handling = f.documents.live.get("road-guide")!.handling;
+  function derive(facts: ActionFacts, kind: "summary" | "model-output", id: string, content: string) {
+    const source = f.documents.registry.get("road-guide")!;
+    const row = derivativeRecord({ id, kind, inputs: [facts.root], content, revision: "1",
+      authority: source.authority, scope: source.scope, handling });
+    f.documents.registry.set(id, row);
+    f.documents.live.set(id, { ...row, access: true });
+    facts.record.payload = Buffer.from(content);
+    facts.root = sourceRef(row);
+    facts.evidence[0].inputs.payloadDigest = row.fingerprint;
+  }
+  function add(route: AgentRoute, key: string = route) {
+    const facts = structuredClone(f.facts);
+    const r = facts.record;
+    if (independent) r.initiator = { job: independent.job };
+    r.operation = agentRoutes[route];
+    r.request = "request-" + key;
+    const disclosure = facts.evidence[0];
+    if (route !== "model") {
+      delete r.model;
+      delete r.provider;
+      delete disclosure.inputs.model;
+      delete disclosure.inputs.provider;
+    }
+    if (route === "source" || route === "read-issue") {
+      delete r.audience;
+      delete r.destination;
+      delete facts.target;
+    }
+    if (route === "read-issue" || route === "write-note") {
+      r.tool = route;
+      facts.inventory.tools.push(route);
+      const text = JSON.stringify({ number: r.issue });
+      r.args = Buffer.from(text);
+      facts.argumentRoot = f.documents.attach("argument", text, handling);
+    }
+    facts.evidence.push({
+      ...disclosure, source: "example:access-reviews", measure: { id: "TOM-ACCESS-REVIEW", revision: 1 },
+      inputs: { resource: ra, grantRevision: r.binding },
+    }, {
+      ...disclosure, source: "example:ci-results", kind: "machine-check", measure: { id: "TOM-CHANGE", revision: 1 },
+      inputs: { sourceRevision: r.sourceRevision, artefactDigest: digest(r.payload) },
+    });
+    steps.push({ route, key });
+    records.set(key, facts);
+    return facts;
+  }
+  function start() {
+    const agent = recordingAgent(f.host, steps, independent);
+    assert.ok(agent.ready, JSON.stringify(agent));
+    return agent;
+  }
+  return { ...f, steps, add, start, mandate, derive };
+}
+
+test("#180 a lost host session record blocks a prepared call and a fresh preflight", async t => {
+  const f = await example(t);
+  f.add("model");
+  const agent = f.start();
+  renameSync(join(f.cfg.dataDir, "agent-limits"), join(f.cfg.dataDir, "held-limits"));
+  assert.equal((await agent.dispatch("model")).status, "deny");
+  assert.equal(agent.receipts().length, 0);
+  assert.equal(recordingAgent(f.host, f.steps).ready, false);
+});
+
+test("#180 the controlled OFF receiver matches the UI and API, with a separate claim per observed effect", async t => {
+  const f = await example(t);
+  const cases: AgentRoute[] = ["source", "model", "read-issue", "write-note", "report", "handover"];
+  for (const route of cases) f.add(route);
+  const held = f.add("handover", "exact");
+  held.target!.publication = true;
+  const agent = f.start();
+  assert.equal(agent.inspect("model").status, f.service.inspect(model).status);
+  const panel = async () => {
+    const query = new URLSearchParams({
+      revision: f.revision, scope: historyScope("owner", f.revision), repo: ra, project: a, model,
+    });
+    const res = await f.handle(new Request("https://factory.example.org/workspace/security?" + query,
+      { headers: { "x-forwarded-user": "owner" } }));
+    assert.equal(res.status, 200);
+    return (await res.json()).agent;
+  };
+  assert.equal((await panel()).status, "allow");
+  for (const key of cases) {
+    const result = await agent.dispatch(key);
+    assert.equal(result.status, "allow", key + ": " + JSON.stringify(result));
+    assert.equal("pending" in result && result.pending, false);
+  }
+  assert.deepEqual((await agent.dispatch("exact")).reasons, ["publication"]);
+  assert.equal(agent.receipts().length, cases.length);
+  assert.ok(agent.receipts().every(r => r.bytes === Buffer.byteLength(guide) && r.digest === digest(guide)));
+  assert.ok(agent.receipts().some(r => r.route === "read-issue" && r.arguments));
+  assert.equal(f.received.length, 0); // No passthrough to any caller-supplied transport.
+  const ui = await panel();
+  assert.equal(ui.observed, cases.length);
+  assert.equal(ui.changes, 3);
+  assert.deepEqual(ui.calls.map((c: { group: string }) => c.group).sort(),
+    ["changes", "changes", "changes", "held", "reads", "reads", "sends"]);
+  assert.deepEqual((await agent.dispatch("report")).reasons, ["claimed"]);
+  assert.equal(agent.receipts().length, cases.length);
+});
+
+test("#180 no fallback to a shell, alternate tool, provider, audience, unreviewed report or action request", async t => {
+  const f = await example(t);
+  const facts = f.add("model");
+  const report = f.add("report");
+  const tool = f.add("read-issue");
+  const agent = f.start();
+  for (const key of ["subprocess", "deploy", "hook", "constructor", "continue", "export", "approve", "merge", "shell"]) {
+    assert.equal((await agent.dispatch(key)).status, "deny");
+    assert.equal(recordingAgent(f.host, [{ key: "model", route: key as AgentRoute }]).ready, false);
+  }
+  for (const patch of [{ model: "review-model" }, { provider: "unknown" }, { destination: "elsewhere" },
+    { audience: "public" }, { operation: "continue" }, { service: "operator" }]) {
+    const saved = facts.record;
+    facts.record = { ...saved, ...patch } as typeof saved;
+    assert.equal((await agent.dispatch("model")).status, "deny");
+    facts.record = saved;
+  }
+  tool.record.args = Buffer.from('{"number":42,"hook":"extra"}');
+  assert.equal((await agent.dispatch("read-issue")).status, "deny");
+  report.target!.audience = report.record.audience = "public";
+  assert.equal((await agent.dispatch("report")).status, "deny");
+  assert.equal(agent.receipts().length, 0);
+  assert.equal(f.received.length, 0);
+  const stopped = f.add("write-note");
+  stopped.phase = "check";
+  assert.equal(recordingAgent(f.host, [{ key: "write-note", route: "write-note" }]).ready, false);
+});
+
+test("#180 a dependency job rechecks its own mandate at every step, including after claiming a publication", async t => {
+  const f = await example(t, job);
+  f.add("model");
+  f.derive(f.add("triage"), "model-output", "recommendation", "Review the new dependency.");
+  f.mandate.reads.push("recommendation");
+  const agent = f.start();
+  assert.equal((await agent.dispatch("model")).status, "allow");
+  const cfg = f.cfg.agentExecution!;
+  cfg.mandates = [grant(improve, f.now())];
+  assert.deepEqual((await agent.dispatch("triage")).reasons, ["mandate"]);
+  cfg.mandates = [{ ...f.mandate, reads: ["unrelated"] }];
+  assert.equal((await agent.dispatch("triage")).status, "deny");
+  cfg.mandates = [f.mandate];
+  const lookup = f.host.lookup;
+  let n = 0;
+  f.host.lookup = key => {
+    if (++n === 2) f.mandate.revoked = true;
+    return lookup(key);
+  };
+  assert.deepEqual((await agent.dispatch("triage")).reasons, ["changed"]);
+  assert.deepEqual(agent.receipts().map(r => r.route), ["model"]);
+  assert.equal(f.received.length, 0);
+});
+
+test("#180 triage can recommend, improvement requires approved summaries, neither has a general-purpose write", async t => {
+  for (const task of [job, improve]) {
+    const f = await example(t, task);
+    const facts = f.add(task.job);
+    assert.equal(recordingAgent(f.host, f.steps, task === job ? improve : job).ready, false);
+    assert.equal(recordingAgent(f.host, f.steps, task).ready, false); // raw guide
+    if (task === improve) f.derive(facts, "summary", "approved-summary", "Checked connectivity.");
+    f.derive(facts, "model-output", "proposal", "Review the proposed update.");
+    f.mandate.reads.push("proposal");
+    if (task === improve) {
+      assert.equal(recordingAgent(f.host, f.steps, task).ready, false); // unapproved summary
+      f.mandate.reads.push("approved-summary");
+    }
+    const agent = f.start();
+    assert.equal((await agent.dispatch(task.job)).status, "allow");
+    assert.deepEqual(agent.receipts().map(r => r.route), [task.job]);
+    f.add("report");
+    assert.equal(recordingAgent(f.host, f.steps, task).ready, false);
+    f.cfg.agentExecution!.deployment = "production";
+    assert.equal(recordingAgent(f.host, f.steps, task).ready, false);
+  }
+});
+
+test("#180 every supported route is a test recording, never an unmediated or live deployment", () => {
+  assert.deepEqual(Object.keys(agentRoutes).sort(), [
+    "handover", "improvement", "model", "read-issue", "report", "source", "triage", "write-note",
+  ]);
+  for (const route of Object.keys(agentRoutes)) {
+    assert.equal(routeStatus("recording", "test", route), "recording");
+    for (const env of ["test", "staging", "production"] as const)
+      assert.equal(routeStatus("claude-code", env, route), "unsupported");
+    assert.equal(routeStatus("recording", "staging", route), "unsupported");
+    assert.equal(routeStatus("recording", "production", route), "unsupported");
+  }
+});

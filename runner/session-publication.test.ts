@@ -35,7 +35,8 @@ function fixture(t: TestContext) {
   } as Config;
   const store = new SessionStore(dataDir);
   const state = { denied: false, offline: false, changed: false, strictError: false, publicSource: false, publicTarget: false,
-    duringRead: () => {}, logins: new Set(["alice"]), refuseWrite: "" };
+    duringRead: () => {}, onBase: () => {}, afterWrite: () => {},
+    logins: new Set(["alice"]), refuseWrite: "", base: tip, targetId: 3 };
   const refs = new Map<string, string>();
   const writes: { repo: string; path: string; body: any }[] = [];
   const pulls: any[] = [], folders = new Map([["f".repeat(40), ""]]);
@@ -63,7 +64,8 @@ function fixture(t: TestContext) {
       assert.equal(new Headers(init.headers).get("Authorization"), "Bearer PRIVATE_" + repo);
       if (!path) {
         const pub = repo === docs ? state.publicTarget : state.publicSource;
-        return Response.json({ id: [src, other, docs].indexOf(repo) + 1, full_name: repo, default_branch: state.changed ? "dev" : "main",
+        return Response.json({ id: repo === docs ? state.targetId : [src, other].indexOf(repo) + 1, full_name: repo,
+          default_branch: state.changed ? "dev" : "main",
           visibility: pub ? "public" : "private", private: !pub, disabled: false, archived: false });
       }
       if (path.startsWith("/collaborators/")) {
@@ -76,6 +78,7 @@ function fixture(t: TestContext) {
         const body = JSON.parse(String(init.body));
         if (path === state.refuseWrite) return Response.json({ message: "PRIVATE_ERROR" }, { status: 422 });
         writes.push({ repo, path, body });
+        state.afterWrite();
         if (path === "/git/trees") return Response.json({ sha: "f".repeat(40) });
         if (path === "/git/commits") return Response.json({ sha: commit });
         if (path === "/git/refs") { refs.set(repo + "/" + body.ref, body.sha); return Response.json({}); }
@@ -89,7 +92,8 @@ function fixture(t: TestContext) {
         repo.split("/")[0] + ":" + p.head.ref === searchParams.get("head")));
       if (path.startsWith("/git/ref/")) {
         const ref = path.replace("/git/ref/", "refs/");
-        const sha = ref === "refs/heads/main" ? tip : refs.get(repo + "/" + ref);
+        if (ref === "refs/heads/main") state.onBase();
+        const sha = ref === "refs/heads/main" ? state.base : refs.get(repo + "/" + ref);
         return sha ? Response.json({ ref, object: { sha, type: "commit" } }) : new Response(null, { status: 404 });
       }
       if (path === "/git/commits/" + tip) return Response.json({ sha: tip, tree: { sha: tree } });
@@ -363,6 +367,64 @@ test("#112 changing a reviewed input, permissions or configuration invalidates c
   await refuse();
   await refuse();
   assert.deepEqual(writes, []);
+});
+
+test("#180 the reviewed revision, full target audience and both policy scopes bind a legacy PR export", async t => {
+  const { cfg, state, session, writes } = fixture(t);
+  const { get, post } = session();
+  cfg.securityProfiles = { mode: "off" };
+  const { target, token } = await post("preview");
+  assert.equal(target.revision, tip);
+  state.base = "d".repeat(40);
+  assert.equal((await post("publish", { token })).status, 409);
+  state.base = tip;
+  cfg.securityProfiles.requiredSources = { engineering: "mandatory" };
+  assert.deepEqual((await post("options")).destinations.map((d: any) => d.name), ["here"]);
+  assert.equal((await post("publish", { token })).status, 409);
+  cfg.securityProfiles.requiredSources = { software: "mandatory" };
+  assert.equal((await get())[0].canExport, undefined);
+  assert.equal((await post("publish", { token })).status, 409);
+  cfg.securityProfiles = { mode: "off" };
+  state.duringRead = () => { state.publicTarget = true; };
+  assert.equal((await post("publish", { token })).status, 409);
+  state.publicTarget = false;
+  state.onBase = () => { cfg.allowedUsers = []; };
+  const preview = await post("preview");
+  assert.equal(preview.status, 409);
+  assert.equal(preview.files, undefined);
+  assert.deepEqual(writes, []); // no proposed tree, commit, branch or PR
+});
+
+test("#180 every later export step rechecks access, target, session, files and confirmation lifetime", async t => {
+  t.mock.method(console, "log", () => {});
+  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+  for (const count of [1, 2, 3]) {
+    for (const change of ["source", "origin", "installation", "permission", "identity", "visibility", "path", "files", "policy", "expiry"]) {
+      const { cfg, state, session, store, writes } = fixture(t);
+      cfg.language = "en";
+      const { sessionId, post } = session();
+      const { token } = await post("preview");
+      assert.ok(token);
+      state.afterWrite = () => {
+        if (writes.length !== count) return;
+        if (change === "source") cfg.allowedUsers = [];
+        if (change === "origin") state.publicSource = true;
+        if (change === "installation") cfg.githubApps!.software.installationId++;
+        if (change === "permission") state.denied = true;
+        if (change === "identity") state.targetId++;
+        if (change === "visibility") state.publicTarget = true;
+        if (change === "path") cfg.sessionExportDestinations!.shared.path = "changed/{repo}";
+        if (change === "files") writeFileSync(join(store.path(sessionId), "decisions.md"), "# Decisions\nUpdated.");
+        if (change === "policy") cfg.securityProfiles = { mode: "managed" };
+        if (change === "expiry") t.mock.timers.tick(15 * 60_000);
+      };
+      const result = await post("publish", { token });
+      assert.equal(result.status, 409, change);
+      assert.match(result.error, /Files may already be visible/);
+      assert.equal(writes.length, count, change);
+      assert.equal(receipt(cfg, src, sessionId, docs)?.url, undefined);
+    }
+  }
 });
 
 test("#112 a lost PR response keeps the original requester when a second operator reconciles it", async t => {

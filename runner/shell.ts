@@ -1,6 +1,16 @@
+import { AsyncLocalStorage } from "node:async_hooks";
 import type { Config } from "./config.ts";
 import { appFor, appTokenIssuer, type GitHubAuth, type TokenPermissions } from "./github-app.ts";
 import { redact } from "./jobfiles.ts";
+
+// Keep a runner's host checks across asynchronous calls, including GitHub
+// authentication. Nested publication paths may narrow, never replace them.
+const checks = new AsyncLocalStorage<(target?: string) => void>();
+export function checkedEffects<T>(guard: (target?: string) => void, work: () => T): T {
+  const parent = checks.getStore();
+  guard();
+  return checks.run(parent ? target => { parent(target); guard(target); } : guard, work);
+}
 
 // Software Factory – Runner: Log-Zeilen und externe Befehle (gh, docker, git)
 
@@ -69,7 +79,10 @@ export async function gh(args: string[], input?: string, target = githubTarget(a
 
 // Keep every page of one request on its own host configuration.
 export async function ghWithConfig(cfg: typeof githubConfig, args: string[], input?: string, target = githubTarget(args)) {
+  const guard = checks.getStore();
+  guard?.(target);
   const auth = target ? await issueAppToken(cfg, target) : undefined;
+  if (target) guard?.(target);
   if (!auth) return run(["gh", ...args], { input });
   try {
     return await run(["gh", ...args], { input, env: {
@@ -100,4 +113,7 @@ export function appGitIdentity(repo: string) {
     return identity ? { author: identity, committer: identity } : undefined;
   });
 }
-export const docker = (args: string[], env?: Record<string, string>, timeoutMs?: number) => run(["docker", ...args], { env, timeoutMs });
+export async function docker(args: string[], env?: Record<string, string>, timeoutMs?: number) {
+  if (["run", "build", "start", "exec"].includes(args[0])) checks.getStore()?.();
+  return run(["docker", ...args], { env, timeoutMs });
+}

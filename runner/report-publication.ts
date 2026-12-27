@@ -1,3 +1,4 @@
+import { legacyEffects, requireLegacy } from "./agent-gate.ts";
 import { randomUUID } from "node:crypto";
 import type { Comment, Config, Container, Issue } from "./config.ts";
 import { syncBoard } from "./board.ts";
@@ -44,6 +45,7 @@ export function reportPull(cfg: Config, c: Container, ref: Reservation, event: R
 export async function prepareReport(cfg: Config, c: Container, ref: Reservation, event: ReportEvent, language: string,
   remote: Remote, compare = gh): Promise<Delivery> {
   const { repo, issue: n, phase } = c, r = ref.reporting!;
+  requireLegacy(cfg, repo, ref.sessionId);
   const issue = openIssue(cfg, repo, n, remote);
   const from = phase === "check" ? "checking" : phase === "build" ? "working" : "accepting";
   if (stageOf(issue) !== from || reportIdentity(cfg, repo) !== r.identity) throw Error("Report superseded");
@@ -88,7 +90,12 @@ export function currentReport(cfg: Config, repo: string, issue: Issue, gate: Non
 // Write the evidence first. Each destination has its own uncertainty window. A retry
 // checks both receipts and the current target before making any remaining writes.
 export async function deliverReport(cfg: Config, repo: string, n: number, now = Date.now()) {
-  const state = getState(cfg, repo, n), d = state.delivery, pub = d?.report;
+  const state = getState(cfg, repo, n);
+  return legacyEffects(cfg, repo, state.lastSession, () => publish(cfg, repo, n, state, now));
+}
+
+async function publish(cfg: Config, repo: string, n: number, state: IssueState, now: number) {
+  const d = state.delivery, pub = d?.report;
   if (!pub || !d || state.active || state.restoreHold || reportIdentity(cfg, repo) !== pub.identity)
     throw Error("No matching controller publication");
   const remote = await reportRemote(repo, n);

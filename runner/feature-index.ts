@@ -1,6 +1,7 @@
 // Software Factory – Runner: Feature-Status in features/INDEX.md nach dem Merge
 
 import type { Config } from "./config.ts";
+import { legacyGate } from "./agent-gate.ts";
 import { appGitIdentity, log, gh } from "./shell.ts";
 import { texts, projectLanguage } from "./language.ts";
 
@@ -179,6 +180,7 @@ async function indexPullRequest(repo: string, base: string, text: string, messag
  * nächsten Bau (off-engine#56).
  */
 export async function syncIndex(cfg: Config, repo: string, merged: { number: number; body?: string }[] = []) {
+  if (!legacyGate(cfg, repo).allowed) return;
   const state = indexSync.get(repo) ?? { at: 0, direct: true };
   if (!merged.length && Date.now() - state.at < INDEX_SYNC_MS) return;
   indexSync.set(repo, { ...state, at: Date.now() });

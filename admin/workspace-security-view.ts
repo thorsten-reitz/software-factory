@@ -1,4 +1,5 @@
 import { AGENT_SECURITY_CSS, AGENT_SECURITY_JS } from "./workspace-action-security-view.ts";
+import { CALLS_CSS, CALLS_JS } from "./workspace-calls-view.ts";
 
 // Only the server's inspection projection reaches this view. No catalogue,
 // evidence, eligibility rules or general-purpose Markdown renderer here.
@@ -168,6 +169,7 @@ window.workspaceSecurity = (() => {
   }
   function note(text) { return el("div", text, "sec-note"); }
   ${AGENT_SECURITY_JS}
+  ${CALLS_JS}
 
   // Shared by Projects and the owner's read-only detail. The status is a
   // host decision. Neither project labels nor the browser select a policy.
@@ -415,7 +417,10 @@ window.workspaceSecurity = (() => {
           choices.set(name, value);
           load(false);
         }) : null;
+        const calls = data.agent?.calls ?? data.calls;
+        if (calls?.length) actions.prepend(recordedCalls(calls, lang, query, saved, () => load(false)));
         if (agent) actions.prepend(agent.box);
+        if (!preview && data.runtime) actions.prepend(el("div", callLabels[lang].runtime[data.runtime], "sec-runtime"));
         previewButton.hidden = !preview && !data.actions.some(a => a.projects.some(p => p.mode === "managed"));
         // Re-evaluate on the server at a known expiry, even on a quiet page.
         // A slow response never adds extra validity to a cached check.
@@ -462,6 +467,7 @@ window.workspaceSecurity = (() => {
 
 export const SECURITY_CSS = `
 ${AGENT_SECURITY_CSS}
+${CALLS_CSS}
 .sec { min-width:0; flex-basis:100%; max-width:100%; font-size:.9375rem; line-height:1.5 }
 .item-card > .sec { margin:.65rem 0 1rem }
 .sec button { display:inline-flex; align-items:center; gap:.55rem; min-height:2.6rem; max-width:100%; padding:.45rem .72rem; font:inherit; font-weight:600; color:var(--accent); background:var(--tile); border:1px solid var(--line); border-radius:.5rem; cursor:pointer; overflow-wrap:anywhere }

@@ -8,6 +8,7 @@
 // über die Git-Datenbank-API (Ausnahme in docs/decisions/runner-writes-no-code.md). Er merged nie, das CI-Gate und
 // Agent-Läufe gelten nur für Issue-Branches factory/<nr>.
 
+import { legacyEffects, legacyGate } from "./agent-gate.ts";
 import { readFileSync, renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { type Config, isPaused } from "./config.ts";
@@ -294,7 +295,7 @@ export const BUMP_CHECK_MS = 60 * 60_000;
 let checkedAt = 0;
 export const resetBumpCheck = () => { checkedAt = 0; };
 
-export type BumpOutcome = "off" | "none" | "current" | "pinned" | "closed" | "open" | "opened" | "updated" | "paused" | "error";
+export type BumpOutcome = "held" | "off" | "none" | "current" | "pinned" | "closed" | "open" | "opened" | "updated" | "paused" | "error";
 
 /**
  * Bump-PRs für alle beobachteten Repos und das Factory-Repo. Höchstens einmal pro Stunde (`force`: sofort). Ein Repo, das
@@ -302,7 +303,7 @@ export type BumpOutcome = "off" | "none" | "current" | "pinned" | "closed" | "op
  */
 export async function pipelinesPass(cfg: Config, hub: Hub = ghHub, now = Date.now(), force = false): Promise<Record<string, BumpOutcome>> {
   const src = pipelinesRepoOf(cfg);
-  if (!src) return {};
+  if (!src || !legacyGate(cfg, src).allowed) return {};
   if (!force && now - checkedAt < BUMP_CHECK_MS) return {};
   checkedAt = now;
   const state = readBumpState(cfg);
@@ -322,9 +323,10 @@ export async function pipelinesPass(cfg: Config, hub: Hub = ghHub, now = Date.no
     let releases: any[] | null = null;
     const releaseList = async () => (releases ??= await hub.releases(src).catch(() => []));
     for (const repo of repos) {
+      if (!legacyGate(cfg, repo).allowed || !legacyGate(cfg, src).allowed) { out[repo] = "held"; continue; }
       if (isPaused(cfg, repo)) { out[repo] = "paused"; continue; }
       try {
-        out[repo] = await bumpRepo(cfg, hub, src, latest, repo, state, releaseList);
+        out[repo] = await legacyEffects(cfg, repo, undefined, () => bumpRepo(cfg, hub, src, latest!, repo, state, releaseList));
         delete state.logged[repo];
         if (["opened", "updated"].includes(out[repo])) log(`pipelines:${out[repo]}`, { repo, version: latest, pr: state.repos[repo]?.url });
       } catch (e) {

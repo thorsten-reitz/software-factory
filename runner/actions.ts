@@ -22,6 +22,7 @@ import type { Config, Issue } from "./config.ts";
 import { log, gh } from "./shell.ts";
 import { redact } from "./jobfiles.ts";
 import { texts, projectLanguage } from "./language.ts";
+import { legacyEffects, legacyGate } from "./agent-gate.ts";
 import { GITHUB_LOGIN, REQUEST_ID, boardComment, boardMarker, findPr, getState, isTrusted, lastFactoryComment, setState, stageOf } from "./issues.ts";
 import { OPTION_LETTERS, questionOptions } from "./report.ts";
 import { parseIndex, specPath, titleHasId, type IndexRow } from "./feature-index.ts";
@@ -150,7 +151,7 @@ export function readActionRequests(cfg: Config): { file: string; request: Action
 
 /** Warum eine Aktion nichts bewirkt hat (das Board zeigt den Code in der Factory-Sprache und `detail` dahinter) */
 export type ActionReasonCode =
-  | "not-watched" | "untrusted" | "closed" | "stale" | "no-pr" | "options" | "already" | "not-planned" | "no-spec" | "error";
+  | "held" | "not-watched" | "untrusted" | "closed" | "stale" | "no-pr" | "options" | "already" | "not-planned" | "no-spec" | "error";
 export type ActionResult = {
   id: string; repo: string; action: BoardAction; key: string; login: string; requestedAt: string; endedAt: string;
   status: "done" | "refused" | "failed";
@@ -194,7 +195,10 @@ export async function boardActions(cfg: Config) {
       continue;
     }
     let o: Outcome;
-    try { o = await execute(cfg, r); }
+    try {
+      o = legacyGate(cfg, r.repo).allowed
+        ? await legacyEffects(cfg, r.repo, undefined, () => execute(cfg, r)) : refuse("held");
+    }
     catch (e) { o = { status: "failed", reason: { code: "error", detail: cleanText(String(e), 300) } }; }
     const result: ActionResult = {
       id: r.id, repo: r.repo, action: r.action, key: itemKey(r), login: r.login, requestedAt: r.at, endedAt: new Date().toISOString(),

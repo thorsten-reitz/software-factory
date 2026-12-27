@@ -1,0 +1,96 @@
+// Claude Code has its own network, subprocesses and credentials. Never
+// admit a protected call to it, even after a map change or a disabled UI.
+import { lstatSync } from "node:fs";
+import { join } from "node:path";
+import { activeWorkspace } from "../admin/workspace-store.ts";
+import { currentConfig, REPO_NAME, securitySettings, type Config } from "./config.ts";
+import { managedAssignments } from "./security-experiments.ts";
+import { readJournal } from "./security-history.ts";
+import { sessionLimited } from "./agent-limits.ts";
+import { checkedEffects } from "./shell.ts";
+import { routeStatus } from "./agent-routes.ts";
+import { resolveMandate, validExecution, type AgentJob } from "./agent-mandates.ts";
+
+const hold = (reason: string) => ({ allowed: false, reason });
+const legacy = { allowed: true, reason: "legacy" } as const;
+const present = (cfg: Config, name: string) =>
+  !!lstatSync(join(cfg.dataDir, name), { throwIfNoEntry: false });
+
+export function legacyGate(snapshot: Config, repo: string, session?: string) {
+  try {
+    const cfg = currentConfig(snapshot);
+    if (!REPO_NAME.test(repo) || !cfg.dataDir) return hold("unavailable");
+    if (cfg.agentExecution !== undefined && !validExecution(cfg.agentExecution)) return hold("unavailable");
+    if (cfg.agentExecution?.deployment === "test") return hold("recording-only");
+    const settings = securitySettings(cfg.securityProfiles);
+    const required = (r: string) => Object.hasOwn(settings.requiredSources ?? {}, r.split("/")[0].toLowerCase());
+    if (settings.mode === "managed" || required(repo)) return hold("policy");
+    if (session !== undefined && sessionLimited(cfg, session)) return hold("session-limit");
+    if (!present(cfg, "workspace-map")) {
+      // Old hosts have no map. A lost managed installation is different.
+      if (cfg.admin?.workspace?.enabled || Object.keys(cfg.policySources ?? {}).length ||
+          present(cfg, "policy-adoption") || present(cfg, "policy-cache")) return hold("unavailable");
+      return legacy;
+    }
+    const bindings = activeWorkspace(cfg);
+    const linked = bindings.map.projects.filter(p =>
+      p.repositories.some(r => r.toLowerCase() === repo.toLowerCase()));
+    if (linked.some(p => p.repositories.some(required))) return hold("policy");
+    if (!linked.length) return legacy;
+    // Previously governed projects cannot revert to legacy by losing a
+    // source, a binding revision, or access to the policy reader.
+    const history = new Set(readJournal(cfg).events.map(event => event.project));
+    const managed = managedAssignments(cfg, bindings, history);
+    if (linked.some(p => managed.includes(p.id))) return hold("policy");
+    return legacy;
+  } catch { return hold("unavailable"); }
+}
+
+export function executionStatus(cfg: Config, repo: string) {
+  return legacyGate(cfg, repo).allowed ? "legacy" as const : "held" as const;
+}
+
+export function requireLegacy(cfg: Config, repo: string, session?: string) {
+  const result = legacyGate(cfg, repo, session);
+  if (!result.allowed) throw new Error("Agent execution held: " + result.reason);
+}
+
+// The high-level check is repeated at the actual GitHub and Docker
+// boundaries. Also check the resolved target for cross-repository calls.
+export function legacyEffects<T>(cfg: Config, repo: string, session: string | undefined, work: () => T) {
+  return checkedEffects(target => {
+    requireLegacy(cfg, repo, session);
+    if (target && target.includes("/") && target !== repo) requireLegacy(cfg, target);
+  }, work);
+}
+
+// No caller-selected mandate. This preflight cannot grant a container
+// permission even if a reviewed, current mandate would cover a trusted adapter.
+export function unattendedHold(snapshot: Config, job: AgentJob["job"], repo: string, session: string, now = Date.now()) {
+  try {
+    const cfg = currentConfig(snapshot);
+    const host = cfg.agentExecution;
+    if (!host) return "mandate";
+    const { map } = activeWorkspace(cfg);
+    const projects = map.projects.filter(p => p.repositories.includes(repo)).map(p => p.id);
+    const scope: AgentJob = {
+      job, service: job === "triage" ? "factory-triage" : "factory-improvement",
+      trigger: job === "triage" ? "dependency-update" : "schedule",
+      deployment: host.deployment, target: host.target, repo, session, projects,
+    };
+    return resolveMandate(host.mandates, scope, now)
+      ? routeStatus("claude-code", host.deployment, job) : "mandate";
+  } catch { return "unavailable"; }
+}
+
+// The old manual improvement command mounts the entire run archive,
+// including historical repositories. It cannot isolate a protected subset.
+export function manualImprovementAllowed(snapshot: Config) {
+  try {
+    const cfg = currentConfig(snapshot);
+    return !!cfg.factoryRepo && !cfg.agentExecution && !Object.keys(cfg.policySources ?? {}).length &&
+      !Object.keys(cfg.securityProfiles?.requiredSources ?? {}).length &&
+      !["policy-adoption", "policy-cache", "agent-limits"].some(name => present(cfg, name)) &&
+      [cfg.factoryRepo, ...cfg.repos].every(repo => legacyGate(cfg, repo).allowed);
+  } catch { return false; }
+}

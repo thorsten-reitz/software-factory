@@ -104,6 +104,7 @@ export type DepUpdate = {
   triage?: TriageView;
 };
 export type RepoCard = {
+  execution?: "held" | "legacy";
   repo: string; url: string; error: string | null; deploys: Deploy[]; items: BoardItem[];
   progress: IssueRow[]; done: IssueRow[];
   /** Spec je Factory-Issue (Titel beginnt mit der ID einer Zeile in INDEX.md), für Planung und Spec auf der Zeitleiste */

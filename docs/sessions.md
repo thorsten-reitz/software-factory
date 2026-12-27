@@ -108,7 +108,7 @@ Select a destination and optionally supply a short PR description.
 For a build, the available checkboxes depend on both repositories' policies.
 
 Choose **Preview export**. The preview shows the destination, visibility, base
-branch, folder, digest, exclusions and findings. Use the file list to read the
+branch and commit, folder, digest, exclusions and findings. Use the file list to read the
 exact Markdown and JSON. Review every file and the description for confidential
 material, including unusual local paths. Anyone who can read the destination can
 see the new branch even if the PR fails to open. **Create pull request** publishes
@@ -172,6 +172,12 @@ for the login supplied by the authenticated proxy. Keep the Admin service on
 loopback behind that proxy. This flow creates a branch in the destination.
 Fork-only contributions are outside its scope.
 
+The explicit PR flow remains available for ordinary FOSS and Off work. A
+mandatory policy on either repository or a session restriction holds this
+legacy path. This also applies to destinations outside the monitored list.
+The audience includes everyone who can read that repository, including future
+readers. Approval covers the repository identity and visibility at review.
+
 The commit and the PR are titled `docs: add factory session <sessionId>`, so they
 pass a check for conventional commits.
 
@@ -188,14 +194,20 @@ pass a check for conventional commits.
   journalctl -u software-factory-admin -o cat | grep session-export
   ```
 
-- Previews expire after 15 minutes. Changes to access, the destination,
-  visibility, description or reviewed files require a new preview. The host
-  checks access again before writing.
+- Previews expire after 15 minutes. The host rechecks source trust, personal
+  destination permission, repository identity, visibility, base commit, branch,
+  folder, settings and reviewed files before uploading the tree, creating the
+  commit, creating the branch and opening the PR. A change stops the next
+  write. Earlier uploads may remain visible. Review a new preview after an
+  upgrade or a change to the base, selection, files, description or audience.
 - After a refusal choose **Edit selection**. The page asks for the destinations
   again and keeps your options and description if the destination is still
   available.
 - After an interruption, check the session history. If there is no PR link,
-  preview the same selection and publish again. The factory checks
+  inspect the destination for earlier uploads. A host log entry with
+  `publication` set to `unconfirmed` means a write was attempted and the
+  host cannot confirm the complete export. When safe to continue, preview
+  the same selection and publish again. The factory checks
   `factory/export-<sessionId>`, its commit, the files and existing PRs.
   It can finish an interrupted proposal or return the original PR, including a
   closed one. A changed file, conflicting path or unrelated branch stops the

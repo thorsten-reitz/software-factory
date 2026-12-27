@@ -10,6 +10,7 @@ import { actionService, type ActionHost, type ActionFacts, type ActionRecord } f
 import { digest } from "./security-manifest.ts";
 import { policyWorkItem } from "./security-work-item.ts";
 import { localPolicy } from "./security-local.ts";
+import { registerSession } from "./agent-limits.ts";
 
 const demoModels = ["example-model", "review-model", "other-model"];
 const provider = "example-assistant", destination = "example-review-space", audience = "engine-team";
@@ -47,6 +48,7 @@ export async function actionFixture(t?: TestContext) {
       at: f.now(), reviewer: "author", result: "passed",
     }],
   };
+  registerSession(cfg, { session: facts.record.session, repo: ra, issue: 42, owner: "owner" });
   const received: ActionRecord[] = [];
   const host: ActionHost = {
     load, now: f.now,
@@ -93,6 +95,7 @@ export async function actionFixture(t?: TestContext) {
     if (!demoModels.includes(model) || !scenarios.includes(scenario)) throw new ScopeError("not-found");
     const labels = new Map(["owner", "recording-assistant", provider, ...demoModels, destination].map(s => [s, s]));
     labels.set("road-guide", "OFF #42");
+    labels.set("write-note", "OFF note");
     const alternatives = demoModels.map(m => sampleKey(m, scenario));
     const view = service.project(sampleKey(model, scenario), alternatives, labels, reader,
       { repo: scope.repo, workItem, revision: scope.revision });

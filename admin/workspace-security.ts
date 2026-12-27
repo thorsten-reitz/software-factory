@@ -6,10 +6,13 @@ import { workspacePrincipal } from "./workspace-access.ts";
 import { ScopeError } from "./workspace-scope-error.ts";
 import { activeWorkspace } from "./workspace-store.ts";
 import { localPolicy } from "../runner/security-local.ts";
+import { executionStatus } from "../runner/agent-gate.ts";
+import { projectCalls } from "../runner/agent-limits.ts";
 
 type Query = { revision: string; repo: string; project: string; workItem?: string; action: PolicyAction };
 export type ActionSelection = { model?: string; scenario?: string };
 export type AgentView = {
+  calls?: ReturnType<typeof projectCalls>;
   scenario?: string; provenance?: import("../runner/security-provenance.ts").ProvenanceView;
   status: string; reasons: string[]; next: string; pending: boolean; inherited: string[];
   evaluatedAt: number; validUntil: string; user: string; service: string; classification: string[];
@@ -107,7 +110,12 @@ export function workspaceSecurity(currentConfig: () => Config, login: string | n
         }
       }
       if (Object.values(selection).some(v => v !== undefined) && !agent) throw new ScopeError("not-found");
-      return { login, revision: q.revision, project: q.project, repo: q.repo, preview, actions, ...(agent && { agent }) };
+      const runtime = executionStatus(currentConfig(), q.repo);
+      const calls = !preview && !agent && scope.workItem && login
+        ? projectCalls({ load: currentConfig, visible: () => false }, login,
+          { repo: q.repo, workItem: scope.workItem, revision: q.revision }, new Map()) : undefined;
+      return { login, revision: q.revision, project: q.project, repo: q.repo, preview, actions, runtime, calls,
+        ...(agent && { agent }) };
     });
   }
 

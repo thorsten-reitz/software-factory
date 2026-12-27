@@ -840,7 +840,8 @@ async function exportSession(panel, s, opener) {
     status.className = "bad";
     status.textContent = error || T.exportError;
   }
-  const target = d => d.repo + " · " + d.branch + " · " + (T["export_" + d.visibility] ?? d.visibility);
+  const target = d => d.repo + " · " + d.branch + (d.revision ? " @ " + d.revision : "") +
+    " · " + (T["export_" + d.visibility] ?? d.visibility);
   const warning = d => d.visibility === "public" ? el("div", { class: "export-public" }, T.exportPublic) : null;
   const checks = el("div");
   const prompts = el("input", { type: "checkbox" }), evidence = el("input", { type: "checkbox" });
@@ -1264,13 +1265,17 @@ function setupButton(c) {
     "aria-haspopup": "dialog", onclick: (ev) => openDrill("watched", ev.currentTarget) }, setupText(c));
 }
 /** Eine Zeile je beobachtetem Repo: Name, Zustand, Aktionen, Checkliste */
+function executionNotice(c) {
+  return c.execution ? el("span", { class: c.execution === "held" ? "warn" : "muted" },
+    c.execution === "held" ? T.executionHeld : T.executionLegacy) : null;
+}
 function repoItem(s, c) {
   const state = c.error ? ["bad", T.repoState_error] : c.paused ? ["warn", T.repoState_paused] : ["ok", T.repoState_active];
   return el("div", { class: "repo-item" },
     el("div", { class: "row" }, el("b", {}, c.url ? el("a", { href: c.url }, c.repo) : c.repo), el("span", { class: state[0] }, "● " + state[1]),
       c.paused ? el("span", { class: "muted" }, fmt("repoPaused", { login: c.paused.by ?? "?", time: time(c.paused.at) })) : null),
     c.error ? el("div", { class: "bad s" }, fmt("repoError", { error: c.error })) : null,
-    repoActionsNode(c),
+    executionNotice(c), repoActionsNode(c),
     setupNode(c));
 }
 function renderRepoList(s) {
@@ -1421,8 +1426,9 @@ function renderBar(s, counts) {
       () => v.latest ? fmt("confirmRolloutTo", { version: v.latest.tag }) : T.confirmRollout, true),
     v.back ? action("back", fmt("backTo", { version: v.back.target }), backQuestion) : null,
     action("restart", T.restart, () => T.confirmRestart),
-    el("button", { type: "button", disabled: !s.can.improve, title: s.can.improve ? null : T.noFactoryRepo, "data-k": "op:improve",
+    el("button", { type: "button", disabled: !s.can.improve, title: s.can.improve ? null : s.improvementHeld ? T.executionHeld : T.noFactoryRepo, "data-k": "op:improve",
       onclick: async () => { if (await post("/api/action/improve")) alert(T.improveRequested); } }, T.improve));
+  if (s.scheduleHeld) ops.append(el("span", { class: "warn s" }, T.scheduleHeld));
   document.getElementById("bar-live").replaceChildren(runner, slots, needs, prereq, ops);
 }
 /** Streifen unter der Leiste: Konfigurationsfehler, Docker, laufende bzw. letzte Aktion mit Ausgabe */
@@ -1602,7 +1608,7 @@ function groupHead(c, open, n) {
       c.deploys.map(deployNode),
       c.grafana ? el("a", { href: c.grafana }, T.grafana) : null,
       checks.length ? el("span", {}, T.checks + ": ", checks.map(checkNode)) : null,
-      c.pipelines ? pipelinesNode(c.pipelines) : null,
+      executionNotice(c), c.pipelines ? pipelinesNode(c.pipelines) : null,
       depsNode(c), setupButton(c),
       !c.lanes || !c.lanes.length ? el("span", {}, T.nothingOpen) : null,
       c.paused ? el("p", { class: "banner warn" }, fmt("repoPaused", { login: c.paused.by ?? "?", time: time(c.paused.at) })) : null,

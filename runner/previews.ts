@@ -4,6 +4,7 @@ import { mkdirSync, readFileSync, readdirSync, rmSync, writeFileSync, chownSync 
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import type { Config, Comment, Issue } from "./config.ts";
+import { legacyGate } from "./agent-gate.ts";
 import { log, gh, docker } from "./shell.ts";
 import { endRunToken, runGitHub } from "./run-tokens.ts";
 import { CONTAINER_UID, redact } from "./jobfiles.ts";
@@ -112,7 +113,7 @@ async function writeCaddy(cfg: Config, previews: Preview[]) {
   if (!cfg.preview) return;
   if (!caddyHash) caddyHash = (await docker(["run", "--rm", "caddy:2-alpine", "caddy", "hash-password", "--plaintext", cfg.preview.password])).trim();
   mkdirSync(SITES_DIR, { recursive: true, mode: 0o755 });
-  const slots = previews.map((p) => p.slot);
+  const slots = previews.filter(p => cfg.repos.includes(p.repo) && legacyGate(cfg, p.repo).allowed).map(p => p.slot);
   const signature = sitesSignature();
   // `import` nur, wenn es Site-Dateien gibt – dann immer vorher geprüft. Fremde Site-Dateien dürfen die
   // Vorschauen nie lahmlegen: Ist das Ganze ungültig (z. B. dieselbe Domain doppelt), geht es ohne sie weiter.
@@ -146,19 +147,20 @@ const previewDir = (cfg: Config, name: string) => join(cfg.dataDir, "previews", 
  * mehr, in dem syncPreviews sie aufräumen würde. Vorschauen pausierter Repos bleiben (sie stehen noch in `repos`).
  */
 export async function pruneDetachedPreviews(cfg: Config) {
-  const gone = (await listPreviews()).filter((p) => !cfg.repos.includes(p.repo));
+  const gone = (await listPreviews()).filter((p) => !cfg.repos.includes(p.repo) || !legacyGate(cfg, p.repo).allowed);
   if (!gone.length) return;
   for (const p of gone) {
     await docker(["rm", "-f", p.name]).catch(() => {});
     rmSync(previewDir(cfg, p.name), { recursive: true, force: true });
     for (const key of previewAttempts.keys()) if (key.startsWith(`${p.repo}#`)) previewAttempts.delete(key);
-    log("preview:stopped", { repo: p.repo, issue: p.issue, reason: "Repo abgehängt" });
+    log("preview:stopped", { repo: p.repo, issue: p.issue, reason: cfg.repos.includes(p.repo) ? "policy" : "Repo abgehängt" });
   }
   await writeCaddy(cfg, await listPreviews());
 }
 
 /** Startet/aktualisiert Vorschauen für offene Factory-PRs und räumt alte weg. */
 export async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
+  if (!legacyGate(cfg, repo).allowed) return;
   if (!cfg.preview) return;
   const max = cfg.preview.max ?? 1;
   let previews = (await listPreviews()).filter((p) => p.repo === repo);

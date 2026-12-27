@@ -229,7 +229,7 @@ test("check and acceptance stay read-only across owner-specific renewal, outage 
   const { issuer, advance, widened, deleted } = fixture();
   const dataDir = mkdtempSync(join(tmpdir(), "sf-readers-"));
   t.after(() => rmSync(dataDir, { recursive: true, force: true }));
-  const cfg = { githubApps, infisical, dataDir } as unknown as Config;
+  const cfg = { githubApps, infisical, dataDir, repos: ["wetransform/sample", "thorsten-reitz/sample"] } as unknown as Config;
   let now = start, outage = false, running = true;
   const revoked: string[] = [];
   const deps: RunTokenDeps = {

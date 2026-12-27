@@ -1,3 +1,5 @@
+import { legacyEffects, legacyGate } from "./agent-gate.ts";
+import { processLimits } from "./agent-limits.ts";
 import { appFor } from "./github-app.ts";
 // Software Factory – Runner
 // Läuft dauerhaft auf dem Server. Holt GitHub Issues mit dem Label "factory",
@@ -39,7 +41,7 @@ import {
 import type { RebaseState } from "./issues.ts";
 import { previewLink, pruneDetachedPreviews, syncPreviews } from "./previews.ts";
 import { improveRunning, maybeImprove } from "./improve.ts";
-import { maintainRunTokens } from "./run-tokens.ts";
+import { endRunToken, maintainRunTokens } from "./run-tokens.ts";
 import { draining } from "./migration-host.ts";
 import { maybeTriage, syncTriage } from "./triage.ts";
 import { answerLine, chosenOption } from "./report.ts";
@@ -234,6 +236,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       // Imported pauses require a new admin request. Never replay an old comment or automatic reset.
       const state = getState(cfg, repo, issue.number);
       if (state.restoreHold) continue;
+      if (state.active && !legacyGate(cfg, repo, state.active.sessionId).allowed) continue;
       if (state.resume?.restored && !state.active && !state.delivery && !pendingRecovery(cfg, repo, issue.number)) continue;
       if (await reconcile(cfg, repo, issue, containers)) continue;
     }
@@ -506,6 +509,10 @@ async function settled(cfg: Config): Promise<boolean> {
       try {
         const before = getState(cfg, repo, n);
         if (before.restoreHold || !(before.active || before.delivery || before.resume)) continue;
+        if (!legacyGate(cfg, repo, before.active?.sessionId ?? before.resume?.sessionId ?? before.lastSession).allowed) {
+          open.push(`${repo}#${n}`);
+          continue;
+        }
         const issue = JSON.parse(await gh(["issue", "view", String(n), "-R", repo, "--json", "number,title,body,url,state,labels,comments"])) as Issue & { state?: string };
         if (issue.state === "CLOSED" || !issue.labels.some((l) => l.name === cfg.label)) continue; // no longer the factory's work
         await reconcile(cfg, repo, issue, []);
@@ -540,8 +547,9 @@ async function tick(cfg: Config) {
 
 async function runTick(cfg: Config) {
   configureGitHub(cfg, true);
+  try { processLimits(cfg); } catch { log("agent:limits-unavailable"); }
   // Board (#77): nur neu einrichten, wenn sich project in der Config geändert hat; ohne Board nichts
-  await ensureBoard(cfg).catch((e) => log("board:error", { error: String(e).slice(0, 500) }));
+  if (cfg.agentExecution?.deployment !== "test") await ensureBoard(cfg).catch((e) => log("board:error", { error: String(e).slice(0, 500) }));
   let containers = await listContainers();
   try { for (const f of sessions(cfg).sweepMerged()) log("retention:error", f); } catch (e) { log("retention:error", { error: String(e) }); }
   const stops = stopRequests(cfg);
@@ -569,6 +577,17 @@ async function runTick(cfg: Config) {
   // 1. Beendete Container auswerten, auf der Admin-Seite gestoppte und zu lange laufende beenden und als Fehlschlag erfassen
   for (const c of containers) {
     try {
+      const gate = legacyGate(cfg, c.repo, c.sessionId);
+      if (!gate.allowed) {
+        // Retain the reservation and stopped container for reconciliation.
+        // Finishing in the legacy runtime could publish a comment or image.
+        if (c.running) {
+          log("agent:interrupted", { repo: c.repo, issue: c.issue, reason: gate.reason });
+          await docker(["kill", c.name]);
+        }
+        await endRunToken(cfg, c.name);
+        continue;
+      }
       if (!c.running) { await finish(cfg, c); continue; }
       if (c.sessionId) {
         try {
@@ -606,7 +625,10 @@ async function runTick(cfg: Config) {
   const triage = await syncTriage(cfg).catch((e) => { log("triage:error", { error: String(e).slice(0, 500) }); return null; });
   // Let existing runs finish and their tokens renew. Do not start jobs or process queued actions during a handover.
   if (draining(cfg, false)) {
-    if (!containers.length && !improving && triage?.running === 0 && await settled(cfg)) draining(cfg, true);
+    // A held, stopped container cannot be finished through the old route.
+    // Let settled() carry its unresolved reservation into migration review.
+    const pending = containers.some(c => c.running || legacyGate(cfg, c.repo, c.sessionId).allowed);
+    if (!pending && !improving && triage?.running === 0 && await settled(cfg)) draining(cfg, true);
     return;
   }
   settling.delete(cfg.dataDir);
@@ -615,7 +637,7 @@ async function runTick(cfg: Config) {
   const limited = Date.now() < limitUntil(cfg);
   const held = heldUntil(cfg) > 0;
   const slots = { held: limited || held, stopped: new Set(stops.keys()),
-    free: limited || held ? 0 : cfg.maxParallel - containers.length - (improving ? 1 : 0) - (triage?.running ?? 0) };
+    free: limited || held ? 0 : cfg.maxParallel - containers.filter(c => c.running).length - (improving ? 1 : 0) - (triage?.running ?? 0) };
 
   // Aktionen vom Board der Admin-Seite (#48): vor den Issues, damit z. B. eine Antwort im selben Durchlauf weiterführt.
   // Auch bei Nutzungslimit oder Haltesignal: Sie schreiben nur Kommentare und Labels, sie starten keinen Lauf.
@@ -632,8 +654,13 @@ async function runTick(cfg: Config) {
     // Pausiert (#49): nichts Neues für dieses Repo (Läufe, Folgen des CI-Gates, Rebase und Aktualisierung im Review,
     // Vorschauen). Laufende Läufe werden oben ausgewertet wie alle anderen.
     if (isPaused(cfg, repo)) continue;
+    const gate = legacyGate(cfg, repo);
+    if (!gate.allowed) {
+      log("agent:held", { repo, reason: gate.reason, runtime: "claude-code" });
+      continue;
+    }
     try {
-      await tickRepo(cfg, repo, containers, slots);
+      await legacyEffects(cfg, repo, undefined, () => tickRepo(cfg, repo, containers, slots));
       available.add(repo);
       if (appFor(cfg, repo)) githubHealth[repo] = "ok";
     } catch (e) {
@@ -791,7 +818,7 @@ async function main() {
       log("github:legacy-unavailable", { note: "Unmigrated repositories require gh auth login" });
     }
   }
-  await ensureBoard(cfg);
+  if (cfg.agentExecution?.deployment !== "test") await ensureBoard(cfg);
   const version = await factoryVersion();
   // login: der Login der Factory, dem der Runner wie allowedUsers vertraut (die Admin-Seite zeigt ihm die Triage, #79)
   updateRunnerState(cfg, { pid: process.pid, version, startedAt: new Date().toISOString(), tickAt: undefined, login: FACTORY_LOGIN });

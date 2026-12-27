@@ -5,9 +5,9 @@ import type { ExportFile } from "../runner/export-safety.ts";
 
 export type Api = (path: string, body?: object) => Promise<any>;
 type Publication = {
-  repo: string; base: string; sessionId: string; path: string; digest: string; files: ExportFile[];
+  repo: string; base: string; revision: string; sessionId: string; path: string; digest: string; files: ExportFile[];
   description: string; operator: string; date: string; bot: { login: string; email: string };
-  recheck: () => Promise<void>;
+  recheck: () => Promise<void>; confirmLocal: () => void;
 };
 
 export class Conflict extends Error {}
@@ -24,6 +24,10 @@ async function ref(api: Api, branch: string) {
   if (r === undefined) return;
   requireMatch(r?.ref === "refs/heads/" + branch && r.object?.type === "commit");
   return sha(r.object.sha);
+}
+
+export async function baseRevision(api: Api, branch: string) {
+  return sha(await ref(api, branch));
 }
 
 async function commit(api: Api, id: string) {
@@ -122,7 +126,16 @@ export async function publishPR(api: Api, input: Publication): Promise<string> {
     if (pulls.length) return url(pulls[0], head);
   }
 
-  const tip = sha(await ref(api, base));
+  const tip = sha(input.revision);
+  // Each POST is an independent disclosure. A failed check can leave remote
+  // objects from earlier steps, but must never release the next one.
+  async function create(route: string, body: object) {
+    await input.recheck();
+    requireMatch(await ref(api, branch) === (route === "/pulls" ? head : undefined) &&
+      await baseRevision(api, base) === tip);
+    input.confirmLocal();
+    return api(route, body);
+  }
   if (parent !== tip) {
     if (parent) {
       // Do not propose an unrelated history if the target moved while the host was down.
@@ -132,18 +145,15 @@ export async function publishPR(api: Api, input: Publication): Promise<string> {
     const baseTree = (await commit(api, tip)).tree.sha;
     await checkChange(api, input, baseTree);
     if (!head) {
-      await input.recheck();
       const entries = files.map(({ path, content }) => ({ path, mode: "100644", type: "blob", content }));
-      const tree = sha((await api("/git/trees", { base_tree: baseTree, tree: entries }))?.sha);
+      const tree = sha((await create("/git/trees", { base_tree: baseTree, tree: entries }))?.sha);
       // Fixed metadata makes an interrupted create-ref safe to replay with the same commit ID.
-      head = sha((await api("/git/commits", { tree, parents: [tip], message, author: by, committer: by }))?.sha);
-      await api("/git/refs", { ref: "refs/heads/" + branch, sha: head });
+      head = sha((await create("/git/commits", { tree, parents: [tip], message, author: by, committer: by }))?.sha);
+      await create("/git/refs", { ref: "refs/heads/" + branch, sha: head });
     }
   }
-  if (parent) await input.recheck();
-  // A collaborator might have moved either ref while access was being checked.
-  requireMatch(head && await ref(api, base) === tip && await ref(api, branch) === head);
+  requireMatch(head);
   const body = "Export requested by " + operator + ".\n\n`" + path + "/`\n\n`" + digest + "`" +
     (description ? "\n\n    " + description : "");
-  return url(await api("/pulls", { title, body, head: branch, base }), head);
+  return url(await create("/pulls", { title, body, head: branch, base }), head);
 }
