@@ -5,7 +5,7 @@ import type { WorkFact } from "./workspace-work-facts.ts";
 import type { WorkItem } from "./workspace-queue.ts";
 
 const digest = (parts: string[]) => createHash("sha256").update(JSON.stringify(parts)).digest("base64url");
-type Target = { project: string; repo: string; type: WorkItem["type"]; number: number | null; id: string };
+type Target = { project: string; repo: string; type: WorkItem["type"] | "review"; number: number | null; id: string };
 export type Context = { project: string; identity: string; ref: string };
 
 // A closed item is no longer in the overview. Seal just enough to find it
@@ -14,7 +14,7 @@ export type Context = { project: string; identity: string; ref: string };
 export function workLinks(secret: () => string) {
   let key: Buffer | undefined;
   const getKey = () => key ??= createHmac("sha256", secret()).update("workspace/item/v1").digest();
-  function linksFor(projects: string[], repo: string, type: WorkItem["type"], number: number | null, id?: string): Context[] {
+  function linksFor(projects: string[], repo: string, type: Target["type"], number: number | null, id?: string): Context[] {
     if (!id) return [];
     return projects.map(project => {
       const payload = JSON.stringify({ project, repo: repo.toLowerCase(), type, number, id });

@@ -49,10 +49,10 @@ export type ProvenanceRequest = {
   /** Live check for the actual principal and acting service, on every use. */
   current: (record: ProvenanceRecord) => CurrentSource | undefined;
   target?: Parameters<typeof eligibleFor>[0]; audience?: string; destination?: string;
-  /** Trusted verifier only. #181 owns policy, independent reviewers and expiry.
+  /** Trusted verifier only. The review service rechecks policy, independent reviewers and expiry.
    * Never accept a review from an imported record or an action request. */
   review?: (input: { purpose: "classify" | "redaction"; binding: string; scope: SourceScope; ref: SourceRef })
-    => { binding: string; handling: Handling } | undefined;
+    => { binding: string; handling: Handling; grant?: string; expiresAt?: number } | undefined;
 };
 
 const classes = ["public", "synthetic", "internal", "customer", "sensitive"];
@@ -67,7 +67,7 @@ const validScope = (s: SourceScope) => fields(s, ["repo", "issue", "projects"])
   && typeof s.repo === "string" && REPO_NAME.test(s.repo) && Number.isSafeInteger(s.issue) && s.issue > 0 && list(s.projects) && s.projects.length > 0;
 const validRef = (r: SourceRef) => fields(r, ["id", "revision", "fingerprint", "recordDigest"])
   && token(r.id) && token(r.revision) && hash(r.fingerprint) && hash(r.recordDigest);
-const validHandling = (h: Handling) => fields(h, ["categories", "obligations", "destinations", "audiences"])
+export const validHandling = (h: Handling) => fields(h, ["categories", "obligations", "destinations", "audiences"])
   && list(h.categories) && h.categories.every(c => classes.includes(c))
   && list(h.obligations) && list(h.destinations) && list(h.audiences);
 const validSelection = (s?: Selection) => s && fields(s, ["start", "end"])

@@ -10,7 +10,7 @@ import type { CallContext } from "./agent-limits.ts";
 export const fingerprint = (value: unknown) => digest(canonicalJSON(value));
 export type Result = "observed" | "changed" | "unknown" | "stopped";
 export type ActionEvent = {
-  call?: CallContext;
+  call?: CallContext; approval?: string; grant?: string;
   format: "factory-action-event/v1"; at: number; request: string; decision: string;
   actor: string; service: string; item: string; scope: string; policy: string; evidence: string;
   descriptor: string; correlation: string; sources: string[];

@@ -24,7 +24,7 @@ const copy = {
     assignees: "Issue assignment", reviewRequests: "Review request", since: "Since",
     actor: { you: "You", team: "Team", reviewer: "Reviewer", factory: "Factory", ci: "CI", operator: "Operator", other: "Someone else", unknown: "Unknown" },
     reason: {
-      incident: "Incident", critical: "Critical failure", question: "Clarification", failed: "Job failed",
+      approval: "Approval request", incident: "Incident", critical: "Critical failure", question: "Clarification", failed: "Job failed",
       rejected: "Changes needed", paused: "Job paused", review: "Review", update: "Dependency update",
       dependency: "Dependency", ci: "CI checks", running: "Job running", queued: "Awaiting factory", hold: "On hold by operator", draft: "Draft",
     },
@@ -47,7 +47,7 @@ const copy = {
     assignees: "Issue-Zuweisung", reviewRequests: "Review-Anfrage", since: "Seit",
     actor: { you: "Du", team: "Team", reviewer: "Reviewer", factory: "Factory", ci: "CI", operator: "Betreiber", other: "Jemand anderes", unknown: "Unbekannt" },
     reason: {
-      incident: "Vorfall", critical: "Kritischer Fehler", question: "Rückfrage", failed: "Auftrag fehlgeschlagen",
+      approval: "Freigabeanfrage", incident: "Vorfall", critical: "Kritischer Fehler", question: "Rückfrage", failed: "Auftrag fehlgeschlagen",
       rejected: "Änderungen nötig", paused: "Auftrag pausiert", review: "Review", update: "Abhängigkeitsupdate",
       dependency: "Abhängigkeit", ci: "CI-Prüfungen", running: "Auftrag läuft", queued: "Wartet auf die Factory", hold: "Vom Betreiber angehalten", draft: "Entwurf",
     },
@@ -175,7 +175,8 @@ export const WORK_JS = `
       el("span", t[item.assignment]), age(item.since));
     context.append(el("code", ref(item)), el("span", item.projects.map(id => projects.get(id)).join(" · ")));
     button.type = "button";
-    button.append(meta, el("strong", item.title || ref(item)), context);
+    button.append(meta, el("strong", itemTitle(item)), context);
+    if (item.approval) button.dataset.approval = item.approval;
     button.setAttribute("aria-haspopup", "dialog");
     button.setAttribute("aria-current", String(item.key === selected));
     button.addEventListener("click", () => openRow(item));
@@ -187,7 +188,7 @@ export const WORK_JS = `
     if (assignment.value !== "all" && assignment.value !== item.assignment &&
         !(assignment.value === "others" && item.assignment === "team")) return false;
     if (mine.checked && item.group === "delegated" && !item.delegatedByMe) return false;
-    return !query || [ref(item), item.title, ...item.projects.map(id => projects.get(id))]
+    return !query || [ref(item), itemTitle(item), ...item.projects.map(id => projects.get(id))]
       .some(text => text.toLowerCase().includes(query));
   }
   function render(preserve = false) {

@@ -1,6 +1,8 @@
 // Per-request projection. No queue snapshots, actor lists or eligibility decisions
 // survive the request. Only repository-level inputs are read, never item details.
 import type { Config } from "../runner/config.ts";
+import type { ReviewProvider, ReviewListing } from "../runner/action-reviews.ts";
+import { reviewRow } from "./workspace-review.ts";
 import { redact } from "../runner/jobfiles.ts";
 import { reachable, type Destinations } from "./workspace-actions.ts";
 import type { Clarification } from "./workspace-clarification.ts";
@@ -16,6 +18,7 @@ type Draft = {
 };
 export type QueueSources = {
   read?: WorkFacts;
+  reviews?: ReviewProvider;
   destinations?: Destinations;
   clarification?: (cfg: Config, repo: string, number: number) => Promise<Clarification | null>;
   historical?: (cfg: Config, repo: string, type: "issue" | "pr", number: number) => Promise<WorkFact | null>;
@@ -24,7 +27,7 @@ export type QueueSources = {
 };
 
 const priority = {
-  incident: 0, critical: 0, question: 1, failed: 2, rejected: 2, paused: 2, review: 3, update: 4,
+  incident: 0, critical: 0, question: 1, approval: 1, failed: 2, rejected: 2, paused: 2, review: 3, update: 4,
   dependency: 5, ci: 5, queued: 5, hold: 5, running: 6, draft: 7,
 };
 type Reason = keyof typeof priority;
@@ -32,7 +35,7 @@ type Actor = "you" | "team" | "reviewer" | "factory" | "ci" | "other" | "operato
 type Group = "decisions" | "waiting" | "delegated" | "drafts";
 type Assignment = "mine" | "others" | "team" | "unassigned" | "unknown";
 export type WorkItem = {
-  contexts: Context[]; sourceRevision: string | null;
+  contexts: Context[]; sourceRevision: string | null; approval?: ReviewListing["kind"];
   key: string; projects: string[]; repo: string; type: "issue" | "pr" | "draft"; number: number | null;
   title: string; group: Group; reason: Reason; stage: string | null; actor: Actor;
   assignment: Assignment; assignmentSource: "assignees" | "reviewRequests" | "unknown";
@@ -58,14 +61,15 @@ export async function collectWork(cfg: Config, member: Member, sources: QueueSou
       }
     }));
   }
-  if (repos.length && !facts.size) throw new Error("Queue unavailable");
+  if (repos.length && !facts.size && (!sources.reviews || selected)) throw new Error("Queue unavailable");
   let drafts: Draft[] = [];
   if (sources.drafts) {
     try { drafts = await sources.drafts(member.login, repos); }
     catch { incomplete = true; }
   }
   const draftTarget = reachable(sources.destinations ?? {}, "draft", "draft");
-  return { facts, incomplete: incomplete || !!read.incomplete, drafts, draftsAvailable: !!sources.drafts, draftTarget };
+  return { facts, incomplete: incomplete || !!read.incomplete, drafts, draftsAvailable: !!sources.drafts, draftTarget,
+    reviews: sources.reviews };
 }
 
 const same = (a: string | undefined, b: string) => a?.toLowerCase() === b.toLowerCase();
@@ -137,7 +141,17 @@ export function projectWork(member: Member, canAnswer: (repo: Repository) => boo
   const { login, revision } = member;
   const permitted = new Map(member.repositories.map(r => [r.repo, r]));
   const rows = new Map<string, WorkItem>();
+  let incomplete = inputs.incomplete;
   for (const [repo, scope] of permitted) {
+    if (!detail && inputs.reviews) {
+      try {
+        for (const review of inputs.reviews.list(login, repo)) {
+          if (review.status !== "pending") continue;
+          const item = reviewRow(member, scope, review, linksFor);
+          if (item) rows.set(item.key, item);
+        }
+      } catch { incomplete = true; }
+    }
     const facts = inputs.facts.get(repo) ?? [];
     const issues = new Map(facts.filter(f => f.type === "issue").map(f => [f.number, f]));
     // A review label can persist while a factory branch is being updated.
@@ -205,7 +219,7 @@ export function projectWork(member: Member, canAnswer: (repo: Repository) => boo
   }
   return {
     login, revision, projects: member.memberships.map(({ id, name }) => ({ id, name })),
-    items: [...rows.values()].sort(compare), incomplete: inputs.incomplete, draftsAvailable: inputs.draftsAvailable,
+    items: [...rows.values()].sort(compare), incomplete, draftsAvailable: inputs.draftsAvailable,
   };
 }
 

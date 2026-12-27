@@ -57,6 +57,7 @@ export const NAVIGATION_JS = `
     control?.scrollIntoView({block:"nearest"});
   }
   function leaveItem(ref) {
+    clearReview();
     settings?.leave(ref);
     useLanguage(document.documentElement.lang);
     page.lang = lang;

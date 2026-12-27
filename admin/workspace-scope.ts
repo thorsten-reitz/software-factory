@@ -20,12 +20,13 @@ import { collectWork, historicalItem, projectWork, type QueueSources } from "./w
 import { workspaceFacts, type WorkspaceFacts } from "./workspace-facts.ts";
 import { csrfToken, postAllowed } from "./request-protection.ts";
 import { requestLimit } from "../runner/agent-limits.ts";
+import { reviewDetail, type Submission } from "./workspace-review.ts";
 
 type Member = NonNullable<ReturnType<typeof workspacePrincipal>>;
 type Repository = Member["repositories"][number];
 type Action = "read" | "answer";
 type Target = { project: string; repo: string; issue: number };
-type Inspection = { kind: string; stamp: string; scope: string; submit?: Submit; policy?: { project: string; preview: boolean; selection?: ActionSelection } };
+type Inspection = { kind: string; stamp: string; scope: string; review?: Submission; submit?: Submit; policy?: { project: string; preview: boolean; selection?: ActionSelection } };
 type Filter = { project?: string; repo?: string; q?: string; revision?: string };
 
 export { ScopeError };
@@ -155,6 +156,11 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
       project: target.project, repo: member.repositories.find(r => r.repo.toLowerCase() === target.repo)?.repo ?? "",
     };
     const selectedRepo = lookup ? repository(member, lookup) : undefined;
+    if (target?.type === "review") {
+      if (!selectedRepo || !ref || !sources.reviews || (inspection && !inspection.review)) throw new ScopeError("not-found");
+      return reviewDetail(cfg, member, selectedRepo, links.linksFor, ref, target, sources.reviews, secret(cfg), inspection?.review);
+    }
+    if (inspection?.review) throw new ScopeError("not-found");
     const inputs = await collectWork(cfg, member, sources, inspection ? selectedRepo : undefined);
     const fresh = refresh(member.revision, cfg.label);
     const queue = projectWork(fresh.member, scope =>
@@ -245,7 +251,7 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
   return { projects, item, work, projectSecurity };
 }
 
-async function readLimit(req: Request) {
+async function readChoice(req: Request) {
   if (req.headers.get("content-type")?.split(";")[0].trim() !== "application/json") return;
   const reader = req.body?.getReader();
   if (!reader) return;
@@ -260,7 +266,7 @@ async function readLimit(req: Request) {
     bytes = Buffer.concat([bytes, value]);
   }
   // One opaque choice. No principal, session, parent, scope or new rule.
-  return /^\{"review":"([a-f0-9]{64})"\}$/.exec(bytes.toString())?.[1];
+  return bytes.toString();
 }
 
 export async function workspaceQuery(currentConfig: () => Config, req: Request, url: URL, read: WorkspaceFacts,
@@ -279,6 +285,18 @@ export async function workspaceQuery(currentConfig: () => Config, req: Request, 
         }));
     }
     const project = param("project"), repo = param("repo"), revision = param("revision");
+    if (url.pathname === "/workspace/review") {
+      const ref = param("ref"), scope = param("scope");
+      if (req.method !== "POST" || !revision || !ref || !scope || url.searchParams.size !== 3)
+        throw new ScopeError("not-found");
+      const body = await readChoice(req);
+      const choice = body === '{"choice":"approve"}' ? "approve" : body === '{"choice":"refuse"}' ? "refuse" : undefined;
+      if (!choice) throw new ScopeError("denied");
+      const result = await reader.work(secret, revision, queue, ref, {
+        kind: "review", stamp: "", scope, review: { request: req, choice },
+      });
+      return { status: 202, body: result };
+    }
     if (url.pathname === "/workspace/security" || url.pathname === "/workspace/limits") {
       const limit = url.pathname === "/workspace/limits";
       const ref = param("ref"), stamp = param("stamp"), scope = param("scope"), preview = param("preview");
@@ -296,7 +314,7 @@ export async function workspaceQuery(currentConfig: () => Config, req: Request, 
       const login = req.headers.get("x-forwarded-user");
       const key = (cfg: Config, review: string) =>
         secret(cfg) + "/workspace/limits/v1/" + revision + "/" + ref + "/" + stamp + "/" + review;
-      const review = limit && await readLimit(req);
+      const review = limit && /^\{"review":"([a-f0-9]{64})"\}$/.exec(await readChoice(req) ?? "")?.[1];
       if (limit && (!review || preview || !login || !postAllowed(currentConfig(), req, key(currentConfig(), review), login)))
         throw new ScopeError("denied");
       const body = await reader.work(secret, revision, queue, ref, {
