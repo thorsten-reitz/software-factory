@@ -24,7 +24,7 @@ type Sources = ReturnType<typeof workbenchSources>;
 type Message = { role: "user" | "assistant"; content: string };
 export type ModelInput = {
   proposal: string; history: (Message & { ref: SourceRef })[]; tools: ModelTool[];
-  response?: "cited-answer/v1";
+  response?: "cited-answer/v1" | { action: "ask" | "edit"; lang: "en" | "de" };
 };
 export type ModelHost = Omit<ActionHost, "control" | "lineage" | "receive"> & {
   sources: Sources;
@@ -42,7 +42,10 @@ export type ModelProvider = {
 };
 
 function compose(provider: ModelProvider, sources: Sources, input: ModelInput) {
-  const { tools, history } = input;
+  const { tools, history, response } = input;
+  if (response !== undefined && response !== "cited-answer/v1" &&
+      (!response || Object.getPrototypeOf(response) !== Object.prototype || Object.keys(response).length !== 2 ||
+       !["ask", "edit"].includes(response.action) || !["en", "de"].includes(response.lang))) return;
   if (!Array.isArray(tools) || !Array.isArray(history) || history.length > 32 || tools.length > provider.tools.length ||
       new Set(tools).size !== tools.length || ![...tools].every(t => provider.tools.includes(t))) return;
   const current = sources.modelInput(input.proposal);
@@ -58,7 +61,7 @@ function compose(provider: ModelProvider, sources: Sources, input: ModelInput) {
     messages.push({ role, content });
   }
   messages.push({ role: "user", content: current.payload.toString("utf8") });
-  const content = provider.encode(messages, tools, input.response);
+  const content = provider.encode(messages, tools, response);
   if (Buffer.byteLength(content) > provider.limits.maxRequestBytes) return;
   const root = sources.envelope(content, refs);
   if (root) return { root, payload: Buffer.from(content) };

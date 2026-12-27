@@ -9,6 +9,7 @@ import { fingerprint, syncDirectory } from "../runner/security-action-storage.ts
 import { canonicalJSON } from "../runner/security-catalogue.ts";
 import { digest } from "../runner/security-manifest.ts";
 import type { ProvenanceRecord, SourceRef } from "../runner/security-provenance.ts";
+import type { AssistantEvent } from "./workspace-assistant.ts";
 import { sourceKey, uuid, validRevision, validSource } from "./workspace-contribution-store.ts";
 import { ScopeError } from "./workspace-scope-error.ts";
 
@@ -225,7 +226,7 @@ export function documentStore(dataDir: string, identity: DocumentIdentity) {
 
   function save(author: string, mapRevision: string, projects: BoundProject[], input: DocumentChange,
                 recheck: Recheck, derive?: () => ProvenanceRecord | undefined,
-                record?: { snapshot: string; bytes: number; event: unknown; change: boolean }, promotion?: Promotion):
+                record?: { snapshot: string; bytes: number; event: AssistantEvent; change: boolean }, promotion?: Promotion):
                 { state: DocumentState; replayed: boolean; conflict?: boolean } {
     const { requestId, base, text, sourceRevision, repin } = input;
     check(login(author) && uuid(mapRevision) && uuid(requestId) && Number.isSafeInteger(base) && base >= 0 &&
@@ -250,7 +251,13 @@ export function documentStore(dataDir: string, identity: DocumentIdentity) {
         if (base !== head.version || (!repin && head.sourceRevision !== sourceRevision))
           return { state: current, replayed: false, conflict: true };
         if (record) {
-          const id = fingerprint([binding, record.event]), raw = canonicalJSON(record.event);
+          // Only accepting or undoing a reviewed hunk publishes Markdown.
+          // An Ask, domain answer or proposal is a conversation event alone.
+          const { event } = record;
+          const changesText = "action" in event && (event.action === "accept" || event.action === "undo");
+          check(event.author === author && event.version === base && event.revision === mapRevision && !repin &&
+            record.change === changesText && changesText === (text !== current.document.text));
+          const id = fingerprint([binding, event]), raw = canonicalJSON(event);
           const bytes = Buffer.byteLength(raw);
           check(bytes <= eventLimit && record.bytes + bytes <= conversationLimit);
           const events = index.conversation ??= [];
@@ -258,7 +265,6 @@ export function documentStore(dataDir: string, identity: DocumentIdentity) {
           events.push(id);
           files.set(id + ".json", raw);
           if (!record.change) {
-            check(text === current.document.text && !repin);
             publish(staging, index, files, false, recheck);
             return { state: current, replayed: false };
           }

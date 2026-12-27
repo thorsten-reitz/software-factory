@@ -10,7 +10,7 @@ const labels = {
       legacy: "Engineering · Legacy", held: "Engineering · held", unavailable: "Engineering · unavailable",
     },
     reasons: {
-      live: "This host supports live assistance. Ask and Suggest edits still use the local preview.",
+      live: "Check the available modes and scope in the Workbench before sending.",
       recording: "Check for a test plan in the Workbench. No live calls.",
       off: "Disabled on this host. Ask an operator about access.",
       invalid: "Ask an operator to check the assistant settings.",
@@ -38,7 +38,7 @@ const labels = {
       legacy: "Entwicklung · Legacy", held: "Entwicklung · gesperrt", unavailable: "Entwicklung · nicht verfügbar",
     },
     reasons: {
-      live: "Dieser Server unterstützt Live-Assistenz. Fragen und Änderungen vorschlagen nutzen weiter die lokale Vorschau.",
+      live: "Prüfe vor dem Senden die verfügbaren Modi und den Umfang in der Workbench.",
       recording: "Prüfe in der Workbench, ob ein Testplan vorliegt. Keine Live-Aufrufe.",
       off: "Auf diesem Server deaktiviert. Frag den Betrieb nach der Freischaltung.",
       invalid: "Lass den Betrieb die Einstellungen der Assistenz prüfen.",

@@ -23,6 +23,7 @@ type Draft = {
 export type QueueSources = {
   // Capability metadata only. No credentials, receivers or agent controls.
   assistance?: import("../runner/workbench-routing.ts").AssistantCatalogue;
+  conversation?: import("../runner/workbench-conversation.ts").ConversationCatalogue;
   // A read-only projection of a registered plan. Never a dispatch interface.
   workbench?: import("../runner/workbench-execution.ts").WorkbenchCatalogue;
   continuation?: import("../runner/workbench-continuation.ts").ContinuationCatalogue;

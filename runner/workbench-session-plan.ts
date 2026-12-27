@@ -1,5 +1,6 @@
 // Private, bounded transcript of confirmed operations. A proposed read is
 // never a receipt. Rebuild its arguments from the reviewed source inventory.
+import { completeLiveResponse, type LiveContent } from "../admin/workspace-assistant.ts";
 import { inspectHistory } from "./action-history.ts";
 import { executionItem } from "./execution-scope.ts";
 import type { FossSession } from "./foss-assistance.ts";
@@ -23,11 +24,24 @@ export type SessionHost = {
   // Independent checker registers a binding on success only. Never infer a
   // pass from a clean-looking answer or a previous step's screening.
   screen: (facts: ActionFacts) => void;
+  onProgress?: (event: SessionProgress) => void;
+  // Optional additional guard for an issue-bound Workbench request.
+  current?: () => boolean;
+  // Resolve verified citations together while the confirmed transcript
+  // is open. Never fetch a source again for the workspace projection.
+  includePassages?: boolean;
 };
 export type SessionTask = {
   input: SelectionRequest; tools: ModelTool[];
+  action?: "ask" | "edit"; lang?: "en" | "de";
   limits: { turns: number; tools: number; bytes: number; durationMs: number; tokens: number };
 };
+export type SessionProgress = { reference: string } & (
+  { type: "proposed"; operation: Intent["operation"] } |
+  { type: "confirmed"; operation: Intent["operation"]; evidence: string } |
+  { type: "answer"; text: string }
+);
+export type SessionAnswer = LiveContent & { citations: string[] };
 type Read = { operation: "read" | "search"; id: string; query?: string };
 type Intent = Read | { operation: "model" };
 type Completed = Extract<ModelEvent, { type: "completed" }>;
@@ -56,7 +70,9 @@ const shape = (v: object, n: number) => v && Object.getPrototypeOf(v) === Object
 const max = { turns: 8, tools: 16, bytes: 512 * 1024, durationMs: 300000, tokens: 1000000 };
 export function initialState(host: SessionHost, task: SessionTask): State {
   const session = structuredClone(host.session()), start = host.authority.now();
-  requireStep(shape(task, 3) && shape(task.limits, 5) &&
+  const live = shape(task, 5) && (task.action === "ask" || task.action === "edit") &&
+    (task.lang === "en" || task.lang === "de");
+  requireStep((shape(task, 3) || live) && shape(task.limits, 5) &&
     (Object.keys(max) as (keyof typeof max)[]).every(k =>
       Number.isSafeInteger(task.limits[k]) && task.limits[k] > 0 && task.limits[k] <= max[k]) &&
     Array.isArray(task.tools) && new Set(task.tools).size === task.tools.length &&
@@ -69,6 +85,25 @@ export function initialState(host: SessionHost, task: SessionTask): State {
     status: "ready", reason: "waiting", steps: [] };
 }
 
+// Validate the whole provider response before exposing even its text. The
+// editor converts these relative offsets again against the current saved pins.
+function parseAnswer(task: SessionTask, text: string): SessionAnswer {
+  let answer: SessionAnswer;
+  try { answer = JSON.parse(text); } catch { throw new Stop("invalid"); }
+  const { action, lang, input } = task;
+  requireStep(answer && typeof answer.text === "string" && Array.isArray(answer.citations), "invalid");
+  requireStep(answer.citations.length, "incomplete");
+  if (!action || !lang) {
+    requireStep(shape(answer, 2), "invalid");
+    return answer;
+  }
+  requireStep(Object.keys(answer).every(k => ["text", "citations", "question", "uncertainties", "hunks"].includes(k)), "invalid");
+  try {
+    completeLiveResponse({ ...input, action, lang, prompt: input.instruction }, answer);
+  } catch { throw new Stop("invalid"); }
+  return answer;
+}
+
 export function transcript(host: SessionHost, state: State) {
   const { task, session, reference, expires } = state, { item } = session, { limits } = task;
   const plan = structuredClone(host.source.reviewed());
@@ -78,7 +113,8 @@ export function transcript(host: SessionHost, state: State) {
   requireStep(sources.matchesSession(session), "permission");
   const keys: string[] = [], history: ModelInput["history"] = [], queue: Read[] = [];
   const origins = new Map<string, SourceRef>(), seen = new Set<string>();
-  let turns = 0, tools = 0, bytes = 0, tokens = 0, index = 0, answer: string | undefined;
+  let turns = 0, tools = 0, bytes = 0, tokens = 0, index = 0;
+  let answer: { id: string; value: SessionAnswer } | undefined;
   let prior: SourceRef | undefined, beforeRead = 0;
   const receipts = () => inspectHistory(host.authority.load(), executionItem(item.repo, item.number), host.authority.now()).rows;
 
@@ -89,7 +125,8 @@ export function transcript(host: SessionHost, state: State) {
       requireStep(turns < limits.turns, "budget");
       const proposal = sources.propose(task.input, keys, undefined, [...origins.values()]);
       requireStep(proposal, "permission");
-      input = { proposal, history: [...history], tools: task.tools, response: "cited-answer/v1" };
+      const response = task.action && task.lang ? { action: task.action, lang: task.lang } : "cited-answer/v1";
+      input = { proposal, history: [...history], tools: task.tools, response };
       const body = host.adapter.prepare(sources, input), bounds = host.adapter.limits();
       requireStep(body && bounds, "unavailable");
       ({ payload, root } = body);
@@ -187,12 +224,12 @@ export function transcript(host: SessionHost, state: State) {
       history.push({ role: "user", content: prompt.payload.toString(), ref: prompt.root },
         { role: "assistant", content, ref: prior });
     } else {
-      let parsed;
-      try { parsed = JSON.parse(text); } catch { throw new Stop("invalid"); }
-      requireStep(shape(parsed, 2) && typeof parsed.text === "string" && Array.isArray(parsed.citations), "invalid");
-      requireStep(parsed.citations.length, "incomplete");
-      answer = sources.reply(input.proposal, parsed.text, parsed.citations, step.root);
-      requireStep(answer, "invalid");
+      const value = parseAnswer(task, text);
+      // Bind the full live reply, including proposed replacements, into the
+      // source lineage. Only verified citation handles leave this registry.
+      const id = sources.reply(input.proposal, task.action ? text : value.text, value.citations, step.root);
+      requireStep(id, "invalid");
+      answer = { id, value };
     }
   }
 

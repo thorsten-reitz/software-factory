@@ -14,7 +14,7 @@ import { workbenchSources } from "./workbench-sources.ts";
 import { explanation, sourceFixture } from "./workbench-sources-fixture.ts";
 
 type Options = { search?: boolean; malicious?: boolean; port?: number };
-export function sessionFixture(t: TestContext, { search = false, malicious = false, port }: Options = {}) {
+export function sessionFixture(t?: TestContext, { search = false, malicious = false, port }: Options = {}) {
   const example = sourceFixture(t, false, port === undefined ? undefined : "anthropic-messages");
   const { f, host: source, reviewed, input } = example;
   const { cfg, session, item } = f;

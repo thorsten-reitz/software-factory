@@ -75,6 +75,7 @@ function live(run: Run) {
   return { item, repo, project, correlation, at, run: fingerprint(run) };
 }
 type Slots = {
+  conversation: string;
   workbench: WorkbenchIntent; withdrawal: Stop; refusal: Block;
   continuation: ContinuationIntent; pickup: string; declined: Block; settled: string;
   run: Run; owner: string; chain: string; stop: Stop; block: Block;
@@ -115,6 +116,10 @@ function validate(kind: keyof Slots, id: string, value: Slots[keyof Slots]) {
     const stop = value as Stop;
     check(fields(stop, ["at", "actor", "reference", "run"]) && time(stop.at) && hash(stop.actor) &&
       hash(stop.reference) && (stop.run === undefined || hash(stop.run)));
+  } else if (kind === "conversation") {
+    // An opaque local message. Only the conversation worker can turn a
+    // validated request into a supervised objective.
+    check(typeof value === "string" && Buffer.byteLength(value) <= 128 * 1024);
   } else if (kind === "workbench") {
     const intent = value as WorkbenchIntent;
     check(fields(intent, ["plan", "draft", "start", "end", "lang", "at", "proposalId"]) &&
@@ -181,6 +186,12 @@ function publish<K extends keyof Slots>(cfg: Config, kind: K, id: string, value:
 }
 
 export const runKey = (key: string) => fingerprint(["execution/v1", key]);
+export function conversationSlot(cfg: Config, id: string) {
+  return {
+    read: () => read(cfg, "conversation", id),
+    submit: (body: string) => publish(cfg, "conversation", id, body),
+  };
+}
 // The workspace can leave one decision per interrupted attempt. A scheduler
 // must win a separate, exclusive pickup before touching retained sessions.
 export function continuationRequest(cfg: Config, id: string, intent: ContinuationIntent) {
