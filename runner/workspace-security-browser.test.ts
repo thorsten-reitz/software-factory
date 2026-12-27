@@ -2285,9 +2285,13 @@ test("#209 another author sees no private branch and an intervening save require
   assert.doesNotMatch(await owner.evaluate("document.body.innerHTML + " + browserState), privateBranches);
 
   const current = "Record the owner's findings.";
-  await owner.click(editor);
+  // The open context panel can still change the grid's geometry after its
+  // data arrives. Require keyboard focus on the working document itself.
+  await owner.tabTo(editor);
   await owner.evaluate("document.activeElement.select()");
   await owner.insertText(current);
+  await owner.wait(documentState("dirty"));
+  assert.equal(await owner.evaluate(draftValue), current);
   await owner.saveShortcut();
   await owner.wait(".workbench-history li:nth-child(2)");
   await select(".experiment-confirm");
