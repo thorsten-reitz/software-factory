@@ -4,11 +4,15 @@ import { createServer } from "node:http";
 import { workbenchExecution } from "../runner/workbench-execution.ts";
 import { recordingPlan, reviewTool, workbenchHandler } from "../runner/workbench-recording.ts";
 
-if (import.meta.main) {
+export function demoOptions(modes: string[]) {
   const [port = "0", mode = "normal", extra] = process.argv.slice(2);
-  const modes = ["normal", "slow", "denied", "changed", "lost", "review"];
   if (!/^\d{1,5}$/.test(port) || Number(port) > 65535 || !modes.includes(mode) || extra !== undefined)
     throw Error("Expected [port] [" + modes.join("|") + "]");
+  return { port: Number(port), mode };
+}
+
+if (import.meta.main) {
+  const { port, mode } = demoOptions(["normal", "slow", "denied", "changed", "lost", "review"]);
   const f = await recordingPlan();
   process.once("exit", f.cleanup);
   if (mode === "denied") f.records[0].resourceAccess = false;
@@ -20,21 +24,34 @@ if (import.meta.main) {
     throw Error("Recording reply lost");
   };
   const broker = workbenchExecution(f.host, f.key, f.target);
-  const handle = workbenchHandler(f, broker);
+  await serveWorkbench({
+    port, mode, domain: f.cfg.admin!.domain, endpoint: "/workspace/run", handle: workbenchHandler(f, broker),
+    async step() {
+      await broker.tick();
+      if (f.claims.length === 1) {
+        if (mode === "changed") f.records[1].resourceAccess = false;
+        else if (mode === "review") broker.runner.reviews(f.key)?.process();
+        else reviewTool(f, broker.runner);
+      }
+    },
+  });
+}
+
+// Both synthetic walkthroughs keep the scheduler independent of HTTP.
+export async function serveWorkbench({ port, mode, domain, endpoint, handle, step }: {
+  port: number; mode: string; domain: string; endpoint: "/workspace/run" | "/workspace/continuation";
+  handle: (request: Request) => Promise<Response>; step: () => Promise<void>;
+}) {
   let closing = false, loseReply = mode === "lost";
   async function cycle() {
-    await broker.tick();
-    if (f.claims.length === 1) {
-      if (mode === "changed") f.records[1].resourceAccess = false;
-      else if (mode === "review") broker.runner.reviews(f.key)?.process();
-      else reviewTool(f, broker.runner);
-    }
+    await step();
     if (!closing) setTimeout(cycle, 250).unref();
   }
 
   function serve(login: "owner" | "author", port: number) {
     const writes = login === "author" ? ["/workspace/review"] :
-      ["/workspace/document", "/workspace/context", "/workspace/assistant", "/workspace/run", "/workspace/stop"];
+      ["/workspace/document", "/workspace/context", "/workspace/assistant", endpoint];
+    if (login === "owner" && endpoint === "/workspace/run") writes.push("/workspace/stop");
     const server = createServer(async (req, res) => {
       try {
         const address = server.address();
@@ -47,7 +64,7 @@ if (import.meta.main) {
         let body: string | undefined;
         if (req.method === "POST") {
           if (!writes.includes(url.pathname) || req.headers.origin !== origin) return res.writeHead(403).end();
-          headers.set("origin", "https://" + f.cfg.admin!.domain);
+          headers.set("origin", "https://" + domain);
           headers.set("x-csrf-token", String(req.headers["x-csrf-token"] ?? ""));
           headers.set("content-type", String(req.headers["content-type"] ?? ""));
           const limit = url.pathname === "/workspace/document" ? 6 * 256 * 1024 + 1024 : 192 * 1024;
@@ -58,7 +75,7 @@ if (import.meta.main) {
           }
         } else if (req.method !== "GET") return res.writeHead(403).end();
         const response = await handle(new Request(url, { method: req.method, headers, body }));
-        if (loseReply && req.method === "POST" && url.pathname === "/workspace/run" && response.ok) {
+        if (loseReply && req.method === "POST" && url.pathname === endpoint && response.ok) {
           loseReply = false;
           return res.writeHead(503).end();
         }
@@ -71,7 +88,7 @@ if (import.meta.main) {
         console.log("OFF #42 " + login + " http://127.0.0.1:" + address.port + "/workspace?view=work&project=off-engine");
     });
   }
-  const servers = [serve("owner", Number(port))];
+  const servers = [serve("owner", port)];
   if (mode === "review") servers.push(serve("author", 0));
   for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => {
     closing = true;

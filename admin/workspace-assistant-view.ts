@@ -1,4 +1,5 @@
 import { RUN_CSS, RUN_JS } from "./workspace-run-view.ts";
+import { CONTINUATION_CSS, CONTINUATION_JS } from "./workspace-continuation-view.ts";
 
 // The Workbench owns the document and its save queue. This panel can only
 // request changes to a confirmed version and inspect the host's projection.
@@ -48,6 +49,7 @@ const labels = {
 
 export const ASSISTANT_CSS = `
 ${RUN_CSS}
+${CONTINUATION_CSS}
 .workbench-assistant { overflow-wrap:anywhere }
 .workbench-assistant :is(label,h2,h3,h4) { display:block; margin:.85rem 0 .35rem; font-size:.95rem; line-height:1.45; font-weight:650 }
 .workbench-assistant .assistant-prompt { height:6.5rem; padding:.6rem; font:inherit; margin-bottom:.3rem }
@@ -68,6 +70,7 @@ ${RUN_CSS}
 
 export const ASSISTANT_JS = `
   ${RUN_JS}
+  ${CONTINUATION_JS}
   function assistantPanel({panel, selection, editor, connections, live, draft, documentState, clean, reconcile}) {
     const x = ${JSON.stringify(labels)}[lang];
     const {ref, project} = selection;
@@ -79,9 +82,10 @@ export const ASSISTANT_JS = `
     status.tabIndex = -1;
     status.setAttribute("role", "status");
     const thread = el("div");
+    const shared = {panel, selection, editor, connections, documentState, live, clean:() => clean() && !local.pending};
+    const syncContinuation = continuationPanel(shared);
     const syncRun = runPanel({
-      panel, selection, editor, connections, documentState, live,
-      clean:() => clean() && !local.pending,
+      ...shared,
       onProposal(focus) {
         // Fetch the confirmed proposal through the conversation boundary.
         // Never replace a pending conversation write with a background read.
@@ -122,6 +126,7 @@ export const ASSISTANT_JS = `
     function send(command) {
       if (!permitted()) return;
       local.pending = {token:data.token, body:{...command, requestId:crypto.randomUUID(), base:data.base, version:data.version}};
+      syncContinuation();
       syncRun();
       request(local.pending, true);
     }
@@ -268,6 +273,7 @@ export const ASSISTANT_JS = `
         busy = false;
         version = documentState().document.version;
         data = next;
+        syncContinuation();
         syncRun();
         if (refreshNeeded) {
           refreshNeeded = false;
@@ -290,6 +296,7 @@ export const ASSISTANT_JS = `
 
     function sync() {
       first.hidden = !documentState() || !!documentState().assistant;
+      syncContinuation();
       syncRun();
       if (!visible()) return;
       if (!busy && version !== documentState().document.version) return request();

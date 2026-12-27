@@ -40,6 +40,12 @@ type Block = { at: number; reason: Hold };
 export type WorkbenchIntent = {
   plan: string; draft: string; start: number; end: number; lang: "en" | "de"; at: number; proposalId: string;
 };
+export type ContinuationSettings = { driver: string; provider: string; model: string; effort: string };
+export type ContinuationIntent = {
+  action: "resume" | "retry"; settings: ContinuationSettings; request: string; base: string;
+  actor: string; draft: string; policy: string; source: string; at: number;
+  transfer?: boolean; material?: string;
+};
 const root = (cfg: Config) => resolve(cfg.dataDir, "execution-runs");
 const hash = (v: string) => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
 const time = (n: number) => Number.isSafeInteger(n) && n >= 0 && n <= 8640000000000000;
@@ -68,6 +74,7 @@ function live(run: Run) {
 }
 type Slots = {
   workbench: WorkbenchIntent; withdrawal: Stop; refusal: Block;
+  continuation: ContinuationIntent; pickup: string; declined: Block; settled: string;
   run: Run; owner: string; chain: string; stop: Stop; block: Block;
   next: string; live: ReturnType<typeof live>; reviewed: string;
 };
@@ -113,7 +120,16 @@ function validate(kind: keyof Slots, id: string, value: Slots[keyof Slots]) {
       typeof intent.proposalId === "string" && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(intent.proposalId) &&
       Number.isSafeInteger(intent.start) && Number.isSafeInteger(intent.end) && intent.start >= 0 &&
       intent.start < intent.end && intent.end - intent.start <= 16000);
-  } else if (kind === "block" || kind === "refusal") {
+  } else if (kind === "continuation") {
+    const row = value as ContinuationIntent;
+    const keys = ["driver", "provider", "model", "effort"] as const;
+    check(fields(row, ["action", "settings", "request", "base", "actor", "draft", "policy", "source", "at",
+      "transfer", "material"]) && [row.request, row.base, row.actor, row.draft, row.policy, row.source].every(hash) &&
+      time(row.at) && fields(row.settings, keys) && keys.every(k => typeof row.settings[k] === "string" &&
+        /^[\w][\w.:/+@\[\]-]{0,199}$/.test(row.settings[k])) &&
+      (row.action === "resume" ? row.transfer === undefined : row.action === "retry" && typeof row.transfer === "boolean") &&
+      (row.transfer ? hash(row.material!) : row.material === undefined));
+  } else if (kind === "block" || kind === "refusal" || kind === "declined") {
     const block = value as Block;
     check(fields(block, ["at", "reason"]) && time(block.at) &&
       ["revoked", "policy", "checkpoint", "permission", "unavailable"].includes(block.reason));
@@ -163,6 +179,22 @@ function publish<K extends keyof Slots>(cfg: Config, kind: K, id: string, value:
 }
 
 export const runKey = (key: string) => fingerprint(["execution/v1", key]);
+// The workspace can leave one decision per interrupted attempt. A scheduler
+// must win a separate, exclusive pickup before touching retained sessions.
+export function continuationRequest(cfg: Config, id: string, intent: ContinuationIntent) {
+  return publish(cfg, "continuation", id, intent);
+}
+export function continuationSlots(cfg: Config, id: string) {
+  return {
+    read: () => read(cfg, "continuation", id),
+    claim: () => publish(cfg, "pickup", id, fingerprint(randomUUID())),
+    claimed: () => !!read(cfg, "pickup", id),
+    decline: (reason: Hold, at: number) => publish(cfg, "declined", id, { at, reason }),
+    declined: () => read(cfg, "declined", id),
+    settle: (request: string) => publish(cfg, "settled", id, request),
+    settled: () => read(cfg, "settled", id),
+  };
+}
 export function workbenchRequests(cfg: Config, id: string) {
   return {
     read: () => read(cfg, "workbench", id),
