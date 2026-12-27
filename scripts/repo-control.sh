@@ -56,5 +56,11 @@ case "$ACTION" in
       echo "  ! incidents.projects ordnet noch zu: $(echo "$MAPPED" | tr '\n' ' ')→ $REPO. Alarme dieser Projekte öffnen weiter Issues dort;"
       echo "    Zuordnung in $CONF entfernen, wenn das nicht mehr gewünscht ist."
     fi
+    # Der Workspace zeigt nichts mehr an, solange seine Map ein abgehängtes Repo nennt (docs/workspace-map.md)
+    MAP="$(jq -r '.dataDir // "/var/lib/software-factory"' "$CONF")/workspace-map/active.json"
+    if [ -f "$MAP" ] && jq -e --arg r "$REPO" '[.map.projects[]?.repositories[]? | ascii_downcase] | index($r | ascii_downcase) != null' "$MAP" >/dev/null 2>&1; then
+      echo "  ! Die Workspace-Map nennt $REPO noch. Der Workspace bleibt zu, bis eine Map ohne das Repo aktiviert ist"
+      echo "    (factory-admin workspace inspect). Läufe der anderen Repos sind nicht betroffen."
+    fi
     ;;
 esac

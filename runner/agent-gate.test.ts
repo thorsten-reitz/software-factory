@@ -59,6 +59,79 @@ test("#180 checks every linked project while the workspace UI is disabled", t =>
   assert.equal(legacyGate(cfg, ra).reason, "unavailable");
 });
 
+test("observe mode runs what a policy would hold and says so, one repository after the other", t => {
+  const { path, cfg, save } = host(t);
+  const managed = { securityProfiles: { mode: "managed" } }, required = { securityProfiles: { mode: "foss", requiredSources: { "OFF-demo": "private" } } };
+  for (const settings of [managed, required]) {
+    save({ ...settings });
+    assert.deepEqual(legacyGate(cfg, ra), { allowed: false, reason: "policy" }); // the default does not change
+    save({ ...settings, enforcePolicies: true });
+    assert.equal(executionStatus(cfg, ra), "held");
+    for (const enforce of [false, []]) {
+      save({ ...settings, enforcePolicies: enforce });
+      assert.deepEqual(legacyGate(cfg, ra), { allowed: true, reason: "observed", would: "policy" });
+      assert.equal(executionStatus(cfg, ra), "observed");
+      assert.equal(manualImprovementAllowed(cfg), true);
+    }
+    save({ ...settings, repos: [ra, rb], enforcePolicies: [rb.toUpperCase()] });
+    assert.deepEqual([ra, rb].map(r => executionStatus(cfg, r)), ["observed", "held"]);
+    assert.equal(manualImprovementAllowed(cfg), false); // its archive would include the enforced repository
+  }
+  save({ enforcePolicies: false });
+  assert.equal(executionStatus(cfg, ra), "legacy");
+  for (const enforcePolicies of ["off", 0, ["ra"], [ra, 1], {}]) {
+    save({ enforcePolicies });
+    assert.throws(() => loadConfig(path), /enforcePolicies/);
+    assert.equal(executionStatus(cfg, ra), "held");
+  }
+});
+
+test("observe mode never weakens what is not a policy", t => {
+  const { path, cfg, save } = host(t);
+  const off = { enforcePolicies: false };
+  save({ ...off, agentExecution: { deployment: "test", target: "off-east", mandates: [] } });
+  assert.equal(legacyGate(cfg, ra).reason, "recording-only");
+  save({ ...off, repos: [rb] });
+  assert.equal(legacyGate(cfg, ra).reason, "detached");
+  save({ ...off, securityProfiles: { mode: "managed" } });
+  mkdirSync(join(cfg.dataDir, "agent-limits"), { mode: 0o755 });
+  writeFileSync(join(cfg.dataDir, "agent-limits", "broken"), "");
+  assert.equal(manualImprovementAllowed(cfg), false);
+  // Limits that cannot be read count as limits, so a restricted session does not go on (the reason is not "unavailable")
+  rmSync(join(cfg.dataDir, "agent-limits"), { recursive: true });
+  writeFileSync(join(cfg.dataDir, "agent-limits"), "");
+  assert.deepEqual(legacyGate(cfg, ra, "11111111-1111-4111-8111-111111111111"), { allowed: false, reason: "session-limit" });
+  assert.equal(legacyGate(cfg, ra).reason, "observed");
+  save({ ...off, securityProfiles: { mode: "unknown" } });
+  assert.equal(legacyGate(cfg, ra).reason, "unavailable");
+  writeFileSync(path, "{");
+  assert.equal(legacyGate(cfg, ra).reason, "unavailable");
+});
+
+test("a map problem concerns only the repositories it is about", t => {
+  const f = adoptionFixture(t);
+  const cfg = { ...f.cfg, policySources: {}, securityProfiles: { mode: "off" as const } };
+  // Detaching one mapped repository used to hold every other one.
+  const rest = { ...cfg, repos: cfg.repos.filter(r => r !== rb) };
+  assert.equal(executionStatus(rest, ra), "legacy");
+  const source = { ...f.cfg.policySources!.service, projects: [b] };
+  const strict = { ...rest, policySources: { service: source } };
+  assert.equal(executionStatus(strict, ra), "legacy");
+  assert.equal(executionStatus(strict, repo), "held"); // still linked to the governed project
+  // A broken map cannot tell which repositories it is about: held where policies are enforced, observed elsewhere.
+  writeFileSync(join(f.root, "workspace-map", "active.json"), "{}");
+  assert.deepEqual([ra, rb].map(r => legacyGate({ ...cfg, enforcePolicies: [rb] }, r)),
+    [{ allowed: true, reason: "observed", would: "unavailable" }, { allowed: false, reason: "unavailable" }]);
+});
+
+test("switching the workspace on before its first map holds nothing, losing a managed installation still does", t => {
+  const { cfg, save } = host(t);
+  save({ admin: { workspace: { enabled: true } } });
+  assert.equal(executionStatus(cfg, ra), "legacy");
+  mkdirSync(join(cfg.dataDir, "policy-adoption"));
+  assert.equal(legacyGate(cfg, ra).reason, "unavailable");
+});
+
 test("#180 credentials, network and subprocess remain unused when scope changes after preflight", async t => {
   const { cfg, save } = host(t);
   const effects: string[] = [];
@@ -102,6 +175,11 @@ test("#180 revoking one requester stops the shared triage container and clears r
     }]) : "";
     return { stdout, stderr: "", exited: Promise.resolve(0) };
   } };
+  assert.equal((await syncTriage(cfg)).running, 1);
+  assert.deepEqual(cards().map(d => d.triage?.status), ["running", "running"]);
+  // An unreadable map is no refusal: the run goes on and keeps its place.
+  mkdirSync(join(cfg.dataDir, "workspace-map"));
+  writeFileSync(join(cfg.dataDir, "workspace-map", "active.json"), "{");
   assert.equal((await syncTriage(cfg)).running, 1);
   assert.deepEqual(cards().map(d => d.triage?.status), ["running", "running"]);
   save({ allowedUsers: ["owner"] }); // Reuse the runner's original snapshot.

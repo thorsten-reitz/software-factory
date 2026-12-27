@@ -37,6 +37,8 @@ Every status change of a factory issue, with what triggers it and who makes it. 
 | `accepting`, or `working` with marker `updated` | `failed` | CI gate without a result `ciWaitMinutes` (default 60) after the push | runner | `failed:build` | – |
 | `accepting` | `working` | `factory-report rework` | agent | `rework:accept` | build, `rework` |
 | `accepting` | `working` | `factory-report accepted` while the default branch has commits the PR lacks | agent | `update:accept` | build, `update` |
+| `accepting` | `accepting` | App mode: the PR got other commits after the reported or accepted one. The acceptance starts again for the new head, at most 3 times since the last `approved`, `rework`, `review` or `failed` | runner | `moved:accept` | accept, `new` |
+| `accepting` | `failed` | App mode: a fourth such change, a broken branch rule, or another PR than the reported one | runner | `failed:accept` or `failed:build` | – |
 | `accepting` | `question` | `factory-report question` | agent | `question:accept` | – |
 | `accepting` or `review` after a build run | `working` | build check: the pushed head or merge commits on the branch come only from others (not "(Software Factory)") | runner | `reverify:build` | build, `reverify` |
 | `review` | `done` | PR from `factory/<n>` merged (also when the issue is already closed); job folder, scenarios and state file are deleted, `features/INDEX.md` is synced | runner | – | – |
@@ -56,6 +58,8 @@ Every status change of a factory issue, with what triggers it and who makes it. 
 | `checking`, `working` without a container | same status | run lost (e.g. server restart), first time | runner | – | same phase, `retry` |
 | `checking`, `working` without a container | `failed` | run lost a second time | runner | `failed:<phase>` | – |
 | `accepting` without a container, marker not `passed`/`unresolved` | same status | run lost | runner | – | accept, `new` (no limit on restarts) |
+| running status | the human's status | App mode: somebody changed the status label while the report was on its way. The label stays, and a comment without a marker names the report's outcome | human | – | as for that status |
+| running status | `failed` | App mode: issue text or comments changed the task before the report was published, or the report is invalid (the comment names the field) | runner | `failed:<phase>` | – |
 | any | unchanged | label `factory` removed or issue closed: a running container is killed | runner | – | – |
 | `queued`, `triage`, `investigating`, `implementing`, `verifying`, `pr` | `new`, `checking`, `working`, `working`, `working`, `review` | labels of the first version | runner | – | – |
 

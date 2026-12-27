@@ -71,3 +71,30 @@ echo "Factory aktualisiert: $(git log -1 --format='%h %s')"`);
   assert.deepEqual(readdirSync(f.at("bin")).sort(), COMMANDS);
   assert.equal(f.command("factory-rollout"), `#!/bin/sh\nexec ${f.dir}/ops/rollout.sh "$@"\n`);
 });
+
+test("Der Weg zurück wartet auf aktive Läufe, der Weg nach vorn übernimmt sie", () => {
+  const f = factory();
+  // Nur die Funktionen, ohne den Aufruf am Ende: Sperre, Registry und systemd gibt es hier nicht
+  const text = readFileSync(join(ROOT, "ops/rollout.sh"), "utf8").replace(/\r\n/g, "\n");
+  cpSync(join(ROOT, "ops/release-lib.sh"), f.at("factory/ops/release-lib.sh"));
+  writeFileSync(f.at("factory/ops/functions.sh"), text.replace(/\nmain "\$@"[^]*$/, '\ncheck_active_runs "$1" "$2" "${3:-}"\necho weiter\n'), { mode: 0o755 });
+  const check = (running: string[], from: string, to: string, force = "") => {
+    f.script(f.at("fake/docker"), `case "$*" in *software-factory=1*) printf '%s\\n' ${running.join(" ")} ;; esac`);
+    return f.run(sh(f.at("factory/ops/functions.sh")), from, to, force);
+  };
+  const jobs = ["sf-a-b-7", "sf-a-b-9"];
+  for (const [from, to] of [["v0.5.0", "v0.4.0"], ["v0.10.0", "v0.9.0"], ["a922893", "v0.5.0"]]) {
+    const r = check(jobs, from, to);
+    assert.equal(r.status, 1, from + r.stdout);
+    assert.match(r.stderr, /sf-a-b-7 sf-a-b-9.*Nichts geändert/);
+    assert.match(check(jobs, from, to, "1").stdout, /weiter/);
+    assert.match(check([], from, to).stdout, /weiter/);
+  }
+  for (const [from, to] of [["v0.4.0", "v0.5.0"], ["v0.9.0", "v0.10.0"], ["v0.5.0", "v0.5.0"]]) {
+    const r = check(jobs, from, to);
+    assert.equal(r.status, 0, r.stderr);
+    assert.match(r.stdout, /gehen beim Neustart weiter: sf-a-b-7 sf-a-b-9/);
+  }
+  f.script(f.at("fake/docker"), "exit 1");
+  assert.equal(f.run(sh(f.at("factory/ops/functions.sh")), "v0.4.0", "v0.5.0", "").status, 1);
+});

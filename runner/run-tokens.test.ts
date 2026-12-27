@@ -287,6 +287,50 @@ test("#182 renewal rechecks operator access and reservation ownership, even duri
   }
 });
 
+test("an upgrade keeps the token of a container the previous version started, and renews it with the same rights", async () => {
+  // 0.4.0 recorded neither the phase nor the App, and its containers comment and label themselves.
+  const earlier = { contents: "write", pull_requests: "write", issues: "write", actions: "read", checks: "read", statuses: "read" };
+  for (const fault of ["", "detached", "policy", "stopped", "wider", "half", "ended"]) {
+    const f = setup(), name = "sf-app-owner-app-7", repo = "app-owner/app";
+    await runGitHub(f.cfg, name, repo, { kind: "job", phase: "build", mode: "new", platform: false }, f.deps);
+    const { run, identity, ...rest } = f.meta(name);
+    writeFileSync(join(f.dataDir, "run-tokens", name + ".json"), JSON.stringify({ ...rest,
+      permissions: fault === "wider" ? { ...earlier, administration: "write" } : earlier, ...(fault === "half" ? { identity } : {}) }));
+    f.states.set(name, "running");
+    await maintainRunTokens(f.cfg, f.deps);
+    if (!fault) assert.equal(f.tokenOf(name), f.minted[0].token);
+    f.advance(35 * 60_000);
+    if (fault === "detached") f.cfg.repos = [];
+    if (fault === "policy") f.cfg.securityProfiles = { mode: "managed" };
+    if (fault === "stopped") { mkdirSync(stopDir(f.cfg), { recursive: true }); writeFileSync(join(stopDir(f.cfg), name + ".json"), '{"login":"owner"}'); }
+    if (fault === "ended") f.states.set(name, "exited");
+    await maintainRunTokens(f.cfg, f.deps);
+    if (fault) {
+      assert.equal(f.minted.length, 1, fault);
+      assert.deepEqual(f.revoked, [f.minted[0].token], fault);
+      continue;
+    }
+    assert.deepEqual(f.minted[1].permissions, earlier);
+    assert.equal(f.tokenOf(name), f.minted[1].token);
+    assert.deepEqual(f.revoked, []);
+  }
+});
+
+test("a setting that cannot be read right now revokes no token of a running container", async () => {
+  const f = setup(), name = "sf-app-owner-app-7", repo = "app-owner/app";
+  await runGitHub(f.cfg, name, repo, { kind: "job", phase: "build", mode: "new", platform: false }, f.deps);
+  f.states.set(name, "running");
+  f.advance(35 * 60_000);
+  mkdirSync(join(f.dataDir, "workspace-map"));
+  writeFileSync(join(f.dataDir, "workspace-map", "active.json"), "{");
+  await maintainRunTokens(f.cfg, f.deps);
+  assert.deepEqual([f.minted.length, f.revoked.length], [1, 0]);
+  writeFileSync(join(f.dataDir, "workspace-map", "active.json"), "");
+  f.states.set(name, "exited");
+  await maintainRunTokens(f.cfg, f.deps);
+  assert.equal(f.revoked.length, 1);
+});
+
 test("#180 recheck the repository, issuer, phase bounds and policy before and after renewal", async () => {
   for (const fault of ["detached", "issuer", "role", "policy", "in-flight"]) {
     const f = setup(), name = "sf-reader-7", repo = "app-owner/app";

@@ -14,14 +14,14 @@ import { REFUSED_LOG, bindRunSession, canPush, endRunToken, logRefusals, runGitH
 import { legacyEffects, legacyGate, requireLegacy } from "./agent-gate.ts";
 import { uploadScreenshots } from "./screenshots.ts";
 import { CONTAINER_UID, readJobFile, writeJobFile, readJobJson, redact } from "./jobfiles.ts";
-import { baseline, checkRemote, deliver, published, readRemote, terminal, type Intent } from "./reconciliation.ts";
+import { baseline, checkRemote, deliver, published, readRemote, terminal, type Intent, type Remote } from "./reconciliation.ts";
 import { inventoryDecision, checkBinding, RecoveryError, recoveryDecision, roleFor, runtimeBinding } from "./recovery.ts";
 import { providerFailure, retryAt, MAX_RESUMES, limitResumeAt, setLimitUntil } from "./limit.ts";
 import { texts, projectLanguage } from "./language.ts";
 import { MARK, getState, setState, setStage, stageOf, comment, isFactoryComment, keptState, humanCommentsSinceFactory } from "./issues.ts";
 import { startGate } from "./ci.ts";
 import { InvalidReport, reportEvents, reportIdentity, reportProtocol, type ReportEvent } from "./report-events.ts";
-import { deliverReport, prepareReport, reportPull, reportRemote } from "./report-publication.ts";
+import { acceptMoved, noteOverruled, prepareReport, reportPull, reportRemote, settleReport, StaleReport, takenOver } from "./report-publication.ts";
 import { syncBoard } from "./board.ts";
 import { type BranchCommit, checkBuild } from "./build-check.ts";
 import { buildPrompt } from "./prompt.ts";
@@ -184,12 +184,13 @@ export async function launch(...params: Parameters<typeof start>) {
   const mode = params[4], manual = params[8]?.recovery;
   const session = state.resume?.sessionId ?? (mode === "resume" || mode === "retry" ? state.lastSession : undefined);
   const check = () => {
-    if (!legacyGate(cfg, repo, session, mode === "retry" ? "retry" : undefined).allowed)
-      throw new RecoveryError({ action: "wait", code: "held", reason: "Runtime lacks per-call controls" });
+    const gate = legacyGate(cfg, repo, session, mode === "retry" ? "retry" : undefined);
+    if (!gate.allowed) throw new RecoveryError({ action: "wait", code: "held", reason: "Runtime lacks per-call controls" });
     if (stopRequested(cfg, repo, issue.number) || (manual && !requestCurrent(cfg, repo, issue.number, manual)))
       throw new RecoveryError({ action: "wait", code: "denied", reason: "Recovery stopped or no longer authorised." });
+    return gate.would;
   };
-  check();
+  const would = check();
   if (state.delivery) throw new Error("Pending publication");
   if (launching.has(key) || state.active) throw new Error("Attempt already reserved");
   launching.add(key);
@@ -197,6 +198,8 @@ export async function launch(...params: Parameters<typeof start>) {
     if ((await listContainers()).some(c => c.name === containerName(repo, issue.number) || (c.repo === repo && c.issue === issue.number))) throw new Error("Container already exists");
     checkOwner(cfg, repo, issue.number, state);
     await checkedEffects(check, () => legacyEffects(cfg, repo, undefined, () => start(...params)));
+    // One line per run that enforcePolicies would have held, to see the effect before switching it on
+    if (would) log("policy:observed", { repo, issue: issue.number, phase: params[3], would });
   } finally { launching.delete(key); }
 }
 
@@ -207,7 +210,7 @@ export async function reconcile(cfg: Config, repo: string, issue: Issue, invento
   const session = state.active?.sessionId ?? state.resume?.sessionId ?? (state.delivery ? state.lastSession : undefined);
   if (session && (state.active || state.delivery || stageOf(issue) !== "paused") && !legacyGate(cfg, repo, session).allowed) return true;
   if (state.delivery) {
-    if (state.delivery.report) await deliverReport(cfg, repo, issue.number);
+    if (state.delivery.report) await settleReport(cfg, repo, issue.number);
     else await deliver(cfg, repo, issue, state);
     return true;
   }
@@ -510,12 +513,13 @@ async function finishLegacy(cfg: Config, c: Container, reason: string | undefine
   await endRunToken(cfg, c.name).catch((e) => log("github:revoke-error", { container: c.name, error: String(e).slice(0, 200) }));
   logRefusals(dir, { repo: c.repo, issue: c.issue, phase: c.phase, mode: originalMode });
   if (!reporting && !opts.lost) await uploadScreenshots(c.repo, c.issue, dir).catch((e) => log("screenshot:error", { repo: c.repo, issue: c.issue, error: redact(String(e)).slice(0, 300) }));
-  let events: ReportEvent[] = [];
+  let events: ReportEvent[] = [], invalid: string | undefined;
   if (reporting && !opts.stopped && !reason) {
     try { events = reportEvents(dir, c, reservation!); }
     catch (e) {
       if (!(e instanceof InvalidReport)) throw e;
-      log("job:invalid-report", { repo: c.repo, issue: c.issue, attempt: c.attempt });
+      invalid = e.field;
+      log("job:invalid-report", { repo: c.repo, issue: c.issue, attempt: c.attempt, field: e.field });
     }
   }
   const event = events.at(-1);
@@ -551,7 +555,7 @@ async function finishLegacy(cfg: Config, c: Container, reason: string | undefine
   const language = await projectLanguage(c.repo);
   const t = texts(language);
   let problem = reason ?? null;
-  if (!problem && !terminal(c.phase, originalMode, status.status)) problem = t.noResult;
+  if (!problem && !terminal(c.phase, originalMode, status.status)) problem = invalid ? t.invalidReport(invalid) : t.noResult;
   if (!problem && !confirmed && (c.exitCode !== 0 || result.is_error)) problem = t.cliError(c.exitCode);
   if (uncertain) problem = t.recoveryReasons.uncertain_write;
   // Auch nach dem Update gilt: Checks grün auf genau dem gepushten Stand, keine Merge-Commits, Spec unverändert.
@@ -559,13 +563,19 @@ async function finishLegacy(cfg: Config, c: Container, reason: string | undefine
   let reverify: BranchCommit[] | null = null;
   // Bauprüfung als Fakt (#86): Ergebnis, der geprüfte volle SHA aus verify.json, Zeitpunkt der Bestätigung
   let buildCheck: { result: "passed" | "failed" | "reverify"; sha: string | null; at: string } | null = null;
-  if (!problem && c.phase === "build" && (status.status === "accepting" || status.status === "review")) {
+  // GitHub, when a human gave the issue another status during the run. That decision wins, whatever else has changed.
+  let overruled: Remote | undefined;
+  if (event && !problem && !opts.stopped) {
+    const remote = await reportRemote(c.repo, c.issue);
+    if (takenOver(remote, runningStage(c.phase))) overruled = remote;
+  }
+  if (!overruled && !problem && c.phase === "build" && (status.status === "accepting" || status.status === "review")) {
     let url = status.pr;
     if (event) {
       try { url = reportPull(cfg, c, reservation!, event, await reportRemote(c.repo, c.issue)); }
       catch (e) {
-        if (!(e instanceof InvalidReport)) throw e;
-        problem = t.recoveryReasons.publication_changed;
+        if (!(e instanceof StaleReport)) throw e;
+        problem = t.pullChanged;
       }
     }
     const check = problem ?? (event && event.sha !== readJobJson(join(dir, "verify.json"))?.sha ? t.noVerify
@@ -575,16 +585,33 @@ async function finishLegacy(cfg: Config, c: Container, reason: string | undefine
     buildCheck = { result: reverify ? "reverify" : problem ? "failed" : "passed", sha: shaOf(readJobJson(join(dir, "verify.json"))?.sha), at: new Date().toISOString() };
   }
   let delivery: Awaited<ReturnType<typeof prepareReport>> | undefined;
-  if (event && !problem && !opts.stopped && !reverify) {
+  // GitHub moved on during the run: where the issue goes instead of the reported outcome
+  let moved: { stage: string; marker: string; text: string } | undefined;
+  let failedPhase = c.phase;
+  if (event && !problem && !opts.stopped && !reverify && !overruled) {
     try {
       delivery = await prepareReport(cfg, c, reservation!, event, language, await reportRemote(c.repo, c.issue));
       if (c.phase !== "build") await uploadScreenshots(c.repo, c.issue, dir, true);
       if (delivery.marker === "update:accept") status = { ...status, status: "working", update: true };
     } catch (e) {
-      if (!(e instanceof InvalidReport)) throw e; // GitHub unavailable: keep the reservation and retry.
-      log("job:invalid-target", { repo: c.repo, issue: c.issue, attempt: c.attempt });
-      problem = t.noResult;
+      if (e instanceof InvalidReport) problem = t.invalidReport(e.field);
+      else if (!(e instanceof StaleReport)) throw e; // GitHub unavailable: keep the reservation and retry.
+      else if (e.why === "status") overruled = e.remote; // in the moment since the look above
+      else if (e.why === "task") problem = t.taskChanged;
+      else if (e.why === "pull") problem = t.pullChanged;
+      else if (c.phase !== "accept") throw e; // pushed after the build check above: the next pass checks the new commits
+      else {
+        const next = await acceptMoved(cfg, c.repo, e.remote.issue!, e.remote.pull!);
+        if ("problem" in next) { problem = next.problem; failedPhase = next.phase; }
+        else moved = next;
+      }
+      if (!overruled) log("job:report-refused", { repo: c.repo, issue: c.issue, attempt: c.attempt,
+        ...(e instanceof StaleReport ? { why: e.why } : { field: (e as InvalidReport).field }) });
     }
+  }
+  if (overruled) {
+    log("job:report-refused", { repo: c.repo, issue: c.issue, attempt: c.attempt, why: "status" });
+    opts = { ...opts, stopped: true };
   }
   const ended = !problem && !opts.stopped;
   const errTail = redact(readJobFile(join(dir, "claude.err"), 1500) ?? "");
@@ -603,7 +630,7 @@ async function finishLegacy(cfg: Config, c: Container, reason: string | undefine
   if (cause && !pause) problem = t.limitExhausted(limit ? MAX_RESUMES : 3);
   // Abnahme bestanden, aber erst noch ein Update des Branches (Status working): zählt als bestanden, nicht als Rückgabe
   const metricStatus = opts.stopped ? "stopped" : ended
-    ? (reverify ? "reverify" : status.status === "review" && status.unresolved ? "unresolved" : c.phase === "accept" && status.update ? "review" : status.status)
+    ? (reverify || moved ? "reverify" : status.status === "review" && status.unresolved ? "unresolved" : c.phase === "accept" && status.update ? "review" : status.status)
     : pause ? "paused" : "failed";
 
   // Tatsächlich genutzt (Labels des Containers); Läufe von vor #61 haben keine, dann das Modell der Config
@@ -625,7 +652,7 @@ async function finishLegacy(cfg: Config, c: Container, reason: string | undefine
     : null;
   // Fakten des Versuchs (#86), gleich in runs/ und metrics.jsonl: Sie überstehen das Aufräumen des Job-Ordners bei done.
   // Abnahme: die Entscheidung für den Head beim Start (sonst den SHA aus verify.json, auch die übernommene Kopie des Baus).
-  const decision = c.phase === "accept" && ended
+  const decision = c.phase === "accept" && ended && !moved
     ? (status.status === "review" ? (status.unresolved ? "unresolved" : "passed") : status.status === "working" ? (status.update ? "passed" : "rework") : null)
     : null;
   const stepChanges = stepLog(stepInput, attempt);
@@ -704,6 +731,11 @@ async function finishLegacy(cfg: Config, c: Container, reason: string | undefine
   if (opts.stopped) {
     if (c.sessionId) setState(cfg, c.repo, c.issue, keptState(state));
     // Überholt: Status und Kommentar setzt der Aufrufer
+    if (overruled) await noteOverruled(c.repo, c.issue, overruled, event!.stage, event!.summary);
+  } else if (ended && moved) {
+    delete state.resume;
+    delete state.reportGate;
+    await publish(moved.stage, moved.marker, moved.text);
   } else if (ended && delivery) {
     // Release the attempt, save the verification/CI binding and queue both comments atomically.
     // A retry after this write only delivers, never finishes or counts the attempt a second time.
@@ -712,7 +744,7 @@ async function finishLegacy(cfg: Config, c: Container, reason: string | undefine
     if (delivery.report?.target && ["accepting:build", "updated:build", "passed:accept", "unresolved:accept"].includes(delivery.marker))
       next.reportGate = { ...delivery.report.target, marker: delivery.marker, key: delivery.report.key };
     setState(cfg, c.repo, c.issue, { ...next, delivery });
-    await deliverReport(cfg, c.repo, c.issue);
+    await settleReport(cfg, c.repo, c.issue);
   } else if (ended) {
     // Für welchen Stand des Standard-Branches der PR schon aktualisiert wurde, bleibt (sonst entstünde eine Schleife),
     // ebenso das CI-Gate des Head-Commits und die Art der Spec
@@ -751,7 +783,7 @@ async function finishLegacy(cfg: Config, c: Container, reason: string | undefine
     detail = redact(detail).replace(/```/g, "'''").trim();
     delete state.resume;
     if (!c.sessionId) setState(cfg, c.repo, c.issue, state);
-    await publish("failed", `failed:${c.phase}`, t.failed(problem ?? "", detail));
+    await publish("failed", `failed:${failedPhase}`, t.failed(problem ?? "", detail));
   }
   if (!opts.lost) await docker(["rm", c.name]).catch(() => {});
 }

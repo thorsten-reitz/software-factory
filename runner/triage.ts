@@ -250,10 +250,18 @@ export async function syncTriage(cfg: Config): Promise<{ running: number; repos:
   for (const c of containers) {
     try {
       const live = currentConfig(cfg);
-      if (!legacyGate(live, c.repo).allowed || !live.repos.includes(c.repo) || c.prs.some(pr => {
+      const gate = legacyGate(live, c.repo), minutes = (Date.now() - Date.parse(c.startedAt)) / 60000;
+      const revoked = !live.repos.includes(c.repo) || c.prs.some(pr => {
         const s = readTriageState(cfg, c.repo, pr);
         return !s || s.status !== "running" || !isTrusted(live, s.login, c.repo);
-      })) {
+      });
+      if (gate.reason === "unavailable" && !revoked && (!c.running || minutes <= cfg.jobTimeoutMinutes)) {
+        // Undecided is not refused, as for the runs of issues in main.ts: wait, and publish nothing meanwhile.
+        log("agent:undecided", { repo: c.repo, prs: c.prs });
+        if (c.running) repos.add(c.repo); // it still takes its place
+        continue;
+      }
+      if (!gate.allowed || revoked) {
         if (c.running) await docker(["kill", c.name]);
         for (const pr of c.prs) {
           const s = readTriageState(cfg, c.repo, pr);
@@ -266,7 +274,6 @@ export async function syncTriage(cfg: Config): Promise<{ running: number; repos:
         continue;
       }
       if (!c.running) { await finishTriage(cfg, c); continue; }
-      const minutes = (Date.now() - Date.parse(c.startedAt)) / 60000;
       if (minutes > cfg.jobTimeoutMinutes) {
         log("triage:timeout", { repo: c.repo, prs: c.prs, minutes: Math.round(minutes) });
         await docker(["kill", c.name]).catch(() => {});

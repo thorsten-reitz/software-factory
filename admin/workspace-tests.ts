@@ -315,12 +315,13 @@ function tab(revision?: string) {
     getElementById: () => app,
     createElement: () => ({ setAttribute() {} }),
   });
-  let tick!: () => Promise<void>;
+  let tick!: () => Promise<void>, soon: (() => Promise<void>) | undefined;
   let result = Response.json({ login: "alice", operator: false });
   const browser = {
     document: doc, window: win, location: { reload() { navigations.push("reload"); }, replace(url: string) { navigations.push(url); } },
     BroadcastChannel: function () { return Object.assign(channel, { close() {}, postMessage(data: string) { sent.push(data); } }); },
     setInterval(fn: typeof tick) { tick = fn; }, clearInterval() {},
+    setTimeout(fn: typeof tick) { soon = fn; }, clearTimeout() { soon = undefined; },
     fetch: async (path: string, options: RequestInit) => {
       assert.equal(path, "/workspace/session");
       assert.equal(options.redirect, "manual");
@@ -332,12 +333,16 @@ function tab(revision?: string) {
   return { root, body, app, doc, win, channel, link, sent, navigations, async check(response: Response) {
     result = response;
     await tick();
-  } };
+  }, async retry(response: Response) {
+    result = response;
+    await soon!();
+  }, get waiting() { return !!soon; } };
 }
 
 test("a changed principal, lost entitlement or expired session removes private state before re-entry", async () => {
   for (const response of [Response.json({ login: "bob", operator: false }), Response.json({ login: "alice", operator: true }),
     new Response(null, { status: 401 }), new Response(null, { status: 403 }), new Response("Sign in"),
+    new Response("Not found", { status: 404 }), // rolled back to a version without this check
     { type: "opaqueredirect" } as Response]) {
     const current = tab();
     await current.check(response);
@@ -351,6 +356,15 @@ test("a changed principal, lost entitlement or expired session removes private s
   await current.check(Response.json({ login: "alice", operator: false }));
   assert.ok(!current.app.hidden);
   assert.equal(current.body.text, "private data");
+  // During a restart the page comes back within seconds, not with the next regular check.
+  await current.check(new Response(null, { status: 502 }));
+  await current.retry(new Response(null, { status: 502 }));
+  assert.ok(current.app.hidden && current.waiting);
+  await current.retry(Response.json({ login: "alice", operator: false }));
+  assert.ok(!current.app.hidden);
+  await current.check(new Response(null, { status: 502 }));
+  current.link.dispatchEvent(new Event("click"));
+  assert.equal(current.waiting, false);
 });
 
 test("sign-out clears sibling tabs, shuts down both console streams and prevents stale history restores", () => {

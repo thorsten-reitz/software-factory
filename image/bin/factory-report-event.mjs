@@ -6,7 +6,7 @@ import { appendFileSync, closeSync, fsyncSync, linkSync, lstatSync, openSync, re
 import { join } from "node:path";
 
 const [file, command, bodyFile] = process.argv.slice(2);
-const { FACTORY_WORK: work = "/work", REPO: repo, ISSUE, MODE: mode, ATTEMPT } = process.env;
+const { FACTORY_WORK: work = "/work", REPO: repo, ISSUE, MODE: mode, ATTEMPT, ACCEPT_HEAD } = process.env;
 const status = JSON.parse(readFileSync(file, "utf8"));
 const issue = Number(ISSUE), stage = command === "review" ? "accepted" : command;
 if (!repo || !Number.isSafeInteger(issue) || issue <= 0 || !mode || !ATTEMPT || status.attempt !== ATTEMPT)
@@ -20,16 +20,45 @@ try {
 } catch { /* A problem can still be reported without a checkout. */ }
 if (!sha && (status.phase === "accept" || !["failed", "question"].includes(stage)))
   throw new Error("Cannot determine the checkout SHA");
-if (bodyFile) {
+
+// "Queued" is a promise: the runner reads the report only after the run has ended, and what it refuses then is lost.
+// So correct here what is unambiguous, and refuse the rest while the agent can still report again.
+if (status.phase === "accept" && ACCEPT_HEAD && sha !== ACCEPT_HEAD)
+  throw new Error(`The checkout is at ${sha}, but this acceptance is about ${ACCEPT_HEAD}. Run "git checkout ${ACCEPT_HEAD}" and report again`);
+const progress = ["checking", "architecture", "implementing", "verifying"];
+const outcomes = { check: ["approved", "waiting", "rejected"], build: ["built", "updated"], accept: ["accepted", "rework", "unresolved"] }[status.phase] ?? [];
+if (![...outcomes, "question", "failed", ...{ check: ["checking"], build: progress.slice(1), accept: progress }[status.phase] ?? []].includes(stage))
+  throw new Error(`${stage} is not a report of the phase ${status.phase}. Its outcomes: ${[...outcomes, "question", "failed"].join(", ")}`);
+if (stage === "updated" && mode !== "update") throw new Error("updated is only allowed in an update run. Use built");
+if (["built", "updated", "accepted", "unresolved"].includes(stage)) {
+  // The full URL, also for "12", "#12" or a link to a tab of the pull request
+  const prefix = `https://github.com/${repo}/pull/`, given = status.pr.trim();
+  const rest = given.toLowerCase().startsWith(prefix.toLowerCase()) ? given.slice(prefix.length) : given.replace(/^#/, "");
+  const number = rest.match(/^([1-9]\d*)(?:[/?#].*)?$/)?.[1];
+  if (!number) throw new Error(`--pr must name a pull request of ${repo}, e.g. --pr ${prefix}12`);
+  status.pr = prefix + number;
+} else status.pr = "";
+if (stage !== "waiting") status.needs = [];
+if (!["question", "rejected"].includes(stage)) status.question = "";
+else if (!status.question.trim()) throw new Error(`${stage} needs --question`);
+if (!status.summary.trim()) throw new Error("Summary missing");
+const long = (texts, max) => (texts ?? []).some(s => s.length > max);
+if (long(status.options, 300)) throw new Error("--option is longer than 300 characters");
+if (long(status.assumptions, 500)) throw new Error("--assumption is longer than 500 characters");
+if (long([status.assessmentReason ?? ""], 600)) throw new Error("--assessment-reason is longer than 600 characters");
+const withBody = ["built", "accepted", "unresolved", "rework"].includes(stage);
+if (bodyFile && !withBody && !progress.includes(stage))
+  throw new Error(`${stage} has no report file, so --body-file would not be published. Put the findings into the summary and report again`);
+if (bodyFile && withBody) {
   const info = statSync(bodyFile);
   if (!info.isFile() || info.size > 200_000) throw new Error("Invalid or oversized report file");
   body = readFileSync(bodyFile, "utf8");
 }
 if (["accepted", "unresolved", "rework"].includes(stage) && !body.trim())
   throw new Error("Provide a non-empty report with --body-file");
-if (stage === "waiting" && (status.needs.length > 100 || new Set(status.needs).size !== status.needs.length ||
+if (stage === "waiting" && (!status.needs.length || status.needs.length > 100 || new Set(status.needs).size !== status.needs.length ||
     status.needs.some(n => !Number.isSafeInteger(n) || n <= 0 || n === issue)))
-  throw new Error("Use up to 100 distinct dependency issue numbers, excluding this issue");
+  throw new Error("waiting needs --needs with up to 100 distinct dependency issue numbers, excluding this issue");
 if (status.secrets?.length > 100) throw new Error("At most 100 secret names");
 const text = [status.summary, status.question, ...(status.options ?? []), body].join("\n");
 if (/<!--\s*(?:software-factory|factory-attempt|factory-publication)|\0/i.test(text)) throw new Error("Reserved marker in factory report");
@@ -48,8 +77,7 @@ const event = JSON.stringify({ ...status, version: 1, sequence: n, stage, repo, 
 if (text.length > 60_010 || Buffer.byteLength(event) > 200_000) throw new Error("Factory report too large");
 if (bytes + Buffer.byteLength(event) > 2_000_000) throw new Error("Factory report queue too large");
 if (n > 100) throw new Error("Too many reports in this attempt");
-if (n > 1 && !["checking", "architecture", "implementing", "verifying"].includes(
-  JSON.parse(readFileSync(slot(n - 1), "utf8")).stage)) throw new Error("Terminal report already queued");
+if (n > 1 && !progress.includes(JSON.parse(readFileSync(slot(n - 1), "utf8")).stage)) throw new Error("Terminal report already queued");
 const temporary = join(work, ".event-" + randomUUID());
 writeFileSync(temporary, event, { flag: "wx", mode: 0o600, flush: true });
 try { linkSync(temporary, slot(n)); } finally { unlinkSync(temporary); }
@@ -59,6 +87,7 @@ if (process.platform !== "win32") {
 }
 
 // Local progress mirrors only. Keep report bodies out of status.json.
+writeFileSync(file, JSON.stringify(status) + "\n");
 renameSync(file, join(work, "status.json"));
 if (status.step) {
   const { step, at, attempt } = status;

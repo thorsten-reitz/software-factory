@@ -121,6 +121,7 @@ stateDiagram-v2
   working --> review : runner, CI gate green after agent updated
   accepting --> working : agent rework or accepted while behind, runner reverify or CI red
   accepting --> review : runner, CI gate green after agent accepted or unresolved
+  accepting --> accepting : runner, new commits on the PR
   accepting --> question : agent question
   review --> working : runner, change request, conflict or CI red
   review --> review : runner, GitHub rebases a PR that is behind
@@ -177,6 +178,7 @@ Other labels: `factory` (hand-over, set by the human or `/to-factory`), `inciden
 | `update:accept` | agent (`accepted` while the default branch moved) | build run in mode `update` |
 | `update:review` | runner (PR in review conflicts, or is behind where GitHub cannot rebase it) | build run in mode `update`, once per default-branch SHA |
 | `reverify:build` | runner (others pushed to the branch after verification) | build run in mode `reverify` |
+| `moved:accept` | runner (App mode, the PR has other commits than the reported ones) | acceptance runs again for the new head, at most 3 times in a row |
 | `paused:<phase>`, `failed:<phase>` | runner | resume or retry in that phase |
 | `question:check` | runner (a needed issue is closed or missing) | waits for a human |
 | `released:check` | runner (all needs merged) | check run in mode `dependencies-merged` follows |

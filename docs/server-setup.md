@@ -281,18 +281,18 @@ When GitHub refuses a call for lack of rights, the agent asks a question naming 
 #### Rolling out host publication
 
 1. Rebuild the job image and any custom images based on it. Check the image you will run with `docker image inspect --format '{{ index .Config.Labels "software-factory.report" }}' IMAGE`. Expect `1`. An older runner leaves the new protocol unset, so the new image still publishes directly.
-2. Install the matching runner. It requires the image label before starting a new App job and sets `FACTORY_REPORT_PROTOCOL=1` for that attempt. An incompatible image blocks the launch. Rebuild it before retrying. In-flight jobs keep their original publication path. A paused session whose GitHub permissions changed needs a fresh retry.
+2. Install the matching runner. It requires the image label before starting a new App job and sets `FACTORY_REPORT_PROTOCOL=1` for that attempt. An incompatible image blocks the launch. Rebuild it before retrying. In-flight jobs keep their original publication path and their GitHub access until they end, including jobs started by 0.4.0. A paused session whose GitHub permissions changed needs a fresh retry.
 3. On a test issue, check that the board shows the active step, a question appears once and acceptance evidence reaches the correct PR. Verify the read-only grants for check and acceptance in `github:run-token` in the runner log.
-4. Before rolling back, stop new starts and let active jobs and pending publications finish on the new runner. Reverting while an App job still has an unpublished report can strand its evidence. Never rerun the CLI manually to recover a pending comment.
+4. Before rolling back, stop new starts and let active jobs and pending publications finish on the new runner. `factory-rollout` refuses to install an older version while jobs run, unless you add `--force`. Reverting while an App job still has an unpublished report can strand its evidence. Never rerun the CLI manually to recover a pending comment.
 
 #### Upgrading to supervised calls
 
 No new GitHub App permissions or secrets are needed. Keep `agentExecution` absent for an ordinary legacy installation. A reviewed [mandate](agent-mandates.md) identifies an unattended job and its exact installation. The only supervised adapter currently available records synthetic calls locally. Setting `deployment` to `test` holds legacy jobs on that host. Use a separate test installation.
 
-1. Pause new starts and drain active jobs, triage, improvement and pending reports **before upgrading**. Old token metadata lacks the phase and issuer binding required for renewal. Review any interrupted work before retrying. Upgrade the runner, admin and report-capable images together.
+1. Set `"enforcePolicies": false` and follow [Opt in step by step](security-policy.md#opt-in-step-by-step). An upgrade alone holds no issue, report, preview or requested triage: a host without a map, policy sources and required sources stays **Legacy**. The exception is scheduled improvement (`improve.everyDays`), which stays held until a runtime supports it. Active jobs from 0.4.0 keep running and keep their GitHub access. Drain jobs, triage, improvement and pending reports before you enforce a policy, not for the upgrade itself. Upgrade the runner, admin and report-capable images together.
 2. Preserve the private host configuration, workspace map, policy cache and adoption history, `action-events`, `action-position`, `agent-limits`, [action-reviews](action-reviews.md), `execution-runs`, `execution-effects` and the host queue registry together. Verify the current revisions, access and ownership after restore. Keep these records out of session exports. Never reset a claim or remove a restriction to resolve a hold.
    Follow [protected action history](action-history.md) to provision and verify the independent witness outside `dataDir` before using the recording adapter. The top-level `actionHistoryDays` defaults to `0` (indefinite). A positive integer authorizes permanent removal after that many days. See the [route matrix and release checks](protected-route-matrix.md).
-3. Check the execution notice for each repository. Eligible FOSS and Off jobs show **Legacy**. Mandatory policy on any linked project holds the repository, including reports and previews. A restricted session cannot resume through Claude Code. The runner rechecks at host operations and interrupts an ineligible container on its next cycle. An already running legacy agent has independent network access. Drain it before tightening policy.
+3. Check the execution notice for each repository. Eligible FOSS and Off jobs show **Legacy**. **Observed only** marks a repository that a policy would hold where it is not enforced yet. An enforced mandatory policy on any linked project holds the repository, including reports and previews. A restricted session cannot resume through Claude Code. The runner rechecks at host operations and interrupts an ineligible container on its next cycle. If it cannot read the map or a setting, it starts and publishes nothing for the affected repositories and logs `agent:undecided`, but lets active issue and triage containers continue up to their time limit. It does not renew their GitHub access meanwhile. Stops still apply. With an invalid `config.json` the heartbeat also stops, so your monitoring alerts you. An already running legacy agent has independent network access. Drain it before tightening policy.
 4. Verify a user-requested dependency triage on an eligible repository. The agent receives no GitHub token. Review scheduled improvement separately. Even a valid mandate cannot make the existing image enforce per-call checks, so a due schedule stays held. Manual improvement reads the whole archive and is available only on an eligible legacy host.
 5. Check the [OFF demonstration](security-actions.md), [session limits](agent-limits.md) and [interrupted work](execution-recovery.md). For an interrupted publication, compare the destination with the last confirmed step before starting a fresh review. Keep affected jobs, repositories and schedules disabled during a rollback to a version that cannot enforce their policy.
 
@@ -731,9 +731,10 @@ A new registry package may start private. Change visibility under **Packages →
 | --- | --- |
 | `factory-rollout` | Installs the newest release and restarts the runner and admin services |
 | `factory-rollout v1.2.0` | Installs a specific tag |
-| `factory-rollout --previous` | Restores the previous installation |
+| `factory-rollout --previous` | Restores the previous installation. Refused while jobs run |
 | `factory-rollout --main` | Updates from `main` and builds locally |
 | `factory-rollout --status` | Shows installed, previous and latest versions and local images |
+| `--force` with a version or `--previous` | Goes back to an older version although jobs run. Their results may be lost |
 
 The admin page also offers **Rollout** and **Roll back** when jobs are idle. Custom project job images rebuild against the new base on the next run. The previous version's image stays on the server until the next rollout. The installed state is recorded in `/var/lib/software-factory/release.json`. Setup and every rollout also reinstall the `factory-*` commands in `/usr/local/bin`, so new ones arrive with the version that adds them. Commit or remove local edits from the Factory checkout before rolling out.
 
@@ -758,6 +759,7 @@ Edit `/etc/software-factory/config.json` on the server. See the [example configu
 | `allowedUsers` | `[]` | GitHub logins authorized to answer and request changes. The host login also counts in legacy mode |
 | `project` | Unset | Optional GitHub Projects board with an owner and project number |
 | `admin.workspace` | disabled | Optional project memberships for [workspace entry](#enable-the-optional-workspace) |
+| `enforcePolicies` | `true` | Where policies hold work: everywhere, nowhere (`false`, observe) or in the listed repositories. See [Opt in step by step](security-policy.md#opt-in-step-by-step) |
 | `admin.repoOwners` | `[]` | Additional owners whose readable repositories are candidates for attachment |
 | `paused` | Empty | Repositories paused through the admin page or `scripts/repo-control.sh` |
 | `maxParallel` | `2` | Concurrent check, build, acceptance, improvement and triage jobs across repos |

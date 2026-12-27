@@ -10,12 +10,12 @@ import { appFor } from "./github-app.ts";
 
 import { existsSync, lstatSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
-import { type Config, type Issue, type Container, type Phase, type Mode, CONFIG_PATH, EFFORTS, FACTORY_DIR, isPaused, loadConfig, modelConfigErrors } from "./config.ts";
+import { type Config, type Issue, type Container, type Phase, type Mode, CONFIG_PATH, currentConfig, EFFORTS, FACTORY_DIR, isPaused, loadConfig, modelConfigErrors } from "./config.ts";
 import { configureGitHub, log, run, gh, docker } from "./shell.ts";
 import { CONTAINER_UID, setContainerUid, readJobJson } from "./jobfiles.ts";
 import { deliver } from "./reconciliation.ts";
 import { reportEvents } from "./report-events.ts";
-import { currentReport, reportRemote } from "./report-publication.ts";
+import { acceptMoved, currentReport, reportRemote } from "./report-publication.ts";
 import { clearRequests, finishRequest, pendingRecovery, requestCurrent, type RecoveryRequest } from "./session-actions.ts";
 import { RecoveryError, retryRequested } from "./recovery.ts";
 import { limitUntil } from "./limit.ts";
@@ -164,12 +164,22 @@ async function recoveryBlocked(cfg: Config, repo: string, issue: Issue, phase: P
 // reservation. Hold the one issue even if the rest of its repo is legacy.
 function containerGate(cfg: Config, c: Container) {
   const gate = legacyGate(cfg, c.repo, c.sessionId);
-  if (!gate.allowed) return gate;
+  if (!gate.allowed && gate.reason !== "unavailable") return gate;
   try {
     const ref = getState(cfg, c.repo, c.issue).active;
-    if (ref && ref.sessionId !== c.sessionId) return legacyGate(cfg, c.repo, ref.sessionId);
-    return gate;
-  } catch { return { allowed: false, reason: "unavailable" }; }
+    if (!ref || ref.sessionId === c.sessionId) return gate;
+    const reserved = legacyGate(cfg, c.repo, ref.sessionId);
+    return reserved.allowed ? gate : reserved;
+  } catch { return { allowed: false, reason: "reservation" }; }
+}
+
+/**
+ * Undecided is not refused: a map or setting that cannot be read right now must not end the runs of every repository.
+ * The runner starts and publishes nothing until it can decide. A stop and the time limit still apply.
+ */
+function undecided(cfg: Config, c: Container, reason: string, stopped: boolean) {
+  return reason === "unavailable" && c.running && !stopped && !getState(cfg, c.repo, c.issue).active?.stop &&
+    (Date.now() - Date.parse(c.startedAt)) / 60000 <= cfg.jobTimeoutMinutes;
 }
 
 async function tickRepo(cfg: Config, repo: string, containers: Container[], slots: { free: number; held: boolean; stopped: ReadonlySet<string> }) {
@@ -312,11 +322,20 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
         issue.comments = (await reportRemote(repo, issue.number)).comments;
         marker = lastFactoryMarker(issue, cfg, repo);
         if (!currentReport(cfg, repo, issue, bound, gatePr)) {
-          await deliver(cfg, repo, issue, { ...state, reportGate: undefined, delivery: {
-            attempt: bound.key, stage: "failed", marker: "failed:build",
-            text: texts(await projectLanguage(repo)).recoveryReasons.publication_changed,
-          } });
-          continue;
+          const samePr = gatePr?.url === bound.pr && gatePr.baseRefName === bound.base;
+          const decided = current === "working" || marker?.status === "passed" || marker?.status === "unresolved";
+          if (samePr && gatePr!.headRefOid === bound.sha && !decided) {
+            // Same commit, only another comment since (e.g. a retry that did not start). Nothing is accepted yet.
+            setState(cfg, repo, issue.number, { ...state, reportGate: undefined });
+          } else {
+            const t = texts(await projectLanguage(repo));
+            const next = samePr && gatePr!.headRefOid !== bound.sha ? await acceptMoved(cfg, repo, issue, gatePr!)
+              : { problem: samePr ? t.recoveryReasons.publication_changed : t.pullChanged, phase: "build" };
+            log("report:stale", { repo, issue: issue.number, marker: bound.marker, why: samePr ? "head" : "pull" });
+            await deliver(cfg, repo, issue, { ...state, reportGate: undefined, delivery: { attempt: bound.key,
+              ...("problem" in next ? { stage: "failed", marker: "failed:" + next.phase, text: t.failed(next.problem, "") } : next) } });
+            continue;
+          }
         }
       }
       if (gatePr) {
@@ -597,6 +616,10 @@ async function runTick(cfg: Config) {
   for (const c of containers) {
     try {
       const gate = containerGate(cfg, c);
+      if (undecided(cfg, c, gate.reason, stops.has(c.name))) {
+        log("agent:undecided", { repo: c.repo, issue: c.issue });
+        continue;
+      }
       if (!gate.allowed) {
         // Retain the reservation and stopped container for reconciliation.
         // Finishing in the legacy runtime could publish a comment or image.
@@ -704,6 +727,8 @@ async function runTick(cfg: Config) {
   // Triage bekommt freie Plätze in Repos, deren Issue-Abgleich in diesem Durchlauf gelang.
   if (triage) await maybeTriage(cfg, slots, triage.repos, available).catch((e) => log("triage:error", { error: String(e).slice(0, 500) }));
 
+  // Eine unlesbare Konfiguration hält alle neue Arbeit an: kein Lebenszeichen, damit das auffällt
+  currentConfig(cfg);
   // Erst das Lebenszeichen, dann die Alarme: Nach einem Neustart steht der eigene Check sonst noch auf "down"
   await heartbeat(cfg);
   await incidentIntake(cfg).catch((e) => log("incident:error", { error: String(e) }));
@@ -814,6 +839,22 @@ export async function checkOutdated(dir = FACTORY_DIR) {
   if (behind) log("runner:outdated", { behind, version: await factoryVersion(dir), fix: "factory-rollout" });
 }
 
+/**
+ * Die Konfiguration für den nächsten Durchlauf. Ist die Datei gerade ungültig, geht er mit der letzten gültigen weiter:
+ * Stopps und Zeitlimits gelten dann noch. Neues startet nicht, denn agent-gate.ts liest die Datei selbst und hält an.
+ */
+export function nextConfig(last: Config, efforts: string[], load = loadConfig): Config {
+  try {
+    const next = load();
+    const errors = modelConfigErrors(next, efforts);
+    if (!errors.length) return next;
+    log("config:warning", { warning: "models ungültig, die Factory arbeitet mit der letzten gültigen Konfiguration", errors });
+  } catch (e) {
+    log("config:error", { error: `${CONFIG_PATH}: ${e instanceof Error ? e.message : String(e)}`, note: "Neue Läufe warten, bis die Datei wieder gültig ist" });
+  }
+  return last;
+}
+
 const VERSION_CHECK_MS = 24 * 60 * 60_000;
 
 async function main() {
@@ -856,11 +897,7 @@ async function main() {
   let versionCheckedAt = 0;
   while (true) {
     try {
-      // Neu gelesen bei jedem Durchlauf; ungültige Modelle oder Aufwände werden nicht übernommen (gilt die letzte gültige)
-      const next = loadConfig();
-      const errors = modelConfigErrors(next, efforts);
-      if (errors.length) log("config:warning", { warning: "models ungültig, die Factory arbeitet mit der letzten gültigen Konfiguration", errors });
-      else cfg = next;
+      cfg = nextConfig(cfg, efforts);
       await tick(cfg);
     } catch (e) {
       log("tick:error", { error: String(e) });

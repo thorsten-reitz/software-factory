@@ -28,6 +28,26 @@ Set `securityProfiles` in the private host `config.json`. The following example 
 
 An organisation baseline is optional. If a managed revision requires one, the organisation assignment must include its exact pin. An [eligible experiment](experiment-baselines.md) can inherit a signed organisation baseline without duplicating the pin at project level. Explicit assignments still require a project profile. For a shared repository, each linked project contributes its own rules. Missing or incompatible required revisions hold the affected operation. Neither the FOSS default nor the [unapproved OFF example](../runner/security-catalogue/open-source.example.json) can substitute for a missing private revision.
 
+## Opt in step by step
+
+The current runtime cannot check individual agent calls. Wherever a policy applies, the runner therefore holds the repository: no runs, reports or previews. `enforcePolicies` in the host `config.json` decides where that happens.
+
+| Value | Effect |
+| --- | --- |
+| `true` (default) | Every repository under a policy is held. |
+| `false` | **Observe.** Nothing is held. The console shows **Observed only**, and the runner logs `policy:observed` for each run on an issue that a policy would have held. |
+| `["example-org/core"]` | Only the listed repositories are held. The others are observed. |
+
+The setting covers policies only: `managed`, required sources, project facts, adopted policies and a map or policy history that cannot be read. Session limits, stops, detached repositories, mandates for unattended jobs and a test installation always apply. An invalid value is an error, not a default: the runner starts nothing and logs it until the value is fixed. The runner reads the setting on every cycle, so no restart is needed.
+
+1. Set `"enforcePolicies": false` **before** you add anything else. Without a map, a source or project facts, nothing changes and the repositories stay **Legacy**.
+2. Activate the [workspace map](workspace-map.md). Then add project facts, required sources and [policy sources](security-import.md) one at a time.
+3. After each step check the console, and read the log with `journalctl -u software-factory | grep policy:observed`. A repository that shows **Observed only** is one the next step would hold.
+4. Enforce one repository: `"enforcePolicies": ["example-org/core"]`. Let its active runs finish first, because the runner stops a container whose repository becomes held.
+5. Extend the list. Once it covers every repository, set `true` so that new ones are included.
+
+To go back, remove the repository from the list or set `false`. Waiting issues continue on the next cycle. A run that was stopped when the policy took effect may need a retry. Observing approves nothing. Do not treat a run from an observed repository as evidence that a policy was met.
+
 ## Built-in FOSS profile
 
 The [FOSS profile](../runner/security-foss.ts) ships with the factory. Its checks are independent of the hypothetical OFF walkthrough.
