@@ -134,7 +134,7 @@ Select an item in **My Work** and choose an action in the panel. The information
 
 A completed item can provide context for a future **Ask** or **New**. It cannot be handed over. Read-only members can inspect current work and verified questions. The service checks contributor or owner roles across every linked project for other destinations. Runner trust also applies to handover and replies.
 
-The read-only `/workspace/action` endpoint checks the account, map revision, selected source and current destination again. A changed item or incompatible destination requires reopening the item. A temporary source error offers a retry. The workspace withholds a question if it cannot verify the current factory comment, its author and the absence of a later authorised answer. The check looks back at most 500 relevant timeline entries. Use the issue link to check GitHub when the question is unavailable.
+The read-only `/workspace/action` endpoint checks the account, map revision, selected source and current destination again. A changed item or incompatible destination requires reopening the item. A temporary source error offers a retry. The workspace withholds a question if it cannot verify the current factory comment, its author and the absence of a later authorised answer. A GitHub App posts its question before it sets the label. Such a comment counts through the publication stamp the runner adds to it. The check looks back at most 500 relevant timeline entries. Use the issue link to check GitHub when the question is unavailable.
 
 ### Answer a clarification
 
