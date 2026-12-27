@@ -3,7 +3,7 @@
 import { resolve } from "node:path";
 import { recordingAgent } from "./agent-calls.ts";
 import { registration, sessionKey } from "./agent-limits.ts";
-import type { AgentJob } from "./agent-mandates.ts";
+import { resolveMandate, type AgentJob } from "./agent-mandates.ts";
 import type { AgentRoute } from "./agent-routes.ts";
 import type { EffectClaim, EffectProof } from "./execution-effects.ts";
 import {
@@ -66,7 +66,7 @@ export function recheckExecutions(dataDir: string, unavailable: () => void) {
 }
 
 export function executionRunner(host: ExecutionHost) {
-  const cfg = host.load(), ledger = currentEffects(cfg);
+  const cfg = { ...host.load() }, ledger = currentEffects(cfg);
   const load = () => {
     const fresh = host.load();
     requireState(fresh.dataDir === cfg.dataDir);
@@ -84,7 +84,8 @@ export function executionRunner(host: ExecutionHost) {
   }
   function queue(key: string) {
     try {
-      load();
+      const installation = structuredClone(load().agentExecution);
+      requireState(installation);
       const spec = structuredClone(host.work(key));
       const { mode, previous, steps, model, role, runtime, task, head, checkpoint, notBefore } = spec;
       requireState([key, model, role, runtime, task, head, checkpoint].every(valid) && spec.verified === true &&
@@ -96,13 +97,17 @@ export function executionRunner(host: ExecutionHost) {
       const id = runKey(key), existing = loadRun(cfg, id);
       if (existing) return existing.plan === fingerprint(spec) && !interruption(cfg, existing);
       const prior = previous && find(previous);
-      const facts = steps.map(s => host.lookup(s.key)), r = facts[0].record;
+      const facts = steps.map(s => structuredClone(host.lookup(s.key))), r = facts[0].record;
       const session = sessionKey(r.session), grant = registration(cfg, session);
       requireState(grant && (!r.initiator.user || grant.owner.toLowerCase() === r.initiator.user.toLowerCase()));
+      // A replacement mandate may start its own work. It cannot take
+      // ownership of an old job, even for the same service and trigger.
+      const mandate = spec.job && resolveMandate(installation.mandates, spec.job, host.now());
+      requireState(!spec.job || mandate);
       const run: Run = {
         id, mode, session, at: host.now(), attempt: fingerprint(r.attempt),
         item: executionItem(r.repo, r.issue), repo: fingerprint(r.repo), project: fingerprint(r.project),
-        principal: fingerprint([r.initiator, r.service, r.project, spec.job?.trigger ?? null]),
+        principal: fingerprint([r.initiator, r.service, r.project, installation.deployment, installation.target, mandate ?? null]),
         registration: fingerprint(grant), correlation: fingerprint(r.correlation),
         plan: fingerprint(spec), checkpoint: fingerprint({ role, runtime, model, task, head, checkpoint }),
         ...(prior && { previous: prior.id }), limits: facts.flatMap(f => f.limits.map(pin)), steps: [],
@@ -144,7 +149,7 @@ export function executionRunner(host: ExecutionHost) {
         requireState(!prior || !prior.steps.some(p => p.request === request));
         const execution: Guard = {
           check(k, current, f, basis, approval) {
-            if (s.key !== k || current.dataDir !== cfg.dataDir || fingerprint(f) !== fingerprint(facts[i])) return false;
+            if (s.key !== k || current.dataDir !== cfg.dataDir || fingerprint(structuredClone(f)) !== fingerprint(facts[i])) return false;
             run.steps.push({ effect, request, route: s.route, operation: original.operation, basis, ...(approval && { approval }) });
             return true;
           },

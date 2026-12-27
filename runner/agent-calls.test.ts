@@ -365,3 +365,20 @@ test("#182 an owner tool restriction during cooldown prevents the resumed call, 
   assert.equal(held.last?.operation, "tool-write");
   assert.equal(calls.length, 1);
 });
+
+test("#182 a replacement mandate cannot acquire an existing job on resume", async t => {
+  const f = await example(t, job);
+  const analysis = f.add("model");
+  const { host, plan } = execution(f);
+  plan("dependency", { job });
+  const runner = executionRunner(host);
+  assert.ok(runner.queue("dependency"));
+  analysis.record.attempt = "attempt-2";
+  analysis.record.request = "new-model-request";
+  plan("resume", { job, mode: "resume", previous: "dependency" });
+  f.cfg.agentExecution!.mandates = [{ ...f.mandate, revision: "replacement" }];
+  assert.equal(runner.queue("resume"), false);
+  f.cfg.agentExecution!.mandates = [f.mandate];
+  assert.ok(runner.queue("resume"));
+  assert.equal((await runner.dispatch("resume")).status, "confirmed");
+});
