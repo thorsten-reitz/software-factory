@@ -21,6 +21,8 @@ type Draft = {
   id: string; login: string; repo: string; issue?: number; title: string; updatedAt: string | null; editable: boolean;
 };
 export type QueueSources = {
+  // Capability metadata only. No credentials, receivers or agent controls.
+  assistance?: import("../runner/workbench-routing.ts").AssistantCatalogue;
   // A read-only projection of a registered plan. Never a dispatch interface.
   workbench?: import("../runner/workbench-execution.ts").WorkbenchCatalogue;
   continuation?: import("../runner/workbench-continuation.ts").ContinuationCatalogue;

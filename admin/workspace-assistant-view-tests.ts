@@ -38,7 +38,7 @@ const turn = {
   hunks: [{ start: 7, end: 12, before: "roads", after: "**roads**", state: "pending" }],
 };
 
-function fixture() {
+function fixture(lang = "de") {
   const panel = new Element("details"), connections = new Element("details");
   const draft = {} as { dirtyAssistant(): boolean };
   const editor = Object.assign(new Element("textarea"), { value: "roads, roads", selectionStart: 7, selectionEnd: 12 });
@@ -51,11 +51,11 @@ function fixture() {
     live: () => true, clean: () => state.clean, documentState: () => doc,
     reconcile: () => { state.reconciled++; doc.document.version++; },
   };
-  const sync = new Function("el", "state", "args", "fetch", "document",
-    'const login="sam", revision="map", scope="account", lang="de";' +
+  const sync = new Function("el", "state", "args", "fetch", "document", "lang",
+    'const login="sam", revision="map", scope="account";' +
     'const sessionGuard={restart(){state.restarted=true}}, currentWorkspaceScope=live=>live() && state.current;' +
     ASSISTANT_JS + ';return assistantPanel(args);')(
-      (...args: ConstructorParameters<typeof Element>) => new Element(...args), state, args, fetch, {});
+      (...args: ConstructorParameters<typeof Element>) => new Element(...args), state, args, fetch, {}, lang);
   const get = (key: string) => {
     const node = panel.find(key);
     assert.ok(node, "Expected " + key);
@@ -70,6 +70,35 @@ function fixture() {
   const command = () => JSON.parse(String(requests[0].options.body));
   sync();
   return { panel, editor, draft, connections, state, sync, prompt, get, show, requests, command };
+}
+
+for (const lang of ["en", "de"]) {
+  test("#226 display separate routes and preserve the local draft when assistance changes (" + lang + ")", async () => {
+    const { get, show, panel, requests, prompt } = fixture(lang);
+    const engineering = { mode: "legacy", reason: "observed" };
+    await show({ routes: { local: true, assistance: { mode: "live", reason: "live" }, engineering } });
+    assert.match(get("assistance").textContent, lang === "en" ? /Supervised live assistance/ : /Beaufsichtigte Live-Assistenz/);
+    assert.match(get("engineering").textContent, lang === "en" ? /Legacy.*would hold/ : /Legacy.*sperren/);
+    assert.equal(get("preview").textContent, lang === "en" ? "Local preview" : "Lokale Vorschau");
+    prompt("OFF draft");
+    get("refresh").fire("click");
+    assert.equal(panel.find("assistance"), undefined);
+    assert.equal(requests[0].options.body, undefined);
+    await show({ routes: { local: true, assistance: { mode: "unavailable", reason: "provider" }, engineering } });
+    assert.match(get("assistance").textContent, lang === "en" ? /No provider/ : /Kein Modellanbieter/);
+    assert.match(get("engineering").textContent, /Legacy/);
+    assert.equal(get("prompt").value, "OFF draft");
+    assert.equal(get("ask").disabled, false);
+    get("refresh").fire("click");
+    await show({ editable: false, turns: [turn], routes: { local: false,
+      assistance: { mode: "unavailable", reason: "OFF_PRIVATE" }, engineering: { mode: "held", reason: "policy" } } });
+    assert.doesNotMatch(get("assistance").textContent, /OFF_PRIVATE/);
+    assert.match(get("engineering").textContent, lang === "en" ? /held.*Security/ : /gesperrt.*Sicherheit/);
+    assert.match(get("preview").textContent, lang === "en" ? /unavailable/ : /nicht verfügbar/);
+    assert.equal(get("ask").disabled, true);
+    assert.equal(get("answer").textContent, "Reply");
+    assert.equal(requests.length, 0);
+  });
 }
 
 test("#206 ask uses only the confirmed selection and a separate explicit action requests edits", async () => {

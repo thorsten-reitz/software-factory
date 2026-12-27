@@ -73,6 +73,8 @@ export type Config = {
   /** Private protected action receipts only. Zero means keep indefinitely. */
   actionHistoryDays?: number;
   agentExecution?: { deployment: "test" | "staging" | "production"; target: string; mandates: AgentMandate[] };
+  /** Validated only by the Workbench. A broken opt-in must not stop unrelated jobs or local editing. */
+  workbenchAssistant?: unknown;
   securityProfiles?: SecurityProfiles;
   enforcePolicies?: EnforcePolicies;
   policySources?: Record<string, PolicySource>;

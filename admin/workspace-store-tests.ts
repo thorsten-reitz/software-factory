@@ -1,9 +1,10 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
-import { mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadConfig } from "../runner/config.ts";
+import type { AssistantCatalogue } from "../runner/workbench-routing.ts";
 import { createHandler } from "./main.ts";
 import { workspaceCommand } from "./workspace-cli.ts";
 import { activeWorkspace, activateWorkspace, inspectWorkspace, previewWorkspace } from "./workspace-store.ts";
@@ -26,6 +27,51 @@ function host(t: TestContext) {
   const active = join(cfg.dataDir, "workspace-map", "active.json");
   return { cfg, draft, path, active, run };
 }
+
+test("#226 workspace routes diagnoses Legacy before map activation without exposing private host settings", t => {
+  const { cfg: { dataDir }, path } = host(t);
+  const repos = ["off-demo/roads", "off-demo/engine"];
+  function inspect(options = {}, catalogue?: AssistantCatalogue) {
+    writeFileSync(path, JSON.stringify({ dataDir, repos, ...options }));
+    const cfg = loadConfig(path);
+    assert.throws(() => workspaceCommand(cfg, ["routes", "off-demo/engine"], "maintainer"), /Usage/);
+    const result = workspaceCommand(cfg, ["routes"], "maintainer", catalogue);
+    assert.ok("assistance" in result);
+    assert.doesNotMatch(JSON.stringify(result), /private-canary|maintainer/);
+    assert.equal(existsSync(dataDir), false);
+    return result;
+  }
+  const before = inspect();
+  assert.deepEqual(before.assistance, { mode: "unavailable", reason: "off" });
+  assert.deepEqual(before.engineering, repos.map(repo => ({ repo, mode: "legacy", reason: "legacy" })));
+  const workbenchAssistant = { enabled: true, target: "private-canary", secret: "private-canary" };
+  const invalid = inspect({ workbenchAssistant });
+  assert.equal(invalid.assistance.reason, "invalid");
+  assert.deepEqual(invalid.engineering, before.engineering);
+  const pilot = { workbenchAssistant: {
+    enabled: true, deployment: "staging", target: "host-1", provider: "private-canary",
+    projects: [{ id: "pilot", generation: "11111111-1111-4111-8111-111111111111", members: ["author"] }],
+  } };
+  const missing = inspect(pilot);
+  assert.equal(missing.assistance.reason, "provider");
+  assert.deepEqual(missing.engineering, before.engineering);
+  const configured = inspect(pilot, () => ({
+    version: 1, deployment: "staging", target: "host-1", provider: "private-canary",
+    model: "private-canary", revision: "r1", routes: { model: { destination: "private-canary", audience: "private-canary" } },
+  }));
+  assert.deepEqual(configured.assistance, { mode: "live", reason: "live" });
+  assert.deepEqual(configured.engineering, before.engineering);
+
+  const governed = inspect({ securityProfiles: { mode: "managed" }, enforcePolicies: [repos[0]] });
+  assert.deepEqual(governed.engineering, [
+    { repo: repos[0], mode: "held", reason: "policy" }, { repo: repos[1], mode: "legacy", reason: "observed" },
+  ]);
+  assert.deepEqual(governed.heldIfPoliciesEnforced, [repos[1]]);
+  const recording = inspect({ workbenchAssistant, agentExecution: { deployment: "test", target: "private-canary", mandates: [] } });
+  assert.equal(recording.assistance.mode, "recording");
+  assert.deepEqual(recording.engineering, repos.map(repo => ({ repo, mode: "held", reason: "recording-only" })));
+  assert.deepEqual(inspect(), before);
+});
 
 test("the documented host workflow survives loss of the draft and rolls back as a new reviewed change", t => {
   const { cfg, draft, path, active, run } = host(t);

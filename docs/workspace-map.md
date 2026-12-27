@@ -4,6 +4,8 @@ The factory host holds the authoritative copy of project memberships. The author
 
 For experiments, include [reviewed project facts](experiment-baselines.md) in the host map. These facts do not grant access.
 
+Run `sudo factory-admin workspace routes` before and after a map change to compare [Workbench assistance and engineering](workbench-routing.md), even before the first activation. The private report lists each repository's current route and identifies those running under observation that enforcing policy would hold.
+
 Use [delivery plans](project-deliveries.md) to describe a release or outcome in an existing project. Editing a plan leaves the reviewed map and policy adoption unchanged.
 
 ## Try the synthetic example
