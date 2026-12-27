@@ -1,0 +1,123 @@
+// Scope is checked by the caller before choosing a repository. Read the
+// repository itself and each object's current parent in the same operation.
+// A transfer or a reused repository name must not retarget a saved link.
+import { REPO_NAME, type Config } from "../runner/config.ts";
+import { ghWithConfig } from "../runner/shell.ts";
+import { safeTitle } from "./workspace-queue.ts";
+import { workSnapshot, type WorkFact } from "./workspace-work-facts.ts";
+
+export type ContributionSource = {
+  repo: string; repoId: string; number: number; type: "issue" | "pr";
+  sourceId: string; sourceRevision: string; title: string; terminal?: WorkFact["terminal"];
+};
+type Request = (args: string[], cfg: Config) => Promise<string>;
+const size = 25;
+const common = "__typename id number title repository { id nameWithOwner }";
+const issue = common + " state updatedAt issueDependenciesSummary { totalBlockedBy }";
+// The two GitHub state enums need different response names in a union.
+const pull = common + " pullState: state headRefOid";
+const recent = (key: string, fields: string) => `
+  ${key}(first: ${size}, states: [OPEN, CLOSED${key === "pullRequests" ? ", MERGED" : ""}], orderBy: {field: UPDATED_AT, direction: DESC}) {
+    pageInfo { hasNextPage } nodes { ${fields} }
+  }`;
+
+function lookup(repo: string, numbers?: number[]) {
+  const [owner, name] = repo.split("/");
+  const variables = numbers?.map((_, i) => `, $n${i}: Int!`).join("") ?? "";
+  const fields = numbers ? numbers.map((_, i) => `
+    item${i}: issueOrPullRequest(number: $n${i}) {
+      __typename
+      ... on Issue { ${issue} }
+      ... on PullRequest { ${pull} }
+    }`).join("") : recent("issues", issue) + recent("pullRequests", pull);
+  const query = `query ContributionSources($owner: String!, $name: String!${variables}) {
+    repository(owner: $owner, name: $name) { id nameWithOwner ${fields} }
+  }`;
+  return ["api", "graphql", "-f", "owner=" + owner, "-f", "name=" + name,
+    ...(numbers ?? []).flatMap((n, i) => ["-F", `n${i}=${n}`]), "-f", "query=" + query];
+}
+
+const validNumber = (n: number) => Number.isSafeInteger(n) && n > 0 && n <= 2147483647;
+const validId = (s: unknown) => typeof s === "string" && s.length > 0 && s.length <= 256 && !/[\s\x00-\x1f\x7f]/.test(s);
+
+// Omitted numbers request one recent page for the picker. An explicit empty
+// list costs nothing. Batch exact lookups sequentially within each repository.
+export async function contributionSources(cfg: Config, repo: string, numbers?: number[],
+    request: Request = (args, host) => ghWithConfig(host, args)) {
+  if (!REPO_NAME.test(repo) || !cfg.repos.includes(repo) || (numbers && !numbers.every(validNumber)))
+    throw new Error("Invalid contribution target");
+  const unique = numbers && [...new Set(numbers)];
+  const sources: ContributionSource[] = [];
+  let incomplete = false, repoId: string | undefined;
+  const matches = (owner: any) => typeof owner?.nameWithOwner === "string" &&
+    owner.nameWithOwner.toLowerCase() === repo.toLowerCase();
+  function accept(node: any, number?: number, kind?: string) {
+    const fact = workSnapshot(node?.__typename === "PullRequest" ? { ...node, state: node.pullState } : node);
+    if (!fact?.sourceId || !validId(fact.sourceId) || !fact.sourceRevision ||
+        (number && fact.number !== number) || (kind && node.__typename !== kind) ||
+        !repoId || node.repository?.id !== repoId || !matches(node.repository)) {
+      incomplete = true;
+      return;
+    }
+    sources.push({
+      repo, repoId, number: fact.number, type: fact.type, sourceId: fact.sourceId,
+      sourceRevision: fact.sourceRevision, title: safeTitle(fact.title, repo + "#" + fact.number),
+      ...(fact.terminal && { terminal: fact.terminal }),
+    });
+  }
+
+  for (let i = 0; i < (unique?.length ?? 1); i += size) {
+    let batch = unique?.slice(i, i + size);
+    try {
+      let raw: string;
+      try {
+        raw = await request(lookup(repo, batch), cfg);
+      } catch (error) {
+        // gh can discard partial GraphQL data on a nonzero exit. If it
+        // names deleted numbers, retry the remaining subset once, together.
+        if (!batch) throw error;
+        const missing = new Set(Array.from(String(error).matchAll(
+          /Could not resolve to an Issue or PullRequest with the number of (\d+)\b/gi), m => Number(m[1])));
+        const rest = batch.filter(n => !missing.has(n));
+        if (rest.length === batch.length) throw error;
+        if (!rest.length) continue;
+        batch = rest;
+        raw = await request(lookup(repo, batch), cfg);
+      }
+      const reply = JSON.parse(raw);
+      const data = reply?.data?.repository;
+      // A failed page can have no data at all. Keep verified siblings,
+      // but discard them if GitHub reports a missing or different repo.
+      if (data === undefined) { incomplete = true; continue; }
+      if (!matches(data) || !validId(data.id) || (repoId && repoId !== data.id))
+        return { sources: [] as ContributionSource[], incomplete: true };
+      repoId = data.id;
+      const failed = new Set<string>();
+      for (const error of reply.errors ?? []) {
+        if (error?.path?.[0] !== "repository" || typeof error.path[1] !== "string")
+          throw new Error("Unscoped source error");
+        failed.add(error.path[1]);
+        if (error.type !== "NOT_FOUND") incomplete = true;
+      }
+      if (batch) {
+        batch.forEach((n, index) => {
+          const alias = "item" + index;
+          if (!failed.has(alias) && data[alias] !== null) accept(data[alias], n);
+        });
+      } else {
+        for (const [key, kind] of [["issues", "Issue"], ["pullRequests", "PullRequest"]]) {
+          const page = data[key];
+          if (failed.has(key) || !Array.isArray(page?.nodes) || page.nodes.length > size) {
+            incomplete = true;
+            continue;
+          }
+          if (page.pageInfo?.hasNextPage !== false) incomplete = true;
+          for (const node of page.nodes) accept(node, undefined, kind);
+        }
+      }
+    } catch {
+      incomplete = true;
+    }
+  }
+  return { sources, incomplete };
+}

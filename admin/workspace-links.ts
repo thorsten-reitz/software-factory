@@ -5,7 +5,11 @@ import type { WorkFact } from "./workspace-work-facts.ts";
 import type { WorkItem } from "./workspace-queue.ts";
 
 const digest = (parts: string[]) => createHash("sha256").update(JSON.stringify(parts)).digest("base64url");
-type Target = { project: string; repo: string; type: WorkItem["type"] | "review"; number: number | null; id: string };
+type Binding = { repoId: string; generation: string };
+export type Target = {
+  project: string; repo: string; type: WorkItem["type"] | "review"; number: number | null; id: string;
+  binding?: Binding;
+};
 export type Context = { project: string; identity: string; ref: string };
 
 // A closed item is no longer in the overview. Seal just enough to find it
@@ -14,14 +18,16 @@ export type Context = { project: string; identity: string; ref: string };
 export function workLinks(secret: () => string) {
   let key: Buffer | undefined;
   const getKey = () => key ??= createHmac("sha256", secret()).update("workspace/item/v1").digest();
-  function linksFor(projects: string[], repo: string, type: Target["type"], number: number | null, id?: string): Context[] {
+  function linksFor(projects: string[], repo: string, type: Target["type"], number: number | null,
+                    id?: string, binding?: Binding): Context[] {
     if (!id) return [];
     return projects.map(project => {
-      const payload = JSON.stringify({ project, repo: repo.toLowerCase(), type, number, id });
+      const locator = { project, repo: repo.toLowerCase(), type, number, id };
+      const payload = JSON.stringify({ ...locator, binding });
       const iv = randomBytes(12);
       const cipher = createCipheriv("aes-256-gcm", getKey(), iv);
       const data = Buffer.concat([iv, cipher.update(payload), cipher.final(), cipher.getAuthTag()]);
-      return { project, identity: digest([payload]), ref: data.toString("base64url") };
+      return { project, identity: digest([JSON.stringify(locator)]), ref: data.toString("base64url") };
     });
   }
   function resolve(ref: string): Target | null {
@@ -52,7 +58,8 @@ type Related = Pick<WorkItem, "repo" | "type" | "number" | "title" | "contexts">
 // Join only the rows actually returned by the permission-checked queue. Do not
 // expose hidden edges, their count, raw source IDs, or provider text.
 export function selectionFor(items: WorkItem[], facts: Map<string, WorkFact[]>, target: Target, ref: string) {
-  const identity = digest([JSON.stringify(target)]);
+  const { binding: _, ...locator } = target;
+  const identity = digest([JSON.stringify(locator)]);
   const item = items.find(row => row.contexts.some(context => context.identity === identity));
   if (!item) return null;
   const project = target.project;

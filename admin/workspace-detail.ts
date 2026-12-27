@@ -1,4 +1,5 @@
 import { REVIEW_CSS, REVIEW_JS } from "./workspace-review-view.ts";
+import { CONTRIBUTION_JS } from "./workspace-contribution-view.ts";
 
 // Inserted into WORK_JS. All labels, contexts and relations come from the
 // current scoped overview. Only the canonical item URL goes on the clipboard.
@@ -66,6 +67,7 @@ body:has(#work-detail[open]) { overflow:hidden }
 
 export const DETAIL_JS = `
   ${REVIEW_JS}
+  ${CONTRIBUTION_JS}
   function appendSource(card, item, verifiedDraft = false) {
     const draft = item.type === "draft";
     const kind = draft ? t.reason.draft : item.type === "pr" ? "GitHub Pull Request" : "GitHub Issue";
@@ -90,7 +92,8 @@ export const DETAIL_JS = `
       back: "Zurück zu „Meine Arbeit“", copy: "Link kopieren", copied: "Link kopiert.",
       maximize: "Maximieren", restore: "Verkleinern", more: "Weitere Details",
       contexts: "Verknüpfte Projekte", assignedBy: "Quelle der Zuweisung",
-      outcome: { closed: "Geschlossen", completed: "Abgeschlossen", merged: "Zusammengeführt" },
+      reference: "Schreibgeschützter Verweis auf eine offene Aufgabe außerhalb von „Meine Arbeit“.",
+      outcome: { open: "Offen", closed: "Geschlossen", completed: "Abgeschlossen", merged: "Zusammengeführt" },
       ended: "Abschluss", none: "Niemand", readOnly: "Dieser Eintrag ist schreibgeschützt. In der Factory sind keine weiteren Aktionen möglich.",
       manual: "Markierten Link kopieren", status: "Status", reason: "Anlass", age: "Alter",
       revision: "Quellversion",
@@ -100,7 +103,8 @@ export const DETAIL_JS = `
       back: "Back to My Work", copy: "Copy link", copied: "Link copied.",
       maximize: "Maximize", restore: "Restore", more: "Additional details",
       contexts: "Linked projects", assignedBy: "Assignment source",
-      outcome: { closed: "Closed", completed: "Completed", merged: "Merged" },
+      reference: "Read-only reference to an open item outside My Work.",
+      outcome: { open: "Open", closed: "Closed", completed: "Completed", merged: "Merged" },
       ended: "Ended", none: "No one", readOnly: "This record is read-only. No further factory actions are available.",
       manual: "Copy the selected link", status: "Status", reason: "Reason", age: "Age",
       revision: "Source revision",
@@ -173,7 +177,7 @@ export const DETAIL_JS = `
     if (!historical) field(facts, d.reason, t.reason[item.reason]);
     field(facts, t.next, historical ? d.none : t.actor[item.actor]);
     field(facts, t.assignment, t[item.assignment]);
-    field(facts, historical ? d.ended : d.age, age(item.since));
+    if (!historical || (item.reason !== "open" && item.since)) field(facts, historical ? d.ended : d.age, age(item.since));
     card.append(context, title);
     const decision = selection.source === "review";
     const restoreActions = decision ? showReview(card, selection, field) : actionBar(card, selection, offers);
@@ -182,12 +186,13 @@ export const DETAIL_JS = `
     if (!decision) card.append(facts);
 
     appendSource(card, item);
-    if (historical) card.append(el("p", d.readOnly, "item-note"));
+    if (historical) card.append(el("p", item.reason === "open" ? d.reference : d.readOnly, "item-note"));
     else if (item.reason === "question") card.append(el("p", item.actions.includes("answer") ? t.answer : t.cannotAnswer, "item-note"));
     if (item.delegatedByMe) card.append(el("p", t.myJob, "item-note"));
+    if (selection.source === "github") card.append(contributionPanel(project, null, selection.ref, load));
 
     const details = el("dl", null, "item-facts");
-    if (item.since) field(details, historical ? d.ended : t.since, new Date(item.since).toLocaleString(lang));
+    if (item.since) field(details, historical && item.reason !== "open" ? d.ended : t.since, new Date(item.since).toLocaleString(lang));
     if (!historical && !decision) field(details, d.assignedBy, t[item.assignmentSource]);
     field(details, d.contexts, item.contexts.map(c => projects.get(c.project)).join(" · "));
     if (!decision) field(details, d.revision, item.sourceRevision ? el("code", item.sourceRevision) : d.revisionMissing);

@@ -122,7 +122,13 @@ async function browser(executable: string, home: string, children: ChildProcess[
     await click(selector);
     await loaded;
   }
-  return { navigate, evaluate, wait, click, enter, key, tabTo, choose, insertText, clickAndWaitForLoad };
+  async function back() {
+    const { currentIndex, entries } = await send("Page.getNavigationHistory");
+    const loaded = once(events, "load");
+    await send("Page.navigateToHistoryEntry", { entryId: entries[currentIndex - 1].id });
+    await loaded;
+  }
+  return { navigate, evaluate, wait, click, enter, key, tabTo, choose, insertText, clickAndWaitForLoad, back };
 }
 
 async function stop(child: ChildProcess) {
@@ -700,4 +706,113 @@ test("#193 a detail delayed across grant revocation cannot restore the selection
   await wait(independent + " .delivery-new");
   assert.doesNotMatch(await evaluate("document.body.innerHTML + JSON.stringify(history.state) + location.href"),
     /road-network|Road review pilot|reviewer confirms|delivery=/);
+});
+
+const planLinks = "#delivery details.contributions";
+const linked = planLinks + " .contribution-links";
+const r7 = ' li[data-repo="off-demo/r"][data-number="7"]';
+const s7 = ' li[data-repo="off-demo/s"][data-number="7"]';
+
+for (const language of ["en", "de"]) for (const theme of ["light", "navy"]) {
+  test("#194 link two #7s, recover a lost reply and undo one link at 200% (" + language + ", " + theme + ")", options, async t => {
+    const { url, navigate, evaluate, wait, click, enter, tabTo, insertText } = await walkthrough(
+      t, "workspace-delivery-demo.ts", "0", "contributor", "lost-link");
+    const keyboard = theme === "light", select = keyboard ? enter : click;
+    const search = "form.contribution-search button[type=submit]:enabled";
+    const results = "#delivery .contribution-results";
+    const count = () => evaluate('document.querySelector("#delivery .contribution-count").textContent');
+    await navigate(url + "?view=projects&lang=" + language + "&theme=" + theme);
+    assert.equal(await evaluate("document.documentElement.lang"), language);
+    assert.equal(await evaluate("document.documentElement.dataset.theme"), theme);
+    assert.equal(await evaluate('document.documentElement.style.fontSize = "200%", getComputedStyle(document.documentElement).fontSize'), "32px");
+    await select(roads + " a[data-delivery]");
+    await select(planLinks + " > summary");
+    await wait("#contribution-query:enabled");
+    assert.equal(await count(), "0");
+    await (keyboard ? tabTo : click)("#contribution-query");
+    await insertText("7");
+    await select(search);
+    await wait(results + s7);
+    assert.doesNotMatch(await evaluate('document.querySelector(".contribution-results").innerText'), /Validate geometry/);
+    await select(results + r7 + " .contribution-link");
+    await select("#delivery .contribution-retry");
+    await wait(linked + r7);
+    assert.equal(await count(), "1");
+    assert.match(await evaluate('document.querySelector("#delivery .contribution-status").innerText'),
+      language === "en" ? /Already saved/ : /Bereits gespeichert/);
+    await select(search);
+    await select(results + s7 + " .contribution-link");
+    await wait(linked + s7);
+    assert.equal(await count(), "2");
+    const before = await evaluate('document.querySelector("#delivery .contribution-links").innerText');
+    assert.match(before, /Publish roads/);
+    assert.match(before, /Review topology/);
+    assert.match(before, language === "en" ? /Closed/ : /Geschlossen/);
+    assert.ok(await evaluate('document.querySelector("#delivery").scrollWidth <= document.querySelector("#delivery").clientWidth + 1'));
+    await select(linked + r7 + " .contribution-unlink");
+    await wait(linked + ":not(:has(" + r7 + "))" + s7);
+    assert.equal(await count(), "1");
+    await select(planLinks + " .contribution-history > summary");
+    await wait(planLinks + " .contribution-history[open] li");
+    assert.equal(await evaluate('document.querySelectorAll("#delivery .contribution-history li").length'), 3);
+    assert.match(await evaluate('document.querySelector("#delivery .contribution-history").innerText'), /demo-contributor/);
+    assert.doesNotMatch(await evaluate("location.href + JSON.stringify(history.state) + JSON.stringify(localStorage) + JSON.stringify(sessionStorage)"),
+      /Review topology|Publish roads|Validate geometry|demo-contributor|off-demo/);
+  });
+}
+
+test("#194 read-only links return to the selected closed issue across project and item views", options, async t => {
+  const { url, navigate, evaluate, wait, click, clickAndWaitForLoad, back, insertText } = await walkthrough(
+    t, "workspace-delivery-demo.ts", "0", "auditor", "links");
+  await navigate(url + "?view=projects");
+  await click(roads + " a[data-delivery]");
+  await click(planLinks + " > summary");
+  await wait(linked + s7);
+  assert.equal(await evaluate('document.querySelectorAll(".contribution-unlink, .contribution-link").length'), 0);
+  const id = new URL(await evaluate("location.href")).searchParams.get("delivery");
+  await clickAndWaitForLoad(linked + s7 + " a");
+  const reverse = "#work-detail .contribution-links li a";
+  await wait(reverse);
+  const bookmark = await evaluate("location.href");
+  assert.ok(new URL(bookmark).searchParams.has("item"));
+  assert.match(await evaluate('document.querySelector("#work-detail .item-facts").innerText'), /Closed/);
+  assert.match(await evaluate('document.querySelector("#work-detail .contribution-links").innerText'), /Road service release/);
+  await clickAndWaitForLoad(reverse);
+  await wait(linked + s7);
+  assert.equal(new URL(await evaluate("location.href")).searchParams.get("delivery"), id);
+  await click("#contribution-query");
+  await insertText(bookmark);
+  await click("form.contribution-search button[type=submit]");
+  await wait(".contribution-results" + s7);
+  const renewed = await evaluate('document.querySelector(".contribution-results a").href');
+  assert.notEqual(new URL(renewed).searchParams.get("item"), new URL(bookmark).searchParams.get("item"));
+  assert.equal(await evaluate('document.querySelectorAll(".contribution-link").length'), 0);
+  await back();
+  await wait(reverse);
+  assert.equal(await evaluate("location.href"), bookmark);
+  assert.match(await evaluate('document.querySelector("#item-title").innerText'), /Review topology/);
+});
+
+test("#194 an auditor grant on the shared repository restricts only that association", options, async t => {
+  const { url, navigate, evaluate, wait, click } = await walkthrough(t, "workspace-delivery-demo.ts", "0", "mixed", "links");
+  await navigate(url + "?view=projects");
+  await click(roads + " a[data-delivery]");
+  await click(planLinks + " > summary");
+  await wait(linked + s7);
+  await wait(linked + r7 + " .contribution-unlink");
+  assert.equal(await evaluate("document.querySelector(" + JSON.stringify(linked + s7 + " .contribution-unlink") + ") === null"), true);
+});
+
+test("#194 shared revocation suppresses an in-flight response and removes the stale count", options, async t => {
+  const { url, navigate, evaluate, wait, click, clickAndWaitForLoad } = await walkthrough(
+    t, "workspace-delivery-demo.ts", "0", "contributor", "revoke-shared");
+  await navigate(url + "?view=projects");
+  await click(roads + " a[data-delivery]");
+  await clickAndWaitForLoad(planLinks + " > summary");
+  await click(roads + " a[data-delivery]");
+  await click(planLinks + " > summary");
+  await wait(linked + r7);
+  assert.equal(await evaluate('document.querySelector("#delivery .contribution-count").textContent'), "1");
+  assert.doesNotMatch(await evaluate("document.body.innerHTML + JSON.stringify(history.state) + location.href"),
+    /Review topology|off-demo\/s|shared-pilot/);
 });

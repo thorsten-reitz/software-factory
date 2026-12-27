@@ -287,6 +287,8 @@ export const WORK_JS = `
       const body = await res.json();
       if (current !== generation) return;
       if (body.login !== login || body.revision !== revision) return sessionGuard.restart();
+      if (showingDetail && body.selection?.source === "github" &&
+          !await currentWorkspaceScope(() => current === generation && !sessionGuard.closed)) return;
       const previous = project.value;
       projects.clear();
       if (!showingDetail) project.replaceChildren(new Option(t.allProjects, ""));

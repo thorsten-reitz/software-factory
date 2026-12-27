@@ -1,0 +1,119 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import type { Config } from "../runner/config.ts";
+import { githubTarget } from "../runner/shell.ts";
+import { contributionSources } from "./workspace-contribution-sources.ts";
+
+const repo = "OFF-Demo/R", repository = { nameWithOwner: repo.toLowerCase(), id: "R_1" };
+const cfg = { repos: [repo], label: "factory" } as Config;
+const at = "2026-12-27T09:21:10.000Z", sha = "a".repeat(40);
+const issue = (number: number) => ({
+  __typename: "Issue", number, repository, id: "I_" + number, title: "Road " + number,
+  state: "OPEN", updatedAt: at, issueDependenciesSummary: { totalBlockedBy: 0 },
+});
+const pr = { __typename: "PullRequest", number: 8, repository, id: "PR_8", title: "Review", headRefOid: sha, pullState: "MERGED" };
+const result = (fields: object, errors?: object[]) => JSON.stringify({ data: { repository: { ...repository, ...fields } }, errors });
+const page = (nodes: unknown[], hasNextPage = false) => ({ nodes, pageInfo: { hasNextPage } });
+
+test("#194 current and historical sources share a typed, repository-bound lookup without queue or history scans", async () => {
+  const requests: string[][] = [];
+  const read = await contributionSources(cfg, repo, [7, 8, 7, 4], async args => {
+    requests.push(args);
+    return result({ item0: { ...issue(7), state: "CLOSED" }, item1: pr, item2: issue(4) });
+  });
+  assert.equal(requests.length, 1);
+  const [args] = requests;
+  assert.equal(githubTarget(args), repo);
+  assert.deepEqual(args.slice(0, 2), ["api", "graphql"]);
+  assert.deepEqual(args.filter(s => /^n\d+=/.test(s)), ["n0=7", "n1=8", "n2=4"]);
+  const query = args.find(s => s.startsWith("query="))!;
+  assert.equal(query.match(/issueOrPullRequest\(/g)?.length, 3);
+  assert.match(query, /repository \{ id nameWithOwner \}/);
+  assert.doesNotMatch(query, /mutation|timeline|body|comments|assignees|reviewRequests|issues\(|pullRequests\(/i);
+  assert.deepEqual(read, { incomplete: false, sources: [
+    { repo, repoId: "R_1", number: 7, type: "issue", title: "Road 7", sourceId: "I_7", sourceRevision: at, terminal: "closed" },
+    { repo, repoId: "R_1", number: 8, type: "pr", title: "Review", sourceId: "PR_8", sourceRevision: sha, terminal: "merged" },
+    { repo, repoId: "R_1", number: 4, type: "issue", title: "Road 4", sourceId: "I_4", sourceRevision: at },
+  ] });
+});
+
+test("#194 recent selection is bounded, redacted and independent from other repository data", async () => {
+  const queries: string[] = [];
+  const read = await contributionSources(cfg, repo, undefined, async args => {
+    queries.push(args.join(" "));
+    return result({
+      issues: page([{ ...issue(4), title: "Other/Private#51" }, { ...issue(7), title: "Private blocker",
+        issueDependenciesSummary: { totalBlockedBy: 1 } }], true),
+      pullRequests: page([{ ...pr, title: "Review @other" }]),
+    });
+  });
+  assert.equal(queries.length, 1);
+  assert.match(queries[0], /issues\(first: 25/);
+  assert.match(queries[0], /pullRequests\(first: 25/);
+  assert.doesNotMatch(queries[0], /mutation|cursor|search\(|comments|body|assignees|timeline/i);
+  assert.equal(read.incomplete, true);
+  assert.deepEqual(read.sources.map(s => s.title), [repo + "#4", repo + "#7", repo + "#8"]);
+  assert.doesNotMatch(JSON.stringify(read), /other|private|blocker/i);
+  let calls = 0;
+  const unexpected = async () => { calls++; return result({}); };
+  assert.deepEqual(await contributionSources(cfg, repo, [], unexpected), { sources: [], incomplete: false });
+  await assert.rejects(contributionSources(cfg, "unlisted/repo", [7], unexpected));
+  for (const n of [0, -1, 1.5, 2 ** 31]) await assert.rejects(contributionSources(cfg, repo, [n], unexpected));
+  assert.equal(calls, 0);
+});
+
+test("#194 unavailable, ambiguous and transferred targets cannot replace an authorised source", async () => {
+  const read = (fields: object, errors?: object[]) =>
+    contributionSources(cfg, repo, [7, 8], async () => result({ item0: issue(7), item1: pr, ...fields }, errors));
+  for (const invalid of [
+    { id: undefined }, { id: "bad id" }, { updatedAt: "bad date" }, { __typename: "Discussion" }, { state: "MERGED" },
+    { number: 9 }, { repository: null }, { repository: { ...repository, id: "R_2" } },
+    { repository: { ...repository, nameWithOwner: "different/repo" } },
+  ]) {
+    const partial = await read({ item0: { ...issue(7), ...invalid } });
+    assert.equal(partial.incomplete, true);
+    assert.deepEqual(partial.sources.map(s => s.number), [8]);
+  }
+  assert.deepEqual((await read({ item1: { ...pr, headRefOid: null } })).sources.map(s => s.number), [7]);
+  for (const mismatch of [{ nameWithOwner: "different/repo" }, { id: null }])
+    assert.deepEqual(await read(mismatch), { sources: [], incomplete: true });
+  const missing = await read({ item0: null }, [{ type: "NOT_FOUND", path: ["repository", "item0"] }]);
+  assert.deepEqual(missing.sources.map(s => s.number), [8]);
+  assert.equal(missing.incomplete, false);
+  let attempts = 0;
+  const retried = await contributionSources(cfg, repo, [7, 8, 4], async args => {
+    if (++attempts === 1) throw new Error("gh: Could not resolve to an Issue or PullRequest with the number of 7.");
+    assert.deepEqual(args.filter(s => /^n\d+=/.test(s)), ["n0=8", "n1=4"]);
+    return result({ item0: pr, item1: issue(4) });
+  });
+  assert.deepEqual(retried.sources.map(s => s.number), [8, 4]);
+  assert.equal(attempts, 2);
+  const partial = await read({}, [{ type: "FORBIDDEN", message: "private", path: ["repository", "item1"] }]);
+  assert.equal(partial.incomplete, true);
+  assert.deepEqual(partial.sources.map(s => s.number), [7]);
+  assert.deepEqual(await read({}, [{ type: "RATE_LIMITED" }]), { sources: [], incomplete: true });
+});
+
+test("#194 batch counts follow distinct numbers, with unrelated results preserved during an outage", async () => {
+  const numbers = Array.from({ length: 52 }, (_, i) => i + 1);
+  for (const failure of [null, JSON.stringify({ data: null, errors: [{ type: "RATE_LIMITED" }] })]) {
+    const calls: number[][] = [];
+    const read = await contributionSources(cfg, repo, [...numbers, ...numbers], async args => {
+      const requested = args.filter(s => /^n\d+=/.test(s)).map(s => Number(s.split("=")[1]));
+      calls.push(requested);
+      if (calls.length === 2) {
+        if (failure === null) throw new Error("private transport failure");
+        return failure;
+      }
+      return result(Object.fromEntries(requested.map((n, i) => ["item" + i, issue(n)])));
+    });
+    assert.deepEqual(calls.map(batch => batch.length), [25, 25, 2]);
+    assert.equal(read.incomplete, true);
+    assert.deepEqual(read.sources.map(s => s.number), [...numbers.slice(0, 25), 51, 52]);
+    assert.doesNotMatch(JSON.stringify(read), /private|failure|RATE_LIMITED/);
+  }
+  let count = 0;
+  const reused = await contributionSources(cfg, repo, numbers, async () =>
+    result({ id: ++count === 1 ? repository.id : "R_2", item0: issue(1) }));
+  assert.deepEqual(reused, { sources: [], incomplete: true });
+});
