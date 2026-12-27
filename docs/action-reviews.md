@@ -52,3 +52,5 @@ node --test runner/workspace-security-browser.test.ts
 ```
 
 Linux CI uses headless Chrome for the English and German workflows, light and navy themes, pointer, keyboard, cancellation, focus and 200% text. Tests exercise separate projects, parallel processes, changed grants, a one-byte substitution, scope changes, expiry, duplicate clicks and interrupted replies. No live publication, merge or production gate is exercised.
+
+For queued calls, review expiry, interrupted publication or an uncertain result, follow [execution recovery](execution-recovery.md). An owner stop cannot undo a recorded change.

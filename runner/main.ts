@@ -1,4 +1,5 @@
 import { legacyEffects, legacyGate } from "./agent-gate.ts";
+import { recheckExecutions } from "./execution-runner.ts";
 import { processLimits } from "./agent-limits.ts";
 import { appFor } from "./github-app.ts";
 // Software Factory – Runner
@@ -158,6 +159,18 @@ async function recoveryBlocked(cfg: Config, repo: string, issue: Issue, phase: P
   setState(cfg, repo, issue.number, { ...state, recoveryBlocked });
 }
 
+// A dropped or changed container label cannot detach a run from its host
+// reservation. Hold the one issue even if the rest of its repo is legacy.
+function containerGate(cfg: Config, c: Container) {
+  const gate = legacyGate(cfg, c.repo, c.sessionId);
+  if (!gate.allowed) return gate;
+  try {
+    const ref = getState(cfg, c.repo, c.issue).active;
+    if (ref && ref.sessionId !== c.sessionId) return legacyGate(cfg, c.repo, ref.sessionId);
+    return gate;
+  } catch { return { allowed: false, reason: "unavailable" }; }
+}
+
 async function tickRepo(cfg: Config, repo: string, containers: Container[], slots: { free: number; held: boolean; stopped: ReadonlySet<string> }) {
   // Ineligibility affects only this issue. It does not consume a slot or
   // change the paused session into a failure or an implicit fresh run.
@@ -196,6 +209,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
 
   // Label entfernt oder Issue geschlossen → laufenden Job stoppen und als beendet erfassen
   for (const c of containers.filter((c) => c.repo === repo && !openNumbers.has(c.issue))) {
+    if (!containerGate(cfg, c).allowed) continue;
     log("job:stopped", { repo, issue: c.issue, reason: "Label entfernt oder Issue geschlossen" });
     if (c.running) await docker(["kill", c.name]);
     if (c.sessionId) await finish(cfg, { ...c, running: false, finishedAt: new Date().toISOString(), exitCode: 137 }, "Issue closed or detached", { stopped: true });
@@ -236,7 +250,10 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       // Imported pauses require a new admin request. Never replay an old comment or automatic reset.
       const state = getState(cfg, repo, issue.number);
       if (state.restoreHold) continue;
-      if (state.active && !legacyGate(cfg, repo, state.active.sessionId).allowed) continue;
+      const session = state.active?.sessionId ?? state.resume?.sessionId ?? state.lastSession;
+      // Only an explicit fresh retry can leave temporary session limits
+      // behind. launch() verifies that independently before dispatch.
+      if (session && !legacyGate(cfg, repo, session, state.active || state.delivery ? undefined : "retry").allowed) continue;
       if (state.resume?.restored && !state.active && !state.delivery && !pendingRecovery(cfg, repo, issue.number)) continue;
       if (await reconcile(cfg, repo, issue, containers)) continue;
     }
@@ -577,15 +594,16 @@ async function runTick(cfg: Config) {
   // 1. Beendete Container auswerten, auf der Admin-Seite gestoppte und zu lange laufende beenden und als Fehlschlag erfassen
   for (const c of containers) {
     try {
-      const gate = legacyGate(cfg, c.repo, c.sessionId);
+      const gate = containerGate(cfg, c);
       if (!gate.allowed) {
         // Retain the reservation and stopped container for reconciliation.
         // Finishing in the legacy runtime could publish a comment or image.
-        if (c.running) {
-          log("agent:interrupted", { repo: c.repo, issue: c.issue, reason: gate.reason });
-          await docker(["kill", c.name]);
-        }
-        await endRunToken(cfg, c.name);
+        try {
+          if (c.running) {
+            await docker(["kill", c.name]);
+            log("agent:interrupted", { repo: c.repo, issue: c.issue, reason: gate.reason });
+          }
+        } finally { await endRunToken(cfg, c.name); }
         continue;
       }
       if (!c.running) { await finish(cfg, c); continue; }
@@ -627,7 +645,7 @@ async function runTick(cfg: Config) {
   if (draining(cfg, false)) {
     // A held, stopped container cannot be finished through the old route.
     // Let settled() carry its unresolved reservation into migration review.
-    const pending = containers.some(c => c.running || legacyGate(cfg, c.repo, c.sessionId).allowed);
+    const pending = containers.some(c => c.running || containerGate(cfg, c).allowed);
     if (!pending && !improving && triage?.running === 0 && await settled(cfg)) draining(cfg, true);
     return;
   }
@@ -671,6 +689,7 @@ async function runTick(cfg: Config) {
 
   if (draining(cfg, false)) return;
   reconcileAdoptions(cfg, loadConfig, () => log("policy:adoption-unavailable", {}));
+  recheckExecutions(cfg.dataDir, () => log("agent:recheck-unavailable", {}));
   pollPolicy(cfg, () => log("policy:refresh-unavailable", {}));
   // Bump-PRs für neue Veröffentlichungen von factory-pipelines (#68): höchstens einmal pro Stunde, ohne Lauf und ohne Platz
   await pipelinesPass(cfg).catch((e) => log("pipelines:error", { error: String(e).slice(0, 500) }));

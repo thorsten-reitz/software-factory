@@ -1,15 +1,17 @@
 // One trusted host, local disk. No payload, source text, argument values,
 // reviewer names, provider errors or raw account/session keys in this journal.
 import { randomUUID } from "node:crypto";
-import { closeSync, fsyncSync, lstatSync, mkdirSync, openSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { lstatSync, mkdirSync, readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { canonicalJSON } from "./security-catalogue.ts";
-import { digest } from "./security-manifest.ts";
+import { effectLedger } from "./execution-effects.ts";
+import { syncDirectory } from "./security-action-storage.ts";
 import type { CallContext } from "./agent-limits.ts";
 
-export const fingerprint = (value: unknown) => digest(canonicalJSON(value));
+export { fingerprint, syncDirectory } from "./security-action-storage.ts";
 export type Result = "observed" | "changed" | "unknown" | "stopped";
 export type ActionEvent = {
+  execution?: { effect: string; binding: string; attempt: string; run: string };
   call?: CallContext; approval?: string; grant?: string;
   format: "factory-action-event/v1"; at: number; request: string; decision: string;
   actor: string; service: string; item: string; scope: string; policy: string; evidence: string;
@@ -20,12 +22,6 @@ export type ActionEvent = {
   | { type: "attempt" }
   | { type: "outcome"; result: Result }
 );
-
-export function syncDirectory(path: string) {
-  if (process.platform === "win32") return; // Node cannot open a directory for fsync on Windows.
-  const fd = openSync(path, "r");
-  try { fsyncSync(fd); } finally { closeSync(fd); }
-}
 
 // Attempt filenames are exclusive per logical request across workers and
 // restarts. Even an incomplete write consumes the claim. Never auto-retry.
@@ -59,12 +55,37 @@ export function actionJournal(root: string) {
     return rows;
   }
 
+  // Preserve the original audit trail. Project a later destination receipt
+  // only for the claimed attempt and exact request, including after a retry.
+  function resolved(item: string) {
+    const rows = records(item);
+    const ledger = effectLedger(root);
+    const outcomes = new Map(rows.filter(e => e.type === "outcome").map(e => [e.decision, e]));
+    for (const e of rows) {
+      if (e.type !== "attempt" || !e.execution) continue;
+      const { effect, binding, attempt } = e.execution;
+      const receipt = ledger.read(effect, e.request);
+      const outcome = outcomes.get(e.decision);
+      if (!receipt || receipt.claim.binding !== binding || receipt.claim.attempt !== attempt ||
+          receipt.state === "unknown" || receipt.state === "in-flight") {
+        if (outcome) outcome.result = "unknown";
+        continue;
+      }
+      const result = receipt.state === "absent" ? "stopped" : receipt.state;
+      if (outcome && outcome.result !== "unknown" && outcome.result !== result) throw Error("Conflicting receipt");
+      if (!receipt.evidence) continue;
+      if (outcome) Object.assign(outcome, { result, at: receipt.at });
+      else rows.push({ ...e, type: "outcome", result, at: receipt.at });
+    }
+    return rows;
+  }
+
   // A missing, corrupt or incomplete record cannot prove zero activity.
   function activity(item: string) {
     try {
       const claims = new Set<string>();
       const outcomes = new Map<string, Result>();
-      for (const row of records(item)) {
+      for (const row of resolved(item)) {
         if (row.type === "decision" || row.type === "review") continue;
         if (row.type === "attempt" && !claims.has(row.decision)) claims.add(row.decision);
         else if (row.type === "outcome" && !outcomes.has(row.decision)) outcomes.set(row.decision, row.result);
@@ -82,5 +103,5 @@ export function actionJournal(root: string) {
       return { observed, changes };
     } catch { return; }
   }
-  return { append, activity, records };
+  return { append, activity, records, resolved };
 }

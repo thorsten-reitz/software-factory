@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { test } from "node:test";
 import type { Config, Issue } from "./config.ts";
 import { boardMarker, setState } from "./issues.ts";
+import { stopDir } from "./control.ts";
 import { specificationOf } from "./session-work.ts";
 import type { TokenPermissions } from "./github-app.ts";
 import { RENEW_BEFORE_MS, TOKEN_FILE, TOKEN_MOUNT, canPush, endRunToken, maintainRunTokens, refusedCalls, runGitHub, runPermissions,
@@ -237,6 +238,53 @@ test("#180 no credential on hold, including the legacy login and a policy change
   await assert.rejects(runGitHub(f.cfg, name, repo, run, f.deps), /held/);
   assert.deepEqual(f.revoked, [f.minted[0].token]);
   assert.throws(() => f.tokenOf(name), /ENOENT/);
+});
+
+test("#182 cancellation during mint revokes the token before mount and a failed revocation cannot renew", async () => {
+  const f = setup(), name = "sf-app-owner-app-7", repo = "app-owner/app";
+  const mint = f.deps.mint;
+  f.deps.mint = async (...args) => {
+    const auth = await mint(...args);
+    mkdirSync(stopDir(f.cfg), { recursive: true });
+    writeFileSync(join(stopDir(f.cfg), name + ".json"), JSON.stringify({ login: "operator" }));
+    f.failRevoke.add(auth!.token);
+    return auth;
+  };
+  await assert.rejects(runGitHub(f.cfg, name, repo, { kind: "job", phase: "check", mode: "new", platform: false }, f.deps), /stopped/);
+  assert.throws(() => f.tokenOf(name), /ENOENT/);
+  f.failRevoke.clear();
+  f.states.set(name, "running");
+  f.advance(35 * 60_000);
+  await maintainRunTokens(f.cfg, f.deps);
+  assert.equal(f.minted.length, 1);
+  assert.deepEqual(f.revoked, [f.minted[0].token]);
+});
+
+test("#182 renewal rechecks operator access and reservation ownership, even during mint", async () => {
+  for (const fault of ["operator", "stop", "attempt", "in-flight"]) {
+    const f = setup(), name = "sf-app-owner-app-7", repo = "app-owner/app";
+    f.cfg.admin = { users: ["operator"], domain: "admin.test", oauthClientId: "client" };
+    f.cfg.allowedUsers = ["operator"];
+    const reservation = { issue: 7, attempt: "original", operator: "operator" };
+    await runGitHub(f.cfg, name, repo, { kind: "job", phase: "accept", mode: "new", platform: false, session: "one", reservation }, f.deps);
+    const active = { sessionId: "one", attempt: fault === "attempt" ? "changed" : "original", revision: "spec", stop: fault === "stop" };
+    setState(f.cfg, repo, 7, { active });
+    f.states.set(name, "running");
+    f.advance(35 * 60_000);
+    if (fault === "operator") f.cfg.allowedUsers = [];
+    if (fault === "in-flight") {
+      const mint = f.deps.mint;
+      f.deps.mint = async (...args) => {
+        const auth = await mint(...args);
+        setState(f.cfg, repo, 7, { active: { ...active, stop: true } });
+        return auth;
+      };
+    }
+    await maintainRunTokens(f.cfg, f.deps);
+    assert.equal(f.minted.length, fault === "in-flight" ? 2 : 1, fault);
+    assert.deepEqual(f.revoked, f.minted.map(m => m.token), fault);
+    assert.throws(() => f.tokenOf(name), /ENOENT/);
+  }
 });
 
 test("#180 recheck the repository, issuer, phase bounds and policy before and after renewal", async () => {

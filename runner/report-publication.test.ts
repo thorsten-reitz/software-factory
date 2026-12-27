@@ -33,7 +33,7 @@ async function fixture(t: TestContext, phase: Phase, mode: "new" | "update" = "n
   const task = { number: 7, state: "OPEN", updatedAt: when, title: "Task", body: "Work", url: "https://github.com/one/tool/issues/7",
     labels: [{ name: "factory" }, { name: "factory:" + runningStage(phase) }], comments: [] as Comment[] };
   const evidence: Comment[] = [], labels: string[] = [], board: string[] = [];
-  const change = { outage: false, drop: "", behind: 0, sha: head, diff: "", cross: false, uploaded: "", diffs: 0 };
+  const change = { outage: false, drop: "", behind: 0, sha: head, diff: "", cross: false, uploaded: "", diffs: 0, rotate: false };
   const old = (globalThis as any).Bun;
   t.after(() => { (globalThis as any).Bun = old; resetBoardForTests(); });
   const conn = <T>(nodes: T[]) => ({ nodes, totalCount: nodes.length });
@@ -83,6 +83,7 @@ async function fixture(t: TestContext, phase: Phase, mode: "new" | "update" = "n
         if (target === "pr") assert.ok(cmd.includes("repos/one/tool/issues/12/comments"));
         else assert.equal(cmd[3], "7");
         (target === "issue" ? task.comments : evidence).push({ author, body: target === "issue" ? input : JSON.parse(input).body, createdAt: when });
+        if (change.rotate) cfg.githubApps = { one: { ...app, installationId: 3 } };
       }
       if (target && change.drop === target) { change.drop = ""; return 1; }
       return 0;
@@ -275,4 +276,13 @@ test("#180 mandatory policy holds both new reporting and deferred steps after a 
   await assert.rejects(deliverReport(f.cfg, repo, 7), /held/);
   assert.deepEqual([f.evidence.length, f.task.comments.length, f.board.length], [1, 0, 0]);
   assert.deepEqual(f.state().delivery, before);
+});
+
+test("#182 changing the controller identity after PR evidence holds the next write and retains the delivery", async t => {
+  const f = await fixture(t, "accept");
+  f.write(f.raw("accepted", "review", { body: "Evidence", pr }));
+  f.change.rotate = true;
+  await assert.rejects(f.run(), /matching controller/);
+  assert.deepEqual([f.evidence.length, f.task.comments.length, f.board.length], [1, 0, 0]);
+  assert.equal(f.state().delivery?.report?.identity, "1/2/one-factory");
 });

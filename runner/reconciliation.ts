@@ -135,7 +135,7 @@ export type Delivery = { attempt: string; stage: string; marker: string; text: s
   report?: import("./report-publication.ts").Publication };
 export const RESEND_MS = 3 * 60_000;
 export async function deliver(cfg: Config, repo: string, issue: Issue, state: IssueState, now = Date.now()) {
-  return legacyEffects(cfg, repo, state.active?.sessionId ?? state.lastSession, () => send(cfg, repo, issue, state, now));
+  return legacyEffects(cfg, repo, state.active?.sessionId ?? state.resume?.sessionId ?? state.lastSession, () => send(cfg, repo, issue, state, now));
 }
 async function send(cfg: Config, repo: string, issue: Issue, state: IssueState, now: number) {
   const d = state.delivery!;

@@ -446,3 +446,50 @@ for (const [language, theme] of [["en", "light"], ["de", "navy"]]) {
     assert.equal(await evaluate('document.querySelector("#work-detail").open'), false);
   });
 }
+
+for (const language of ["en", "de"]) for (const theme of ["light", "navy"]) {
+  test("#182 stop protected work without losing the last confirmed effect at 200% text size (" + language + ", " + theme + ")", options, async t => {
+    const en = language === "en", keyboard = theme === "light";
+    const { url, navigate, evaluate, wait, click, enter, key } = await walkthrough(
+      t, "workspace-execution-demo.ts", "0", ...en ? ["lost-response"] : []);
+    const select = keyboard ? enter : click;
+    await navigate(url + "?view=work&project=off-engine&lang=" + language + "&theme=" + theme);
+    await wait('#app[data-view="work"]');
+    assert.equal(await evaluate('document.documentElement.style.fontSize = "200%", getComputedStyle(document.documentElement).fontSize'), "32px");
+    await select('li[data-key$="/issue/42"] .work-row');
+    await wait("#work-detail[open] .item-card");
+    if (await evaluate('document.querySelector("#work-detail").lang') !== language)
+      await select('#work-detail button[data-action="temporary-language"]');
+    if (await evaluate('document.querySelector("#work-detail").dataset.theme') !== theme)
+      await select('#work-detail button[data-action="temporary-theme"]');
+    await wait('#work-detail[lang="' + language + '"][data-theme="' + theme + '"] .item-card');
+    const bookmark = await evaluate("location.href");
+    await select(".item-card .sec-toggle");
+    await wait('.sec-execution [data-status="queued"] .execution-stop');
+    const details = () => evaluate('document.querySelector(".sec-execution").innerText');
+    const reference = await evaluate('document.querySelector(".sec-execution code").innerText');
+    assert.ok(reference);
+    assert.match(await details(), en ? /Queued/ : /In der Warteschlange/);
+    assert.match(await details(), en ? /Last confirmed effect/ : /Letzte bestätigte Wirkung/);
+    assert.match(await details(), en ? /Model call · Observed/ : /Modellaufruf · Beobachtet/);
+    assert.match(await details(), en ? /Next step/ : /Nächster Schritt/);
+    await select(".execution-stop");
+    await wait(".execution-confirm:focus");
+    assert.match(await details(), en ? /Work already in flight may still finish/ : /Bereits laufende Aktionen/);
+    if (keyboard) await key("Escape");
+    else await click(".execution-cancel");
+    await wait('.sec-execution [data-status="queued"] .execution-stop:focus');
+    await select(".execution-stop");
+    await select(".execution-confirm");
+    await wait('.sec-execution [data-status="stopped"] .execution-status:focus');
+    assert.match(await details(), en ? /Stopped/ : /Gestoppt/);
+    assert.match(await details(), en ? /Model call · Observed/ : /Modellaufruf · Beobachtet/);
+    assert.equal(await evaluate('document.querySelector(".sec-execution code").innerText'), reference);
+    assert.equal(await evaluate('document.querySelectorAll(".sec-execution button").length'), 0);
+    assert.ok(await evaluate('Array.from(document.querySelectorAll(".sec-execution, .sec-panel")).every(p => p.scrollWidth <= p.clientWidth + 1)'));
+    assert.equal(await evaluate("location.href"), bookmark);
+    assert.doesNotMatch(await evaluate("document.body.innerHTML + JSON.stringify(history.state)"), /session-42|OFF_CUSTOMER_SENTINEL/);
+    await key("Escape");
+    await wait('#work-detail[open] .sec-toggle:focus');
+  });
+}

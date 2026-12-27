@@ -110,11 +110,12 @@ function preflight(host: Host, plan: Plan, independent?: AgentJob) {
     return actionService({
       load: () => host.load(), now: () => host.now(), lineage: r => host.lineage(r),
       visible: (reader, ref) => host.visible(reader, ref),
-      lookup: k => host.lookup(k), control, get review() { return host.review; },
+      lookup: k => host.lookup(k), control, execution: host.execution, get review() { return host.review; },
       async receive(r: ActionRecord) {
         if (planned.get(key)?.route !== route) throw Error("Unknown recording");
         received.push({ route, request: r.request, bytes: r.payload.length, digest: digest(r.payload),
           ...(r.args && { arguments: digest(r.args) }) });
+        if (host.execution) await host.execution.recorded(key);
         return ["write-note", "report", "handover", "triage", "improvement"].includes(route) ? "changed" : "observed";
       },
     });

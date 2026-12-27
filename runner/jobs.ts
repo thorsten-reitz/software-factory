@@ -4,12 +4,12 @@ import { lstatSync, appendFileSync, mkdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { randomBytes } from "node:crypto";
 import { containerName } from "./control.ts";
-import { checkRequest, pendingRecovery, recoveryHold, stopRequested, type RecoveryRequest } from "./session-actions.ts";
-import { type Config, type Issue, type Container, type Phase, type Mode, runModel } from "./config.ts";
+import { checkRequest, pendingRecovery, recoveryHold, requestCurrent, stopRequested, type RecoveryRequest } from "./session-actions.ts";
+import { type Config, type Issue, type Container, type Phase, type Mode, currentConfig, runModel } from "./config.ts";
 import { atomic, LAUNCH_FAILED, type Session } from "./sessions.ts";
 import { capture, render, saveVerification } from "./session-history.ts";
 import { attemptDir, containerWork, evidence, legacyDir, mounts, quarantine, revisionOf, scenarioSource, sessions, specificationOf } from "./session-work.ts";
-import { log, gh, docker } from "./shell.ts";
+import { checkedEffects, log, gh, docker } from "./shell.ts";
 import { REFUSED_LOG, bindRunSession, canPush, endRunToken, logRefusals, runGitHub } from "./run-tokens.ts";
 import { legacyEffects, legacyGate, requireLegacy } from "./agent-gate.ts";
 import { uploadScreenshots } from "./screenshots.ts";
@@ -167,21 +167,36 @@ const launching = new Set<string>();
 /** Attempts already reported as reattached: one log line per attempt and runner process, not one per tick */
 const reattached = new Set<string>();
 
+// Bind both the scheduled and operator paths to the same recovery point.
+// A different pause, delivery or reservation invalidates the preparation.
+function checkOwner(cfg: Config, repo: string, n: number, before: ReturnType<typeof getState>) {
+  const owner = (s: typeof before) => JSON.stringify([s.restoreHold, s.active, s.delivery, s.resume, s.lastSession, s.retry]);
+  if (owner(getState(cfg, repo, n)) !== owner(before))
+    throw new RecoveryError({ action: "wait", code: "stale", reason: "The attempt owner changed." });
+}
+
 // A lost docker run response is ambiguous. Only the next successful Docker
 // inventory can prove absence. Never replace a container by name.
 export async function launch(...params: Parameters<typeof start>) {
   const [cfg, repo, issue] = params;
   const key = join(cfg.dataDir, containerName(repo, issue.number));
   const state = getState(cfg, repo, issue.number);
-  const session = params[4] === "resume" ? state.resume?.sessionId : undefined;
-  if (!legacyGate(cfg, repo, session).allowed)
-    throw new RecoveryError({ action: "wait", code: "held", reason: "Runtime lacks per-call controls" });
+  const mode = params[4], manual = params[8]?.recovery;
+  const session = state.resume?.sessionId ?? (mode === "resume" || mode === "retry" ? state.lastSession : undefined);
+  const check = () => {
+    if (!legacyGate(cfg, repo, session, mode === "retry" ? "retry" : undefined).allowed)
+      throw new RecoveryError({ action: "wait", code: "held", reason: "Runtime lacks per-call controls" });
+    if (stopRequested(cfg, repo, issue.number) || (manual && !requestCurrent(cfg, repo, issue.number, manual)))
+      throw new RecoveryError({ action: "wait", code: "denied", reason: "Recovery stopped or no longer authorised." });
+  };
+  check();
   if (state.delivery) throw new Error("Pending publication");
   if (launching.has(key) || state.active) throw new Error("Attempt already reserved");
   launching.add(key);
   try {
     if ((await listContainers()).some(c => c.name === containerName(repo, issue.number) || (c.repo === repo && c.issue === issue.number))) throw new Error("Container already exists");
-    await legacyEffects(cfg, repo, session, () => start(...params));
+    checkOwner(cfg, repo, issue.number, state);
+    await checkedEffects(check, () => legacyEffects(cfg, repo, undefined, () => start(...params)));
   } finally { launching.delete(key); }
 }
 
@@ -189,6 +204,8 @@ export const runningStage = (phase: Phase) => phase === "check" ? "checking" : p
 
 export async function reconcile(cfg: Config, repo: string, issue: Issue, inventory: Container[]) {
   const state = getState(cfg, repo, issue.number);
+  const session = state.active?.sessionId ?? state.resume?.sessionId ?? (state.delivery ? state.lastSession : undefined);
+  if (session && (state.active || state.delivery || stageOf(issue) !== "paused") && !legacyGate(cfg, repo, session).allowed) return true;
   if (state.delivery) {
     if (state.delivery.report) await deliverReport(cfg, repo, issue.number);
     else await deliver(cfg, repo, issue, state);
@@ -294,8 +311,8 @@ async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode
   const name = containerName(repo, issue.number);
   // Token nur für dieses Repo und diese Phase (#76). Fortsetzung nach dem Limit: Rechte des unterbrochenen Modus.
   // Plattform-Spec entscheidet der Runner aus der Spec auf dem Standard-Branch, nicht der Agent.
-  const language = await projectLanguage(repo);
   const before = getState(cfg, repo, issue.number);
+  const language = await projectLanguage(repo);
   if (before.active) throw new Error("Attempt already reserved");
   if (before.restoreHold) throw new Error("Factory restore requires offline review");
   if (before.resume?.restored && !opts.recovery) throw new Error("Restored session requires an admin request");
@@ -316,6 +333,7 @@ async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode
   const manual = opts.recovery;
   const remote = await readRemote(repo, issue.number, !!manual);
   const guard = (current = remote, spec = revision) => {
+    checkOwner(cfg, repo, issue.number, before);
     if (manual && (mode !== manual.action || phase !== manual.phase || spec !== revision ||
         (phase === "accept" && (current.pull?.headRefOid !== opts.head || current.pull?.url !== prUrl)) ||
         !checkRequest(cfg, repo, issue.number, manual, current, spec)))
@@ -323,7 +341,7 @@ async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode
     const queued = pendingRecovery(cfg, repo, issue.number);
     if (manual && (queued?.sessionId !== manual.sessionId || queued.at !== manual.at))
       throw new RecoveryError({ action: "wait", code: "cancelled", reason: "The operator withdrew the request." });
-    if (stopRequested(cfg, repo, issue.number) || recoveryHold(cfg, repo) || (!manual && queued))
+    if (stopRequested(cfg, repo, issue.number) || recoveryHold(currentConfig(cfg), repo) || (!manual && queued))
       throw new RecoveryError({ action: "wait", code: "held", reason: "A hold, stop or operator request is pending." });
   };
   guard();
@@ -332,8 +350,11 @@ async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode
   const request = { revalidated: manual?.action === "resume" || humanCommentsSinceFactory(cfg, issue, repo).at(-1)?.body.trim() === "/factory resume",
     action: mode as "resume" | "retry", repo, issue: issue.number, phase, revision, imageDigest, head: opts.head };
   let decision = mode === "resume" || mode === "retry" ? recoveryDecision(store, before, request) : undefined;
-  if (decision?.action === "blocked" && decision.code === "image_changed")
-    decision = recoveryDecision(store, before, { ...request, imageCli: await imageCliVersion(imageDigest) });
+  let imageCli: string | undefined;
+  if (decision?.action === "blocked" && decision.code === "image_changed") {
+    imageCli = await imageCliVersion(imageDigest);
+    decision = recoveryDecision(store, before, { ...request, imageCli });
+  }
   if (decision?.action === "blocked" || decision?.action === "wait") throw new RecoveryError(decision);
   const resume = decision?.action === "resume" ? decision : undefined;
   const initial = baseline(cfg, repo, remote);
@@ -352,7 +373,7 @@ async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode
   const prompt = buildPrompt(cfg, repo, issue, phase, tokenMode, prUrl, extra, language, !!resume);
   let session: Session;
   const github = await runGitHub(cfg, name, repo, { kind: "job", phase, mode: tokenMode, platform,
-    session: resume?.session.sessionId });
+    session: resume?.session.sessionId, reservation: { issue: issue.number, attempt, operator: manual?.login } });
   let ran = false;
   try {
     const binding = runtimeBinding(cfg, repo, github);
@@ -365,7 +386,14 @@ async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode
       const fresh = await readRemote(repo, issue.number, true);
       guard(fresh, await revisionOf(cfg, repo, fresh.issue!));
     } else guard();
+    if (decision) {
+      const current = recoveryDecision(store, before, { ...request, imageCli });
+      if (current.action === "blocked" || current.action === "wait") throw new RecoveryError(current);
+      if (JSON.stringify(current) !== JSON.stringify(decision))
+        throw new RecoveryError({ action: "wait", code: "stale", reason: "The checkpoint changed during recovery." });
+    }
     if (resume) {
+      checkBinding(store.path(resume.session.sessionId), runtimeBinding(currentConfig(cfg), repo, github));
       session = store.update(resume.session.sessionId, { status: "active" });
     } else {
       quarantine(cfg, repo, issue.number);
@@ -416,6 +444,9 @@ async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode
 
     const authVar = process.env.CLAUDE_CODE_OAUTH_TOKEN ? "CLAUDE_CODE_OAUTH_TOKEN" : "ANTHROPIC_API_KEY";
     requireLegacy(cfg, repo, sessionId);
+    const owned = getState(cfg, repo, issue.number).active;
+    if (owned?.sessionId !== sessionId || owned.attempt !== attempt || owned.stop || stopRequested(cfg, repo, issue.number))
+      throw new RecoveryError({ action: "wait", code: "cancelled", reason: "The reservation was cancelled." });
     ran = true;
     await docker([
       "run", "-d", "--name", name,
@@ -456,7 +487,8 @@ async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode
  * festhalten (runs/, metrics.jsonl mit Ergebnis "stopped"), Status und Kommentare setzt der Aufrufer.
  */
 export async function finish(cfg: Config, c: Container, reason?: string, opts: { stopped?: boolean; lost?: Issue } = {}) {
-  return legacyEffects(cfg, c.repo, c.sessionId, () => finishLegacy(cfg, c, reason, opts));
+  const session = c.sessionId ?? getState(cfg, c.repo, c.issue).active?.sessionId;
+  return legacyEffects(cfg, c.repo, session, () => finishLegacy(cfg, c, reason, opts));
 }
 
 async function finishLegacy(cfg: Config, c: Container, reason: string | undefined, opts: { stopped?: boolean; lost?: Issue }) {

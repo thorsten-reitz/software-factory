@@ -6,6 +6,7 @@ import { actionFixture } from "./security-action-fixture.ts";
 import { adoptionFixture, a, ra } from "./security-adoption-fixture.ts";
 import { reviewFixture } from "./action-review-fixture.ts";
 import { actionService, type ActionHost } from "./security-actions.ts";
+import { executionRunner, type ExecutionSpec } from "./execution-runner.ts";
 import { recordingAgent } from "./agent-calls.ts";
 import type { AgentRoute } from "./agent-routes.ts";
 import { registerSession } from "./agent-limits.ts";
@@ -287,4 +288,35 @@ test("#181 the final clock and review adapter cannot go stale during authorisati
   };
   assert.equal((await f.agent.dispatch(f.key)).status, "deny");
   assert.deepEqual(f.agent.receipts(), []);
+});
+
+for (const mode of ["resume", "retry"] as const) test("#182 bounded consent on " + mode, async t => {
+  const f = await example(t);
+  const spec: ExecutionSpec = {
+    mode: "initial", runtime: "recording", role: "builder", model: f.r.model!,
+    task: "roads", head: "head-1", checkpoint: "checkpoint-1", verified: true,
+    steps: [{ key: "current", route: "model", step: "analysis" }],
+  };
+  const runner = executionRunner({ ...f.host, work: () => spec, queued: () => ["original"] });
+  assert.ok(runner.queue("original"));
+  assert.equal((await runner.dispatch("original")).reason, "approval");
+  confirm(runner.reviews("original")!);
+  const correlation = f.r.correlation;
+  f.prompt(2);
+  if (mode === "retry") {
+    f.r.session = "fresh-session";
+    registerSession(f.cfg, { ...f.registration, session: f.r.session });
+  }
+  spec.mode = mode;
+  spec.previous = "original";
+  assert.equal(runner.queue("next"), false);
+  f.r.correlation = correlation;
+  assert.ok(runner.queue("next"));
+  const view = await runner.dispatch("next");
+  if (mode === "retry") {
+    assert.equal(view.reason, "approval");
+    confirm(runner.reviews("next")!);
+    assert.equal((await runner.dispatch("next")).status, "confirmed");
+  } else assert.equal(view.status, "confirmed");
+  assert.equal(f.received.length, 0);
 });

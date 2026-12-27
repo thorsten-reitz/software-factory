@@ -7,6 +7,7 @@ import { currentConfig, REPO_NAME, securitySettings, type Config } from "./confi
 import { managedAssignments } from "./security-experiments.ts";
 import { readJournal } from "./security-history.ts";
 import { sessionLimited } from "./agent-limits.ts";
+import { executionHeld } from "./execution-scope.ts";
 import { checkedEffects } from "./shell.ts";
 import { routeStatus } from "./agent-routes.ts";
 import { resolveMandate, validExecution, type AgentJob } from "./agent-mandates.ts";
@@ -16,16 +17,22 @@ const legacy = { allowed: true, reason: "legacy" } as const;
 const present = (cfg: Config, name: string) =>
   !!lstatSync(join(cfg.dataDir, name), { throwIfNoEntry: false });
 
-export function legacyGate(snapshot: Config, repo: string, session?: string) {
+export function legacyGate(snapshot: Config, repo: string, session?: string, recovery?: "resume" | "retry") {
   try {
     const cfg = currentConfig(snapshot);
     if (!REPO_NAME.test(repo) || !cfg.dataDir) return hold("unavailable");
+    if (snapshot.repos?.includes(repo) && !cfg.repos.includes(repo)) return hold("detached");
     if (cfg.agentExecution !== undefined && !validExecution(cfg.agentExecution)) return hold("unavailable");
     if (cfg.agentExecution?.deployment === "test") return hold("recording-only");
     const settings = securitySettings(cfg.securityProfiles);
     const required = (r: string) => Object.hasOwn(settings.requiredSources ?? {}, r.split("/")[0].toLowerCase());
     if (settings.mode === "managed" || required(repo)) return hold("policy");
-    if (session !== undefined && sessionLimited(cfg, session)) return hold("session-limit");
+    if (session !== undefined) {
+      // A fresh checkout drops temporary limits, never the requirement for
+      // a supervised runtime. Only the host's retry path sets this flag.
+      if (executionHeld(cfg, session)) return hold("supervised");
+      if (recovery !== "retry" && sessionLimited(cfg, session)) return hold("session-limit");
+    }
     if (!present(cfg, "workspace-map")) {
       // Old hosts have no map. A lost managed installation is different.
       if (cfg.admin?.workspace?.enabled || Object.keys(cfg.policySources ?? {}).length ||
@@ -90,7 +97,7 @@ export function manualImprovementAllowed(snapshot: Config) {
     const cfg = currentConfig(snapshot);
     return !!cfg.factoryRepo && !cfg.agentExecution && !Object.keys(cfg.policySources ?? {}).length &&
       !Object.keys(cfg.securityProfiles?.requiredSources ?? {}).length &&
-      !["policy-adoption", "policy-cache", "agent-limits"].some(name => present(cfg, name)) &&
+      !["policy-adoption", "policy-cache", "agent-limits", "execution-runs", "execution-effects"].some(name => present(cfg, name)) &&
       [cfg.factoryRepo, ...cfg.repos].every(repo => legacyGate(cfg, repo).allowed);
   } catch { return false; }
 }

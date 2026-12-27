@@ -14,6 +14,9 @@ import { chmodSync, chownSync, existsSync, mkdirSync, readdirSync, readFileSync,
 import { join } from "node:path";
 import { currentConfig, type Config, type Mode, type Phase } from "./config.ts";
 import { manualImprovementAllowed, requireLegacy } from "./agent-gate.ts";
+import { stopRequests } from "./control.ts";
+import { getState } from "./issues.ts";
+import { recoveryOperator } from "./session-actions.ts";
 import { appFor, revokeInstallationToken, type GitHubAuth, type TokenPermissions } from "./github-app.ts";
 import { CONTAINER_UID, readJobFile, redact } from "./jobfiles.ts";
 import { docker, jobGitIdentity, legacyToken, log, mintRunToken } from "./shell.ts";
@@ -32,7 +35,8 @@ const NAME = /^[a-z0-9][a-z0-9_.-]{0,200}$/;
 // ---------- Rechte je Lauf ----------
 
 export type RunKind =
-  | { kind: "job"; phase: Phase; mode: Mode; platform: boolean; session?: string }
+  | { kind: "job"; phase: Phase; mode: Mode; platform: boolean; session?: string;
+      reservation?: { issue: number; attempt: string; operator?: string } }
   | { kind: "improve" }
   | { kind: "clone" };
 
@@ -140,9 +144,19 @@ function identity(cfg: Config, repo: string) {
   return app ? [app.appId, app.installationId, app.slug].join("/") : "login";
 }
 
-function checkGrant(cfg: Config, repo: string, run: RunKind, issuer: string, permissions: TokenPermissions) {
+function checkGrant(cfg: Config, name: string, repo: string, run: RunKind, issuer: string, permissions: TokenPermissions, renewing = false) {
   const live = currentConfig(cfg);
   requireLegacy(live, repo, run.kind === "job" ? run.session : undefined);
+  if (run.kind === "job") {
+    if (stopRequests(live).has(name)) throw Error("GitHub run stopped");
+    if (run.reservation) {
+      const { issue, attempt, operator } = run.reservation;
+      const { active, restoreHold } = getState(live, repo, issue);
+      if (restoreHold || active?.stop || (operator !== undefined && !recoveryOperator(live, repo, operator)) ||
+          (renewing ? !active || active.sessionId !== run.session || active.attempt !== attempt : !!active))
+        throw Error("GitHub run reservation changed");
+    }
+  }
   if (identity(live, repo) !== issuer || (run.kind === "improve"
     ? live.factoryRepo !== repo || !manualImprovementAllowed(live)
     : !live.repos.includes(repo))) throw Error("GitHub run scope changed");
@@ -171,7 +185,7 @@ export type RunGitHub = { args: string[]; env: Record<string, string>; app: bool
 export async function runGitHub(cfg: Config, name: string, repo: string, run: RunKind, deps = defaultDeps): Promise<RunGitHub> {
   const issuer = identity(cfg, repo);
   let permissions = runPermissions(run);
-  const check = () => checkGrant(cfg, repo, run, issuer, permissions);
+  const check = () => checkGrant(cfg, name, repo, run, issuer, permissions);
   check();
   if (!appFor(cfg, repo)) {
     const token = await deps.legacy();
@@ -235,6 +249,9 @@ export async function maintainRunTokens(cfg: Config, deps = defaultDeps) {
   for (const name of names) {
     const meta = readMeta(cfg, name);
     if (!meta) { rmSync(metaFile(cfg, name), { force: true }); removeTokenDir(cfg, name); continue; }
+    // A failed revocation is only eligible for another revocation, even
+    // when Docker still reports the interrupted container as running.
+    if (meta.createdAt === 0) { await endRunToken(cfg, name, deps); continue; }
     const state = await deps.containerState(name);
     if (state !== "running") {
       // Gerade ausgegeben, Container noch nicht gestartet (z. B. Klonen): nicht wegräumen
@@ -243,7 +260,7 @@ export async function maintainRunTokens(cfg: Config, deps = defaultDeps) {
       continue;
     }
     const current = async () => {
-      try { checkGrant(cfg, meta.repo, meta.run, meta.identity, meta.permissions); return true; }
+      try { checkGrant(cfg, name, meta.repo, meta.run, meta.identity, meta.permissions, true); return true; }
       catch {
         await endRunToken(cfg, name, deps);
         log("github:run-token-held", { container: name, repo: meta.repo });
