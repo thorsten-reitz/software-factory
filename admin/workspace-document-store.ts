@@ -23,7 +23,9 @@ export type DocumentState = {
 };
 type StoredLineage = Omit<ProvenanceRecord, "inputs"> & { inputs: string };
 type Entry = DocumentVersion & { key: string; request: string; mapRevision: string; repin: boolean; lineage?: StoredLineage };
-type Index = { projects: BoundProject[]; entries: Entry[]; inputs?: Record<string, SourceRef[]> };
+type Index = { projects: BoundProject[]; entries: Entry[]; inputs?: Record<string, SourceRef[]>; conversation?: string[] };
+type Recheck = (scope: BoundProject[], lineage?: ProvenanceRecord) => void;
+const eventLimit = 384 * 1024, conversationLimit = 8 * 1024 * 1024;
 
 export class DocumentError extends Error {
   readonly code: "replay";
@@ -129,7 +131,10 @@ export function documentStore(dataDir: string, identity: DocumentIdentity) {
       return { ...metadata(row), key, request, mapRevision, repin, ...(lineage && { lineage }) };
     });
     // #204 indexes without any pinned source retain their original encoding.
-    const clean = { projects: union(index.projects), entries, ...(last && { inputs }) };
+    const { conversation } = index;
+    if (conversation) check(Array.isArray(conversation) && conversation.length > 0 && conversation.length <= 512 &&
+      conversation.every(hash) && new Set(conversation).size === conversation.length);
+    const clean = { projects: union(index.projects), entries, ...(last && { inputs }), ...(conversation && { conversation }) };
     check(raw === encode(clean));
     return clean;
   }
@@ -155,23 +160,74 @@ export function documentStore(dataDir: string, identity: DocumentIdentity) {
     }
   }
 
-  function save(author: string, mapRevision: string, projects: BoundProject[], input: DocumentChange,
-                recheck: (scope: BoundProject[], lineage?: ProvenanceRecord) => void,
-                derive?: () => ProvenanceRecord | undefined): { state: DocumentState; replayed: boolean; conflict?: boolean } {
-    const { requestId, base, text, sourceRevision, repin } = input;
-    check(login(author) && uuid(mapRevision) && uuid(requestId) && Number.isSafeInteger(base) && base >= 0 &&
-      validDocumentText(text) && validRevision(type, sourceRevision) && typeof repin === "boolean" && bound(projects));
-    const key = fingerprint([author.toLowerCase(), requestId]);
-    const receipt = request(key, base, sourceRevision, repin, text);
+  // Manual edits don't load the conversation. An assistant decision and
+  // its optional Markdown version become visible through one index rename.
+  function conversation(recheck: Recheck) {
+    const index = load();
+    if (!index) throw new ScopeError("not-found");
+    recheck(index.projects, headLineage(index));
+    let bytes = 0;
+    const events = (index.conversation ?? []).map(id => {
+      const raw = regular(join(dir, id + ".json"), eventLimit, true).data;
+      bytes += raw.length;
+      check(bytes <= conversationLimit);
+      const event: unknown = JSON.parse(raw.toString("utf8"));
+      check(fingerprint([binding, event]) === id);
+      return event;
+    });
+    return { ...state(index, index.entries.at(-1)!), events, bytes, snapshot: fingerprint(index) };
+  }
+
+  function locked<T>(write: (staging: string, index: Index) => T): T {
     const lock = join(dataDir, ".workspace-activating");
     try { mkdirSync(lock, { mode: 0o700 }); }
     catch { throw new ScopeError("unavailable"); }
     try {
-      const index: Index = load() ?? { projects: [], entries: [] };
+      return write(join(lock, "document"), load() ?? { projects: [], entries: [] });
+    } catch (error) {
+      if (error instanceof ScopeError || error instanceof DocumentError) throw error;
+      throw new ScopeError("unavailable");
+    } finally { rmSync(lock, { recursive: true, force: true }); }
+  }
+
+  function publish(staging: string, index: Index, files: Map<string, string>, first: boolean, recheck: Recheck) {
+    const encoded = encode(index);
+    check(Buffer.byteLength(encoded) <= indexLimit);
+    mkdirSync(staging, { mode: 0o700 });
+    const options = { flag: "wx", mode: 0o600, flush: true };
+    for (const [file, bytes] of files) writeFileSync(join(staging, file), bytes, options);
+    writeFileSync(join(staging, "index.json"), encoded, options);
+    syncDirectory(staging);
+    if (first) mkdirSync(root, { recursive: true, mode: 0o700 });
+    recheck(index.projects, headLineage(index));
+    if (first) {
+      renameSync(staging, dir);
+      syncDirectory(root);
+    } else {
+      // Files left before publication by an interrupted write are invisible.
+      for (const file of files.keys()) renameSync(join(staging, file), join(dir, file));
+      syncDirectory(dir);
+      renameSync(join(staging, "index.json"), path);
+      syncDirectory(dir);
+    }
+  }
+
+  function save(author: string, mapRevision: string, projects: BoundProject[], input: DocumentChange,
+                recheck: Recheck, derive?: () => ProvenanceRecord | undefined,
+                record?: { snapshot: string; bytes: number; event: unknown; change: boolean }):
+                { state: DocumentState; replayed: boolean; conflict?: boolean } {
+    const { requestId, base, text, sourceRevision, repin } = input;
+    check(login(author) && uuid(mapRevision) && uuid(requestId) && Number.isSafeInteger(base) && base >= 0 &&
+      validDocumentText(text) && validRevision(type, sourceRevision) && typeof repin === "boolean" && bound(projects));
+    const key = fingerprint([...(record ? ["assistant"] : []), author.toLowerCase(), requestId]);
+    const receipt = request(key, base, sourceRevision, repin, text);
+    return locked((staging, index) => {
       const scope = union([...index.projects, ...projects]);
       const head = index.entries.at(-1);
       const inherited = headLineage(index);
       recheck(scope, inherited);
+      if (record && (!head || fingerprint(index) !== record.snapshot)) throw new ScopeError("stale");
+      const files = new Map<string, string>();
       const previous = index.entries.find(e => e.key === key);
       if (previous && previous.request !== receipt) throw new DocumentError("replay");
       if (!head && base) throw new ScopeError("stale");
@@ -180,6 +236,20 @@ export function documentStore(dataDir: string, identity: DocumentIdentity) {
         if (previous) return { state: current, replayed: true };
         if (base !== head.version || (!repin && head.sourceRevision !== sourceRevision))
           return { state: current, replayed: false, conflict: true };
+        if (record) {
+          const id = fingerprint([binding, record.event]), raw = canonicalJSON(record.event);
+          const bytes = Buffer.byteLength(raw);
+          check(bytes <= eventLimit && record.bytes + bytes <= conversationLimit);
+          const events = index.conversation ??= [];
+          check(events.length < 512 && !events.includes(id));
+          events.push(id);
+          files.set(id + ".json", raw);
+          if (!record.change) {
+            check(text === current.document.text && !repin);
+            publish(staging, index, files, false, recheck);
+            return { state: current, replayed: false };
+          }
+        }
       }
 
       const lineage = derive?.();
@@ -195,33 +265,11 @@ export function documentStore(dataDir: string, identity: DocumentIdentity) {
       const row = { version: base + 1, author, sourceRevision, at: new Date().toISOString(), key, request: receipt,
         mapRevision, repin, ...(packed && { lineage: packed }) };
       const next = { ...index, projects: scope, entries: [...index.entries, row] };
-      const encoded = encode(next);
-      check(Buffer.byteLength(encoded) <= indexLimit);
-      const staging = join(lock, "document"), file = key + ".md";
-      mkdirSync(staging, { mode: 0o700 });
-      const options = { flag: "wx", mode: 0o600, flush: true };
-      writeFileSync(join(staging, file), text, options);
-      writeFileSync(join(staging, "index.json"), encoded, options);
-      syncDirectory(staging);
-      if (!head) mkdirSync(root, { recursive: true, mode: 0o700 });
-      recheck(scope, lineage);
-      if (!head) {
-        renameSync(staging, dir);
-        syncDirectory(root);
-      } else {
-        // A crash before the second rename can leave a body with no index
-        // entry. A retry replaces that orphan and publishes exactly once.
-        renameSync(join(staging, file), join(dir, file));
-        syncDirectory(dir);
-        renameSync(join(staging, "index.json"), path);
-        syncDirectory(dir);
-      }
+      files.set(key + ".md", text);
+      publish(staging, next, files, !head, recheck);
       return { state: { projects: scope, document: { ...metadata(row), text }, history: next.entries.map(metadata) },
         replayed: false };
-    } catch (error) {
-      if (error instanceof ScopeError || error instanceof DocumentError) throw error;
-      throw new ScopeError("unavailable");
-    } finally { rmSync(lock, { recursive: true, force: true }); }
+    });
   }
-  return { read, save, projects: () => load()?.projects ?? [] };
+  return { read, save, conversation, projects: () => load()?.projects ?? [] };
 }

@@ -1,11 +1,12 @@
 import { CONTEXT_JS, CONTEXT_CSS } from "./workspace-context-view.ts";
+import { ASSISTANT_JS, ASSISTANT_CSS } from "./workspace-assistant-view.ts";
 
 // Mounted inside My Work. The URL contains only the item reference and
 // view name. Reuse the scoped source, delivery and security disclosures.
 const labels = {
   en: {
-    context: "Context", assistant: "Assistant", disconnected: "Not connected",
-    offline: "No assistant is reading or changing this document.",
+    context: "Context", assistant: "Assistant",
+    prompt: "Send or discard your message, or confirm the last assistant action before following the link.",
     document: "Document", markdown: "Markdown", placeholder: "Write a plan, notes or a draft in Markdown…",
     local: "Changes save automatically in the factory. Nothing is published to GitHub.",
     open: "Review the open item", closed: "Inspect the completed work",
@@ -27,8 +28,8 @@ const labels = {
     leave: "Leave the Workbench? Unsaved changes will be lost.",
   },
   de: {
-    context: "Kontext", assistant: "Assistent", disconnected: "Nicht verbunden",
-    offline: "Kein Assistent liest oder ändert dieses Dokument.",
+    context: "Kontext", assistant: "Assistent",
+    prompt: "Sende oder verwirf deine Nachricht oder prüfe die letzte Aktion des Assistenten, bevor du dem Link folgst.",
     document: "Dokument", markdown: "Markdown", placeholder: "Schreibe einen Plan, Notizen oder einen Entwurf in Markdown…",
     local: "Änderungen werden automatisch in der Factory gespeichert. Auf GitHub wird nichts veröffentlicht.",
     open: "Offene Aufgabe prüfen", closed: "Abgeschlossene Arbeit einsehen",
@@ -53,6 +54,7 @@ const labels = {
 
 export const WORKBENCH_CSS = `
 ${CONTEXT_CSS}
+${ASSISTANT_CSS}
 #work-detail.workbench { width:100%; border:0; container:workbench / inline-size; scroll-padding-top:1rem }
 .workbench .item-tools { position:static }
 .workbench .item-tools,.workbench .item-copy,.workbench .item-links,.workbench-body { max-width:100rem; margin-inline:auto }
@@ -96,7 +98,7 @@ ${CONTEXT_CSS}
 .workbench-history li { min-width:0 }
 .workbench-history li small { display:block; margin-top:.25rem }
 @container workbench (min-width:65rem) {
-  .workbench-grid { --context:minmax(15rem,22%); --assistant:minmax(12rem,18%);
+  .workbench-grid { --context:minmax(15rem,22%); --assistant:minmax(17rem,26%);
     grid-template-columns:var(--context) minmax(0,1fr) var(--assistant) }
   .workbench-grid:has(> .workbench-context:not([open])) { --context:3.5rem }
   .workbench-grid:has(> .workbench-assistant:not([open])) { --assistant:3.5rem }
@@ -106,6 +108,7 @@ ${CONTEXT_CSS}
 
 export const WORKBENCH_JS = `
   ${CONTEXT_JS}
+  ${ASSISTANT_JS}
   const workbenchLabels = ${JSON.stringify(labels)};
   // Keep the draft and any unconfirmed write in this tab's memory only.
   // Repainting preferences or revalidating a session must not discard them.
@@ -114,7 +117,7 @@ export const WORKBENCH_JS = `
     return !!(workbench?.pending || workbench?.manual ||
       (workbench?.saved && workbench.text !== workbench.saved.text));
   }
-  function unsaved() { return unsavedDocument() || !!workbench?.dirtyContext?.(); }
+  function unsaved() { return unsavedDocument() || !!workbench?.dirtyContext?.() || !!workbench?.dirtyAssistant?.(); }
   function suspendWorkbench() {
     workbench?.capture?.();
     workbench?.dispose?.();
@@ -192,7 +195,6 @@ export const WORKBENCH_JS = `
     const deliveries = contributionPanel(project, null, id, load);
     context.append(connections, deliveries);
     if (stamp) window.workspaceSecurity?.mount(context, {project, repo:item.repo, ref:id, stamp}, lang, load);
-    assistant.append(el("strong", x.disconnected), el("p", x.offline));
 
     const center = el("section"), bar = el("div", null, "workbench-bar");
     const editor = textField("editor", x.document);
@@ -410,6 +412,7 @@ export const WORKBENCH_JS = `
       retry.hidden = busy || !error || (data && !draft.pending);
       save.hidden = data && !data.editable;
       save.disabled = large || (mode !== "dirty" && error !== x.rejected);
+      syncAssistant();
     }
     function schedule() {
       clearTimeout(draft.timer);
@@ -497,7 +500,7 @@ export const WORKBENCH_JS = `
       if (following || !live()) return;
       following = true;
       stay.hidden = true;
-      const stop = (message = draft.dirtyContext?.() ? x.notes : x.stay) => {
+      const stop = (message = draft.dirtyContext?.() ? x.notes : draft.dirtyAssistant?.() ? x.prompt : x.stay) => {
         if (!live()) return;
         stay.textContent = message;
         stay.hidden = false;
@@ -505,6 +508,7 @@ export const WORKBENCH_JS = `
       };
       try {
         if (draft.dirtyContext?.()) return stop();
+        if (draft.dirtyAssistant?.()) return stop();
         if (sending) await sending;
         if (unsavedDocument() && !draft.manual && !error && !draft.review && !save.disabled) await write();
         if (!live() || unsaved()) return stop();
@@ -530,6 +534,30 @@ export const WORKBENCH_JS = `
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === "s") {
         event.preventDefault();
         write();
+      }
+    });
+    const syncAssistant = assistantPanel({
+      panel:assistant, selection, editor, connections, live, draft,
+      documentState:() => data,
+      clean:() => !busy && !error && !draft.review && !unsavedDocument() && !draft.dirtyContext?.(),
+      async reconcile(active, turn) {
+        // An accept or undo can create a new version. Fetch it through the
+        // normal document boundary. Do not race an autosave or discard text
+        // the author typed while the proposal was being checked.
+        const before = data;
+        const current = () => active() && before === data && !busy && !draft.pending;
+        if (!current()) return;
+        const latest = await request(null, null, current);
+        if (!latest || !current()) return;
+        const scroll = editor.scrollTop;
+        const selected = [editor.selectionStart, editor.selectionEnd, editor.selectionDirection];
+        receive(latest);
+        if (draft.review || unsavedDocument()) return;
+        if (turn && !turn.stale && before.document.version + 1 === latest.document.version) {
+          const delta = turn.hunks.reduce((n, h) => n + (h.state === "accepted" ? h.after.length - h.before.length : 0), 0);
+          editor.setSelectionRange(turn.start, turn.end + delta, selected[2]);
+        } else if (before.document.text === latest.document.text) editor.setSelectionRange(...selected);
+        editor.scrollTop = scroll;
       }
     });
     read();

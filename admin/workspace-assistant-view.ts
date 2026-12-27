@@ -1,0 +1,299 @@
+// The Workbench owns the document and its save queue. This panel can only
+// request changes to a confirmed version and inspect the host's projection.
+const labels = {
+  en: {
+    empty: "Save the document to ask about a selection or suggest changes.",
+    preview: "Local preview", scope: "Messages are shared with authorised readers of this work item. No live model is connected.",
+    full: "This conversation is full. You can still review existing changes and edit the document.",
+    behaviour: "Choose “Ask” to quote the selection or “Suggest edits” to preview the first and last words in bold. You decide which changes to keep.",
+    prompt: "Question or instruction", select: "Select up to 16,000 characters in the saved document.",
+    selection: "Selected characters", ask: "Ask", edit: "Suggest edits", discard: "Discard message",
+    loading: "Checking the conversation…", saving: "Checking your request…", refresh: "Refresh conversation",
+    retry: "Try again", failed: "Could not check this conversation.", uncertain: "Request unconfirmed. Try again to check the same request.",
+    saved: "Request confirmed.", replayed: "Already saved. Showing the latest conversation.", invalid: "Request declined. Check the selection and try again.",
+    changed: "The document or context changed. Review the current version before continuing.",
+    stale: "This proposal no longer matches the document or its sources.",
+    staleSources: "Check the document and its pinned sources before continuing.",
+    dirty: "Save the document and context or resolve pending changes before continuing.",
+    readonly: "Read only. Changes are unavailable for this item.", none: "No messages yet.",
+    history: "Conversation", refreshed: "Conversation updated.", version: "Version", range: "Original characters", citations: "Sources", author: "By",
+    change: "Change", before: "Before", after: "Proposed", accept: "Accept", reject: "Reject",
+    undo: "Undo", cancel: "Cancel remaining changes", pending: "Pending", accepted: "Accepted",
+    rejected: "Rejected", undone: "Undone", cancelled: "Cancelled",
+  },
+  de: {
+    empty: "Speichere das Dokument, um eine Frage zu einer Auswahl zu stellen oder Änderungen vorzuschlagen.",
+    preview: "Lokale Vorschau", scope: "Wer diese Aufgabe lesen darf, kann die Nachrichten sehen. Kein KI-Modell ist verbunden.",
+    full: "Diese Unterhaltung ist voll. Du kannst vorhandene Vorschläge weiter prüfen und das Dokument bearbeiten.",
+    behaviour: "Mit „Fragen“ erhältst du ein Zitat der Auswahl. „Änderungen vorschlagen“ zeigt das erste und letzte Wort in Fettschrift. Du entscheidest über jede Änderung.",
+    prompt: "Frage oder Anweisung", select: "Markiere bis zu 16.000 Zeichen im gespeicherten Dokument.",
+    selection: "Ausgewählte Zeichen", ask: "Fragen", edit: "Änderungen vorschlagen", discard: "Nachricht verwerfen",
+    loading: "Unterhaltung wird geprüft…", saving: "Anfrage wird geprüft…", refresh: "Unterhaltung aktualisieren",
+    retry: "Erneut versuchen", failed: "Unterhaltung konnte nicht geprüft werden.", uncertain: "Anfrage unbestätigt. Prüfe dieselbe Anfrage erneut.",
+    saved: "Anfrage bestätigt.", replayed: "Bereits gespeichert. Die aktuelle Unterhaltung wird angezeigt.",
+    invalid: "Anfrage abgelehnt. Prüfe die Auswahl und versuche es erneut.",
+    changed: "Dokument oder Kontext geändert. Prüfe die aktuelle Version, bevor du fortfährst.",
+    stale: "Dieser Vorschlag passt nicht mehr zum Dokument oder zu seinen Quellen.",
+    staleSources: "Prüfe zuerst das Dokument und die gebundenen Quellen.",
+    dirty: "Speichere Dokument und Kontext oder kläre ausstehende Änderungen, bevor du fortfährst.",
+    readonly: "Schreibgeschützt. Änderungen sind für diese Aufgabe nicht verfügbar.", none: "Noch keine Nachrichten.",
+    history: "Unterhaltung", refreshed: "Unterhaltung aktualisiert.", version: "Version", range: "Ursprüngliche Zeichen", citations: "Quellen", author: "Von",
+    change: "Änderung", before: "Bisher", after: "Vorschlag", accept: "Annehmen", reject: "Ablehnen",
+    undo: "Rückgängig", cancel: "Übrige Änderungen abbrechen", pending: "Offen", accepted: "Angenommen",
+    rejected: "Abgelehnt", undone: "Rückgängig gemacht", cancelled: "Abgebrochen",
+  },
+};
+
+export const ASSISTANT_CSS = `
+.workbench-assistant { overflow-wrap:anywhere }
+.workbench-assistant :is(label,h2,h3,h4) { display:block; margin:.85rem 0 .35rem; font-size:.95rem; line-height:1.45; font-weight:650 }
+.workbench-assistant .assistant-prompt { height:6.5rem; padding:.6rem; font:inherit; margin-bottom:.3rem }
+.workbench-assistant .assistant-actions { display:flex; flex-wrap:wrap; gap:.45rem; margin-top:.55rem }
+.workbench-assistant .workbench-button { font-size:.875rem; padding:.5rem .65rem }
+.workbench-assistant :is(.assistant-ask,.assistant-accept):enabled { background:var(--accent); color:var(--accentFg) }
+.workbench-assistant .assistant-turn { padding:.7rem; margin:.65rem 0 0; background:var(--tile); border:1px solid var(--line); border-radius:.6rem }
+.workbench-assistant .assistant-turn h3 { margin-top:0 }
+.workbench-assistant :is(.assistant-message,.assistant-answer,ins,del) { display:block; white-space:pre-wrap; color:var(--fg); margin-top:.5rem; font-size:.9375rem }
+.workbench-assistant :is(.assistant-answer,ins,del) { padding-inline-start:.5rem; border-inline-start:.2rem solid var(--accent) }
+.workbench-assistant :is(ins,del) { background:var(--soft); padding:.5rem; margin:.25rem 0 .5rem; font:.875rem/1.5 ui-monospace,monospace }
+.workbench-assistant del { border-color:var(--muted) }
+.workbench-assistant .assistant-hunk { border-top:1px solid var(--line); margin-top:.75rem }
+.workbench-assistant :is(small,dt,dd,.assistant-status) { display:block; margin-top:.4rem; color:var(--muted); font-size:.875rem }
+.workbench-assistant :is(.assistant-warning,.assistant-status[data-state=error],.assistant-status[data-state=stale]) { color:var(--warnText); font-weight:600 }
+.workbench-assistant .assistant-status:empty { margin:0 }
+`;
+
+export const ASSISTANT_JS = `
+  function assistantPanel({panel, selection, editor, connections, live, draft, documentState, clean, reconcile}) {
+    const x = ${JSON.stringify(labels)}[lang];
+    const {ref, project} = selection;
+    // Unconfirmed prompts and exact retry requests live in this tab only.
+    const local = draft.assistantInput ??= {};
+    draft.dirtyAssistant = () => !!(local.pending || local.prompt);
+    const first = el("p", x.empty), content = el("div");
+    const status = el("div", null, "assistant-status");
+    status.tabIndex = -1;
+    status.setAttribute("role", "status");
+    const thread = el("div");
+    panel.append(first, content, status, thread);
+    let sequence = 0, busy = false, version, data, updateControls, refreshNeeded = false;
+    const visible = () => live() && panel.open && documentState()?.assistant;
+    const current = () => data && data.version === documentState()?.document.version &&
+      data.sourceRevision === documentState()?.sourceRevision;
+    const permitted = () => visible() && !busy && !local.pending && current() && data.editable &&
+      data.token && !data.stale && documentState().editable && clean();
+    function button(key, action, label) {
+      const node = el("button", x[key], "workbench-button assistant-" + key);
+      node.type = "button";
+      if (label) node.setAttribute("aria-label", x[key] + " · " + label);
+      node.addEventListener("click", action);
+      return node;
+    }
+    function row(...buttons) {
+      const controls = el("div", null, "assistant-actions");
+      controls.append(...buttons);
+      return controls;
+    }
+    function state(mode, text = "") {
+      status.dataset.state = mode;
+      status.textContent = text;
+      if (document.activeElement === status) status.scrollIntoView({block:"nearest"});
+    }
+    function reset() {
+      data = updateControls = undefined;
+      content.replaceChildren();
+      thread.replaceChildren();
+      status.replaceChildren();
+    }
+    function send(command) {
+      if (!permitted()) return;
+      local.pending = {token:data.token, body:{...command, requestId:crypto.randomUUID(), base:data.base, version:data.version}};
+      request(local.pending, true);
+    }
+    function show() {
+      const decisions = [];
+      const writable = data.editable && data.token && !data.stale && documentState().editable && current();
+      content.append(el("strong", x.preview), el("p", x.scope));
+      const blocked = el("p", x.dirty, "assistant-warning");
+      content.append(blocked);
+      const prompt = el("textarea", null, "assistant-prompt");
+      const label = el("label", x.prompt);
+      prompt.id = label.htmlFor = "assistant-prompt";
+      prompt.maxLength = 4000;
+      prompt.spellcheck = false;
+      prompt.autocomplete = "off";
+      prompt.value = local.prompt || "";
+      const range = el("small", null, "assistant-selection");
+      range.id = "assistant-selection";
+      prompt.setAttribute("aria-describedby", range.id);
+      const submit = action => {
+        const start = editor.selectionStart, end = editor.selectionEnd;
+        const selection = editor.value.slice(start, end);
+        if (!prompt.value.trim() || !selection.trim() || end - start > 16000) return;
+        send({action, prompt:prompt.value, start, end, selection, lang});
+      };
+      const ask = button("ask", () => submit("ask")), edit = button("edit", () => submit("edit"));
+      const discard = button("discard", () => {
+        prompt.value = local.prompt = "";
+        updateControls();
+        prompt.focus();
+      });
+      if (data.full) content.append(el("p", x.full));
+      if (writable && !data.full || local.prompt) {
+        prompt.readOnly = !writable || data.full;
+        content.append(el("p", x.behaviour), label, prompt, range, row(ask, edit, discard));
+        prompt.addEventListener("input", () => {
+          local.prompt = prompt.value;
+          updateControls();
+        });
+      }
+      if (!writable && !data.stale && current()) content.append(el("p", x.readonly));
+      content.append(row(button("refresh", () => request(null, true))));
+      thread.append(el("h2", x.history));
+      if (!data.turns.length) thread.append(el("p", x.none));
+      const by = item => x.author + " @" + item.author + " · " + new Date(item.at).toLocaleString(lang);
+      for (const turn of [...data.turns].reverse()) {
+        const article = el("article", null, "assistant-turn");
+        const stale = turn.stale || !current() || data.stale;
+        article.dataset.state = stale ? "stale" : turn.cancelled ? "cancelled" : "current";
+        const original = x.range + " " + (turn.start + 1) + "–" + turn.end;
+        article.append(el("h3", x[turn.action] + " · " + x.version + " " + turn.version),
+          el("small", by(turn)), el("small", original, "assistant-range"), el("p", turn.prompt, "assistant-message"),
+          el("p", turn.answer, "assistant-answer"));
+        const citations = el("dl");
+        citations.append(el("dt", x.citations), el("dd", turn.sourceRevision));
+        for (const source of turn.citations)
+          citations.append(el("dd", source.repo + "#" + source.number + " · " + source.sourceRevision));
+        article.append(citations);
+        if (stale && turn.action === "edit") article.append(el("p", x.stale, "assistant-warning"));
+        const action = (name, hunk, label) => {
+          const control = button(name, () => send({action:name, turn:turn.id, hunk}), [label, original].filter(Boolean).join(" · "));
+          decisions.push(control);
+          return control;
+        };
+        for (const [index, h] of turn.hunks.entries()) {
+          const change = el("section", null, "assistant-hunk");
+          change.dataset.state = h.state;
+          const title = x.change + " " + (index + 1);
+          change.append(el("h4", title + " · " + x[h.state]));
+          if (h.author) change.append(el("small", by(h) + " · " + x.version + " " + h.version));
+          if (!stale) {
+            change.append(el("small", x.before), el("del", h.before, "assistant-before"),
+              el("small", x.after), el("ins", h.after, "assistant-after"));
+            if (writable && h.state === "pending")
+              change.append(row(action("accept", index, title), action("reject", index, title)));
+            if (writable && h.state === "accepted") change.append(row(action("undo", index, title)));
+          }
+          article.append(change);
+        }
+        if (writable && !stale && turn.hunks.some(h => h.state === "pending"))
+          article.append(row(action("cancel")));
+        thread.append(article);
+      }
+      updateControls = () => {
+        const allowed = permitted();
+        const length = editor.selectionEnd - editor.selectionStart;
+        const selected = length > 0 && length <= 16000 && editor.value.slice(editor.selectionStart, editor.selectionEnd).trim();
+        const hint = selected ? x.selection + " · " + length : x.select;
+        if (range.textContent !== hint) range.textContent = hint;
+        blocked.hidden = !writable || clean();
+        ask.disabled = edit.disabled = !!data.full || !allowed || !selected || !prompt.value.trim();
+        discard.hidden = !prompt.value;
+        for (const control of decisions) control.disabled = !allowed;
+      };
+      updateControls();
+    }
+
+    async function request(change, interacted = false, notice) {
+      if (!visible()) return;
+      const serial = ++sequence;
+      const active = () => serial === sequence && visible();
+      busy = true;
+      version = documentState().document.version;
+      reset();
+      state(change ? "saving" : "loading", change ? x.saving : x.loading);
+      if (interacted) status.focus();
+      try {
+        const options = {cache:"no-store", redirect:"manual", signal:AbortSignal.timeout(30000)};
+        if (change) Object.assign(options, {method:"POST", body:JSON.stringify(change.body),
+          headers:{"content-type":"application/json", "x-csrf-token":change.token}});
+        const response = await fetch("/workspace/assistant?" + new URLSearchParams({revision, ref, scope}), options);
+        if (!active()) return;
+        if (response.type === "opaqueredirect" || [401,403,409].includes(response.status)) return sessionGuard.restart();
+        if (response.status === 404) {
+          // A missing source can make the conversation unavailable without
+          // revoking access to the draft. Only the document check can tell.
+          local.pending = local.prompt = undefined;
+          await reconcile(active);
+          throw new Error();
+        }
+        if (change && [400,422].includes(response.status)) {
+          local.pending = undefined;
+          return request(null, true, x.invalid);
+        }
+        if (!response.ok && response.status !== 412) throw new Error();
+        const next = await response.json();
+        if (!active()) return;
+        if (!Array.isArray(next.turns) || (response.status === 412 && !next.conflict)) throw new Error();
+        if (next.login !== login || next.revision !== revision || next.project !== project || next.ref !== ref)
+          return sessionGuard.restart();
+        if (!await currentWorkspaceScope(active)) return;
+        if (next.version !== documentState().document.version) {
+          const turn = change && !next.conflict && next.turns.find(turn => turn.id === change.body.turn);
+          await reconcile(active, turn);
+          if (!active()) return;
+        }
+        // Repainting a tab must never trigger another write. Retry only the
+        // exact request, including after a successful but lost acceptance.
+        if (!change && local.pending) throw new Error();
+        if (change) {
+          if (!next.conflict && change.body.prompt === local.prompt) local.prompt = "";
+          local.pending = undefined;
+        }
+        busy = false;
+        version = documentState().document.version;
+        data = next;
+        if (refreshNeeded) {
+          refreshNeeded = false;
+          return request();
+        }
+        show();
+        if (next.conflict || !current()) state("stale", x.changed);
+        else if (next.stale) state("stale", x.staleSources);
+        else if (notice) state("error", notice);
+        else if (change) state("saved", next.replayed ? x.replayed : x.saved);
+        else state("ready", interacted ? x.refreshed : "");
+      } catch {
+        if (!active()) return;
+        busy = false;
+        reset();
+        state("error", local.pending ? x.uncertain : x.failed);
+        status.append(row(button("retry", () => request(local.pending, true))));
+      }
+    }
+
+    function sync() {
+      first.hidden = !documentState() || !!documentState().assistant;
+      if (!visible()) return;
+      if (!busy && version !== documentState().document.version) return request();
+      updateControls?.();
+    }
+    for (const event of ["select", "selectionchange"]) editor.addEventListener(event, () => updateControls?.());
+    for (const event of ["input", "click"]) connections.addEventListener(event, () => updateControls?.());
+    connections.addEventListener("workbench-layout", () => {
+      if (!visible()) return;
+      if (busy) refreshNeeded = true;
+      else request();
+    });
+    panel.addEventListener("toggle", () => {
+      if (panel.open) sync();
+      else {
+        ++sequence;
+        busy = refreshNeeded = false;
+        version = undefined;
+        reset();
+      }
+    });
+    return sync;
+  }
+`;
