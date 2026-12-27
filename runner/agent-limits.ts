@@ -242,7 +242,8 @@ export function projectCalls(host: Pick<ActionHost, "load" | "visible"> & Partia
     const cfg = host.load();
     const member = workspacePrincipal(cfg, reader);
     if (member?.revision !== item.revision || !member.repositories.some(r => r.repo === item.repo)) return;
-    const rows = actionJournal(cfg, host.now).resolved(fingerprint(item.workItem));
+    const readable = new Set(member.memberships.map(m => fingerprint(m.id)));
+    const rows = actionJournal(cfg, host.now).resolved(fingerprint(item.workItem), readable);
     const grouped = new Map<string, typeof rows>();
     for (const row of rows) {
       const events = grouped.get(row.decision) ?? [];

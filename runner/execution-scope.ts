@@ -377,6 +377,7 @@ function visibleRuns(cfg: Config, reader: string, revision: string, repo: string
   const member = workspacePrincipal(cfg, reader);
   const grant = member?.repositories.find(g => g.repo === repo);
   if (!grant || member?.revision !== revision || !directory(root(cfg))) return [];
+  const readable = new Set(member.memberships.map(m => fingerprint(m.id)));
   const projects = new Set(grant.projects.filter(p => project === undefined || p === project).map(fingerprint));
   const item = executionItem(repo, issue);
   const results: { view: ExecutionView; run?: Run }[] = [];
@@ -393,6 +394,7 @@ function visibleRuns(cfg: Config, reader: string, revision: string, repo: string
       if (successor && read(cfg, "live", successor)) continue;
       const run = loadRun(cfg, id);
       check(run && fingerprint(live(run)) === fingerprint(scope));
+      if (run.authority?.projects.some(p => !readable.has(p))) continue;
       const view = viewRun(cfg, run);
       const session = registration(cfg, run.session);
       if (session && session.repo === repo && session.issue === issue && owns(cfg, session, reader, revision) &&

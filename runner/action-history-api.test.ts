@@ -4,6 +4,8 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { historyScope } from "../admin/workspace-links.ts";
 import { appendReceipt, inspectHistory, pruneHistory } from "./action-history.ts";
+import { actionJournal } from "./security-action-events.ts";
+import { loadRun, projectExecutions, runKey, saveRun } from "./execution-scope.ts";
 import { executionFixture } from "./execution-fixture.ts";
 import { fingerprint } from "./security-action-storage.ts";
 import { a, b, ra } from "./security-adoption-fixture.ts";
@@ -137,4 +139,36 @@ test("#183 integrity failure withholds receipts and global ranges from the item 
   renameSync(join(dir, readdirSync(dir)[0]), join(f.cfg.dataDir, "missing"));
   assert.deepEqual(await p.read(), { status: "damaged" });
   assert.deepEqual(await p.receipt(id, 503), { error: "unavailable" });
+});
+
+test("#183 earlier activity views also withhold calls from a former shared project", async t => {
+  const f = await fixture(t);
+  const journal = actionJournal(f.cfg, f.now);
+  const [event] = journal.records(item);
+  assert.equal(event.type, "decision");
+  // The old audience included a second project. Today's repository map
+  // alone would let the partial owner see its labels and activity counts.
+  journal.append({ ...event, decision: "ec9cace5-7cee-489f-827c-ec4b56c96eae",
+    request: fingerprint("shared"), status: "deny", reasons: ["authority"],
+    detail: { ...event.detail, projects: [fingerprint(a), fingerprint(b)] } });
+  const data = async (login: string) => {
+    const panel = await f.panel(login);
+    return f.get(login, "/workspace/security?" + panel.query);
+  };
+  const scoped = await data("partial");
+  assert.equal(scoped.history.status, "empty");
+  assert.equal(scoped.agent.calls, undefined);
+  assert.equal(scoped.agent.observed, undefined);
+  const full = await data("auditor");
+  assert.equal(full.agent.calls.length, 2);
+  assert.equal(full.agent.observed, 1);
+
+  // A queue restore must enforce the original membership on recovery
+  // summaries and owner controls as well as on the receipt timeline.
+  const run = loadRun(f.cfg, runKey(f.key))!;
+  run.authority!.projects.push(fingerprint(b));
+  const restored = await executionFixture(t, false);
+  saveRun(restored.cfg, run);
+  assert.deepEqual(projectExecutions(restored.cfg, "partial", restored.revision, ra, 42), []);
+  assert.equal(projectExecutions(restored.cfg, "auditor", restored.revision, ra, 42).length, 1);
 });

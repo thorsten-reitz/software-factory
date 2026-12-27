@@ -30,8 +30,12 @@ export function actionJournal(cfg: Config, clock: () => number = Date.now) {
 
   // Preserve the original audit trail. Project a later destination receipt
   // only for the claimed attempt and exact request, including after a retry.
-  function resolved(item: string) {
+  function resolved(item: string, readable?: ReadonlySet<string>) {
     const rows = records(item);
+    // A repository can leave a project. Check the original audience before
+    // deriving even aggregate counts or labels for a workspace reader.
+    if (readable && rows.some(e => !e.detail.projects.length || e.detail.projects.some(p => !readable.has(p))))
+      throw Error("Activity unavailable");
     const ledger = effectLedger(root);
     const outcomes = new Map(rows.filter(e => e.type === "outcome").map(e => [e.decision, e]));
     for (const e of rows) {
@@ -54,11 +58,11 @@ export function actionJournal(cfg: Config, clock: () => number = Date.now) {
   }
 
   // A missing, corrupt or incomplete record cannot prove zero activity.
-  function activity(item: string) {
+  function activity(item: string, readable?: ReadonlySet<string>) {
     try {
       const claims = new Set<string>();
       const outcomes = new Map<string, Result>();
-      for (const row of resolved(item)) {
+      for (const row of resolved(item, readable)) {
         if (row.type === "decision" || row.type === "review") continue;
         if (row.type === "attempt" && !claims.has(row.decision)) claims.add(row.decision);
         else if (row.type === "outcome" && !outcomes.has(row.decision)) outcomes.set(row.decision, row.result);

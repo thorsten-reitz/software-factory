@@ -294,10 +294,10 @@ const stopped = (reason: string) => ({
 });
 
 export function actionService(host: ActionHost) {
-  function inspection(key: string) {
+  function inspection(key: string, readable?: ReadonlySet<string>) {
     try {
       const { cfg, descriptor, summary } = assess(host, key);
-      const activity = actionJournal(cfg, host.now).activity(fingerprint(descriptor.scope.workItem ?? null));
+      const activity = actionJournal(cfg, host.now).activity(fingerprint(descriptor.scope.workItem ?? null), readable);
       return { view: { ...summary, ...activity }, descriptor };
     } catch {
       return { view: { ...stopped("unavailable"), inherited: [], modes: [], evaluatedAt: 0, validUntil: new Date(0).toISOString() } };
@@ -310,7 +310,8 @@ export function actionService(host: ActionHost) {
                    item: { repo: string; workItem: string; revision: string }) {
     const member = workspacePrincipal(host.load(), reader);
     if (member?.revision !== item.revision || !member?.repositories.some(r => r.repo === item.repo)) return;
-    const { view, descriptor: current } = inspection(key);
+    const readable = new Set(member.memberships.map(m => fingerprint(m.id)));
+    const { view, descriptor: current } = inspection(key, readable);
     if (current && (current.scope.repo !== item.repo || current.scope.binding !== item.revision ||
         policyWorkItem(current.scope.repo, "issue", current.scope.issue) !== item.workItem)) return;
     const label = (id?: string) => id && labels.get(id) || "—";
@@ -318,7 +319,7 @@ export function actionService(host: ActionHost) {
       sorted(values.flatMap(id => id && labels.has(id) ? [labels.get(id)!] : []));
     const allowed = [];
     if (current) for (const candidate of new Set([key, ...alternatives])) {
-      const { view: result, descriptor } = candidate === key ? { view, descriptor: current } : inspection(candidate);
+      const { view: result, descriptor } = candidate === key ? { view, descriptor: current } : inspection(candidate, readable);
       if (descriptor && result.status === "allow" &&
           fingerprint([descriptor.scope, descriptor.initiator, descriptor.session, descriptor.service, descriptor.sources]) ===
           fingerprint([current.scope, current.initiator, current.session, current.service, current.sources]))
