@@ -51,7 +51,7 @@ test("#182 only the host can continue the exact checkpoint, skipping the confirm
   assert.equal(recordingAgent(host, spec.steps).ready, false);
   assert.equal((await f.service.dispatch("example-model")).status, "deny");
   assert.equal((await executionRunner(host).dispatch("restored")).status, "confirmed");
-  assert.deepEqual(actionJournal(f.cfg.dataDir).records(fingerprint(item)).filter(e => e.type === "attempt")
+  assert.deepEqual(actionJournal(f.cfg, f.now).records(fingerprint(item)).filter(e => e.type === "attempt")
     .map(e => e.request).sort(), ["model-1", "model-2-new"].map(fingerprint).sort());
 });
 
@@ -199,5 +199,5 @@ test("#182 a real adoption reference prompts inspection without starting work", 
   assert.ok(current.rechecks(a).some(hint => hint.queueRef === fingerprint(f.key)));
   f.runner.recheck();
   assert.equal(f.runner.status(f.key).status, "blocked");
-  assert.equal(actionJournal(f.cfg.dataDir).records(fingerprint(item)).filter(e => e.type === "attempt").length, 1);
+  assert.equal(actionJournal(f.cfg, f.now).records(fingerprint(item)).filter(e => e.type === "attempt").length, 1);
 });

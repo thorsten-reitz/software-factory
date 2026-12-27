@@ -4,6 +4,7 @@
 import { lstatSync, mkdirSync, readdirSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { randomUUID } from "node:crypto";
 import { join, resolve } from "node:path";
+import { runReceipt } from "./action-lifecycle.ts";
 import { workspacePrincipal } from "../admin/workspace-access.ts";
 import { owns, registration, sessionKey } from "./agent-limits.ts";
 import { agentRoutes, type AgentRoute } from "./agent-routes.ts";
@@ -27,10 +28,11 @@ export type Run = {
   id: string; at: number; session: string; attempt: string; item: string; principal: string;
   project: string; repo: string; correlation: string; checkpoint: string; plan: string; registration: string;
   mode: "initial" | "child" | "resume" | "restore" | "retry";
+  authority?: { actor: string; service: string; projects: string[]; mandate?: string };
   previous?: string; limits: Restrictions[];
   steps: { effect: string; operation: string; route: AgentRoute; request: string; basis: string; approval?: string }[];
 };
-type Stop = { at: number; actor: string; reference: string };
+type Stop = { at: number; actor: string; reference: string; run?: string };
 type Block = { at: number; reason: Hold };
 const root = (cfg: Config) => resolve(cfg.dataDir, "execution-runs");
 const hash = (v: string) => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
@@ -68,10 +70,16 @@ const limits = ["operations", "models", "tools", "audiences", "destinations"] as
 const fields = (v: object, keys: readonly string[]) => v && Object.getPrototypeOf(v) === Object.prototype &&
   Object.keys(v).every(k => keys.includes(k));
 function validateRun(r: Run, id: string) {
-  check(fields(r, [...runPins, "at", "mode", "previous", "steps", "limits"]) &&
+  check(fields(r, [...runPins, "at", "mode", "previous", "steps", "limits", "authority"]) &&
     r.id === id && runPins.every(k => hash(r[k])) && time(r.at) &&
     ["initial", "child", "resume", "restore", "retry"].includes(r.mode) &&
     (r.mode === "initial" ? r.previous === undefined : !!r.previous && hash(r.previous) && r.previous !== id));
+  if (r.authority !== undefined) {
+    const a = r.authority;
+    check(fields(a, ["actor", "service", "projects", "mandate"]) && hash(a.actor) &&
+      hash(a.service) && (a.mandate === undefined || hash(a.mandate)) &&
+      Array.isArray(a.projects) && a.projects.includes(r.project) && a.projects.every(hash));
+  }
   check(Array.isArray(r.limits) && r.limits.every(row => fields(row, limits) &&
     limits.every(k => Array.isArray(row[k]) && row[k].every(hash))));
   check(Array.isArray(r.steps) && r.steps.length && r.steps.length <= 128 && r.steps.every(s =>
@@ -89,7 +97,8 @@ function validate(kind: keyof Slots, id: string, value: Slots[keyof Slots]) {
     check(fields(row, [...pins, "at", "run"]) && pins.every(k => hash(row[k])) && time(row.at) && hash(row.run));
   } else if (kind === "stop") {
     const stop = value as Stop;
-    check(fields(stop, ["at", "actor", "reference"]) && time(stop.at) && hash(stop.actor) && hash(stop.reference));
+    check(fields(stop, ["at", "actor", "reference", "run"]) && time(stop.at) && hash(stop.actor) &&
+      hash(stop.reference) && (stop.run === undefined || hash(stop.run)));
   } else if (kind === "block") {
     const block = value as Block;
     check(fields(block, ["at", "reason"]) && time(block.at) &&
@@ -238,8 +247,22 @@ function interrupt(cfg: Config, id: string) {
 }
 
 export function blockRun(cfg: Config, run: Run, reason: Hold, at: number) {
-  publish(cfg, "block", run.id, { at, reason });
+  const recorded = publish(cfg, "block", run.id, { at, reason });
   interrupt(cfg, run.id);
+  // A failure of the independent history cannot undo a safety stop.
+  // The scheduler will retry the receipt against the durable local block.
+  if (recorded) {
+    try { runReceipt(cfg, run, reason, at); } catch { /* Still blocked. */ }
+  }
+}
+
+// A temporary witness outage must not delay an operational stop. On
+// scheduler recheck complete the original receipt once, at the original time.
+export function recordHolds(cfg: Config, run: Run) {
+  const stop = read(cfg, "stop", run.session);
+  if (stop?.run === run.id) runReceipt(cfg, run, "cancelled", stop.at, stop.actor);
+  const block = read(cfg, "block", run.id);
+  if (block) runReceipt(cfg, run, block.reason, block.at);
 }
 
 export function lineage(cfg: Config, run: Run) {
@@ -354,6 +377,7 @@ function visibleRuns(cfg: Config, reader: string, revision: string, repo: string
   const member = workspacePrincipal(cfg, reader);
   const grant = member?.repositories.find(g => g.repo === repo);
   if (!grant || member?.revision !== revision || !directory(root(cfg))) return [];
+  const readable = new Set(member.memberships.map(m => fingerprint(m.id)));
   const projects = new Set(grant.projects.filter(p => project === undefined || p === project).map(fingerprint));
   const item = executionItem(repo, issue);
   const results: { view: ExecutionView; run?: Run }[] = [];
@@ -370,6 +394,7 @@ function visibleRuns(cfg: Config, reader: string, revision: string, repo: string
       if (successor && read(cfg, "live", successor)) continue;
       const run = loadRun(cfg, id);
       check(run && fingerprint(live(run)) === fingerprint(scope));
+      if (run.authority?.projects.some(p => !readable.has(p))) continue;
       const view = viewRun(cfg, run);
       const session = registration(cfg, run.session);
       if (session && session.repo === repo && session.issue === issue && owns(cfg, session, reader, revision) &&
@@ -388,12 +413,14 @@ export function projectExecutions(cfg: Config, reader: string, revision: string,
   return visibleRuns(cfg, reader, revision, repo, issue, project).map(r => r.view);
 }
 export function requestExecutionStop(cfg: Config, reader: string, revision: string, repo: string, issue: number,
-                                     stop: string, project?: string) {
+                                     stop: string, project?: string, now = Date.now) {
   if (!hash(stop)) return false;
   const target = visibleRuns(cfg, reader, revision, repo, issue, project).find(r => r.view.stop === stop);
   if (!target?.run) return false;
   const { run } = target;
-  if (!publish(cfg, "stop", run.session, { at: Date.now(), actor: fingerprint(reader.toLowerCase()), reference: stop })) return false;
+  const at = now(), actor = fingerprint(reader.toLowerCase());
+  if (!publish(cfg, "stop", run.session, { at, actor, reference: stop, run: run.id })) return false;
   interrupt(cfg, run.id);
+  runReceipt(cfg, run, "cancelled", at, actor);
   return true;
 }

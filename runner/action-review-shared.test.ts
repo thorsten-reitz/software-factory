@@ -1,12 +1,14 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { registerSession } from "./agent-limits.ts";
-import type { ReviewRule, ReviewView } from "./action-reviews.ts";
+import { itemId, type ReviewRule, type ReviewView } from "./action-reviews.ts";
 import { actionFixture } from "./security-action-fixture.ts";
 import { actionService } from "./security-actions.ts";
 import { a, b, repo, adoptionFixture } from "./security-adoption-fixture.ts";
 import { derivativeRecord, resolveProvenance, sourceRef, type Handling } from "./security-provenance.ts";
 import { guide } from "./security-source-fixture.ts";
+import { inspectHistory } from "./action-history.ts";
+import { fingerprint } from "./security-action-events.ts";
 
 const key = "example-model";
 const scope = { repo, issue: 42, projects: [a, b] };
@@ -184,4 +186,23 @@ test("#181 an original source or an absent redaction permission cannot be used t
     assert.deepEqual(f.decisions(), []);
     assert.equal(f.received.length, 0);
   }
+});
+
+test("#183 independent redaction decisions cover both projects without a publication receipt", async t => {
+  const f = await proposedRedaction(t);
+  const history = () => inspectHistory(f.host.load(), itemId(f.facts.record), f.now());
+  assert.equal((await f.service.dispatch(key)).status, "review");
+  f.approve(a);
+  assert.equal(f.resolve().status, "deny");
+  f.approve(b);
+  assert.equal((await f.service.dispatch(key)).status, "allow");
+  assert.equal(f.received.length, 0);
+  const { status, rows } = history();
+  assert.equal(status, "verified");
+  assert.deepEqual(rows.map(e => e.kind), ["pending", "review", "approved", "approved", "allowed"]);
+  for (const row of rows) {
+    assert.deepEqual([...row.projects].sort(), [fingerprint(a), fingerprint(b)].sort());
+    assert.equal(row.operation, "edit-offline");
+  }
+  assert.doesNotMatch(JSON.stringify(rows), /OFF_CUSTOMER_SENTINEL|Road network reviewed|customer-terms|private-room|off-demo/);
 });

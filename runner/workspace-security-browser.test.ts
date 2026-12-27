@@ -493,3 +493,52 @@ for (const language of ["en", "de"]) for (const theme of ["light", "navy"]) {
     await wait('#work-detail[open] .sec-toggle:focus');
   });
 }
+
+for (const language of ["en", "de"]) for (const theme of ["light", "navy"]) {
+  test("#183 verify action receipts at 200% text size (" + language + ", " + theme + ")", options, async t => {
+    const { url, navigate, evaluate, wait, click, enter, key } = await walkthrough(t, "workspace-execution-demo.ts", "0");
+    const keyboard = theme === "light", select = keyboard ? enter : click, en = language === "en";
+    await navigate(url + "?view=work&project=off-engine&lang=" + language + "&theme=" + theme);
+    await wait('#app[data-view="work"]');
+    assert.equal(await evaluate('document.documentElement.style.fontSize = "200%", getComputedStyle(document.documentElement).fontSize'), "32px");
+    await select('li[data-key$="/issue/42"] .work-row');
+    await wait("#work-detail[open] .item-card");
+    if (await evaluate('document.querySelector("#work-detail").lang') !== language)
+      await select('#work-detail button[data-action="temporary-language"]');
+    if (await evaluate('document.querySelector("#work-detail").dataset.theme') !== theme)
+      await select('#work-detail button[data-action="temporary-theme"]');
+    await wait('#work-detail[lang="' + language + '"][data-theme="' + theme + '"] .item-card');
+    const bookmark = await evaluate("location.href");
+    await select(".item-card .sec-toggle");
+    const info = () => evaluate('document.querySelector(".sec-history").innerText');
+    await wait('.sec-history[data-status="verified"] .history-toggle[aria-expanded="false"]');
+    assert.match(await info(), en ? /History verified/ : /Verlauf verifiziert/);
+    assert.equal(await evaluate('document.querySelectorAll(".sec-history code").length'), 0);
+    await select(".history-toggle");
+    await wait(".history-inspect");
+    await wait(".history-heading:focus");
+    assert.match(await info(), en ? /Dispatch recorded/ : /Versandabsicht erfasst/);
+    assert.match(await info(), en ? /Observation confirmed/ : /Beobachtung bestätigt/);
+    await select(".history-inspect");
+    await wait(".history-back");
+    await wait(".history-heading:focus");
+    assert.match(await info(), en ? /Redacted receipt/ : /Geschwärzter Beleg/);
+    assert.match(await info(), en ? /Policy revision/ : /Richtlinienrevision/);
+    assert.match(await info(), en ? /Evidence/ : /Nachweis/);
+    assert.doesNotMatch(await info(), /session-42|OFF_CUSTOMER|example-model|owner|road-guide/);
+    const digest = await evaluate('document.querySelector(".sec-history code").textContent');
+    assert.match(digest, /^[a-f0-9]{64}$/);
+    assert.ok(await evaluate('Array.from(document.querySelectorAll(".sec-history, .sec-panel")).every(p => p.scrollWidth <= p.clientWidth + 1)'));
+    if (keyboard) await key("Escape");
+    else await click(".history-back");
+    await wait(".history-inspect");
+    if (keyboard) await key("Escape");
+    else await click(".history-toggle");
+    await wait('.history-toggle[aria-expanded="false"]:focus');
+    assert.equal(await evaluate('document.querySelectorAll(".history-inspect, .sec-history code").length'), 0);
+    assert.doesNotMatch(await evaluate('JSON.stringify(history.state) + JSON.stringify(localStorage) + JSON.stringify(sessionStorage)'), new RegExp(digest));
+    assert.equal(await evaluate("location.href"), bookmark);
+    await key("Escape");
+    await wait('#work-detail[open] .sec-toggle:focus');
+  });
+}

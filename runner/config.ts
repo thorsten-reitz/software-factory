@@ -44,7 +44,16 @@ export function securitySettings(value: unknown): SecurityProfiles {
   return { ...settings, requiredSources: sources };
 }
 
+export function historyDays(value: unknown): number {
+  if (value === undefined) return 0;
+  if (typeof value !== "number" || !Number.isSafeInteger(value) || value < 0)
+    throw Error("actionHistoryDays must be a non-negative integer");
+  return value;
+}
+
 export type Config = {
+  /** Private protected action receipts only. Zero means keep indefinitely. */
+  actionHistoryDays?: number;
   agentExecution?: { deployment: "test" | "staging" | "production"; target: string; mandates: AgentMandate[] };
   securityProfiles?: SecurityProfiles;
   policySources?: Record<string, PolicySource>;
@@ -290,6 +299,7 @@ export function currentConfig(cfg: Config): Config {
 
 export function loadConfig(path = CONFIG_PATH): Config {
   const c = JSON.parse(readFileSync(path, "utf8"));
+  if (c.actionHistoryDays !== undefined) historyDays(c.actionHistoryDays);
   if (c.securityProfiles !== undefined) c.securityProfiles = securitySettings(c.securityProfiles);
   if (c.githubApps !== undefined) {
     if (!c.githubApps || typeof c.githubApps !== "object" || Array.isArray(c.githubApps)) {

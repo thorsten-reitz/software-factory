@@ -62,9 +62,9 @@ The resolver limits a node to 256 direct inputs, a traversal to 512 versions and
 
 ## Operations and verification
 
-`factory-action-event/v1` stores time, status and safe reason codes with protected hashes of scope, actor, service, evidence, policy, correlation and descriptor under `dataDir/action-events`. Inspecting the workspace creates no decision records. Each dispatch writes a decision, a review requirement when necessary, or an exclusive one-use attempt before a permitted call. The host reconstructs the descriptor again immediately before dispatch. A changed check stops the attempt. Only confirmed outcomes count. Treat incomplete telemetry, a missing outcome, a failed post-effect write or a lost response as uncertain. Investigate with the operator and receiver before issuing any new request. Never delete or reuse a claim to retry.
+The host writes a decision and, where needed, an exclusive dispatch intent before handing over any bytes. It checks the current descriptor and both records again under the claim. Reading the workspace creates no decisions. An approval alone establishes no effect. Count only confirmed outcomes. Investigate an unresolved attempt at the destination before any retry.
 
-Use a protected local filesystem with exclusive create, file flush and directory sync on Linux. Node on Windows supports fixture verification but lacks directory sync. Keep this state private and preserve it across restarts, restores and rollback. Disable the adapter before a downgrade. Retain the journal and active pins and restore a compatible reader before resuming. A failed check or pre-effect write must be repaired before new work. The journal is for the isolated receiver. Tamper detection, retention and live call interception belong to the subsequent issues under [#133](https://github.com/thorsten-reitz/software-factory/issues/133).
+Follow [protected action history](action-history.md) for witness provisioning, retention, access, recovery and downgrade instructions. The [tested route matrix](protected-route-matrix.md) identifies the supported recording paths and outstanding release checks. Live protected execution remains held.
 
 ```sh
 node --test runner/security-actions.test.ts runner/security-provenance.test.ts runner/security-policy.test.ts runner/security-import.test.ts runner/security-impact.test.ts

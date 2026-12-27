@@ -2,6 +2,7 @@
 // capability can be set through a workspace request or by the agent.
 import { lstatSync, mkdirSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
+import { limitReceipt, restrictionRecorded } from "./action-lifecycle.ts";
 import { workspacePrincipal } from "../admin/workspace-access.ts";
 import { readRunnerState } from "./control.ts";
 import { GITHUB_LOGIN, trustedByRunner } from "./issues.ts";
@@ -170,8 +171,8 @@ export function owns(cfg: Config, row: Registration, actor: string, revision: st
     && trustedByRunner(cfg, actor, row.repo, readRunnerState(cfg).login);
 }
 
-function observed(cfg: Config, row: Registration, request: Request) {
-  const records = actionJournal(cfg.dataDir).resolved(itemKey(row.repo, row.issue))
+function observed(cfg: Config, row: Registration, request: Request, now: () => number) {
+  const records = actionJournal(cfg, now).resolved(itemKey(row.repo, row.issue))
     .filter(e => e.decision === request.decision && e.call?.session === row.key);
   const first = records.find(e => e.type === "decision" && e.status === "allow");
   return !!first && records.length === 3 && records.every(e => e.descriptor === first.descriptor &&
@@ -182,27 +183,39 @@ function observed(cfg: Config, row: Registration, request: Request) {
 
 // The workspace can only append an exact request selected from the fresh
 // projection. The runner independently resolves the session, owner and grant.
-export function requestLimit(cfg: Config, actor: string, revision: string, repo: string, issue: number, review: string) {
-  for (const event of actionJournal(cfg.dataDir).resolved(itemKey(repo, issue))) {
+export function requestLimit(cfg: Config, actor: string, revision: string, repo: string, issue: number, review: string,
+                             now = Date.now) {
+  const item = itemKey(repo, issue);
+  for (const event of actionJournal(cfg, now).resolved(item)) {
     if (event.type !== "outcome" || !event.call) continue;
     const row = registration(cfg, event.call.session);
     if (!row || row.repo !== repo || row.issue !== issue || !owns(cfg, row, actor, revision)) continue;
     for (const cut of event.call.cuts) {
       const entry = { registration: fingerprint(row), revision, decision: event.decision, cut, actor };
-      if (fingerprint(entry) !== review || !observed(cfg, row, entry)) continue;
+      if (fingerprint(entry) !== review || !observed(cfg, row, entry, now)) continue;
+      // A pending cut narrows permission immediately. If recording fails it
+      // stays in force until the runner can verify and finish the request.
       publish(folder(cfg, row.key), "request-" + review + ".json", entry);
+      limitReceipt(cfg, item, event.descriptor, review, actor, now());
       return true;
     }
   }
   return false;
 }
-export function processLimits(cfg: Config) {
+export function processLimits(cfg: Config, now = Date.now) {
   if (!exists(root(cfg), true)) return;
   for (const key of readdirSync(root(cfg))) {
     const row = registration(cfg, key) ?? fail();
     for (const { review, request, state } of requests(cfg, row)) {
       if (state !== "pending") continue;
-      const accepted = owns(cfg, row, request.actor, request.revision) && observed(cfg, row, request);
+      if (!restrictionRecorded(cfg, review)) {
+        const item = itemKey(row.repo, row.issue);
+        const event = actionJournal(cfg, now).resolved(item).find(e => e.decision === request.decision);
+        if (!event || !observed(cfg, row, request, now)) continue;
+        limitReceipt(cfg, item, event.descriptor, review, request.actor, now());
+      }
+      // Expiry of a receipt cannot silently lift a previously verified cut.
+      const accepted = owns(cfg, row, request.actor, request.revision);
       publish(folder(cfg, key), "result-" + review + ".json", accepted ? "active" : "refused");
     }
   }
@@ -214,7 +227,7 @@ type Call = {
   at: number; operation: string; purpose: string; target?: string; remote: boolean; reason: string; options: Option[];
 };
 const reasons = [
-  "allowed", "unsupported", "authority", "expired", "session-limit", "mandate", "inventory", "audience", "approval",
+  "allowed", "claimed", "unsupported", "authority", "expired", "session-limit", "mandate", "inventory", "audience", "approval",
   "verification", "publication", "source-access", "source-review", "source-changed", "source-unavailable",
   "source-session", "source-audience", "source-destination", "excluded-model", "excluded-provider",
   "excluded-tool", "excluded-destination", "policy", "unavailable",
@@ -222,14 +235,15 @@ const reasons = [
 
 // Join only correlated decisions, attempts and observations. A review, a claim
 // without an outcome and a replay are never reported as received bytes.
-export function projectCalls(host: Pick<ActionHost, "load" | "visible">, reader: string,
+export function projectCalls(host: Pick<ActionHost, "load" | "visible"> & Partial<Pick<ActionHost, "now">>, reader: string,
                              item: { repo: string; workItem: string; revision: string },
                              labels: ReadonlyMap<string, string>, refs: SourceRef[] = []) {
   try {
     const cfg = host.load();
     const member = workspacePrincipal(cfg, reader);
     if (member?.revision !== item.revision || !member.repositories.some(r => r.repo === item.repo)) return;
-    const rows = actionJournal(cfg.dataDir).resolved(fingerprint(item.workItem));
+    const readable = new Set(member.memberships.map(m => fingerprint(m.id)));
+    const rows = actionJournal(cfg, host.now).resolved(fingerprint(item.workItem), readable);
     const grouped = new Map<string, typeof rows>();
     for (const row of rows) {
       const events = grouped.get(row.decision) ?? [];
@@ -247,6 +261,7 @@ export function projectCalls(host: Pick<ActionHost, "load" | "visible">, reader:
       const outcome = events.find(e => e.type === "outcome");
       const attempted = events.some(e => e.type === "attempt");
       if (outcome && (!attempted || d.status !== "allow")) return;
+      if (d.status === "allow" && !attempted) continue; // An unused permission is not a call.
       const confirmed = attempted && (outcome?.result === "observed" || outcome?.result === "changed");
       const remote = cuts.some(c => c.field === "destination");
       const group = d.status === "deny" || outcome?.result === "stopped" ? "refusals" :

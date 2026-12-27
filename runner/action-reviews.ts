@@ -1,9 +1,10 @@
 // Private host proposals. The browser can request one decision on a rebuilt
 // projection. It never supplies a target, reviewer, policy, payload or grant.
+import { decisionCurrent, decisionExpired, reviewReceipt } from "./action-lifecycle.ts";
 import { digest } from "./security-manifest.ts";
 import { workspacePrincipal } from "../admin/workspace-access.ts";
 import { actionJournal, fingerprint } from "./security-action-events.ts";
-import { reviewStore, type ReviewRequest, type ReviewRow } from "./action-review-store.ts";
+import { reviewStore, type Resolution, type ReviewRequest, type ReviewRow } from "./action-review-store.ts";
 import type { ActionHost, ActionRecord } from "./security-actions.ts";
 import { policyWorkItem } from "./security-work-item.ts";
 import type { Handling, SourceRef } from "./security-provenance.ts";
@@ -96,14 +97,26 @@ export function requestReview(host: ActionHost, p: Plan) {
 }
 
 function stateOf(host: ActionHost, p: Plan, row: ReviewRow, now: number): ReviewState {
-  if (!matches(row, p) || now < row.request.at) return "stale";
+  if (!matches(row, p) || now < row.request.at || !decisionCurrent(host.load(), row)) return "stale";
   if (row.result?.status === "refused") return "refused";
-  if (now >= row.request.expiresAt) return "expired";
+  if (now >= row.request.expiresAt || decisionExpired(host.load(), row)) return "expired";
   if (!row.submission) return "pending";
   if (row.submission.at > now || row.result && row.result.at > now ||
       row.submission.reference !== reference(row, row.submission.actor) ||
       !eligible(host, p, row.request.project, row.submission.actor)) return "stale";
   return row.result?.status ?? "submitted";
+}
+
+// Only the host dispatch and the desk worker publish expiry. Reading an
+// item never creates an event or reactivates an expired decision.
+function expire(host: ActionHost, row: ReviewRow, at: number) {
+  if (at >= row.request.expiresAt && (!row.result || row.result.status === "approved"))
+    reviewReceipt(host.load(), row, at);
+}
+export function expireReviews(host: ActionHost, key: string) {
+  const handle = locator(key), at = host.now();
+  for (const row of reviewStore(host.load().dataDir).list())
+    if (row.request.locator === handle) expire(host, row, at);
 }
 
 // Called for every operation, including the last check *under* the existing
@@ -127,10 +140,10 @@ function recordedState(host: ActionHost, p: Plan, row: ReviewRow): ReviewState {
   const state = stateOf(host, p, row, host.now());
   // A session approval and the outcomes of its many calls are independent.
   if (p.kind !== "exact" || !row.result || row.result.status !== "approved") return state;
-  const root = host.load().dataDir;
-  const request = reviewStore(root).claimed(p.scope);
+  const cfg = host.load();
+  const request = reviewStore(cfg.dataDir).claimed(p.scope);
   if (!request) return state;
-  const events = actionJournal(root).resolved(row.request.item)
+  const events = actionJournal(cfg, host.now).resolved(row.request.item)
     .filter(e => e.request === request && e.approval === p.scope);
   const attempts = events.filter(e => e.type === "attempt");
   const outcomes = events.filter(e => e.type === "outcome");
@@ -239,14 +252,20 @@ export function reviewDesk(host: ActionHost, keys: string[], rebuild: (key: stri
   };
   function process() {
     for (const row of store().list()) {
-      const s = row.submission;
-      if (!s || row.result || !index.has(row.request.locator)) continue;
-      const snap = resolve(row);
+      if (!index.has(row.request.locator)) continue;
+      const cfg = host.load(), s = row.submission;
+      const snap = s && !row.result ? resolve(row) : undefined;
       const at = host.now();
+      expire(host, row, at);
+      if (!s || row.result) continue;
       const valid = snap?.plan && stateOf(host, snap.plan, row, at) === "submitted" &&
         snap.summary.status === "review";
-      store().resolve(row.request.id, { at, submission: fingerprint(s),
-        status: !valid ? "stale" : s.choice === "approve" ? "approved" : "refused" });
+      const result: Resolution = { at, submission: fingerprint(s),
+        status: !valid ? "stale" : s.choice === "approve" ? "approved" : "refused" };
+      // An interrupted or restored decision cannot turn a consumed
+      // submission into a second approval. The independent record wins.
+      if (valid && !reviewReceipt(cfg, row, at, result)) continue;
+      reviewStore(cfg.dataDir).resolve(row.request.id, result);
     }
   }
   return { provider, process };

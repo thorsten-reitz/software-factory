@@ -8,6 +8,7 @@ import type { TestContext } from "node:test";
 import type { WorkspaceMap } from "../admin/workspace-map.ts";
 import { activateWorkspace, activeWorkspace, previewWorkspace } from "../admin/workspace-store.ts";
 import { loadConfig } from "./config.ts";
+import { initializeHistory, witnessPath } from "./action-history.ts";
 import { refreshSource } from "./security-cache.ts";
 import { canonicalJSON, type Catalogue } from "./security-catalogue.ts";
 import type { Plan } from "./security-catalogue/composition.ts";
@@ -30,7 +31,10 @@ export function adoptionFixture(t?: TestContext, { experiments = false, allowedM
   experiments?: boolean; allowedModels?: string[];
 } = {}) {
   const root = mkdtempSync(join(tmpdir(), "sf-adoption-"));
-  const cleanup = () => rmSync(root, { recursive: true, force: true });
+  const cleanup = () => {
+    rmSync(root, { recursive: true, force: true });
+    rmSync(witnessPath(cfg), { recursive: true, force: true });
+  };
   t?.after(cleanup);
   const { publicKey, privateKey } = generateKeyPairSync("ed25519");
   const source = {
@@ -48,6 +52,7 @@ export function adoptionFixture(t?: TestContext, { experiments = false, allowedM
   }));
   const load = () => loadConfig(path);
   const cfg = load();
+  initializeHistory(cfg);
   const draft: WorkspaceMap = {
     organisation: { id: "example", name: "Demo", defaults: { language: "en", theme: "light" } },
     offerings: [{ id: "off", name: "Open Fitness Framework" }, { id: "roads", name: "Road networks" }],

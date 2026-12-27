@@ -824,7 +824,7 @@ export function createHandler(getConfig: (strict?: boolean) => Config, github = 
   return async (req: Request): Promise<Response> => {
     const url = new URL(req.url);
     if ((req.method === "GET" && ["/workspace/projects", "/workspace/item", "/workspace/work", "/workspace/action",
-        "/workspace/security", "/workspace/answer/status"].includes(url.pathname)) ||
+        "/workspace/security", "/workspace/history", "/workspace/answer/status"].includes(url.pathname)) ||
         (req.method === "POST" && ["/workspace/answer/preview", "/workspace/answer/confirm", "/workspace/limits", "/workspace/review", "/workspace/stop"].includes(url.pathname))) {
       const result = await workspaceQuery(() => getConfig(true), req, url, readIssues, adminSecret, queue, loadPolicy);
       return json(result.status, result.body);

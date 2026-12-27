@@ -12,6 +12,7 @@ import type { AgentRoute } from "./agent-routes.ts";
 import { registerSession } from "./agent-limits.ts";
 import { actionJournal, fingerprint } from "./security-action-events.ts";
 import { policyWorkItem } from "./security-work-item.ts";
+import { inspectHistory } from "./action-history.ts";
 import { derivativeRecord, sourceRef } from "./security-provenance.ts";
 import { digest } from "./security-manifest.ts";
 import type { ReviewProvider, ReviewRule } from "./action-reviews.ts";
@@ -94,7 +95,7 @@ test("#181 one bounded session covers distinct OFF prompts, each with its own cl
     assert.deepEqual((await agent.dispatch("current")).reasons, ["claimed"]);
     assert.deepEqual(agent.receipts().map(r => r.digest), [digest(f.r.payload)]);
   }
-  const events = actionJournal(f.cfg.dataDir).records(fingerprint(policyWorkItem(ra, "issue", 42)));
+  const events = actionJournal(f.cfg, f.now).records(fingerprint(policyWorkItem(ra, "issue", 42)));
   const effects = events.filter(e => e.type === "outcome");
   assert.equal(effects.length, 3);
   assert.equal(new Set(effects.map(e => e.grant)).size, 1);
@@ -319,4 +320,75 @@ for (const mode of ["resume", "retry"] as const) test("#182 bounded consent on "
     assert.equal((await runner.dispatch("next")).status, "confirmed");
   } else assert.equal(view.status, "confirmed");
   assert.equal(f.received.length, 0);
+});
+
+for (const route of ["model", "read-issue"] as const) test("#183 a session approval is distinct from each recorded " + route + " call", async t => {
+  const f = await example(t);
+  if (route === "read-issue") {
+    const { r, facts } = f;
+    delete r.provider;
+    delete r.model;
+    delete r.destination;
+    delete r.audience;
+    delete facts.target;
+    r.tool = route;
+    r.operation = "tool-read";
+    r.args = Buffer.from('{"number":42}');
+    facts.argumentRoot = f.documents.attach("args", '{"number":42}', f.handling);
+    facts.inventory.tools.push(route);
+  }
+  const history = () => inspectHistory(f.cfg, fingerprint(policyWorkItem(ra, "issue", 42)), f.now());
+  const agent = f.start(route);
+  assert.equal((await agent.dispatch("current")).status, "review");
+  assert.equal(confirm(agent.reviews).view.kind, "session");
+  assert.deepEqual(agent.receipts(), []);
+  const approval = history().rows;
+  assert.deepEqual(approval.map(e => e.kind), ["pending", "review", "approved"]);
+  assert.ok(approval[2].reviewer && approval[2].rule);
+  assert.notEqual(approval[2].reviewer, approval[2].actor);
+  assert.equal((await agent.dispatch("current")).status, "allow");
+  f.r.request = "call-2";
+  f.r.attempt = "attempt-2";
+  if (route === "model") f.prompt(2);
+  const next = f.start(route);
+  assert.equal((await next.dispatch("current")).status, "allow");
+  assert.equal(agent.receipts().length + next.receipts().length, 2);
+  const { status, rows } = history();
+  assert.equal(status, "verified");
+  assert.deepEqual(rows.slice(approval.length).map(e => e.kind),
+    ["allowed", "dispatch", "observed", "allowed", "dispatch", "observed"]);
+  const [first, second] = rows.filter(e => e.kind === "observed");
+  assert.ok(first.grant && first.session);
+  assert.equal(first.grant, second.grant);
+  assert.equal(first.session, second.session);
+  assert.notEqual(first.request, second.request);
+  assert.notEqual(first.attempt, second.attempt);
+  assert.doesNotMatch(JSON.stringify(rows), /OFF example prompt|Synthetic OFF guide|number|contributor|owner|engine-team|session-42/);
+});
+
+test("#183 a host-only continuation and an exact export retain separate authority", async t => {
+  const f = await example(t);
+  const { r, rule } = f;
+  delete rule.require;
+  const service = actionService(f.host);
+  r.operation = "continue";
+  assert.equal((await service.dispatch("current")).status, "allow");
+  r.request = "private-export";
+  r.operation = "export";
+  delete r.model;
+  delete r.provider;
+  assert.equal((await service.dispatch("current")).status, "review");
+  assert.equal(confirm(service.reviews(["current"])).view.kind, "exact");
+  assert.equal(f.received.length, 1);
+  assert.equal((await service.dispatch("current")).status, "allow");
+  assert.equal((await service.dispatch("current")).status, "deny");
+  assert.deepEqual(f.received.map(e => e.operation), ["continue", "export"]);
+  const { status, rows } = inspectHistory(f.cfg, fingerprint(policyWorkItem(ra, "issue", 42)), f.now());
+  assert.equal(status, "verified");
+  const observed = rows.filter(e => e.kind === "observed");
+  assert.deepEqual(observed.map(e => e.operation), ["continue", "export"]);
+  assert.equal(observed[0].grant, undefined);
+  assert.ok(observed[1].grant);
+  assert.equal(rows.filter(e => e.kind === "dispatch").length, 2);
+  assert.equal(rows.filter(e => e.kind === "approved").length, 1);
 });
