@@ -1,5 +1,5 @@
-// Synthetic OFF only. This is the only place that provisions test releases,
-// registrations and owner decisions. No external account, model or repository.
+// Synthetic OFF only. The demo defaults to recording. Only the isolated
+// release command can inject the staging adapter for fixed reviewed tasks.
 import type { TestContext } from "node:test";
 import { createHandler } from "../admin/main.ts";
 import { workspaceSecurity } from "../admin/workspace-security.ts";
@@ -10,14 +10,19 @@ import { fingerprint } from "./security-action-storage.ts";
 import { modelAdapter } from "./workbench-model.ts";
 import { savedConversation } from "./workbench-conversation.ts";
 import { conversationWorker } from "./workbench-conversation-worker.ts";
-import { sessionFixture } from "./workbench-session-fixture.ts";
-import type { SessionHost } from "./workbench-session.ts";
+import { sessionFixture, type Pilot } from "./workbench-session-fixture.ts";
+import type { SessionHost, SessionTask } from "./workbench-session.ts";
 import { selectionPins } from "./workbench-source-selection.ts";
 import { releaseBinding, workbenchSources } from "./workbench-sources.ts";
 
 export const roadDraft = "Match endpoints. Check connectivity.";
-export function conversationFixture(t?: TestContext, interrupt = false) {
-  const x = sessionFixture(t, { search: !interrupt });
+type Rehearsal = Pilot & {
+  mode: "test" | "live";
+  eligible: (task: SessionTask) => boolean;
+  screen: (task: SessionTask, facts: Parameters<SessionHost["screen"]>[0]) => boolean;
+};
+export function conversationFixture(t?: TestContext, interrupt = false, pilot?: Rehearsal) {
+  const x = sessionFixture(t, { search: !interrupt, pilot });
   const { f, host, example, task, respond } = x;
   host.source.now = f.now;
   const { cfg, item, binding, session, workItem } = f;
@@ -57,21 +62,23 @@ export function conversationFixture(t?: TestContext, interrupt = false) {
   };
 
   const sessions = new Map<string, SessionHost>();
-  const settings = { driver: "recording", provider: session.provider, model: session.model, effort: "normal" };
+  const settings = { driver: pilot ? "messages" : "recording", provider: session.provider, model: session.model, effort: "normal" };
   const alternate = { ...x.provider, registration: { ...x.provider.registration, model: "review-model", revision: "review-v2" } };
   const alternateAdapter = modelAdapter(() => alternate);
   const variant = { model: alternate.registration.model, catalogueDigest: fingerprint(alternateAdapter.catalogue()) };
   const alternateSource = { ...host.source, target: { ...host.source.target, catalogue: alternateAdapter.catalogue },
     reviewed: () => ({ ...example.reviewed, ...variant }) };
   const parents = new Map<string, string>();
-  const alternatives = [{ source: alternateSource, settings: { ...settings, model: variant.model, effort: "high" } }];
+  const alternatives = pilot ? [] : [{ source: alternateSource, settings: { ...settings, model: variant.model, effort: "high" } }];
   const restart = () => conversationWorker({
-    mode: "test", source: host.source, policy, limits: task.limits, tools: task.tools,
+    mode: pilot?.mode ?? "test", source: host.source, policy, limits: task.limits, tools: task.tools,
     settings, alternatives: () => alternatives,
-    release: (_, task) => task.input.selection === roadDraft,
+    release: (_, task) => !pilot && task.input.selection === roadDraft,
     excluded: ["customer", "experiments"],
     lookup: key => sessions.get(key),
-    prepare(subject, key, { input }, chosen, parent) {
+    prepare(subject, key, request, chosen, parent) {
+      if (pilot && (parent || !pilot.eligible(request))) return { reason: "scope" };
+      const { input } = request;
       if (sessions.has(key)) return sessions.get(key)!;
       if (parent) parents.set(key, parent);
       // Fixed policy examples for a completely isolated recording. A real
@@ -119,7 +126,9 @@ export function conversationFixture(t?: TestContext, interrupt = false) {
           }
           return "allow";
         },
-        screen: facts => { f.checks.set(facts.record.request, screeningBinding(current, facts)); } };
+        screen: facts => {
+          if (!pilot || pilot.screen(request, facts)) f.checks.set(facts.record.request, screeningBinding(current, facts));
+        } };
       sessions.set(key, prepared);
       return prepared;
     },

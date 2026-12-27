@@ -1,0 +1,155 @@
+// One isolated pilot. The only inputs eligible for external delivery are
+// these tasks, the two public Git guides and the adapter's own responses.
+// No arbitrary chat, repository selection, command or network tool.
+import { inspectHistory } from "./action-history.ts";
+import { anthropicModel, type AnthropicSettings } from "./anthropic-model.ts";
+import { assistanceRevision } from "./foss-assistance.ts";
+import { fingerprint } from "./security-action-storage.ts";
+import { digest } from "./security-manifest.ts";
+import { conversationClient } from "./workbench-conversation-client.ts";
+import { conversationFixture, roadDraft } from "./workbench-conversation-fixture.ts";
+import type { modelAdapter } from "./workbench-model.ts";
+import { provisionGuides } from "./workbench-release-sources.ts";
+import type { SessionTask } from "./workbench-session.ts";
+
+export const prompts = [
+  'Read resource "ends" with the read tool. What is the local road endpoint criterion? Cite the passage.',
+  'Read resource "coverage". Can a network of two disconnected loops pass local endpoint checks? Cite the limitation.',
+  'Search for the literal "match" in the guides. How could we check connectivity separately? Cite both guides.',
+  'Search for the literal "match" and cite both guides. Suggest exactly two edits. Replace "Match endpoints." ' +
+    'at [0,16) with a specific distance criterion and "Check connectivity." at [17,36) with a graph test.',
+];
+const check: (ok: unknown) => asserts ok = ok => { if (!ok) throw Error("Incomplete pilot evidence"); };
+export type PilotReview = {
+  instruction: string; answer: string; citations: { label: string; text: string }[];
+  edits: { before: string; after: string }[]; receipt: string;
+  operations: { operation: string; request: string; payload: string; result: string; source?: string; destination?: string }[];
+};
+
+// Injected adapters, including an Anthropic protocol loopback, are always
+// recordings. The live path constructs its own pinned HTTPS transport.
+export function releasePilot(input: ReturnType<typeof modelAdapter> | (() => AnthropicSettings)) {
+  const mode = typeof input === "function" ? "live" : "test";
+  const adapter = typeof input === "function" ? anthropicModel(input) : input;
+  let step = 0;
+  let guides: ReturnType<typeof provisionGuides>;
+  const approved = new Map<string, string>();
+  const eligible = ({ action, input, lang }: SessionTask) =>
+    step < prompts.length && action === (step === 3 ? "edit" : "ask") && lang === "en" &&
+    input.instruction === prompts[step] && input.selection === roadDraft && input.start === 0 && input.end === roadDraft.length;
+  const host = conversationFixture(undefined, false, {
+    adapter, mode, eligible,
+    provision(example) {
+      // Unlike the deterministic service fixtures use wall time, including
+      // while the operator reviews evidence and starts the Legacy issue.
+      Object.defineProperty(example.f.clock, "now", { get: Date.now });
+      guides = provisionGuides(example);
+    },
+    screen(task, { record }) {
+      if (!eligible(task)) return false;
+      const bytes = Buffer.from(record.payload);
+      if (record.operation === "source-read")
+        return host.example.reviewed.resources.some(pin => fingerprint(pin) === fingerprint(JSON.parse(bytes.toString())));
+      if (record.operation !== "model" || bytes.includes("PRIVATE_")) return false;
+      const body = JSON.parse(bytes.toString());
+      const messages = body.messages;
+      // Screen the actual content after composition, including earlier
+      // turns of this task. The source resolver verifies their provenance.
+      if (!Array.isArray(messages) || messages.at(-1)?.role !== "user") return false;
+      for (const message of messages) {
+        if (message.role === "assistant") continue;
+        if (message.role !== "user") return false;
+        const { instruction, selection, passages } = JSON.parse(message.content);
+        if (instruction !== prompts[step] || selection !== roadDraft || !Array.isArray(passages) ||
+            passages.some(p => typeof p.text !== "string" || !p.text ||
+              !host.example.reviewed.resources.some(pin => host.example.bodies.get(pin.id)!.includes(p.text)))) return false;
+      }
+      approved.set(fingerprint(record.request), digest(bytes));
+      return true;
+    },
+  });
+  const { f, worker, reads, history, observations } = host;
+  const { call, save, page, message, submit, collect, decide } = conversationClient(host);
+  const registration = adapter.catalogue()!;
+  const item = fingerprint(f.workItem);
+  const receipts = () => {
+    const { status, rows } = inspectHistory(f.cfg, item, f.now());
+    check(status === "verified");
+    const dispatched = rows.filter(r => r.kind === "dispatch");
+    return dispatched.map(r => {
+      const outcomes = rows.filter(s => s.request === r.request && s.kind === "observed" && s.effect === r.effect &&
+        s.descriptor === r.descriptor && s.run === r.run && s.attempt === r.attempt && s.sequence > r.sequence);
+      const [outcome] = outcomes;
+      check(outcomes.length === 1 && outcome.result && r.payload && r.run && r.effect &&
+        (r.operation === "model" ? approved.get(r.request) === r.payload :
+        r.operation === "source-read" && observations.some(o => o.claim === r.request && o.payload === r.payload)));
+      return { operation: r.operation, run: r.run, at: r.at, request: r.request, policy: r.policy, payload: r.payload,
+        dispatch: r.sequence, receipt: outcome.sequence, result: outcome.result };
+    });
+  };
+  async function exercise(review: (step: number, details: PilotReview) => Promise<void>) {
+    check(step === 0);
+    await save(roadDraft);
+    const version = (await page()).version;
+    const runs: string[] = [];
+    for (; step < prompts.length; step++) {
+      const before = await page();
+      check(before.live?.mode === mode && before.version === version && !before.live.pending);
+      const first = reads.length;
+      await submit(before, message(before, prompts[step], step === 3 ? "edit" : "ask"));
+      await worker.tick();
+      const ready = await page(), pending = ready.live?.pending;
+      check(pending?.status === "ready" && pending.attempt === 1 && pending.receipt && !runs.includes(pending.receipt));
+      runs.push(pending.receipt);
+      const records = receipts().filter(r => r.run === pending.receipt);
+      const sources = reads.slice(first);
+      check(sources.length > 0 && records[0]?.operation === "model" && records.at(-1)?.operation === "model" &&
+        records.length === pending.steps.length && records.every((r, i) => pending.steps[i].evidence === r.result) &&
+        records.filter(r => r.operation === "source-read").length === sources.length);
+      const result = await collect(ready);
+      const turn = result.turns[step];
+      check(result.turns.length === step + 1 && turn.live.mode === mode && turn.live.model === registration.model &&
+        turn.live.provider === registration.provider && turn.live.citations.length > 0);
+      // Reopen as the same owner, then compare each displayed passage to
+      // its actual revision and byte range, not a statement by the model.
+      const reopened = (await page()).turns[step];
+      check(reopened.id === turn.id && reopened.version === version);
+      const cited = new Set<string>();
+      for (const { label, text } of reopened.live.citations) {
+        const pin = sources.find(p => p.kind === "file" && label.startsWith(p.path + " @ " + p.revision + " ["));
+        const range = /\[(\d+), (\d+)\)$/.exec(label);
+        check(pin && range && text && Buffer.from(host.example.bodies.get(pin.id)!).subarray(+range[1], +range[2]).toString() === text);
+        cited.add(pin.id);
+      }
+      check(step === 0 ? cited.has("ends") : step === 1 ? cited.has("coverage") : cited.size === 2);
+      const edits = turn.hunks.map(({ before, after }: { before: string; after: string }) => ({ before, after }));
+      check(step < 3 ? !edits.length : edits.length === 2 && edits[0].before === "Match endpoints." &&
+        edits[1].before === "Check connectivity.");
+      const operations = records.map(({ operation, request, payload, result }, i) => ({
+        operation, request, payload, result, source: pending.steps[i].source, destination: pending.steps[i].destination,
+      }));
+      await review(step, { instruction: prompts[step], answer: turn.answer, citations: reopened.live.citations,
+        edits, receipt: pending.receipt, operations });
+      if (step === 3) {
+        const next = await decide(result, { action: "accept", turn: turn.id, hunk: 0 });
+        await decide(next, { action: "reject", turn: turn.id, hunk: 1 });
+        const saved = await page();
+        check(saved.turns[step].hunks.map(h => h.state).join() === "accepted,rejected" &&
+          saved.version === version + 1 && (await call("document")).document.text === edits[0].after + " Check connectivity.");
+      }
+    }
+    const calls = receipts();
+    check(calls.length === history().filter(r => r.kind === "dispatch").length &&
+      calls.every(r => runs.includes(r.run)) && new Set(calls.map(r => r.request)).size === calls.length &&
+      !f.received.length && guides.unchanged());
+    f.cfg.workbenchAssistant = { enabled: false };
+    await host.restart().tick();
+    const disabled = await page();
+    check(disabled.editable && disabled.live.mode === "unavailable" && disabled.version === version + 1 &&
+      fingerprint(calls) === fingerprint(receipts()) && guides.unchanged());
+    return { mode, policy: assistanceRevision, item, provider: registration.provider, model: registration.model,
+      registration: registration.revision, sources: guides.initial, calls, accepted: 1, rejected: 1,
+      questions: 3, writes: 0, disabled: true } as const;
+  }
+  return { exercise, item, dataDir: f.cfg.dataDir, cleanup: f.cleanup };
+}

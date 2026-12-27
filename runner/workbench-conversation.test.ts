@@ -1,12 +1,11 @@
 import assert from "node:assert/strict";
-import { randomUUID } from "node:crypto";
 import { test, type TestContext } from "node:test";
-import { adminSecret } from "../admin/main.ts";
-import { historyScope, workLinks } from "../admin/workspace-links.ts";
+import { historyScope } from "../admin/workspace-links.ts";
 import { registerSession } from "./agent-limits.ts";
 import { executionHeld } from "./execution-scope.ts";
 import { decideFossSession } from "./foss-assistance.ts";
 import { answerWindow } from "./workbench-conversation.ts";
+import { conversationClient } from "./workbench-conversation-client.ts";
 import { conversationFixture, roadDraft } from "./workbench-conversation-fixture.ts";
 import { endpoint, coverage } from "./workbench-sources-fixture.ts";
 
@@ -19,44 +18,11 @@ test("#231 verified answer windows preserve Unicode boundaries", () => {
 
 async function setup(t: TestContext, interrupt = false) {
   const x = conversationFixture(t, interrupt);
-  const { f, handler, row, worker } = x;
-  const { cfg, binding: revision, item: { project, generation } } = f;
-  const { repo, type, number, sourceId, repoId, sourceRevision } = row;
-  const { ref } = workLinks(() => adminSecret(cfg)).linksFor([project], repo, type, number, sourceId, { generation, repoId })[0];
-  const origin = "https://" + cfg.admin!.domain;
-  const call = async (path: string, body?: object, token = "", status = 200, login = "owner") => {
-    const params = new URLSearchParams({ ref, revision, scope: historyScope(login, revision) });
-    const response = await handler()(new Request(origin + "/workspace/" + path + "?" + params, {
-      method: body ? "POST" : "GET", headers: { origin, "content-type": "application/json",
-        "x-forwarded-user": login, "x-csrf-token": token }, body: JSON.stringify(body),
-    }));
-    const page = await response.json();
-    assert.equal(response.status, status, JSON.stringify(page).slice(0, 400));
-    assert.equal(response.headers.get("cache-control"), "no-store");
-    return page;
-  };
-  const save = async (text: string) => {
-    const { token, document } = await call("document");
-    return call("document", { sourceRevision, repin: false, requestId: randomUUID(), base: document.version, text }, token);
-  };
-  const page = () => call("assistant");
-  const message = (p: any, prompt = "What is checked?", action = "ask") => ({
-    base: p.base, version: p.version, prompt, action, start: 0, end: roadDraft.length, selection: roadDraft,
-    lang: "en", requestId: randomUUID(),
-  });
-  const submit = (p: any, body: object = message(p), status = 200) => call("conversation", body, p.live.token, status);
-  const control = (p: any, action: string, extra = {}, status = 200) => {
-    const { requestId, reference } = p.live.pending;
-    return submit(p, { action, requestId, reference, ...extra }, status);
-  };
-  const collect = (p: any, status = 200) => call("conversation",
-    { action: "collect", requestId: p.live.pending.requestId }, p.live.token, status);
-  const decide = (p: any, body: object, status = 200) => call("assistant",
-    { base: p.base, version: p.version, requestId: randomUUID(), ...body }, p.token, status);
-  await worker.tick();
+  const client = conversationClient(x);
+  await x.worker.tick();
   const original = roadDraft + "\nPRIVATE_EXPERIMENT";
-  await save(original);
-  return { ...x, original, call, save, page, message, submit, collect, decide, control };
+  await client.save(original);
+  return { ...x, original, ...client };
 }
 
 test("#231 OFF question, verified citations, explicit decision, review across browsers and undo", async t => {

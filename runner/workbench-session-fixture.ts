@@ -13,12 +13,24 @@ import type { SourcePin } from "./workbench-source-policy.ts";
 import { workbenchSources } from "./workbench-sources.ts";
 import { explanation, sourceFixture } from "./workbench-sources-fixture.ts";
 
-type Options = { search?: boolean; malicious?: boolean; port?: number };
-export function sessionFixture(t?: TestContext, { search = false, malicious = false, port }: Options = {}) {
-  const example = sourceFixture(t, false, port === undefined ? undefined : "anthropic-messages");
+// The release rehearsal supplies a trusted adapter and pins the synthetic
+// sources to fresh local Git objects before any session is adopted.
+export type Pilot = {
+  adapter: ReturnType<typeof modelAdapter>;
+  provision: (example: ReturnType<typeof sourceFixture>) => void;
+};
+type Options = { search?: boolean; malicious?: boolean; port?: number; pilot?: Pilot };
+export function sessionFixture(t?: TestContext, { search = false, malicious = false, port, pilot }: Options = {}) {
+  const registration = pilot?.adapter.catalogue();
+  if (pilot && (port !== undefined || !registration || registration.deployment !== "staging" ||
+      registration.routes.model?.audience !== "engine-team")) throw Error("Invalid rehearsal registration");
+  const example = sourceFixture(t, false, registration?.routes.model?.destination ??
+    (port === undefined ? undefined : "anthropic-messages"));
+  pilot?.provision(example);
   const { f, host: source, reviewed, input } = example;
   const { cfg, session, item } = f;
-  const { destination, audience, installation: target } = session;
+  const { destination, audience } = session;
+  const target = registration?.target ?? session.installation;
   const deployment = "staging" as const;
   const sends: Buffer[] = [], reads: SourcePin[] = [];
   const history = () => inspectHistory(cfg, fingerprint(f.workItem), f.now()).rows;
@@ -53,14 +65,14 @@ export function sessionFixture(t?: TestContext, { search = false, malicious = fa
       return respond.next(body, ...args);
     },
   };
-  const adapter = port === undefined ? modelAdapter(() => provider) :
-    loopbackModel(() => pilotSettings(target, digest(fixtureKey)), port);
+  const adapter = pilot?.adapter ?? (port === undefined ? modelAdapter(() => provider) :
+    loopbackModel(() => pilotSettings(target, digest(fixtureKey)), port));
   const catalogue = adapter.catalogue()!;
   const { provider: name, model } = catalogue;
   cfg.agentExecution = { deployment, target, mandates: [] };
   cfg.workbenchAssistant = { enabled: true, deployment, target, provider: name,
     projects: [{ id: item.project, generation: item.generation, members: [session.actor] }] };
-  const identity = { deployment, provider: name, model, catalogueDigest: fingerprint(catalogue) };
+  const identity = { deployment, installation: target, provider: name, model, catalogueDigest: fingerprint(catalogue) };
   Object.assign(session, identity, { registration: catalogue.revision, operations: ["model", "source-read"],
     maxCalls: 32, maxBytes: 1024 * 1024 });
   Object.assign(reviewed, identity);
