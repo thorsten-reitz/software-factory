@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -8,6 +8,8 @@ import { loadConfig } from "../runner/config.ts";
 import { adminSecret, createHandler } from "./main.ts";
 import type { ContributionSource } from "./workspace-contribution-sources.ts";
 import { historyScope, workLinks } from "./workspace-links.ts";
+import { sessionFixture } from "./workspace-session-fixture.ts";
+import type { QueueSources } from "./workspace-queue.ts";
 import type { WorkspaceMap } from "./workspace-map.ts";
 import { activateWorkspace, previewWorkspace } from "./workspace-store.ts";
 
@@ -15,7 +17,7 @@ const origin = "https://factory.example.org", at = "2026-10-11T13:00:00.000Z";
 const r = "off/R", s = "off/S", text = "# Private draft\n\n**Roads**";
 const edit = (base = 0, content = text) => ({ base, text: content, requestId: randomUUID(), repin: false, sourceRevision: at });
 
-function fixture(t: TestContext) {
+function fixture(t: TestContext, extra: QueueSources = {}) {
   const root = mkdtempSync(join(tmpdir(), "sf-workbench-"));
   t.after(() => rmSync(root, { recursive: true, force: true }));
   const file = join(root, "config.json");
@@ -66,6 +68,7 @@ function fixture(t: TestContext) {
       },
       read: async (_, repo) => rows.filter(row => !state.offQueue && row.repo === repo && !row.terminal)
         .map(row => ({ ...row, stage: "review", assignment: [], since: at })),
+      ...extra,
     });
   }
   function link(source = shared, bound = false, project = "roads") {
@@ -75,10 +78,11 @@ function fixture(t: TestContext) {
   const item = link();
   async function call(login: string, status = 200, options: {
     ref?: string; params?: string; body?: unknown; token?: string; host?: string; method?: string; rev?: string; path?: string;
+    context?: boolean;
   } = {}) {
     const rev = options.rev ?? revision;
     const params = new URLSearchParams({ revision: rev, scope: historyScope(login, rev), ref: options.ref ?? item });
-    const path = options.path ?? "document?" + params + (options.params ?? "");
+    const path = options.path ?? (options.context ? "context?" : "document?") + params + (options.params ?? "");
     const response = await service()(new Request(origin + "/workspace/" + path, {
       method: options.method ?? (options.body === undefined ? "GET" : "POST"),
       headers: { origin: options.host ?? origin, "x-csrf-token": options.token ?? "", "x-forwarded-user": login,
@@ -279,4 +283,249 @@ test("#204 disabling workspace during a locked write prevents publication", asyn
   };
   await call("editor", 403, { token, body: edit() });
   assert.equal(existsSync(join(cfg.dataDir, "workspace-documents")), false);
+});
+
+function workbench(t: TestContext, extra?: QueueSources) {
+  const host = fixture(t, extra);
+  const { call, link, single, shared } = host;
+  shared.title = "PRIVATE topology";
+  const ref = link(single, true);
+  const read = (params = "", login = "editor", status = 200, item = ref) =>
+    call(login, status, { context: true, ref: item, params });
+  const post = (token: string, body: unknown, status = 200, login = "editor", item = ref) =>
+    call(login, status, { context: true, ref: item, token, body });
+  const find = "&repo=" + encodeURIComponent(s) + "&number=7";
+  return { ...host, ref, read, post, find };
+}
+const action = (data: any, verb = "pin", row = data.candidate ?? data.sources[0]) => ({
+  base: data.version, requestId: randomUUID(), action: verb, source: row.ref, sourceRevision: row.sourceRevision,
+});
+const notes = (data: any) => ({
+  base: data.version, requestId: randomUUID(), action: "notes", decisions: "Check geometry", question: "Which profile?",
+});
+
+test("#205 restore private notes, follow a source and explicitly accept changed revisions", async t => {
+  const { read, post, find, shared, call, ref, link, single, pr } = workbench(t);
+  const found = await read(find);
+  assert.deepEqual(found.sources, []);
+  assert.equal(found.candidate.repo, shared.repo);
+  const add = action(found);
+  const pinned = await post(found.token, add);
+  assert.equal(pinned.sources[0].pinned, at);
+  assert.equal((await post(found.token, add)).replayed, true);
+  await post(found.token, { ...add, action: "remove" }, 422);
+  await post(found.token, notes(found), 412);
+  const newTime = "2026-12-15T10:00:00.000Z";
+  shared.sourceRevision = newTime;
+  const stale = await read();
+  assert.equal(stale.sources[0].pinned, at);
+  assert.equal(stale.sources[0].sourceRevision, newTime);
+  await post(found.token, action(pinned, "repin"), 412);
+  const fresh = await post(found.token, action(stale, "repin"));
+  assert.equal(fresh.sources[0].pinned, newTime);
+  const draft = notes(fresh);
+  const saved = await post(found.token, draft);
+  assert.equal(saved.decisions, draft.decisions);
+  const reopened = await read("", "owner", 200, link(single, true));
+  assert.equal(reopened.question, draft.question);
+  assert.equal(reopened.version, saved.version);
+  assert.equal((await read("", "owner", 200, reopened.sources[0].ref)).question, "");
+  assert.equal((await read("", "owner", 200, link(pr, true))).decisions, "");
+  assert.equal((await call("editor", 200, { ref })).document.version, 0);
+  assert.doesNotMatch(JSON.stringify(await call("editor", 200, { path: "work" })), /Which profile|Check geometry/);
+  const pull = await read("&repo=off%2FR&number=8");
+  assert.equal(pull.candidate.type, "pr");
+  assert.equal((await post(pull.token, action(pull))).sources[1].pinned, pr.sourceRevision);
+  assert.equal((await post(found.token, draft)).sources.length, 2);
+});
+
+test("#205 validate scope, method, actor, input and item-specific capabilities including direct POSTs", async t => {
+  const { read, post, find, call, shared, single, link, ref, calls } = workbench(t);
+  await read("", "operator", 403);
+  await read("", "editor", 404, link(single));
+  await read("", "narrow", 404, link(shared, true));
+  for (const params of ["&number=7", "&repo=x", find + "&number=7", "&connection=bad", "&text=bad"])
+    await read(params, "editor", 400);
+  assert.deepEqual(calls, []);
+  const pick = await read(find), pin = action(pick);
+  assert.equal((await read("", "audit")).editable, false);
+  await post(pick.token, pin, 403, "audit");
+  await post(pick.token, pin, 403, "owner");
+  await post(pick.token, pin, 403, "editor", link(shared, true));
+  await post((await call("editor", 200, { ref })).token, pin, 403);
+  await post(pick.token, { ...pin, author: "editor" }, 400);
+  await post(pick.token, { ...pin, source: link(shared) }, 404);
+  await post(pick.token, { ...pin, source: link(shared, true, "shared") }, 404);
+  await post(pick.token, { ...pin, source: ref }, 404);
+  await post(pick.token, { ...notes(pick), question: "x".repeat(4001) }, 400);
+  await post(pick.token, { ...notes(pick), decisions: "\ud800" }, 400);
+  await call("editor", 403, { ref, context: true, body: pin, token: pick.token, host: "https://other.example.org" });
+  const mixed = await read(find, "mixed");
+  assert.equal(mixed.candidate.editable, false);
+  await post(mixed.token, action(mixed), 403, "mixed");
+  await read(find, "narrow", 404);
+  await post((await read("", "narrow")).token, pin, 404, "narrow");
+  assert.deepEqual((await read()).sources, []);
+});
+
+test("#205 detached inputs retain private provenance and restrict derived documents and notes", async t => {
+  const { cfg, read, post, ref, call, find, draft, publish, calls } = workbench(t);
+  const found = await read(find);
+  const one = await post(found.token, action(found));
+  const two = await post(one.token, notes(one));
+  const detached = await post(two.token, action(two, "remove"));
+  assert.deepEqual(detached.sources, []);
+  assert.equal((await read("", "mixed")).notesEditable, false);
+  const initial = await call("editor", 200, { ref });
+  const saved = await call("editor", 200, { ref, token: initial.token, body: edit() });
+  assert.notEqual(saved.anchor, initial.anchor);
+  assert.equal((await call("editor", 200, { ref })).anchor, saved.anchor);
+  assert.equal((await call("mixed", 200, { ref })).editable, false);
+  assert.doesNotMatch(JSON.stringify(saved), /topology|issue-S7|off\/S|recordDigest|projects/);
+  const file = (dir: string, name: string) => {
+    const root = join(cfg.dataDir, dir);
+    return readFileSync(join(root, readdirSync(root)[0], name), "utf8");
+  };
+  const context = file("workspace-context", "context.json"), doc = file("workspace-documents", "index.json");
+  assert.doesNotMatch(context, /PRIVATE topology|Private draft/);
+  const { pins, notes: stored } = JSON.parse(context).index;
+  assert.equal(pins[0].pinned, null);
+  assert.equal(pins[0].versions[0].format, "factory-source/v1");
+  const { index } = JSON.parse(doc);
+  const lineage = index.entries[0].lineage;
+  const inputs = index.inputs[lineage.inputs];
+  assert.equal(inputs.length, 1);
+  assert.deepEqual(inputs, stored.lineage.inputs);
+  assert.deepEqual(lineage.handling.destinations, []);
+  assert.deepEqual(lineage.handling.categories, []);
+  assert.doesNotMatch(doc, /Check geometry|PRIVATE topology|Private draft/);
+  draft.projects[1].repositories = [];
+  publish();
+  calls.length = 0;
+  const limited = await read("", "narrow");
+  assert.equal(limited.notesAvailable, false);
+  assert.doesNotMatch(JSON.stringify(limited), /topology|Which profile|Check geometry|issue-S7/);
+  assert.ok(calls.every(([name]) => name === r));
+  await post(limited.token, notes(limited), 404, "narrow");
+  await call("narrow", 404, { ref });
+  await call("narrow", 404, { ref, params: "&version=1" });
+  assert.equal((await call("owner", 200, { ref })).document.text, text);
+});
+
+test("#205 never substitute a reused source or disclose hidden edges on revocation or in-flight changes", async t => {
+  const { read, post, find, draft, shared, publish, state, calls, cfg } = workbench(t);
+  const found = await read(find);
+  const confirmed = await post(found.token, action(found));
+  const original = shared.sourceId;
+  shared.sourceId = "replacement";
+  assert.deepEqual((await read()).sources, []);
+  await post(found.token, action(confirmed, "remove"), 404);
+  shared.sourceId = original;
+  shared.repoId = "new-repository";
+  assert.deepEqual((await read()).sources, []);
+  shared.repoId = "repo-S";
+  calls.length = 0;
+  state.after = () => {
+    if (calls.at(-1)?.[0] !== s) return;
+    state.after = () => {};
+    draft.memberships = draft.memberships.filter(g => g.login !== "editor" || g.project !== "shared");
+    publish();
+  };
+  await read("", "editor", 409);
+  calls.length = 0;
+  const withheld = await read();
+  assert.deepEqual(withheld.sources, []);
+  assert.doesNotMatch(JSON.stringify(withheld), /off\/S|topology|issue-S7|revisionCount/);
+  assert.ok(calls.every(([name]) => name === r));
+  await post(withheld.token, action(confirmed, "remove"), 404);
+  const owner = await read("", "owner");
+  state.refresh = () => {
+    if (existsSync(join(cfg.dataDir, ".workspace-activating"))) cfg.admin!.workspace!.enabled = false;
+  };
+  await post(owner.token, action(owner, "remove"), 403, "owner");
+  cfg.admin!.workspace!.enabled = true;
+  state.refresh = () => {};
+  assert.equal((await read("", "owner")).sources.length, 1);
+});
+
+test("#205 inspect item-bound sessions and results without disclosing private artifacts or stale experiments", async t => {
+  let permit = true, attempts = 0;
+  const { read, single, link, shared, cfg } = workbench(t, {
+    observeSessionRead: kind => { if (kind === "attempt") attempts++; },
+    experiments: target => permit && target.login === "editor" && target.sourceId === "issue-R7" ?
+      [{ id: "hidden-experiment-id", label: "Review roads", summary: "Summary only" }] : [],
+  });
+  single.issueSince = at;
+  const { road } = sessionFixture(cfg.dataDir, r, s);
+  const list = await read();
+  assert.equal(attempts, 0);
+  assert.deepEqual(list.connections.map((c: any) => c.kind), ["session", "result", "experiment"]);
+  assert.doesNotMatch(JSON.stringify(list), /hidden-experiment|Summary only|OFF_PRIVATE|sessionId/);
+  const [session, result, experiment] = list.connections.map((c: any) => "&connection=" + c.id);
+  const inspect = await read(session);
+  assert.equal(inspect.detail.attempts.length, 2);
+  assert.equal(attempts, 2);
+  assert.doesNotMatch(JSON.stringify(inspect), /OFF_PRIVATE|nativeId|sessionId/);
+  assert.ok(!JSON.stringify(inspect).includes(road.sessionId));
+  assert.equal((await read(result)).detail.attempts[0].outcome, "completed");
+  await read(session, "owner", 404);
+  await read(session, "editor", 404, link(shared, true));
+  assert.equal((await read(experiment)).detail.summary, "Summary only");
+  permit = false;
+  await read(experiment, "editor", 404);
+  assert.doesNotMatch(JSON.stringify(await read()), /experiment|Summary only/);
+  single.issueSince = "2099-10-10T10:00:00.000Z";
+  await read(session, "editor", 404);
+  assert.deepEqual((await read()).connections, []);
+});
+
+test("#205 a missing or damaged context index cannot silently reset the saved context", async t => {
+  const { cfg, read, post } = workbench(t);
+  const empty = await read();
+  await post(empty.token, notes(empty));
+  const dir = join(cfg.dataDir, "workspace-context");
+  const path = join(dir, readdirSync(dir)[0], "context.json");
+  const raw = readFileSync(path, "utf8");
+  writeFileSync(path, raw.replace("Check geometry", "Forged"));
+  await read("", "editor", 503);
+  rmSync(path);
+  await post(empty.token, notes(empty), 503);
+});
+
+test("#205 a reused repository cannot expose a protected derivative or inherit authority after unbinding", async t => {
+  const { read, post, find, shared, ref, call, draft, publish } = workbench(t);
+  const found = await read(find);
+  const added = await post(found.token, action(found));
+  await post(found.token, notes(added));
+  const { token } = await call("owner", 200, { ref });
+  await call("owner", 200, { ref, token, body: edit() });
+  const original = shared.repoId;
+  shared.repoId = "new-node";
+  assert.doesNotMatch(JSON.stringify(await read()), /topology|Check geometry|Which profile/);
+  await call("owner", 404, { ref });
+  await call("owner", 404, { ref, token, body: edit(1, "changed") });
+  shared.repoId = original;
+  draft.projects[1].repositories = [];
+  publish();
+  const mixed = await read("", "mixed");
+  assert.equal(mixed.sources[0].editable, false);
+  assert.equal(mixed.notesEditable, false);
+  await post(mixed.token, action(mixed, "remove"), 403, "mixed");
+  assert.equal((await read()).sources.length, 1);
+});
+
+test("#205 the original shared scope holds before the first document, even without an experiment provider", async t => {
+  const { read, post, link, call, shared, draft, publish } = workbench(t, {
+    experiments() { throw new Error("PRIVATE provider failure"); },
+  });
+  const ref = link(shared, true);
+  const initial = await read("", "owner", 200, ref);
+  const saved = await post(initial.token, notes(initial), 200, "owner", ref);
+  assert.deepEqual(saved.connections, []);
+  assert.equal(saved.decisions, "Check geometry");
+  draft.projects[1].repositories = [];
+  publish();
+  await call("narrow", 404, { ref });
+  await read("", "narrow", 404, ref);
+  assert.equal((await call("owner", 200, { ref })).document.version, 0);
 });

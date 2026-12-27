@@ -1,3 +1,5 @@
+import { CONTEXT_JS, CONTEXT_CSS } from "./workspace-context-view.ts";
+
 // Mounted inside My Work. The URL contains only the item reference and
 // view name. Reuse the scoped source, delivery and security disclosures.
 const labels = {
@@ -19,6 +21,9 @@ const labels = {
     failed: "Could not load the document.", uncertain: "Save unconfirmed. Retry to check the same change.",
     rejected: "The save was rejected. Review your text before saving again.",
     oversized: "The document exceeds 256 KiB. Shorten it before saving.",
+    stay: "Your draft is still here. Confirm the save before following the link.",
+    unavailable: "Could not check access. Try the link again.",
+    notes: "Save or discard your changes in Context before following the link.",
     leave: "Leave the Workbench? Unsaved changes will be lost.",
   },
   de: {
@@ -39,11 +44,15 @@ const labels = {
     failed: "Dokument konnte nicht geladen werden.", uncertain: "Speichern unbestätigt. Versuche es erneut, um dieselbe Änderung zu prüfen.",
     rejected: "Speichern abgelehnt. Prüfe den Text und speichere erneut.",
     oversized: "Das Dokument ist größer als 256 KiB. Kürze den Text vor dem Speichern.",
+    stay: "Dein Entwurf ist noch da. Prüfe, ob er gespeichert wurde, bevor du dem Link folgst.",
+    unavailable: "Zugriff konnte nicht geprüft werden. Versuche den Link erneut.",
+    notes: "Speichere oder verwirf deine Änderungen im Kontext, bevor du dem Link folgst.",
     leave: "Workbench verlassen? Ungespeicherte Änderungen gehen verloren.",
   },
 };
 
 export const WORKBENCH_CSS = `
+${CONTEXT_CSS}
 #work-detail.workbench { width:100%; border:0; container:workbench / inline-size; scroll-padding-top:1rem }
 .workbench .item-tools { position:static }
 .workbench .item-tools,.workbench .item-copy,.workbench .item-links,.workbench-body { max-width:100rem; margin-inline:auto }
@@ -81,6 +90,7 @@ export const WORKBENCH_CSS = `
 .workbench-conflict,.workbench-stale { border-inline-start:.25rem solid var(--warnText); background:var(--soft); padding:1rem; margin-block:.6rem }
 .workbench-conflict p,.workbench-stale p { margin-bottom:.75rem; color:var(--fg) }
 .workbench-conflict button { margin:.3rem .3rem 0 0 }
+.workbench-stay { color:var(--warnText); padding:.75rem; margin-block:.5rem; border-inline-start:.25rem solid }
 .workbench-history { margin-top:.85rem; padding-top:.6rem; border-top:1px solid var(--line) }
 .workbench-history ol { list-style:none; padding:0; display:grid; gap:.5rem }
 .workbench-history li { min-width:0 }
@@ -95,19 +105,23 @@ export const WORKBENCH_CSS = `
 `;
 
 export const WORKBENCH_JS = `
+  ${CONTEXT_JS}
   const workbenchLabels = ${JSON.stringify(labels)};
   // Keep the draft and any unconfirmed write in this tab's memory only.
   // Repainting preferences or revalidating a session must not discard them.
   let workbench;
-  function unsaved() {
+  function unsavedDocument() {
     return !!(workbench?.pending || workbench?.manual ||
       (workbench?.saved && workbench.text !== workbench.saved.text));
   }
+  function unsaved() { return unsavedDocument() || !!workbench?.dirtyContext?.(); }
   function suspendWorkbench() {
     workbench?.capture?.();
+    workbench?.dispose?.();
     if (workbench) {
       clearTimeout(workbench.timer);
       workbench.capture = undefined;
+      workbench.dispose = workbench.remember = undefined;
     }
   }
   function clearWorkbench() {
@@ -120,6 +134,8 @@ export const WORKBENCH_JS = `
     return true;
   }
   window.addEventListener("session-ended", clearWorkbench);
+  // Capture before the session guard scrubs the page, including on BFCache.
+  window.addEventListener("pagehide", () => workbench?.remember?.(), {capture:true});
   window.addEventListener("beforeunload", event => {
     if (!unsaved() || sessionGuard.closed) return;
     event.preventDefault();
@@ -130,7 +146,10 @@ export const WORKBENCH_JS = `
     suspendWorkbench();
     const {item, project, ref:id} = selection;
     const x = workbenchLabels[lang];
-    const draft = workbench ??= {state:history.state, url:location.href, source:item.sourceRevision};
+    const draft = workbench ??= {state:history.state, url:location.href, source:item.sourceRevision,
+      position:history.state?.scope === scope ? history.state.position : undefined};
+    // Consume the previous entry once, even if this version no longer matches.
+    if (history.state?.position) history.replaceState({scope, editing:history.state.editing === true}, "");
     const body = el("article", null, "workbench-body");
     const live = () => workbench === draft && body.isConnected && !sessionGuard.closed;
     const grid = el("div", null, "workbench-grid");
@@ -169,7 +188,9 @@ export const WORKBENCH_JS = `
     facts.append(el("dt", x.source), el("dd", item.sourceRevision));
     context.append(facts);
     appendSource(context, item);
-    context.append(contributionPanel(project, null, id, load));
+    const connections = contextPanel({selection,load,live,draft});
+    const deliveries = contributionPanel(project, null, id, load);
+    context.append(connections, deliveries);
     if (stamp) window.workspaceSecurity?.mount(context, {project, repo:item.repo, ref:id, stamp}, lang, load);
     assistant.append(el("strong", x.disconnected), el("p", x.offline));
 
@@ -201,18 +222,84 @@ export const WORKBENCH_JS = `
     const latest = textField("latest", x.latest);
     const versions = el("details", null, "workbench-history");
     versions.hidden = true;
+    const stay = el("p", null, "workbench-stay");
+    stay.tabIndex = -1;
+    stay.setAttribute("role", "alert");
+    stay.hidden = true;
     center.append(bar, stale, conflict, editor, meta, hint, versions);
     grid.append(context, center, assistant);
-    body.append(heading, title, grid);
+    body.append(heading, title, stay, grid);
     root.replaceChildren(tools, result, body);
     draft.capture = () => {
       draft.context = context.open;
       draft.assistant = assistant.open;
+      draft.connections = connections.capture();
+      draft.deliveries = deliveries.open;
+      draft.versions = versions.open;
+      draft.top = root.scrollTop;
       if (editor.disabled) return;
       draft.selection = [editor.selectionStart, editor.selectionEnd, editor.selectionDirection];
       draft.scroll = editor.scrollTop;
       draft.focus = document.activeElement === editor;
     };
+
+    // The URL already selects the item. Keep only anonymous offsets and
+    // fixed pane choices. A new document or a different scope cannot reuse
+    // them. Never serialise an editor, a connection or a disclosure result.
+    let followed;
+    draft.remember = () => {
+      if (!live() || !data?.anchor || unsaved() || location.href !== draft.url) return;
+      draft.capture();
+      const {open, picker, notes} = draft.connections;
+      const active = followed ?? document.activeElement;
+      const position = {
+        anchor:data.anchor, selection:draft.selection, scroll:draft.scroll, top:draft.top,
+        context:context.open, assistant:assistant.open, versions:versions.open, deliveries:deliveries.open,
+        open:!!open, picker:!!picker, notes:!!notes,
+        task:connections.contains(active) ? 1 : deliveries.contains(active) ? 2 : 0
+      };
+      try { history.replaceState({scope, editing:history.state?.editing === true, position}, ""); }
+      catch { /* A protected browser may disable restoration. Never block its session cleanup. */ }
+    };
+
+    function restorePosition() {
+      const saved = draft.position;
+      draft.position = undefined;
+      let focus;
+      if (saved && data.anchor && saved.anchor === data.anchor) {
+        draft.selection = saved.selection;
+        draft.scroll = saved.scroll;
+        draft.top = saved.top;
+        context.open = saved.context;
+        assistant.open = saved.assistant;
+        draft.connections = {open:saved.open, picker:saved.picker, notes:saved.notes};
+        draft.deliveries = saved.deliveries;
+        draft.versions = saved.versions;
+        focus = saved.task === 1 ? connections.querySelector("summary") :
+          saved.task === 2 ? deliveries.querySelector("summary") : editor;
+      }
+      if (draft.connections) connections.restore(draft.connections);
+      deliveries.open = !!draft.deliveries;
+      versions.open = !!draft.versions && !versions.hidden;
+      if (draft.selection) {
+        editor.setSelectionRange(...draft.selection);
+        editor.scrollTop = draft.scroll;
+        (focus || (draft.focus ? editor : null))?.focus({preventScroll:true});
+      }
+      if (draft.top == null) return;
+      const place = () => { if (live()) root.scrollTop = draft.top; };
+      place();
+      // A reopened panel can increase the page height after the document
+      // arrives. Stop correcting scroll as soon as the user takes over.
+      if (typeof ResizeObserver === "function" && (connections.open || deliveries.open)) {
+        const observer = new ResizeObserver(place);
+        observer.observe(context);
+        const stop = () => observer.disconnect();
+        draft.dispose = stop;
+        for (const name of ["pointerdown", "wheel", "keydown", "touchstart"])
+          body.addEventListener(name, stop, {once:true, capture:true, passive:true});
+      }
+    }
 
     async function request(change, version, active = live) {
       const query = new URLSearchParams({revision, ref:id, scope});
@@ -316,7 +403,7 @@ export const WORKBENCH_JS = `
       const limit = 256 * 1024;
       const large = editor.value.length > limit || (editor.value.length > limit / 3 && new TextEncoder().encode(editor.value).length > limit);
       const mode = busy ? "saving" : error ? "error" : !data ? "loading" : !data.editable ? "readonly" :
-        draft.review ? "conflict" : large ? "error" : unsaved() ? "dirty" : data.document.version ? "saved" : "empty";
+        draft.review ? "conflict" : large ? "error" : unsavedDocument() ? "dirty" : data.document.version ? "saved" : "empty";
       state.dataset.state = mode;
       const message = error || (mode === "error" ? x.oversized : mode === "dirty" && draft.manual ? x.manual : x[mode]);
       if (state.textContent !== message) state.textContent = message;
@@ -329,7 +416,7 @@ export const WORKBENCH_JS = `
       if (!save.disabled && !draft.manual && !draft.pending) draft.timer = setTimeout(write, 1000);
     }
     function receive(next, sent) {
-      const local = unsaved();
+      const local = unsavedDocument();
       const doc = next.document;
       // A lost response can be replayed after someone else has saved again.
       const newer = sent ? doc.version !== sent.base + 1 || doc.text !== sent.text :
@@ -365,20 +452,21 @@ export const WORKBENCH_JS = `
         const next = await request();
         if (!next) return;
         receive(next);
-        if (draft.selection) {
-          editor.setSelectionRange(...draft.selection);
-          editor.scrollTop = draft.scroll;
-          if (draft.focus) editor.focus({preventScroll:true});
-        }
+        restorePosition();
       } catch {
         if (!live()) return;
         error = x.failed;
         update();
       }
     }
-    async function write() {
-      if (!live() || busy || !data?.editable || draft.review || (save.disabled && !draft.pending)) return;
+    let sending;
+    function write() {
+      if (!live() || !data?.editable || draft.review || (save.disabled && !draft.pending)) return;
+      return sending ??= send().finally(() => { sending = undefined; });
+    }
+    async function send() {
       clearTimeout(draft.timer);
+      stay.hidden = true;
       // The draft may continue to change while this exact request is in flight.
       const sent = draft.pending ??= {base:data.document.version, requestId:crypto.randomUUID(), text:draft.text,
         sourceRevision:data.sourceRevision, repin:!!draft.repin};
@@ -395,7 +483,42 @@ export const WORKBENCH_JS = `
         update();
       }
     }
+
+    // Same-tab links leave this page entirely. Flush an ordinary dirty
+    // edit, but never accept a new source or a conflict on the user's behalf.
+    let following = false;
+    body.addEventListener("click", async event => {
+      const link = event.target.closest("a");
+      if (!link || link.target || event.defaultPrevented || event.button || event.metaKey ||
+          event.ctrlKey || event.shiftKey || event.altKey) return;
+      const destination = new URL(link.href, location.href);
+      if (destination.origin !== location.origin || destination.pathname !== "/workspace") return;
+      event.preventDefault();
+      if (following || !live()) return;
+      following = true;
+      stay.hidden = true;
+      const stop = (message = draft.dirtyContext?.() ? x.notes : x.stay) => {
+        if (!live()) return;
+        stay.textContent = message;
+        stay.hidden = false;
+        stay.focus();
+      };
+      try {
+        if (draft.dirtyContext?.()) return stop();
+        if (sending) await sending;
+        if (unsavedDocument() && !draft.manual && !error && !draft.review && !save.disabled) await write();
+        if (!live() || unsaved()) return stop();
+        if (!await currentWorkspaceScope(live)) return;
+        if (unsaved()) return stop();
+        if (!link.isConnected) return stop(x.unavailable);
+        followed = link;
+        draft.remember();
+        location.assign(destination.href);
+      } catch { followed = undefined; stop(x.unavailable); }
+      finally { following = false; }
+    });
     editor.addEventListener("input", event => {
+      stay.hidden = true;
       draft.text = editor.value;
       if (!draft.pending) error = undefined;
       update();
