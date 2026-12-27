@@ -77,7 +77,7 @@ test("Der Weg zurück wartet auf aktive Läufe, der Weg nach vorn übernimmt sie
   // Nur die Funktionen, ohne den Aufruf am Ende: Sperre, Registry und systemd gibt es hier nicht
   const text = readFileSync(join(ROOT, "ops/rollout.sh"), "utf8").replace(/\r\n/g, "\n");
   cpSync(join(ROOT, "ops/release-lib.sh"), f.at("factory/ops/release-lib.sh"));
-  writeFileSync(f.at("factory/ops/functions.sh"), text.replace(/\nmain "\$@"[^]*$/, '\ncheck_active_runs "$1" "$2" "${3:-}"\necho weiter\n'));
+  writeFileSync(f.at("factory/ops/functions.sh"), text.replace(/\nmain "\$@"[^]*$/, '\ncheck_active_runs "$1" "$2" "${3:-}"\necho weiter\n'), { mode: 0o755 });
   const check = (running: string[], from: string, to: string, force = "") => {
     f.script(f.at("fake/docker"), `case "$*" in *software-factory=1*) printf '%s\\n' ${running.join(" ")} ;; esac`);
     return f.run(sh(f.at("factory/ops/functions.sh")), from, to, force);
