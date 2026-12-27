@@ -35,6 +35,11 @@ export type Run = {
 };
 type Stop = { at: number; actor: string; reference: string; run?: string };
 type Block = { at: number; reason: Hold };
+// One immutable request per host plan. Only selection offsets and bindings
+// cross the request boundary. No executable steps, file paths or draft text.
+export type WorkbenchIntent = {
+  plan: string; draft: string; start: number; end: number; lang: "en" | "de"; at: number; proposalId: string;
+};
 const root = (cfg: Config) => resolve(cfg.dataDir, "execution-runs");
 const hash = (v: string) => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
 const time = (n: number) => Number.isSafeInteger(n) && n >= 0 && n <= 8640000000000000;
@@ -62,6 +67,7 @@ function live(run: Run) {
   return { item, repo, project, correlation, at, run: fingerprint(run) };
 }
 type Slots = {
+  workbench: WorkbenchIntent; withdrawal: Stop; refusal: Block;
   run: Run; owner: string; chain: string; stop: Stop; block: Block;
   next: string; live: ReturnType<typeof live>; reviewed: string;
 };
@@ -96,11 +102,18 @@ function validate(kind: keyof Slots, id: string, value: Slots[keyof Slots]) {
   if (kind === "live") {
     const row = value as Slots["live"];
     check(fields(row, [...pins, "at", "run"]) && pins.every(k => hash(row[k])) && time(row.at) && hash(row.run));
-  } else if (kind === "stop") {
+  } else if (kind === "stop" || kind === "withdrawal") {
     const stop = value as Stop;
     check(fields(stop, ["at", "actor", "reference", "run"]) && time(stop.at) && hash(stop.actor) &&
       hash(stop.reference) && (stop.run === undefined || hash(stop.run)));
-  } else if (kind === "block") {
+  } else if (kind === "workbench") {
+    const intent = value as WorkbenchIntent;
+    check(fields(intent, ["plan", "draft", "start", "end", "lang", "at", "proposalId"]) &&
+      hash(intent.plan) && hash(intent.draft) && time(intent.at) && ["en", "de"].includes(intent.lang) &&
+      typeof intent.proposalId === "string" && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/.test(intent.proposalId) &&
+      Number.isSafeInteger(intent.start) && Number.isSafeInteger(intent.end) && intent.start >= 0 &&
+      intent.start < intent.end && intent.end - intent.start <= 16000);
+  } else if (kind === "block" || kind === "refusal") {
     const block = value as Block;
     check(fields(block, ["at", "reason"]) && time(block.at) &&
       ["revoked", "policy", "checkpoint", "permission", "unavailable"].includes(block.reason));
@@ -150,6 +163,27 @@ function publish<K extends keyof Slots>(cfg: Config, kind: K, id: string, value:
 }
 
 export const runKey = (key: string) => fingerprint(["execution/v1", key]);
+export function workbenchRequests(cfg: Config, id: string) {
+  return {
+    read: () => read(cfg, "workbench", id),
+    start: (intent: WorkbenchIntent) => publish(cfg, "workbench", id, intent),
+    withdraw(reference: string, reader: string) {
+      const intent = read(cfg, "workbench", id);
+      if (!intent || reference !== fingerprint(["withdraw", id, intent])) return false;
+      const stop = { reference, run: id, actor: fingerprint(reader.toLowerCase()), at: Date.now() };
+      if (!publish(cfg, "withdrawal", id, stop)) return false;
+      // Pickup can race a withdrawal from another process. The attempt and
+      // all descendants observe this same stop even if activation finishes later.
+      interrupt(cfg, id);
+      const run = loadRun(cfg, id);
+      if (run && active(cfg, run)) recordHolds(cfg, run);
+      return true;
+    },
+    withdrawn: () => read(cfg, "withdrawal", id),
+    refused: () => read(cfg, "refusal", id),
+    refuse: (reason: Hold, at: number) => publish(cfg, "refusal", id, { reason, at }),
+  };
+}
 export const executionItem = (repo: string, issue: number) => fingerprint(policyWorkItem(repo, "issue", issue));
 export function loadRun(cfg: Config, id: string) {
   return read(cfg, "run", id);
@@ -307,7 +341,7 @@ export function blockRun(cfg: Config, run: Run, reason: Hold, at: number) {
 // A temporary witness outage must not delay an operational stop. On
 // scheduler recheck complete the original receipt once, at the original time.
 export function recordHolds(cfg: Config, run: Run) {
-  const stop = read(cfg, "stop", run.session);
+  const stop = read(cfg, "stop", run.session) ?? read(cfg, "withdrawal", run.id);
   if (stop?.run === run.id) runReceipt(cfg, run, "cancelled", stop.at, stop.actor);
   const block = read(cfg, "block", run.id);
   if (block) runReceipt(cfg, run, block.reason, block.at);
@@ -342,7 +376,7 @@ function interruptsRun(cfg: Config, run: Run): Block | { at: number; reason: "ca
     // checked when walking back to the child, retry or initial run.
     if (!registered(cfg, row) || (!continuation(row) && read(cfg, "owner", row.session) !== row.id))
       return { at: row.at, reason: "unavailable" };
-    const stop = read(cfg, "stop", row.session);
+    const stop = read(cfg, "stop", row.session) ?? read(cfg, "withdrawal", row.id);
     if (stop) return { at: stop.at, reason: "cancelled" };
     const block = read(cfg, "block", row.id);
     if (block) return block;

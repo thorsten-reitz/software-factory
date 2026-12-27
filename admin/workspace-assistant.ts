@@ -104,7 +104,7 @@ type Turn = ReturnType<typeof proposal>;
 export type AssistantEvent = {
   id: string; request: string; author: string; at: string; revision: string; policy: string; pins: string;
   version: number;
-} & ({ message: Turn; projects: BoundProject[] } | Decision);
+} & ({ message: Turn; projects: BoundProject[]; execution?: { run: string; plan: string; proposal: string } } | Decision);
 
 // Each recording can produce at most two hunks. Reserve enough room in
 // the 512-event, 8 MiB store for every remaining decision and undo.

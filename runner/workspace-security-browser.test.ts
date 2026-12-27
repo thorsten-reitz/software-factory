@@ -1626,26 +1626,33 @@ async function proposeEmphasis(page: WorkbenchPage, keyboard = false) {
   assert.equal(await page.evaluate(draftValue), assistantDraft);
 }
 
+// Use the same focus requirements for both ways of requesting a diff.
+function reviewControl(page: WorkbenchPage, keyboard: boolean) {
+  return async (selector: string) => {
+    if (!keyboard) return page.click(selector);
+    await page.tabTo(selector);
+    assert.ok(await page.evaluate(`(() => {
+      const el = document.activeElement, rect = el.getBoundingClientRect();
+      return el.matches(":focus-visible") && getComputedStyle(el).outlineStyle !== "none" &&
+        el.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+    })()`), "Visible keyboard focus on " + selector);
+    await page.key("Enter");
+  };
+}
+
 for (const language of ["en", "de"]) for (const theme of ["light", "navy"]) {
   test("#206 ask, review individual changes and undo at 200% (" + language + ", " + theme + ")", options, async t => {
     const page = await documentDemo(t, "assistant");
     const { wait, evaluate, click, tabTo, insertText } = page;
     const keyboard = theme === "light";
-    async function select(selector: string) {
-      if (!keyboard) return click(selector);
-      await tabTo(selector);
-      assert.ok(await evaluate(`(() => {
-        const el = document.activeElement, rect = el.getBoundingClientRect();
-        return el.matches(":focus-visible") && getComputedStyle(el).outlineStyle !== "none" &&
-          el.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
-      })()`), "Visible keyboard focus on " + selector);
-      await page.key("Enter");
-    }
+    const select = reviewControl(page, keyboard);
     const link = await openWorkbench(page, "r/issue/7", language, theme, keyboard);
     await inspectSource(page, "off-demo/r", 4, keyboard);
     await (keyboard ? page.enter : click)(".context-pin");
     await wait(pinnedLink);
     await selectParagraph(page, keyboard);
+    await wait('.run-status[data-state="unsupported"]');
+    assert.equal(await evaluate('document.querySelectorAll(".run-start,.run-diff,.run-stop").length'), 0);
     await wait('.assistant-status[role="status"]');
     await wait('label[for="assistant-prompt"]');
     await (keyboard ? tabTo : click)(".assistant-prompt");
@@ -1759,4 +1766,169 @@ test("#206 revoke a shared grant while the assistant response is in flight", opt
   await page.wait("#work-detail[open] #item-title");
   assert.equal(await page.evaluate('document.querySelectorAll(".workbench-body,.assistant-turn").length'), 0);
   assert.doesNotMatch(await page.evaluate("document.body.innerHTML + " + browserState), privateData);
+});
+
+const runState = (state: string) => '.run-status[data-state="' + state + '"]';
+const runSecrets = /session-42|OFF_CUSTOMER_SENTINEL|attempt-1|inspect-guide|prepare-suggestion|read-current-issue|example:access-reviews/;
+
+async function workbenchRun(t: TestContext, mode: string, language = "en", theme = "navy") {
+  const page = await walkthrough(t, "workspace-run-demo.ts", "0", mode);
+  const keyboard = theme === "light";
+  const link = await openWorkbench(page, "engine/issue/42", language, theme, keyboard, "off-engine");
+  await selectParagraph(page, keyboard);
+  const select = reviewControl(page, keyboard);
+  const text = (selector: string) => page.evaluate("document.querySelector(" + JSON.stringify(selector) + ").innerText");
+  return { page, link, select, text };
+}
+
+for (const language of ["en", "de"]) for (const theme of ["light", "navy"]) {
+  test("#207 inspect protected work and accept a proposed change at 200% (" + language + ", " + theme + ")", options, async t => {
+    const { page, link, select, text } = await workbenchRun(t, "normal", language, theme);
+    const { wait, evaluate } = page;
+    await wait(runState("ready"));
+    await wait(".run-review");
+    await wait(".run-effect");
+    assert.match(await text(".run-status"), language === "en" ? /Ready to request/ : /Bereit zur Anforderung/);
+    assert.match(await text(".run-recording"), language === "en" ? /simulated operations/ : /simulierte Aktionen/);
+    assert.match(await text(".run-review"), language === "en" ? /independent reviewer/ : /unabhängige Person/);
+    assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".run-step"), el => el.dataset.kind)'),
+      ["read", "tool", "proposal"]);
+    assert.match(await text(".run-plan"), /read-issue/);
+    assert.equal(await text(".run-actor"), "owner");
+    assert.equal(await text(".run-service"), "recording-assistant");
+    assert.equal(await text(".run-destination"), "example-review-space");
+    assert.equal(await evaluate('document.querySelectorAll(".run-file,.run-diff,.run-stop").length'), 0);
+    await select(".run-start:enabled");
+    await wait(runState("confirmed"));
+    await wait(".run-file pre");
+    assert.match(await text(".run-file"), /guides\/road-network\.md/);
+    assert.match(await text(".run-file pre"), /Check connectivity/);
+    assert.match(await text(".run-last"), language === "en" ? /Model call/ : /Modellaufruf/);
+    assert.ok(await evaluate('[".run-panel",".workbench-assistant","#work-detail"].every(s => {' +
+      'const p = document.querySelector(s); return p.scrollWidth <= p.clientWidth + 1 })'));
+    assert.equal(await evaluate('document.querySelectorAll(".assistant-hunk").length'), 0);
+    assert.equal(await evaluate(draftValue), assistantDraft);
+    await select(".run-diff:enabled");
+    await wait(pendingHunk + " .assistant-accept:enabled");
+    assert.equal(await evaluate(draftValue), assistantDraft);
+    assert.equal(await evaluate(versionCount), 1);
+    assert.equal(await text(".assistant-before"), "Check");
+    await select(pendingHunk + " .assistant-accept:enabled");
+    await wait(acceptedHunk);
+    assert.equal(await evaluate(draftValue), lead + "**Check** the roads" + tail);
+    assert.equal(await evaluate(versionCount), 2);
+    assert.doesNotMatch(await evaluate("document.body.innerHTML + " + browserState), runSecrets);
+    assert.doesNotMatch(await evaluate(browserState), /Check the roads|road-network\.md/);
+    await page.navigate(link);
+    await wait(acceptedHunk);
+    assert.equal(await evaluate(draftValue), lead + "**Check** the roads" + tail);
+    assert.equal(await evaluate('document.querySelectorAll(".assistant-turn").length'), 1);
+  });
+}
+
+test("#207 a stop requested during a tool call leaves the outstanding effect unknown, even after reload", options, async t => {
+  const { page, link, select, text } = await workbenchRun(t, "slow");
+  const { wait, evaluate } = page;
+  await select(".run-start:enabled");
+  await wait(runState("in-flight"));
+  await wait(".run-file");
+  await wait(".run-last");
+  const last = await text(".run-last");
+  await select(".run-stop:enabled");
+  await wait(".run-confirm:focus");
+  await select(".run-cancel");
+  await wait(".run-stop:focus");
+  await select(".run-stop:enabled");
+  await select(".run-confirm");
+  await wait(runState("unknown"));
+  await wait(".run-requested");
+  assert.equal(await text(".run-last"), last);
+  await page.navigate(link);
+  await wait(runState("unknown"));
+  assert.equal(await text(".run-last"), last);
+  assert.ok(await text(".run-reason"));
+  assert.ok(await text(".run-next"));
+  assert.equal(await evaluate('document.querySelectorAll(".run-start,.run-diff,.assistant-turn").length'), 0);
+  assert.equal(await evaluate(draftValue), assistantDraft);
+  assert.doesNotMatch(await evaluate("document.body.innerHTML + " + browserState), runSecrets);
+});
+
+test("#207 reconnect after a lost start response, verify one approved tool effect and inspect its protected history", options, async t => {
+  const { page, link, select, text } = await workbenchRun(t, "lost");
+  const { wait, evaluate } = page;
+  await select(".run-start:enabled");
+  await wait(runState("error"));
+  assert.equal(await evaluate('document.querySelectorAll(".run-start").length'), 0);
+  assert.equal(await evaluate(draftValue), assistantDraft);
+  await select(".run-refresh:enabled");
+  await wait(runState("confirmed"));
+  await wait(".run-last");
+  const last = await text(".run-last");
+  // Reopen from the work-item link with no copy of the start request.
+  // Reading progress must never replay the recorded operations.
+  await page.navigate(link);
+  await wait(runState("confirmed"));
+  assert.equal(await text(".run-last"), last);
+  assert.equal(await evaluate(draftValue), assistantDraft);
+  await select(".run-history");
+  await wait('.sec-history[data-status="verified"] .history-toggle[aria-expanded="false"]');
+  await select(".history-toggle");
+  await wait(".history-events .history-inspect");
+  const history = await evaluate('Array.from(document.querySelectorAll(".history-events strong"), el => el.innerText)');
+  for (const kind of ["Approved", "Dispatch recorded", "Observation confirmed"])
+    assert.equal(history.filter((event: string) => event === kind + " · Tool read").length, 1, history.join(", "));
+  for (const operation of ["Source read", "Model call"])
+    assert.equal(history.filter((event: string) => event === "Dispatch recorded · " + operation).length, 1);
+  await select('.history-inspect[aria-label$="Approved"]');
+  await wait(".history-back");
+  assert.match(await text(".sec-history"), /Redacted receipt/);
+  assert.match(await text(".sec-history"), /Policy revision/);
+  assert.doesNotMatch(await text(".sec-history"), runSecrets);
+  const receipt = await text(".sec-history code");
+  assert.match(receipt, /^[a-f0-9]{64}$/);
+  assert.doesNotMatch(await evaluate(browserState), new RegExp(receipt));
+  assert.doesNotMatch(await evaluate(browserState), /Check the roads|road-network\.md/);
+});
+
+test("#207 a refused read keeps the saved document editable and withholds the file and proposal", options, async t => {
+  const { page, text } = await workbenchRun(t, "denied");
+  const { wait, evaluate } = page;
+  await wait(runState("blocked"));
+  await wait('.run-reason[data-reason="permission"]');
+  assert.ok(await text(".run-next"));
+  assert.equal(await evaluate('document.querySelectorAll(".run-start,.run-file,.run-diff,.assistant-turn").length'), 0);
+  assert.doesNotMatch(await text(".run-panel"), /Check connectivity|OFF_CUSTOMER_SENTINEL/);
+  assert.equal(await evaluate(draftValue), assistantDraft);
+  await page.click(editor);
+  await evaluate("document.activeElement.select()");
+  await page.insertText("Inspect the roads manually.");
+  await page.saveShortcut();
+  await wait(documentState("saved"));
+  assert.equal(await evaluate(draftValue), "Inspect the roads manually.");
+  assert.equal(await evaluate(versionCount), 2);
+});
+
+test("#207 Escape dismisses the stop confirmation, then stopping an unapproved tool request persists", options, async t => {
+  const { page, link, select, text } = await workbenchRun(t, "review", "en", "light");
+  const { wait, evaluate } = page;
+  await select(".run-start:enabled");
+  await wait(runState("blocked"));
+  await wait('.run-reason[data-reason="approval"]');
+  const last = await text(".run-last");
+  assert.match(last, /File read/);
+  await select(".run-stop:enabled");
+  await wait(".run-confirm:focus");
+  await page.key("Escape");
+  await wait(".run-stop:focus");
+  await wait('.run-reason[data-reason="approval"]');
+  await select(".run-stop");
+  await select(".run-confirm");
+  await wait(runState("stopped"));
+  await wait('.run-reason[data-reason="cancelled"]');
+  assert.equal(await text(".run-last"), last);
+  await page.navigate(link);
+  await wait(runState("stopped"));
+  assert.equal(await text(".run-last"), last);
+  assert.equal(await evaluate(draftValue), assistantDraft);
+  assert.equal(await evaluate('document.querySelectorAll(".run-start,.run-stop,.run-requested,.run-diff,.assistant-turn").length'), 0);
 });

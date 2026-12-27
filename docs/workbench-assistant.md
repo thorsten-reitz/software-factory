@@ -2,6 +2,8 @@
 
 Open a [working document](workbench-documents.md) and save some Markdown. **Assistant** uses a local recording so you can try the review process with predictable results. **Ask** quotes your selection. **Suggest edits** proposes bold emphasis on the first and last words, regardless of your instruction. The preview has no live model or tools. Messages are shared with authorised readers of this project and work item. Keep secrets out of prompts.
 
+For a registered test runner, see [Follow a controlled Workbench run](workbench-execution.md) to inspect a file, review a tool request and bring its confirmed suggestion into this same comparison.
+
 ## Try the review
 
 From the repository root with Node 24, run `node scripts/workspace-delivery-demo.ts 0 contributor assistant`. Open the printed loopback address. The isolated OFF records never reach GitHub or a model.
@@ -21,7 +23,7 @@ From the repository root with Node 24, run `node scripts/workspace-delivery-demo
 
 ## Host contract and verification
 
-[PROJ-36](https://github.com/thorsten-reitz/software-factory/issues/206) uses the confirmed document, GitHub identity and project lifetime from #204, the source bindings and notes from #205 and the host's offline policy and source provenance checks. Questions never write a document revision. No runner, model session, external transfer, publication or protected tool action occurs. Live dispatch, execution limits and external approval receipts are outside this recording and belong to [#207](https://github.com/thorsten-reitz/software-factory/issues/207). The [operator boundary](decisions/admin-page-only-writes-requests.md) stays unchanged.
+[PROJ-36](https://github.com/thorsten-reitz/software-factory/issues/206) uses the confirmed document, GitHub identity and project lifetime from #204, the source bindings and notes from #205 and the host's offline policy and source provenance checks. Questions never write a document revision. **Ask** and **Suggest edits** use no runner, model session, external transfer, publication or protected tool action. [Controlled runs](workbench-execution.md) use a separate request with execution limits and protected approval receipts. The [operator boundary](decisions/admin-page-only-writes-requests.md) stays unchanged.
 
 - `GET /workspace/assistant` takes the bound item `ref`, workspace `revision` and account `scope`. It returns the current document version, conversation, citations, review states, an opaque base and a separate write token for eligible users.
 - `POST` uses the same query, same-origin protection and `X-CSRF-Token`. Send a UUID `requestId`, `base`, document `version` and one action. For `ask` or `edit`, include `prompt`, `lang`, exact `selection` and half-open UTF-16 offsets `start` and `end`. For `accept`, `reject` or `undo`, use the returned `turn` ID and zero-based `hunk`. For `cancel`, supply the turn ID alone with the common request fields. Only the host derives replacement bytes. A 412 requires comparison. Reusing an ID for different input returns 422.
