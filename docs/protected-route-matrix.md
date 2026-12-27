@@ -1,6 +1,8 @@
 # Protected action coverage and release checks
 
-**Live protected execution stays disabled.** The [supervised adapter](agent-mandates.md) records local observations on an isolated test installation. A recorded change means the synthetic receiver accepted a write. No model provider, GitHub publication or deployment is involved. Keep production approvals and human merge decisions separate from these checks.
+**Protected engineering stays disabled.** The [supervised adapter](agent-mandates.md) records local observations on an isolated test installation. A recorded change means the synthetic receiver accepted a write. No model provider, GitHub publication or deployment is involved. Keep production approvals and human merge decisions separate from these checks.
+
+For Milestone A, run the [Workbench release rehearsal](workbench-release.md) separately on staging. It covers a bounded read-only assistant and an independently submitted Legacy issue. It grants no protected engineering route.
 
 ## Recording routes
 
