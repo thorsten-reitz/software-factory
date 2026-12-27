@@ -3,6 +3,7 @@ import { ADMIN_TEXT } from "./strings.ts";
 import { historyScope } from "./workspace-links.ts";
 import { ADOPTION_CSS } from "./workspace-adoption-view.ts";
 import { SECURITY_CSS } from "./workspace-security-view.ts";
+import { DELIVERY_CSS } from "./workspace-delivery-view.ts";
 import { workHtml, WORK_CSS } from "./workspace-work.ts";
 import { PREFERENCES_CSS, preferenceLabels } from "./workspace-preference-view.ts";
 import type { preferenceState } from "./workspace-preference-api.ts";
@@ -14,7 +15,8 @@ const copy = {
     title: "Workspace", console: "Operator console", denied: "Access denied", skip: "Skip to content",
     unavailable: "Workspace temporarily unavailable", retry: "Try again", light: "Light", navy: "Navy",
     revision: "Access revision", noGrants: "No projects are assigned to this account.",
-    search: "Find projects by name, ID or repository", loading: "Loading repositories and work counts…",
+    search: "Find a project, repository or delivery", loading: "Loading repositories and work counts…",
+    offering: "Offering", all: "All projects", deliveries: "Deliveries", plans: "Loading deliveries…",
     contributor: "Contributor", owner: "Project owner", auditor: "Auditor",
     readOnly: "Read-only access. Auditors cannot answer clarification questions.",
     eligible: "To answer clarifications, you need permission in every linked project and the runner must trust your account.",
@@ -30,7 +32,8 @@ const copy = {
     title: "Arbeitsbereich", console: "Betreiberkonsole", denied: "Zugriff verweigert", skip: "Zum Inhalt",
     unavailable: "Arbeitsbereich vorübergehend nicht verfügbar", retry: "Erneut versuchen", light: "Hell", navy: "Navy",
     revision: "Revision der Zugriffsrechte", noGrants: "Diesem Konto sind keine Projekte zugewiesen.",
-    search: "Projekte nach Name, ID oder Repository suchen", loading: "Repositorys und offene Aufgaben werden geladen…",
+    search: "Projekt, Repository oder Lieferung suchen", loading: "Repositorys und offene Aufgaben werden geladen…",
+    offering: "Angebot", all: "Alle Projekte", deliveries: "Lieferungen", plans: "Lieferungen werden geladen…",
     contributor: "Mitwirkende", owner: "Projektleitung", auditor: "Auditor",
     readOnly: "Nur Lesezugriff. Auditoren können keine Rückfragen beantworten.",
     eligible: "Für Antworten brauchst du die Berechtigung in allen verknüpften Projekten und die Freigabe durch den Runner.",
@@ -84,12 +87,16 @@ function membershipCard(lang: Language, project: MembershipView, active: boolean
     <dl>
       <div class="offerings">
         <dt>${t.offerings}</dt>
-        <dd>${offerings.length ? `<ul>${offerings.map(o => `<li>${h(o.name)} <code>${h(o.id)}</code>${o.id === primary ? ` <strong>${t.primary}</strong>` : ""}</li>`).join("")}</ul>` : t.noOffering}</dd>
+        <dd>${offerings.length ? `<ul>${offerings.map(o => `<li data-offering="${h(o.id)}">${h(o.name)} <code>${h(o.id)}</code>${o.id === primary ? ` <strong>${t.primary}</strong>` : ""}</li>`).join("")}</ul>` : t.noOffering}</dd>
       </div>
       <div><dt>${t.language}</dt><dd>${t[defaults.language]} <span>${t.source} ${source(sources.language)}</span></dd></div>
       <div><dt>${t.theme}</dt><dd>${t[defaults.theme]} <span>${t.source} ${source(sources.theme)}</span></dd></div>
     </dl>
     ${review ? `<button class="adoption-open" type="button" aria-haspopup="dialog" aria-label="${t.review} · ${h(id)}">${t.review}</button>` : ""}
+    <section class="deliveries">
+      <h3>${t.deliveries}</h3>
+      <div class="delivery-list"><p role="status">${t.plans}</p></div>
+    </section>
     <div class="repositories"></div>
   </article>`;
 }
@@ -97,10 +104,18 @@ function membershipCard(lang: Language, project: MembershipView, active: boolean
 function projectsHtml(lang: Language, access: Access, reviews: Set<string>, active?: MembershipView): string {
   const t = copy[lang];
   const ordered = active ? [active, ...access.memberships.filter(p => p !== active)] : access.memberships;
+  const offerings = new Map(ordered.flatMap(p => p.offerings.map(o => [o.id, o.name] as const)));
   return `<p class="revision">${t.revision} <code>${h(access.revision)}</code></p>
-    ${access.memberships.length ? `<label class="project-search">${t.search}
-      <input id="project-filter" type="search" autocomplete="off" spellcheck="false" disabled>
-    </label>
+    ${access.memberships.length ? `<div class="project-search">
+      <label for="project-filter">${t.search}</label>
+      <input id="project-filter" type="search" autocomplete="off" spellcheck="false">
+      ${offerings.size ? `<label for="offering-filter">${t.offering}</label>
+      <select id="offering-filter" autocomplete="off">
+        <option value="">${t.all}</option>
+        ${[...offerings].map(([id, name]) => `<option value="${h(id)}">${h(name)}</option>`).join("")}
+        <option value="-">${t.noOffering}</option>
+      </select>` : ""}
+    </div>
     <p id="project-status" role="status">${t.loading}</p>
     <button id="project-retry" type="button" hidden>${t.retry}</button>
     ${ordered.map(p => membershipCard(lang, p, p === active, reviews.has(p.id))).join("\n")}` : `<p>${t.noGrants}</p>`}`;
@@ -118,7 +133,8 @@ export function workspaceHtml(login: string, operator: boolean, params: URLSearc
   const theme = (mode === "navy" || mode === "light") && prefs.theme.choices.includes(mode) ? mode : prefs.theme.value;
   const t = copy[lang], labels = preferenceLabels[lang];
   const ignored = Object.values(prefs).some(p => p.ignored) || !!(asked && lang !== asked || mode && theme !== mode);
-  const section = sections.find(s => params.get("view") === s) ?? (params.has("item") ? "work" : prefs.view.value);
+  const section = sections.find(s => params.get("view") === s) ??
+    (params.has("item") ? "work" : params.has("delivery") ? "projects" : prefs.view.value);
   const otherTheme = theme === "light" ? "navy" : "light";
   const otherLang = lang === "de" ? "en" : "de";
   const projectParam = active ? "&amp;project=" + encodeURIComponent(active.id) : "";
@@ -221,8 +237,8 @@ code { font: .9em ui-monospace,monospace; color:var(--muted) }
 .offerings ul { display:flex; flex-wrap:wrap; list-style:none; padding:0; gap:.4rem 1.25rem }
 .offerings strong { color:var(--accent); font-size:.875rem; margin-inline-start:.25rem }
 .project-search { display:flex; align-items:center; gap:.5rem 1rem; flex-wrap:wrap; margin-top:1.25rem; font-weight:600; font-size:.9375rem }
-.project-search input,#project-retry { padding:.55rem .75rem; border-radius:.45rem; font:inherit }
-.project-search input { background:var(--tile); color:var(--fg); border:1px solid var(--muted); flex:1 1 14rem; min-width:0; font-weight:400 }
+.project-search input,.project-search select,#project-retry { padding:.55rem .75rem; border-radius:.45rem; font:inherit }
+.project-search input,.project-search select { background:var(--tile); color:var(--fg); border:1px solid var(--muted); flex:1 1 11rem; min-width:0; max-width:100%; font-weight:400 }
 #project-status:not(:empty),#project-retry { margin-top:.8rem }
 #project-retry { background:var(--accent); color:var(--accentFg); border:0; cursor:pointer }
 .repositories:not(:empty) { border-top:1px solid var(--line); padding-top:1rem }
@@ -237,6 +253,7 @@ ${WORK_CSS}
 ${PREFERENCES_CSS}
 ${SECURITY_CSS}
 ${ADOPTION_CSS}
+${DELIVERY_CSS}
 @media (max-width:48rem) {
   .layout { grid-template-columns:minmax(0,1fr) }
   nav { display:flex; flex-wrap:wrap; gap:.5rem }

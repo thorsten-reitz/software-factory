@@ -16,6 +16,7 @@ import { workspaceSecurity, type PolicyLoad, type ActionSelection } from "./work
 import { ScopeError } from "./workspace-scope-error.ts";
 import { workspacePrincipal } from "./workspace-access.ts";
 import { preferenceState } from "./workspace-preference-api.ts";
+import { deliveryRequest } from "./workspace-delivery-api.ts";
 import { historicalFact } from "./workspace-work-facts.ts";
 import { collectWork, historicalItem, projectWork, type QueueSources } from "./workspace-queue.ts";
 import { workspaceFacts, type WorkspaceFacts } from "./workspace-facts.ts";
@@ -264,7 +265,11 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
     return security.inspect({ project, repo, revision }, preview, undefined, selection);
   }
 
-  return { projects, item, work, projectSecurity };
+  function deliveries(req: Request, params: URLSearchParams, secret: (cfg: Config) => string) {
+    return deliveryRequest(current, req, params, secret);
+  }
+
+  return { projects, item, work, projectSecurity, deliveries };
 }
 
 async function readChoice(req: Request) {
@@ -294,6 +299,8 @@ export async function workspaceQuery(currentConfig: () => Config, req: Request, 
     return values[0] as string | undefined;
   };
   try {
+    if (url.pathname === "/workspace/deliveries")
+      return await reader.deliveries(req, url.searchParams, secret);
     if (url.pathname.startsWith("/workspace/answer/")) {
       return await answerRequest(currentConfig, req, url, secret, (input, submit) =>
         reader.work(secret, input.revision, queue, input.ref, {

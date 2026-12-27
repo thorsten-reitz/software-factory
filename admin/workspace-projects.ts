@@ -1,3 +1,5 @@
+import { DELIVERY_JS } from "./workspace-delivery-view.ts";
+
 // Render only the server's projection for this principal and map revision.
 // Search is local and ephemeral. No repository names or filters go into storage.
 export const PROJECTS_JS = `
@@ -27,23 +29,28 @@ export const PROJECTS_JS = `
     unreadable: "Temporarily unavailable. Its open work could not be read from GitHub.",
     incomplete: "Incomplete: unavailable repositories are not counted.",
   };
-  const { login, revision } = document.body.dataset;
+  const { login, revision, history:scope } = document.body.dataset;
   const cards = [...document.querySelectorAll("article[data-project]")];
   const search = document.getElementById("project-filter");
+  const offering = document.getElementById("offering-filter");
   const retry = document.getElementById("project-retry");
   const status = document.getElementById("project-status");
   let generation = 0, nextRefresh = 0;
   function filter() {
     const query = search.value.trim().toLowerCase();
     for (const card of cards) {
-      const names = card.querySelectorAll("h2, .repositories li strong");
-      card.hidden = ![...names].some(node => node.textContent.toLowerCase().includes(query));
+      const linked = [...card.querySelectorAll("[data-offering]")];
+      const matches = !offering?.value || (offering.value === "-" ? !linked.length :
+        linked.some(node => node.dataset.offering === offering.value));
+      const names = card.querySelectorAll("h2, .repositories li strong, .deliveries a, .offerings li");
+      card.hidden = !matches || ![...names].some(node => node.textContent.toLowerCase().includes(query));
     }
     status.textContent = cards.every(card => card.hidden) ? t.noMatch : "";
   }
   function purge() {
     ++generation;
     search.value = "";
+    if (offering) offering.value = "";
     search.disabled = true;
     for (const card of cards) {
       card.hidden = true;
@@ -112,7 +119,10 @@ export const PROJECTS_JS = `
       filter();
     } catch {
       if (current !== generation) return;
-      purge();
+      // Repository counts and local plans have independent availability.
+      for (const card of cards) card.querySelector(".repositories").replaceChildren();
+      search.disabled = false;
+      filter();
       status.textContent = t.unavailable;
       retry.hidden = false;
     }
@@ -122,6 +132,10 @@ export const PROJECTS_JS = `
   window.addEventListener("session-ended", purge);
   window.addEventListener("session-unavailable", () => { purge(); nextRefresh = 0; });
   window.addEventListener("session-validated", () => { if (Date.now() >= nextRefresh) load(); });
+  if (scope) {
+    offering?.addEventListener("change", filter);
+    ${DELIVERY_JS}
+  }
   load();
 })();
 `;
