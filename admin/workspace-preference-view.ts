@@ -105,7 +105,7 @@ window.workspacePreferences = (() => {
     item.repaint();
   }
   function leave(ref) {
-    if (item && ref === item.body.selection.ref) return;
+    if (item && ref && (ref === item.body.selection.ref || ref === item.alternate)) return;
     if (dialog.open) dialog.close();
     item = undefined;
     temporary = {};
@@ -302,8 +302,12 @@ window.workspacePreferences = (() => {
     app, leave, reload,
     get changed() { return refreshPage; },
     item(body, repaint) {
-      leave(body.selection.ref);
-      item = {body, repaint};
+      // Entering the Workbench can upgrade this item's link. Keep its
+      // original reference for Back, only until we leave the same item.
+      leave(body.requestedRef ?? body.selection.ref);
+      const previous = item?.body.selection.ref;
+      const alternate = previous === body.selection.ref ? item?.alternate : previous;
+      item = {body, repaint, alternate};
       const mode = display(), t = labels[mode.language];
       const control = button(t.title, () => open());
       control.dataset.action = "preferences";

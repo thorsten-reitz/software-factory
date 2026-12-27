@@ -1,10 +1,12 @@
 import { REVIEW_CSS, REVIEW_JS } from "./workspace-review-view.ts";
 import { CONTRIBUTION_JS } from "./workspace-contribution-view.ts";
+import { WORKBENCH_CSS, WORKBENCH_JS } from "./workspace-workbench-view.ts";
 
 // Inserted into WORK_JS. All labels, contexts and relations come from the
 // current scoped overview. Only the canonical item URL goes on the clipboard.
 export const DETAIL_CSS = `
 ${REVIEW_CSS}
+${WORKBENCH_CSS}
 body:has(#work-detail[open]) { overflow:hidden }
 .item-choices { display:grid; gap:.65rem; margin-top:1rem }
 .item-choices button { padding:.85rem 1rem; font:inherit; text-align:left; color:var(--accent); background:var(--soft); border:1px solid var(--line); border-radius:.6rem; cursor:pointer; overflow-wrap:anywhere }
@@ -68,6 +70,7 @@ body:has(#work-detail[open]) { overflow:hidden }
 export const DETAIL_JS = `
   ${REVIEW_JS}
   ${CONTRIBUTION_JS}
+  ${WORKBENCH_JS}
   function appendSource(card, item, verifiedDraft = false) {
     const draft = item.type === "draft";
     const kind = draft ? t.reason.draft : item.type === "pr" ? "GitHub Pull Request" : "GitHub Issue";
@@ -88,8 +91,12 @@ export const DETAIL_JS = `
   function renderDetail(root, selection, controls, offers) {
     const { item, project } = selection;
     const historical = item.group === "history";
+    const available = selection.source === "github" && ["issue","pr"].includes(item.type) && !!item.sourceRevision;
+    const editing = available && inWorkbench();
+    root.classList.toggle("workbench", editing);
     const d = lang === "de" ? {
       back: "Zurück zu „Meine Arbeit“", copy: "Link kopieren", copied: "Link kopiert.",
+      open: "Workbench öffnen", details: "Zurück zur Aufgabe",
       maximize: "Maximieren", restore: "Verkleinern", more: "Weitere Details",
       contexts: "Verknüpfte Projekte", assignedBy: "Quelle der Zuweisung",
       reference: "Schreibgeschützter Verweis auf eine offene Aufgabe außerhalb von „Meine Arbeit“.",
@@ -101,6 +108,7 @@ export const DETAIL_JS = `
       relation: { blocks: "Blockiert", blockedBy: "Blockiert durch", issue: "Zugehöriges Issue", pr: "Zugehöriger Pull Request" },
     } : {
       back: "Back to My Work", copy: "Copy link", copied: "Link copied.",
+      open: "Open Workbench", details: "Back to item",
       maximize: "Maximize", restore: "Restore", more: "Additional details",
       contexts: "Linked projects", assignedBy: "Assignment source",
       reference: "Read-only reference to an open item outside My Work.",
@@ -112,9 +120,10 @@ export const DETAIL_JS = `
       relation: { blocks: "Blocks", blockedBy: "Blocked by", issue: "Related issue", pr: "Related pull request" },
     };
     const tools = el("div", null, "item-tools");
-    const back = el("button", "← " + d.back), copy = el("button", d.copy);
+    const label = editing ? d.details : d.back;
+    const back = el("button", "← " + label), copy = el("button", d.copy);
     back.type = copy.type = "button";
-    back.setAttribute("aria-label", d.back);
+    back.setAttribute("aria-label", label);
     back.dataset.action = "back";
     copy.dataset.action = "copy";
     back.addEventListener("click", controls.back);
@@ -131,11 +140,12 @@ export const DETAIL_JS = `
     }
     resize(root.classList.contains("maximized"));
     expand.addEventListener("click", () => resize(extra.hidden));
-    tools.append(back, copy, expand);
+    tools.append(back, copy);
+    if (!editing) tools.append(expand);
     const result = el("div", null, "item-copy");
     result.setAttribute("role", "status");
     copy.addEventListener("click", async () => {
-      const url = controls.url(selection.ref);
+      const url = controls.url(selection.ref) + (editing ? "#workbench" : "");
       try {
         await navigator.clipboard.writeText(url);
         result.textContent = d.copied;
@@ -149,6 +159,15 @@ export const DETAIL_JS = `
       }
     });
 
+    const stamp = offers?.find(offer => offer.kind === "continue")?.stamp;
+    if (editing) return renderWorkbench(root, selection, tools, result, stamp);
+    if (available) {
+      const open = el("button", d.open, "workbench-open");
+      open.type = "button";
+      open.dataset.action = "workbench";
+      open.addEventListener("click", () => controls.workbench(selection.ref));
+      tools.append(open);
+    }
     const card = el("article", null, "item-card");
     const context = el("div", null, "item-context");
     if (item.contexts.length > 1) {
@@ -181,7 +200,6 @@ export const DETAIL_JS = `
     card.append(context, title);
     const decision = selection.source === "review";
     const restoreActions = decision ? showReview(card, selection, field) : actionBar(card, selection, offers);
-    const stamp = offers?.find(offer => offer.kind === "continue")?.stamp;
     if (stamp) window.workspaceSecurity?.mount(card, { project, repo:item.repo, ref:selection.ref, stamp }, lang, () => load());
     if (!decision) card.append(facts);
 

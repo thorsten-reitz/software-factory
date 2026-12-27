@@ -378,7 +378,7 @@ Open the configured URL and sign in. Use `factory-admin status` to check the ser
 
 ### Enable the optional workspace
 
-The workspace is off by default. GitHub establishes identity. A reviewed map on the factory host supplies explicit project grants. **Projects** shows the signed-in account’s roles, defaults and active revision. It reads [repository counts and clarification eligibility](workspace-map.md#verify-a-scoped-read) using the existing host GitHub credentials and requires a grant in every linked project. [My Work](workspace-map.md#use-my-work) is the default workspace view. It groups current decisions, waiting work and running jobs across those same repositories. Common Context and a live draft provider are still pending.
+The workspace is off by default. GitHub establishes identity. A reviewed map on the factory host supplies explicit project grants. **Projects** shows the signed-in account’s roles, defaults and active revision. It reads [repository counts and clarification eligibility](workspace-map.md#verify-a-scoped-read) using the existing host GitHub credentials and requires a grant in every linked project. [My Work](workspace-map.md#use-my-work) is the default workspace view. It groups current decisions, waiting work and running jobs across those same repositories. Open a GitHub item to [write a shared Workbench document](workbench-documents.md). Include the document store in protected host backups. Common Context and the separate Recent drafts provider are still pending.
 
 | Access on the host | Opening `/` | Opening `/workspace` |
 | --- | --- | --- |

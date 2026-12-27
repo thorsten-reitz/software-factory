@@ -297,7 +297,7 @@ export const CONTRIBUTION_JS = `
     panel.addEventListener("toggle", () => {
       if (!panel.isConnected || sessionGuard.closed) return;
       const url = new URL(location.href);
-      if (panel.open || url.hash === "#contributions") {
+      if (url.hash !== "#workbench" && (panel.open || url.hash === "#contributions")) {
         url.hash = panel.open ? "contributions" : "";
         window.history.replaceState(window.history.state, "", url);
       }

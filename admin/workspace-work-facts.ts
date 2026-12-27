@@ -98,6 +98,15 @@ export function workSnapshot(node: any): WorkFact | null {
   return node.state === "OPEN" ? fact : null;
 }
 
+// Return null if GitHub cannot establish the complete set of labels.
+export function factoryCompletion(cfg: Config, labels: any): boolean | null {
+  if (!complete(labels)) return null;
+  const names = labels.nodes.map((label: any) => label?.name);
+  if (!names.every((name: unknown) => typeof name === "string")) return null;
+  return names.includes(cfg.label) && names.includes("factory:done") &&
+    names.filter((name: string) => name.startsWith("factory:")).length === 1;
+}
+
 // One selected GitHub target after scope resolution. The caller also compares
 // the returned node ID with the bookmark and rechecks the current grants.
 export async function historicalFact(cfg: Config, repo: string, type: "issue" | "pr", number: number,
@@ -142,10 +151,7 @@ export async function historicalFact(cfg: Config, repo: string, type: "issue" | 
   if (data.nameWithOwner.toLowerCase() !== repo.toLowerCase() || node?.__typename !== kind || node.number !== number) return null;
   const fact = workSnapshot(node);
   if (!fact || fact.terminal) return fact;
-  if (type !== "issue" || !complete(node.labels)) return null;
-  const names = node.labels.nodes.map((label: any) => label?.name);
-  if (!names.every((name: unknown) => typeof name === "string") || !names.includes(cfg.label) ||
-      !names.includes("factory:done") || names.filter((name: string) => name.startsWith("factory:")).length !== 1) return null;
+  if (type !== "issue" || !factoryCompletion(cfg, node.labels)) return null;
   const done = node.timelineItems?.nodes?.findLast((e: any) => e?.label?.name === "factory:done");
   return { ...fact, terminal: "completed", stage: "done", since: sourceTime(done?.createdAt) ?? fact.sourceRevision ?? null };
 }

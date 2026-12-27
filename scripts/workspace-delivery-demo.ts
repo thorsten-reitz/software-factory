@@ -1,4 +1,4 @@
-// Disposable OFF workspace. Only plans, links and synthetic decisions can change. No runner,
+// Disposable OFF workspace. Only plans, links, drafts and synthetic decisions can change. No runner,
 // production map, GitHub access or operator surface is attached.
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -16,7 +16,7 @@ import type { WorkspaceMap } from "../admin/workspace-map.ts";
 import { activateWorkspace, previewWorkspace, projectGenerations } from "../admin/workspace-store.ts";
 import { loadConfig } from "../runner/config.ts";
 
-// R#7 and S#7 are distinct. Closed S#7 is absent from the actionable queue.
+// R#7 and S#7 are distinct. S#7 is open only in the Workbench walkthrough.
 const r = "off-demo/r", s = "off-demo/s";
 function issue(repo: string, number: number, title: string, closed = false): ContributionSource {
   return {
@@ -32,8 +32,10 @@ if (import.meta.main) {
   const roles = ["contributor", "owner", "auditor", "operator", "mixed"];
   const sessionScenarios = ["sessions", "revoke-sessions", "unavailable-sessions", "partial-sessions"];
   const assessmentScenarios = ["assessment", "lost-decision", "stale-decision", "revoke-assessment", "unavailable-assessment"];
+  const documentScenarios = ["workbench", "unavailable-document", "failed-document",
+    "lost-document", "stale-document", "revoke-document"];
   const scenarios = ["normal", "lost-response", "revoke", "unavailable", "links", "lost-link", "revoke-shared",
-    "handover", "revoke-handover", ...sessionScenarios, ...assessmentScenarios];
+    "handover", "revoke-handover", ...sessionScenarios, ...assessmentScenarios, ...documentScenarios];
   if (!/^\d{1,5}$/.test(port) || Number(port) > 65535 || !roles.includes(role) || !scenarios.includes(scenario) || extra)
     throw new Error("Expected [port] [" + roles.join("|") + "] [" + scenarios.join("|") + "]");
 
@@ -41,9 +43,11 @@ if (import.meta.main) {
   const assessing = assessmentScenarios.includes(scenario);
   const sessions = assessing || sessionScenarios.includes(scenario);
   const handover = sessions || scenario === "handover" || scenario === "revoke-handover";
-  const linking = handover || ["links", "lost-link", "revoke-shared"].includes(scenario);
+  const workbench = documentScenarios.includes(scenario);
+  const start = workbench ? "/workspace?view=work&project=road-network" : "/workspace?view=projects";
+  const linking = handover || workbench || ["links", "lost-link", "revoke-shared"].includes(scenario);
   const sources = linking ? [
-    issue(r, 4, "Validate geometry"), issue(r, 7, "Publish roads"), issue(s, 7, "Review topology", true),
+    issue(r, 4, "Validate geometry"), issue(r, 7, "Publish roads"), issue(s, 7, "Review topology", !workbench),
   ] : [];
   const root = mkdtempSync(join(tmpdir(), "sf-delivery-demo-"));
   process.on("exit", () => rmSync(root, { recursive: true, force: true }));
@@ -112,7 +116,8 @@ if (import.meta.main) {
   // Populate read-only examples through the same service used by an editor.
   // This is fixture setup before the browser connects. The HTTP adapter
   // below always binds requests to the role supplied on the command line.
-  if (linking && (sessions || role === "auditor" || role === "mixed" || scenario === "revoke-shared" || scenario === "revoke-handover")) {
+  if (linking && (workbench || sessions || role === "auditor" || role === "mixed" ||
+      scenario === "revoke-shared" || scenario === "revoke-handover")) {
     const path = "https://demo.invalid" + links + "?revision=" + revision + "&project=" + roads + "&delivery=" + delivery.id;
     const headers = { "x-forwarded-user": "demo-owner" };
     async function link(repo: string, specification: boolean) {
@@ -140,23 +145,35 @@ if (import.meta.main) {
       const origin = "http://" + req.headers.host;
       const url = new URL(req.url!, origin);
       if (url.origin === origin && url.pathname === "/" && req.method === "GET")
-        return res.writeHead(303, { location: "/workspace?view=projects" }).end();
+        return res.writeHead(303, { location: start }).end();
       if (url.origin !== origin || (url.pathname !== "/workspace" && !url.pathname.startsWith("/workspace/")))
         return res.writeHead(404).end();
+      const isDocument = workbench && url.pathname === "/workspace/document";
       const headers = new Headers({ "x-forwarded-user": login });
       let body: string | undefined;
       if (req.method === "POST") {
-        if ((url.pathname !== plans && url.pathname !== links && !(example && url.pathname === assessment)) ||
+        if ((url.pathname !== plans && url.pathname !== links && !(example && url.pathname === assessment) && !isDocument) ||
             req.headers.origin !== origin) return res.writeHead(403).end();
         headers.set("origin", "https://" + cfg.admin!.domain);
         headers.set("x-csrf-token", String(req.headers["x-csrf-token"] ?? ""));
         headers.set("content-type", String(req.headers["content-type"] ?? ""));
+        const limit = isDocument ? 6 * 256 * 1024 + 1024 : 192 * 1024;
         body = "";
         for await (const chunk of req.setEncoding("utf8")) {
           body += chunk;
-          if (body.length > 192 * 1024) return res.writeHead(413).end();
+          if (body.length > limit) return res.writeHead(413).end();
         }
       } else if (req.method !== "GET") return res.writeHead(403).end();
+      if (simulate && isDocument) {
+        if (scenario === "unavailable-document" || (scenario === "failed-document" && req.method === "POST")) {
+          simulate = false;
+          return res.writeHead(503).end();
+        }
+        if (scenario === "stale-document" && req.method === "POST") {
+          simulate = false;
+          sources.find(f => f.repo === r && f.number === 7)!.sourceRevision = "2026-11-10T09:00:00.000Z";
+        }
+      }
       if (simulate && example && scenario === "stale-decision" && url.pathname === assessment && req.method === "POST") {
         simulate = false;
         const { id, owner, kind, name, criteria, revision: base } = example.goal;
@@ -170,7 +187,8 @@ if (import.meta.main) {
         const history = url.pathname === "/workspace/delivery-sessions";
         if ((history && scenario === "unavailable-sessions") || (url.pathname === assessment &&
             (scenario === "unavailable-assessment" || (scenario === "lost-decision" && req.method === "POST"))) ||
-            (url.pathname === links && scenario === "lost-link" && req.method === "POST")) {
+            (url.pathname === links && scenario === "lost-link" && req.method === "POST") ||
+            (isDocument && scenario === "lost-document" && req.method === "POST")) {
           simulate = false;
           return res.writeHead(503).end();
         }
@@ -178,7 +196,8 @@ if (import.meta.main) {
         const revokeLinks = (scenario === "revoke-shared" || scenario === "revoke-handover") &&
           url.pathname === links && url.searchParams.has("delivery");
         if (revokeLinks || (history && scenario === "revoke-sessions" && url.searchParams.has("session")) ||
-            (url.pathname === assessment && scenario === "revoke-assessment")) {
+            (url.pathname === assessment && scenario === "revoke-assessment") ||
+            (isDocument && scenario === "revoke-document" && req.method === "POST")) {
           simulate = false;
           draft.memberships = draft.memberships.filter(m => m.login !== login || m.project !== shared);
           publish();
@@ -201,7 +220,7 @@ if (import.meta.main) {
   server.listen(Number(port), "127.0.0.1", () => {
     const address = server.address();
     if (address && typeof address !== "string")
-      console.log("OFF deliveries (" + role + ", " + scenario + ") http://127.0.0.1:" + address.port + "/workspace?view=projects");
+      console.log("OFF deliveries (" + role + ", " + scenario + ") http://127.0.0.1:" + address.port + start);
   });
   for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => server.close());
 }
