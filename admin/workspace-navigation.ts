@@ -108,7 +108,9 @@ export const NAVIGATION_JS = `
       if (filter) url.searchParams.set("project", filter);
     }
     remember();
-    const state = {scope, list:history.state?.list, editing};
+    // The item details already own the list filters on the previous entry.
+    // Never carry search terms or project names into a Workbench return.
+    const state = editing ? {scope, editing} : {scope, list:history.state?.list, editing};
     if (replace) history.replaceState(state, "", url);
     else history.pushState(state, "", url);
     route();
@@ -125,6 +127,7 @@ export const NAVIGATION_JS = `
   const controls = {back, open:id => navigate(id), switchProject:id => navigate(id, true), url:sharedUrl,
     workbench:id => navigate(id, false, true)};
   function detailMessage(message, retry) {
+    if (!retry && history.state?.position) history.replaceState(null, "");
     if (retry) suspendWorkbench();
     else clearWorkbench();
     page.classList.remove("workbench");

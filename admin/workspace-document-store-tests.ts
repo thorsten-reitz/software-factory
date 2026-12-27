@@ -4,6 +4,10 @@ import { existsSync, linkSync, mkdirSync, mkdtempSync, readdirSync, readFileSync
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { fingerprint } from "../runner/security-action-storage.ts";
+import { canonicalJSON } from "../runner/security-catalogue.ts";
+import { sourceRecord } from "../runner/security-provenance.ts";
+import { derived, type Pin } from "./workspace-context-store.ts";
 import { documentStore, validDocumentText, type DocumentIdentity } from "./workspace-document-store.ts";
 import { ScopeError } from "./workspace-scope-error.ts";
 
@@ -24,8 +28,76 @@ function fixture(t: TestContext) {
   const save = (input = first, actor = "Sam") => open().save(actor, map, [project], input, () => {});
   const root = join(dir, "workspace-documents");
   const files = () => join(root, readdirSync(root)[0]);
-  return { dir, root, files, map, project, first, second, open, save, lock: join(dir, ".workspace-activating") };
+  return { dir, root, files, map, project, identity, first, second, open, save, lock: join(dir, ".workspace-activating") };
 }
+
+function withSources(t: TestContext) {
+  const f = fixture(t);
+  const origin = { ...f.identity, number: 8, sourceId: "issue-r8" };
+  const records = Array.from({ length: 32 }, (_, i) => sourceRecord({
+    id: fingerprint(origin), revision: new Date(Date.parse(f.first.sourceRevision) + i).toISOString(),
+    scope: { repo: "off/r", issue: 7, projects: ["roads"] }, authority: "github", content: "protected source " + i,
+    handling: { categories: [], obligations: ["workspace-only", "review-required"], audiences: [], destinations: [] },
+  }));
+  const lineage = (change: typeof f.first, count = records.length) => {
+    const pin: Pin = { origin, projects: [f.project], pinned: null, versions: records.slice(0, count) };
+    return derived(f.identity, [pin], "document", String(change.base + 1), change.text)!;
+  };
+  const write = (change: typeof f.first, record = lineage(change)) =>
+    f.open().save("Sam", f.map, [f.project], change, () => {}, () => record);
+  return { ...f, write, lineage, path: () => join(f.files(), "index.json") };
+}
+
+test("#205 upgrade an existing draft and share one immutable input list across autosaves", t => {
+  const { open, save, write, first, second, lineage, path } = withSources(t);
+  const original = save().state.document;
+  assert.equal(JSON.parse(readFileSync(path(), "utf8")).index.inputs, undefined);
+  write(second);
+  const length = readFileSync(path()).length;
+  const third = { ...second, base: 2, requestId: randomUUID(), text: "Third draft" };
+  const latest = write(third).state;
+  const bytes = readFileSync(path(), "utf8");
+  assert.ok(Buffer.byteLength(bytes) - length < 1200);
+  const { entries, inputs } = JSON.parse(bytes).index;
+  assert.deepEqual(Object.keys(inputs), [entries[1].lineage.inputs]);
+  assert.equal(entries[2].lineage.inputs, entries[1].lineage.inputs);
+  assert.deepEqual(inputs[entries[1].lineage.inputs], lineage(second).inputs);
+  assert.notEqual(entries[2].lineage.fingerprint, entries[1].lineage.fingerprint);
+  assert.doesNotMatch(bytes, /Third draft|protected source/);
+  assert.doesNotMatch(JSON.stringify(latest), /inputs|lineage|recordDigest/);
+  assert.deepEqual(open().read(1, (_, head) => assert.deepEqual(head, lineage(third)))!.document, original);
+  assert.deepEqual(open().read(), latest);
+  assert.deepEqual(save(first), { state: latest, replayed: true });
+});
+
+test("#205 a new input set may only retain or tighten the restrictions of prior versions", t => {
+  const { open, save, write, first, second, lineage, path } = withSources(t);
+  write(first, lineage(first, 2));
+  assert.throws(() => write(second, lineage(second, 1)), /unavailable/);
+  assert.throws(() => save(second), /unavailable/);
+  assert.throws(() => write(second, { ...lineage(second), fingerprint: fingerprint("different") }), /unavailable/);
+  write(second);
+  const original = readFileSync(path(), "utf8");
+  const { binding, index } = JSON.parse(original);
+  const firstKey = index.entries[0].lineage.inputs, lastKey = index.entries[1].lineage.inputs;
+  assert.notEqual(firstKey, lastKey);
+  assert.deepEqual(open().read(1)!.document.text, first.text);
+  // Even an otherwise consistent index must reject missing, substituted
+  // and unreferenced inputs, as well as relaxed handling or history.
+  for (const breakIndex of [
+    (i: typeof index) => delete i.inputs[lastKey],
+    (i: typeof index) => i.inputs[lastKey].pop(),
+    (i: typeof index) => i.entries[1].lineage.inputs = firstKey,
+    (i: typeof index) => i.entries[1].lineage.handling.destinations.push("external"),
+    (i: typeof index) => { [i.entries[0].lineage.inputs, i.entries[1].lineage.inputs] = [lastKey, firstKey]; },
+  ]) {
+    const changed = structuredClone(index);
+    breakIndex(changed);
+    writeFileSync(path(), canonicalJSON({ binding, index: changed, digest: fingerprint([binding, changed]) }));
+    assert.throws(() => open().read(), /unavailable/);
+    assert.throws(() => write(second), /unavailable/);
+  }
+});
 
 test("#204 retain exact Markdown and scoped authorship, load only the selected immutable version", t => {
   const { open, first, second, save, root, files } = fixture(t);

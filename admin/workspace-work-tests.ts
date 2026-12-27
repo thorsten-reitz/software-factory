@@ -35,6 +35,7 @@ function tab(initial = "https://factory.example.org/workspace", saved: unknown =
     hidden = false;
     disabled = false;
     readOnly = false;
+    scrollTop = 0;
     selectionStart = 0;
     selectionEnd = 0;
     setSelectionRange(start: number, end: number) { this.selectionStart = start; this.selectionEnd = end; }
@@ -77,7 +78,8 @@ function tab(initial = "https://factory.example.org/workspace", saved: unknown =
   get("assignment").value = "all";
   active = get("refresh");
   const identity = { login: "alice", revision: "v1", history: "alice-v1" };
-  const location = { origin: "https://factory.example.org", href: initial };
+  const assigned: string[] = [];
+  const location = { origin: "https://factory.example.org", href: initial, assign: (url: string) => assigned.push(url) };
   const entries = [{ url: initial, state: saved }];
   const history = {
     get state() { return entries.at(-1)!.state; },
@@ -114,6 +116,8 @@ function tab(initial = "https://factory.example.org/workspace", saved: unknown =
     if (url.startsWith("/workspace/document?")) {
       assert.match(url, /^\/workspace\/document\?revision=v1&ref=[a-zA-Z0-9_-]+&scope=alice-v1(?:&version=\d+)?$/);
       documents.push(init);
+    } else if (url.startsWith("/workspace/context?")) {
+      assert.match(url, /^\/workspace\/context\?revision=v1&ref=[a-zA-Z0-9_-]+&scope=alice-v1$/);
     } else if (url.startsWith("/workspace/review?")) {
       assert.match(url, /^\/workspace\/review\?revision=v1&ref=[a-zA-Z0-9_-]+&scope=alice-v1$/);
       decisions.push(init);
@@ -136,7 +140,14 @@ function tab(initial = "https://factory.example.org/workspace", saved: unknown =
   );
   return {
     get, requests, urls, history, location, projects, decisions, copied: () => clipboard, state: () => ({ active, y, restarts }),
-    back: history.back, preferenceCalls, documents,
+    back: history.back, preferenceCalls, documents, assigned,
+    follow(link: Node) {
+      const event = new Event("click", {cancelable:true});
+      Object.defineProperty(event, "target", { value:link });
+      link.focus();
+      get("detail").querySelector(".workbench-body").dispatchEvent(event);
+      assert.ok(event.defaultPrevented);
+    },
     event: (name: string) => win.dispatchEvent(new Event("session-" + name)),
     rows: (id = "decisions") => get(id).querySelectorAll("li[data-key]"),
     async fail(status: number) {
@@ -472,6 +483,120 @@ test("Workbench link upgrades preserve this item's temporary settings and Back r
   assert.equal(panel.lang, "de");
   assert.equal(panel.dataset.theme, "navy");
   assert.ok(panel.querySelector(".workbench-open"));
+});
+
+test("#205 following a connection waits for confirmation and restores only anonymous positions for that version", async () => {
+  const initial = "https://factory.example.org/workspace?item=" + b.ref + "#workbench";
+  const w = tab(initial);
+  const panel = w.get("detail");
+  await w.show([], workbenchItem);
+  await w.show([], documentState(0, "", {anchor:"empty"}));
+  const editor = panel.querySelector(".workbench-editor");
+  editor.value = "private text of draft";
+  editor.fire("input");
+  editor.setSelectionRange(2, 6);
+  editor.scrollTop = 112;
+  panel.scrollTop = 330;
+  panel.querySelector(".workbench-assistant").open = false;
+  const deliveries = panel.querySelector(".contributions");
+  deliveries.open = true;
+  const link = panel.querySelector(".item-links").querySelector("a");
+  link.href = "/workspace?view=projects&project=b&delivery=private-delivery";
+  deliveries.append(link);
+  w.follow(link);
+  assert.equal(w.assigned.length, 0);
+  assert.equal(w.documents.at(-1)?.method, "POST");
+  const confirmed = documentState(1, editor.value, {anchor:"current"});
+  await w.show([], confirmed);
+  assert.deepEqual(w.assigned, ["https://factory.example.org" + link.href]);
+  assert.doesNotMatch(JSON.stringify(w.history.state), /private|csrf|project|Alpha|Beta|draft|repo|2026/);
+  assert.ok(!JSON.stringify(w.history.state).includes(b.ref));
+  for (const anchor of ["current", "changed"]) {
+    const back = tab(initial, w.history.state);
+    await back.show([], workbenchItem);
+    const detail = back.get("detail"), field = detail.querySelector(".workbench-editor");
+    const links = detail.querySelector(".contributions");
+    assert.equal(field.value, "");
+    assert.equal(links.open, false);
+    await back.show([], {...confirmed, anchor});
+    if (anchor === "current") {
+      assert.deepEqual([field.selectionStart, field.selectionEnd, field.scrollTop, detail.scrollTop], [2, 6, 112, 330]);
+      assert.equal(links.open, true);
+      assert.equal(back.state().active, links.querySelector("summary"));
+      assert.equal(detail.querySelector(".workbench-assistant").open, false);
+    } else {
+      assert.equal(links.open, false);
+      assert.equal(field.selectionEnd, 0);
+    }
+  }
+});
+
+test("#205 context notes need their own explicit save or discard before a source hop", async () => {
+  const url = "https://factory.example.org/workspace?item=" + b.ref + "#workbench";
+  const w = tab(url);
+  const panel = w.get("detail");
+  await w.show([], workbenchItem);
+  await w.show([], documentState(1, "document text", {anchor:"confirmed"}));
+  const connections = panel.querySelector(".context-panel");
+  connections.open = true;
+  connections.fire("toggle");
+  await w.show([], {ref:b.ref, project:"b", editable:true, token:"csrf-notes", version:3,
+    decisions:"", question:"", connections:[], repositories:[], sources:[
+      {type:"issue", ref:other.ref, repo:"other", number:7, pinned:"private-pin", sourceRevision:"private-pin", title:"Private item"},
+    ]});
+  const notes = panel.querySelector(".context-notes");
+  notes.open = true;
+  const question = notes.querySelector(".context-question");
+  question.value = "private question";
+  question.fire("input");
+  const link = connections.querySelector(".context-source");
+  w.follow(link);
+  assert.equal(w.assigned.length, 0);
+  assert.equal(w.documents.length, 1);
+  assert.equal(question.value, "private question");
+  assert.match(panel.querySelector(".workbench-stay").textContent, /Save or discard/);
+  notes.querySelector(".context-discard").fire("click");
+  w.follow(link);
+  await new Promise(resolve => setImmediate(resolve));
+  assert.deepEqual(w.assigned, ["https://factory.example.org/workspace?item=" + other.ref + "#workbench"]);
+  assert.doesNotMatch(JSON.stringify(w.history.state), /private|other|csrf|document text/i);
+  const revoked = tab(url, w.history.state);
+  await revoked.fail(404);
+  assert.equal(revoked.history.state, null);
+  assert.equal(revoked.get("detail").querySelectorAll(".context-panel").length, 0);
+});
+
+test("#205 a failed, conflicting or overtaken save cannot navigate away from local edits", async t => {
+  for (const reason of ["lost", "conflict", "editing", "revoked"]) {
+    const w = tab("https://factory.example.org/workspace?item=" + b.ref + "#workbench");
+    t.after(() => w.event("ended"));
+    const panel = w.get("detail");
+    await w.show([], workbenchItem);
+    await w.show([], documentState(0, "", {anchor:"blank"}));
+    const editor = panel.querySelector(".workbench-editor");
+    editor.value = "my first edit";
+    editor.fire("input");
+    const link = panel.querySelector(".item-links").querySelector("a");
+    link.href = "/workspace?item=" + other.ref + "#workbench";
+    w.follow(link);
+    if (reason === "lost") await w.fail(503);
+    if (reason === "conflict") await w.show([], documentState(1, "other", {conflict:"version"}), 412);
+    if (reason === "editing") {
+      editor.value = "editing while saving";
+      editor.fire("input");
+      await w.show([], documentState(1, "my first edit"));
+    }
+    if (reason === "revoked") {
+      w.event("ended");
+      await w.show([], documentState(1, editor.value));
+      assert.equal(panel.children.length, 0);
+    } else {
+      assert.equal(panel.querySelector(".workbench-stay").hidden, false);
+      assert.equal(editor.value, reason === "editing" ? "editing while saving" : "my first edit");
+    }
+    assert.equal(w.assigned.length, 0);
+    assert.equal(w.history.state, null);
+  }
 });
 
 test("Workbench keeps later edits through a lost save response and checks a superseded replay", async () => {

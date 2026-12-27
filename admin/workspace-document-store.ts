@@ -7,6 +7,8 @@ import { regular } from "../runner/archive-files.ts";
 import { GITHUB_LOGIN } from "../runner/issues.ts";
 import { fingerprint, syncDirectory } from "../runner/security-action-storage.ts";
 import { canonicalJSON } from "../runner/security-catalogue.ts";
+import { digest } from "../runner/security-manifest.ts";
+import type { ProvenanceRecord, SourceRef } from "../runner/security-provenance.ts";
 import { sourceKey, uuid, validRevision, validSource } from "./workspace-contribution-store.ts";
 import { ScopeError } from "./workspace-scope-error.ts";
 
@@ -19,8 +21,9 @@ export type DocumentVersion = { version: number; sourceRevision: string; author:
 export type DocumentState = {
   projects: BoundProject[]; document: DocumentVersion & { text: string }; history: DocumentVersion[];
 };
-type Entry = DocumentVersion & { key: string; request: string; mapRevision: string; repin: boolean };
-type Index = { projects: BoundProject[]; entries: Entry[] };
+type StoredLineage = Omit<ProvenanceRecord, "inputs"> & { inputs: string };
+type Entry = DocumentVersion & { key: string; request: string; mapRevision: string; repin: boolean; lineage?: StoredLineage };
+type Index = { projects: BoundProject[]; entries: Entry[]; inputs?: Record<string, SourceRef[]> };
 
 export class DocumentError extends Error {
   readonly code: "replay";
@@ -42,6 +45,24 @@ function check(ok: unknown): asserts ok {
   if (!ok) throw new ScopeError("unavailable");
 }
 
+// Every revision retains the restrictions of all previous inputs. This
+// also makes the current head sufficient to authorise a historical read.
+function checkInputs(refs: SourceRef[], previous: SourceRef[] = []) {
+  check(Array.isArray(refs) && refs.length > 0 && refs.length <= 256);
+  const seen = new Set<string>();
+  for (const ref of refs) {
+    check(ref && Object.keys(ref).length === 4 && hash(ref.id) && hash(ref.fingerprint) &&
+      hash(ref.recordDigest) && typeof ref.revision === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,127}$/.test(ref.revision));
+    seen.add(fingerprint(ref));
+  }
+  check(seen.size === refs.length && previous.every(ref => seen.has(fingerprint(ref))));
+}
+
+function headLineage(index: Index): ProvenanceRecord | undefined {
+  const row = index.entries.at(-1)?.lineage;
+  return row && { ...row, inputs: index.inputs![row.inputs] };
+}
+
 function union(projects: BoundProject[]) {
   const all = new Map<string, BoundProject>();
   for (const { id, generation } of projects) {
@@ -55,6 +76,15 @@ export function documentStore(dataDir: string, identity: DocumentIdentity) {
   const { project, generation, type } = identity;
   check(projectId(project) && uuid(generation) && validSource(identity));
   const binding = fingerprint(["workspace-document/v1", project, generation, sourceKey(identity)]);
+  const documentId = fingerprint(["document", project, generation, sourceKey(identity)]);
+  // Each save binds its own exact bytes. Many autosaves can share the
+  // same immutable list of contributors without repeating it in the index.
+  const stamp = (version: number, fingerprint: string, inputs: string): StoredLineage => ({
+    format: "factory-source/v1", kind: "note", id: documentId, revision: String(version), authority: "workspace",
+    scope: { repo: identity.repo.toLowerCase(), issue: identity.number, projects: [project] },
+    handling: { categories: [], obligations: ["workspace-only", "review-required"], audiences: [], destinations: [] },
+    fingerprint, inputs,
+  });
   const root = join(dataDir, "workspace-documents"), dir = join(root, binding);
   const path = join(dir, "index.json");
   const bound = (scope: BoundProject[]) => scope.some(p => p.id === project && p.generation === generation);
@@ -74,6 +104,8 @@ export function documentStore(dataDir: string, identity: DocumentIdentity) {
     const { index }: { index: Index } = JSON.parse(raw);
     check(Array.isArray(index.projects) && bound(index.projects) && Array.isArray(index.entries) && index.entries.length);
     const keys = new Set<string>();
+    const inputs: Record<string, SourceRef[]> = {};
+    let last: string | undefined;
     const entries = index.entries.map((row, i) => {
       const { key, request, mapRevision, repin, at } = row;
       check(hash(key) && !keys.has(key) && hash(request) && uuid(mapRevision) && typeof repin === "boolean" &&
@@ -81,9 +113,23 @@ export function documentStore(dataDir: string, identity: DocumentIdentity) {
         typeof at === "string" && Number.isFinite(Date.parse(at)) && new Date(at).toISOString() === at &&
         (!i || repin || row.sourceRevision === index.entries[i - 1].sourceRevision));
       keys.add(key);
-      return { ...metadata(row), key, request, mapRevision, repin };
+      let lineage;
+      if (row.lineage) {
+        const id = row.lineage.inputs;
+        check(hash(id) && hash(row.lineage.fingerprint) && index.inputs);
+        if (id !== last) {
+          const refs = index.inputs[id];
+          check(Array.isArray(refs) && !inputs[id] && fingerprint(refs) === id);
+          checkInputs(refs, last ? inputs[last] : []);
+          inputs[id] = refs;
+          last = id;
+        }
+        lineage = stamp(row.version, row.lineage.fingerprint, id);
+      } else check(!last);
+      return { ...metadata(row), key, request, mapRevision, repin, ...(lineage && { lineage }) };
     });
-    const clean = { projects: union(index.projects), entries };
+    // #204 indexes without any pinned source retain their original encoding.
+    const clean = { projects: union(index.projects), entries, ...(last && { inputs }) };
     check(raw === encode(clean));
     return clean;
   }
@@ -91,15 +137,16 @@ export function documentStore(dataDir: string, identity: DocumentIdentity) {
   function state(index: Index, row: Entry): DocumentState {
     const text = regular(join(dir, row.key + ".md"), bodyLimit, true).data.toString("utf8");
     check(validDocumentText(text) && request(row.key, row.version - 1, row.sourceRevision, row.repin, text) === row.request);
+    if (row.lineage) check(row.lineage.fingerprint === digest(text));
     return { projects: index.projects, document: { ...metadata(row), text }, history: index.entries.map(metadata) };
   }
 
-  function read(version?: number, recheck?: (scope: BoundProject[]) => void): DocumentState | undefined {
+  function read(version?: number, recheck?: (scope: BoundProject[], lineage?: ProvenanceRecord) => void): DocumentState | undefined {
     if (version !== undefined && (!Number.isSafeInteger(version) || version < 1)) return;
     try {
       const index = load();
       if (!index) return;
-      recheck?.(index.projects);
+      recheck?.(index.projects, headLineage(index));
       const row = index.entries[(version ?? index.entries.length) - 1];
       return row && state(index, row);
     } catch (error) {
@@ -109,7 +156,8 @@ export function documentStore(dataDir: string, identity: DocumentIdentity) {
   }
 
   function save(author: string, mapRevision: string, projects: BoundProject[], input: DocumentChange,
-                recheck: (scope: BoundProject[]) => void): { state: DocumentState; replayed: boolean; conflict?: boolean } {
+                recheck: (scope: BoundProject[], lineage?: ProvenanceRecord) => void,
+                derive?: () => ProvenanceRecord | undefined): { state: DocumentState; replayed: boolean; conflict?: boolean } {
     const { requestId, base, text, sourceRevision, repin } = input;
     check(login(author) && uuid(mapRevision) && uuid(requestId) && Number.isSafeInteger(base) && base >= 0 &&
       validDocumentText(text) && validRevision(type, sourceRevision) && typeof repin === "boolean" && bound(projects));
@@ -119,10 +167,11 @@ export function documentStore(dataDir: string, identity: DocumentIdentity) {
     try { mkdirSync(lock, { mode: 0o700 }); }
     catch { throw new ScopeError("unavailable"); }
     try {
-      const index = load() ?? { projects: [], entries: [] };
+      const index: Index = load() ?? { projects: [], entries: [] };
       const scope = union([...index.projects, ...projects]);
-      recheck(scope);
       const head = index.entries.at(-1);
+      const inherited = headLineage(index);
+      recheck(scope, inherited);
       const previous = index.entries.find(e => e.key === key);
       if (previous && previous.request !== receipt) throw new DocumentError("replay");
       if (!head && base) throw new ScopeError("stale");
@@ -133,9 +182,19 @@ export function documentStore(dataDir: string, identity: DocumentIdentity) {
           return { state: current, replayed: false, conflict: true };
       }
 
+      const lineage = derive?.();
+      let packed;
+      if (lineage) {
+        checkInputs(lineage.inputs, inherited?.inputs);
+        const id = fingerprint(lineage.inputs);
+        check(!index.inputs?.[id] || id === head?.lineage?.inputs);
+        packed = stamp(base + 1, digest(text), id);
+        check(canonicalJSON({ ...lineage, inputs: id }) === canonicalJSON(packed));
+        (index.inputs ??= {})[id] = lineage.inputs;
+      } else check(!inherited);
       const row = { version: base + 1, author, sourceRevision, at: new Date().toISOString(), key, request: receipt,
-        mapRevision, repin };
-      const next = { projects: scope, entries: [...index.entries, row] };
+        mapRevision, repin, ...(packed && { lineage: packed }) };
+      const next = { ...index, projects: scope, entries: [...index.entries, row] };
       const encoded = encode(next);
       check(Buffer.byteLength(encoded) <= indexLimit);
       const staging = join(lock, "document"), file = key + ".md";
@@ -145,7 +204,7 @@ export function documentStore(dataDir: string, identity: DocumentIdentity) {
       writeFileSync(join(staging, "index.json"), encoded, options);
       syncDirectory(staging);
       if (!head) mkdirSync(root, { recursive: true, mode: 0o700 });
-      recheck(scope);
+      recheck(scope, lineage);
       if (!head) {
         renameSync(staging, dir);
         syncDirectory(root);
@@ -164,5 +223,5 @@ export function documentStore(dataDir: string, identity: DocumentIdentity) {
       throw new ScopeError("unavailable");
     } finally { rmSync(lock, { recursive: true, force: true }); }
   }
-  return { read, save };
+  return { read, save, projects: () => load()?.projects ?? [] };
 }

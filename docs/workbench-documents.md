@@ -4,6 +4,8 @@ In **My Work**, open a GitHub issue or pull request, choose the project if promp
 
 Each project has one shared Markdown document per original item. Your colleagues with access can read the saved text and earlier versions. Linking the same item to two deliveries leaves both links pointing to the same document. Items without a delivery work too. A different project has its own document even when it shares the repository.
 
+Expand [Sources, decisions and question](workbench-context.md) to pin another issue or pull request, record decisions or inspect a permitted session and its result. Following a workspace link saves ordinary edits first. Use Back to restore your place.
+
 ## Save and recover
 
 1. Type in **Document**. After one second of inactivity, the editor saves to the factory host. You can also choose **Save** or press Ctrl+S (Command+S on macOS) in the editor. Each version holds up to 256 KiB of UTF-8 text.
@@ -55,4 +57,4 @@ Deploy the admin code and refresh open tabs. No map migration, new credentials o
 
 Keep `dataDir/workspace-documents` private. The host stores immutable Markdown bodies and a per-document index with a fingerprint of the source identity, project lifetimes, version metadata and retry receipts. Each save adds a full body. Monitor disk usage and preserve the entire directory in a consistent backup with `dataDir/workspace-map`, `dataDir/admin/secret` and the delivery stores. Session archives alone cannot restore documents.
 
-If a save was interrupted, check the [workspace activation lock](workspace-map.md) and confirm no writer is running before moving a stale lock aside. Retry the original request. If the index or a referenced body is damaged, restore the matched backup before editing again. For a UI rollback, wait for pending saves to finish, restore the preceding admin build and refresh tabs. Keep the stored versions intact for the next upgrade.
+If a save was interrupted, check the [workspace activation lock](workspace-map.md) and confirm no writer is running before moving a stale lock aside. Retry the original request. If the index or a referenced body is damaged, restore the matched backup before editing again. Include `dataDir/workspace-context` with every backup of working documents. Follow the [context rollback procedure](workbench-context.md#verification-and-rollout) before reverting to a build that predates source pins.

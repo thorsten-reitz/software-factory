@@ -1181,10 +1181,10 @@ const documentDemo = (t: TestContext, scenario = "workbench", role = "contributo
   walkthrough(t, "workspace-delivery-demo.ts", "0", role, scenario);
 
 async function openWorkbench(page: Awaited<ReturnType<typeof documentDemo>>, issue = "r/issue/7",
-    language = "en", theme = "light", keyboard = false) {
+    language = "en", theme = "light", keyboard = false, project = "road-network") {
   const { url, navigate, evaluate, wait, enter, click } = page;
   const select = keyboard ? enter : click;
-  await navigate(url + "?view=work&project=road-network&lang=" + language + "&theme=" + theme);
+  await navigate(url + "?view=work&project=" + project + "&lang=" + language + "&theme=" + theme);
   const row = 'li[data-key="off-demo/' + issue + '"] .work-row';
   await wait(row);
   assert.equal(await evaluate('document.documentElement.style.fontSize = "200%", getComputedStyle(document.documentElement).fontSize'), "32px");
@@ -1416,4 +1416,183 @@ test("#204 revoke a shared grant during a save and revisit the old link", option
   assert.match(await evaluate('document.querySelector("#item-title").innerText'), /unavailable/);
   assert.equal(await evaluate('document.querySelectorAll(".workbench-body, #workbench-editor").length'), 0);
   assert.doesNotMatch(await evaluate("document.body.innerHTML + " + browserState), privateData);
+});
+
+type WorkbenchPage = Awaited<ReturnType<typeof documentDemo>>;
+const contextState = (state: string) => '.context-status[data-state="' + state + '"]';
+const pinnedLink = ".context-pins .context-source";
+const linkedPlan = ".workbench-context .contribution-links a";
+
+async function inspectSource(page: WorkbenchPage, repo: string, number: number, keyboard = false) {
+  const select = keyboard ? page.enter : page.click;
+  await select(".context-panel > summary");
+  await page.wait(contextState("ready"));
+  await select(".context-picker > summary");
+  await page.choose(".context-repo", repo);
+  await (keyboard ? page.tabTo : page.click)(".context-number");
+  await page.insertText(String(number));
+  await select(".context-inspect:enabled");
+  await page.wait(".context-candidate .context-pin:enabled");
+}
+
+for (const language of ["en", "de"]) for (const theme of ["light", "navy"]) {
+  test("#205 inspect, pin, compare and remove a source at 200% (" + language + ", " + theme + ")", options, async t => {
+    const page = await documentDemo(t, "stale-context");
+    const { wait, evaluate, enter, click } = page;
+    const keyboard = theme === "light", select = keyboard ? enter : click;
+    await openWorkbench(page, "r/issue/7", language, theme, keyboard);
+    await wait(documentState("empty"));
+    await inspectSource(page, "off-demo/r", 4, keyboard);
+    const text = (sel: string) => evaluate("document.querySelector(" + JSON.stringify(sel) + ").textContent");
+    assert.match(await text(".context-candidate"), /Validate geometry/);
+    await select(".context-pin");
+    await wait(pinnedLink);
+    assert.match(await text(".context-pinned"), /2026-11-09/);
+    await select(".context-refresh");
+    await wait(".context-review");
+    assert.match(await text(".context-pinned"), /2026-11-09/);
+    assert.match(await text(".context-current"), /2026-11-10/);
+    await select(".context-review");
+    await wait(".context-accept");
+    assert.match(await text(".context-pinned"), /2026-11-09/);
+    assert.ok(await evaluate('document.querySelector("#work-detail").scrollWidth <= document.querySelector("#work-detail").clientWidth + 1'));
+    await select(".context-accept");
+    await wait(contextState("saved"));
+    assert.match(await text(".context-pinned"), /2026-11-10/);
+    await select(".context-remove");
+    await wait(".context-ready:not(:has(.context-pins .context-source))");
+    assert.doesNotMatch(await evaluate(browserState), /Validate geometry|off-demo|2026-11-10|off-signs-v1/);
+  });
+}
+
+test("#205 an unconfirmed save prevents leaving the draft for a delivery", options, async t => {
+  const page = await documentDemo(t, "failed-document");
+  const { click, insertText, wait, evaluate } = page;
+  await openWorkbench(page);
+  await wait(documentState("empty"));
+  await click(".workbench-context .contributions > summary");
+  await wait(linkedPlan);
+  await click(editor);
+  await insertText("Keep this draft");
+  await click(linkedPlan);
+  await wait(".workbench-stay:not([hidden])");
+  await wait(documentState("error"));
+  assert.equal(await evaluate(draftValue), "Keep this draft");
+  assert.equal(await evaluate("location.hash"), "#workbench");
+  await click(".workbench-retry:not([hidden])");
+  await wait(documentState("saved"));
+});
+
+test("#205 a delayed pin response cannot reveal a revoked shared source", options, async t => {
+  const page = await documentDemo(t, "revoke-context");
+  const { wait, evaluate, navigate, click } = page;
+  const link = await openWorkbench(page);
+  await inspectSource(page, "off-demo/s", 7);
+  assert.match(await evaluate('document.querySelector(".context-candidate").textContent'), /Review topology/);
+  await page.clickAndWaitForLoad(".context-pin");
+  await wait('li[data-key="off-demo/r/issue/7"]');
+  const privateSource = /Review topology|off-demo\/s|shared-pilot|Topology check/;
+  assert.doesNotMatch(await evaluate("document.body.innerHTML + " + browserState), privateSource);
+  await navigate(link);
+  await click(".context-panel > summary");
+  await wait(contextState("ready"));
+  assert.equal(await evaluate('document.querySelectorAll(".context-pins .context-source").length'), 0);
+  assert.doesNotMatch(await evaluate("document.body.innerHTML + " + browserState), privateSource);
+});
+
+test("#205 reopen a decision and question on the same project only after a lost reply", options, async t => {
+  const page = await documentDemo(t, "failed-context");
+  const { click, insertText, wait, evaluate } = page;
+  const bookmark = await openWorkbench(page, "s/issue/7");
+  await wait(documentState("empty"));
+  await click(".context-panel > summary");
+  await click(".context-notes > summary");
+  const decision = "Review topology before publication <b id=unsafe>now</b>";
+  const question = "Who checks the crossings?";
+  await click(".context-decisions");
+  await insertText(decision);
+  await click(".context-question");
+  await insertText(question);
+  await click(".workbench-context .contributions > summary");
+  await click(linkedPlan);
+  await wait(".workbench-stay:not([hidden])");
+  assert.equal(await evaluate('document.querySelector(".context-question").value'), question);
+  await click(".context-save:enabled");
+  await wait(contextState("error"));
+  await click(".context-retry");
+  await wait(contextState("saved"));
+  assert.doesNotMatch(await evaluate(browserState), /before publication|crossings|Topology check/);
+  const other = await page.anotherBrowser();
+  await other.navigate(bookmark);
+  async function readNotes(browser: typeof other, expected: string[]) {
+    await browser.click(".context-panel > summary");
+    await browser.click(".context-notes > summary");
+    assert.deepEqual(await browser.evaluate('[".context-decisions",".context-question"].map(s => document.querySelector(s).value)'), expected);
+    assert.equal(await browser.evaluate('document.querySelectorAll("#unsafe").length'), 0);
+  }
+  await readNotes(other, [decision, question]);
+  // The other project has the same repository, issue number and GitHub node.
+  await openWorkbench(page, "s/issue/7", "en", "light", false, "shared-pilot");
+  assert.match(await evaluate('document.querySelector(".workbench-project").textContent'), /Shared pilot/);
+  await readNotes(page, ["", ""]);
+  assert.doesNotMatch(await evaluate("document.body.innerHTML + " + browserState), /before publication|crossings|Topology check/);
+});
+
+test("#205 return from a source and a delivery to the same saved edit, selection, scroll and task", options, async t => {
+  const page = await documentDemo(t, "context");
+  const { wait, click, evaluate, clickAndWaitForLoad, back, insertText } = page;
+  await openWorkbench(page);
+  await wait(documentState("empty"));
+  const location = await evaluate("location.href");
+  await inspectSource(page, "off-demo/r", 4);
+  await click(".context-pin");
+  await wait(pinnedLink);
+  const draft = "Plan\n" + "Road data\n".repeat(120);
+  await click(editor);
+  await insertText(draft);
+  await wait(documentState("dirty"));
+  await evaluate('document.activeElement.setSelectionRange(105, 114, "backward"); document.activeElement.scrollTop = 200');
+  async function checkReturn(panel: string) {
+    await back();
+    await wait(documentState("saved"));
+    await wait(panel + "[open] > summary:focus");
+    assert.equal(await evaluate("location.href"), location);
+    assert.equal(await evaluate(draftValue), draft);
+    assert.deepEqual(await evaluate('((e) => [e.selectionStart, e.selectionEnd, e.selectionDirection, e.scrollTop])(document.querySelector("#workbench-editor"))'),
+      [105, 114, "backward", 200]);
+    assert.doesNotMatch(await evaluate(browserState), /Road data|Publish roads|Road service release|Validate geometry|off-demo|off-signs-v1/);
+  }
+  await clickAndWaitForLoad(pinnedLink);
+  await wait(documentState("empty"));
+  assert.equal(await evaluate('document.querySelector("#item-title").textContent'), "Validate geometry");
+  await checkReturn(".context-panel");
+  await wait(pinnedLink);
+  await click(".workbench-context .contributions > summary");
+  await wait(linkedPlan);
+  assert.match(await evaluate('document.querySelector(".workbench-context .contribution-via").textContent'), /Road check.*v1/);
+  await clickAndWaitForLoad(linkedPlan);
+  await wait(linked + r7 + " .contribution-unlink"); // Direct and via the confirmed specification.
+  await wait(specList + specR1 + " .contribution-issue");
+  await click(openSessions);
+  await click(sessionR + " .session-select");
+  await wait(sessionR + " .session-attempts li:nth-child(2)");
+  await checkReturn(".contributions");
+});
+
+test("#205 inspect the permitted session, factory result and experiment without disclosing their private records", options, async t => {
+  const page = await documentDemo(t, "context");
+  const { click, wait, evaluate } = page;
+  await openWorkbench(page);
+  await wait(documentState("empty"));
+  await click(".context-panel > summary");
+  for (const kind of ["session", "result", "experiment"]) {
+    await click(".context-ready .context-" + kind);
+    await wait(".context-detail .context-back");
+    if (kind === "experiment")
+      assert.match(await evaluate('document.querySelector(".context-detail").textContent'), /Test road signs under low visibility/);
+    assert.doesNotMatch(await evaluate("document.body.innerHTML + " + browserState), /OFF_PRIVATE_|OFF_HANDOVER_SENTINEL|off-signs-v1/);
+    assert.doesNotMatch(await evaluate(browserState), /Compare road signs|low visibility|off-demo|Publish roads/);
+    await click(".context-detail .context-back");
+    await wait(contextState("ready"));
+  }
 });

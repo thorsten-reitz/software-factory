@@ -1,4 +1,4 @@
-// Disposable OFF workspace. Only plans, links, drafts and synthetic decisions can change. No runner,
+// Disposable OFF workspace. Only plans, links, drafts, context and synthetic decisions can change. No runner,
 // production map, GitHub access or operator surface is attached.
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -34,16 +34,18 @@ if (import.meta.main) {
   const assessmentScenarios = ["assessment", "lost-decision", "stale-decision", "revoke-assessment", "unavailable-assessment"];
   const documentScenarios = ["workbench", "unavailable-document", "failed-document",
     "lost-document", "stale-document", "revoke-document"];
+  const contextScenarios = ["context", "stale-context", "revoke-context", "failed-context"];
   const scenarios = ["normal", "lost-response", "revoke", "unavailable", "links", "lost-link", "revoke-shared",
-    "handover", "revoke-handover", ...sessionScenarios, ...assessmentScenarios, ...documentScenarios];
+    "handover", "revoke-handover", ...sessionScenarios, ...assessmentScenarios, ...documentScenarios, ...contextScenarios];
   if (!/^\d{1,5}$/.test(port) || Number(port) > 65535 || !roles.includes(role) || !scenarios.includes(scenario) || extra)
     throw new Error("Expected [port] [" + roles.join("|") + "] [" + scenarios.join("|") + "]");
 
   const login = "demo-" + role;
   const assessing = assessmentScenarios.includes(scenario);
-  const sessions = assessing || sessionScenarios.includes(scenario);
+  const contextual = contextScenarios.includes(scenario);
+  const sessions = assessing || contextual || sessionScenarios.includes(scenario);
   const handover = sessions || scenario === "handover" || scenario === "revoke-handover";
-  const workbench = documentScenarios.includes(scenario);
+  const workbench = contextual || documentScenarios.includes(scenario);
   const start = workbench ? "/workspace?view=work&project=road-network" : "/workspace?view=projects";
   const linking = handover || workbench || ["links", "lost-link", "revoke-shared"].includes(scenario);
   const sources = linking ? [
@@ -99,10 +101,20 @@ if (import.meta.main) {
   }, () => {}).delivery;
   if (!linking) completeFixture(root, roads, generation, delivery.id);
   const open = (repo: string) => sources.filter(f => f.repo === repo && !f.terminal);
+  const publication = contextual ? structuredClone(sources.find(f => f.repo === r && f.number === 7)) : undefined;
   const handle = createHandler(() => cfg, undefined,
     async (_, repo) => open(repo).map(f => ({ number: f.number, clarification: false })), {
       handovers: recording?.provider,
       assessments: evidence?.provider,
+      // This is a read-only recording of a single authorised experiment.
+      experiments: contextual ? target => {
+        if (!publication || target.login !== login || target.project !== roads || target.generation !== generation ||
+            target.repo !== publication.repo || target.repoId !== publication.repoId || target.type !== publication.type ||
+            target.number !== publication.number || target.sourceId !== publication.sourceId ||
+            target.sourceRevision !== publication.sourceRevision ||
+            !draft.memberships.some(m => m.project === roads && m.login === target.login)) return [];
+        return [{ id: "off-signs-v1", label: "Compare road signs", summary: "Test road signs under low visibility." }];
+      } : undefined,
       contributions: async (_, repo, numbers) => ({
         sources: sources.filter(f => f.repo === repo && (!numbers || numbers.includes(f.number))), incomplete: false,
       }),
@@ -149,10 +161,12 @@ if (import.meta.main) {
       if (url.origin !== origin || (url.pathname !== "/workspace" && !url.pathname.startsWith("/workspace/")))
         return res.writeHead(404).end();
       const isDocument = workbench && url.pathname === "/workspace/document";
+      const isContext = workbench && url.pathname === "/workspace/context";
       const headers = new Headers({ "x-forwarded-user": login });
       let body: string | undefined;
       if (req.method === "POST") {
-        if ((url.pathname !== plans && url.pathname !== links && !(example && url.pathname === assessment) && !isDocument) ||
+        if ((url.pathname !== plans && url.pathname !== links && !(example && url.pathname === assessment) &&
+            !isDocument && !isContext) ||
             req.headers.origin !== origin) return res.writeHead(403).end();
         headers.set("origin", "https://" + cfg.admin!.domain);
         headers.set("x-csrf-token", String(req.headers["x-csrf-token"] ?? ""));
@@ -185,8 +199,14 @@ if (import.meta.main) {
       const response = await handle(new Request(url, { method: req.method, headers, body }));
       if (simulate && response.ok) {
         const history = url.pathname === "/workspace/delivery-sessions";
+        const change = isContext && body ? JSON.parse(body).action : undefined;
+        if (scenario === "stale-context" && change === "pin") {
+          simulate = false;
+          sources.find(f => f.repo === r && f.number === 4)!.sourceRevision = "2026-11-10T09:00:00.000Z";
+        }
         if ((history && scenario === "unavailable-sessions") || (url.pathname === assessment &&
             (scenario === "unavailable-assessment" || (scenario === "lost-decision" && req.method === "POST"))) ||
+            (change === "notes" && scenario === "failed-context") ||
             (url.pathname === links && scenario === "lost-link" && req.method === "POST") ||
             (isDocument && scenario === "lost-document" && req.method === "POST")) {
           simulate = false;
@@ -197,6 +217,7 @@ if (import.meta.main) {
           url.pathname === links && url.searchParams.has("delivery");
         if (revokeLinks || (history && scenario === "revoke-sessions" && url.searchParams.has("session")) ||
             (url.pathname === assessment && scenario === "revoke-assessment") ||
+            (change === "pin" && scenario === "revoke-context") ||
             (isDocument && scenario === "revoke-document" && req.method === "POST")) {
           simulate = false;
           draft.memberships = draft.memberships.filter(m => m.login !== login || m.project !== shared);
