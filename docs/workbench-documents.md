@@ -6,6 +6,8 @@ Each project has one shared Markdown document per original item. Your colleagues
 
 Expand [Sources, decisions and question](workbench-context.md) to pin another issue or pull request, record decisions or inspect a permitted session and its result. Following a workspace link saves ordinary edits first. Use Back to restore your place.
 
+To try a different approach privately, save the working document and [create an experiment](workbench-experiments.md). Only a confirmed promotion changes the shared text.
+
 ## Save and recover
 
 1. Type in **Document**. After one second of inactivity, the editor saves to the factory host. You can also choose **Save** or press Ctrl+S (Command+S on macOS) in the editor. Each version holds up to 256 KiB of UTF-8 text.
@@ -52,6 +54,8 @@ node --test --test-name-pattern="#204" runner/workspace-security-browser.test.ts
 The first suite checks direct requests, project and source changes, storage integrity, recovery and editor state. The second uses Linux Chrome for keyboard and pointer checks in English and German, light and navy, at 200% text size. It also opens the same draft in independent browser profiles.
 
 ## Upgrade, backup and rollback
+
+Include `dataDir/workspace-experiments` in document backups. After the first promotion, follow the [experiment rollback procedure](workbench-experiments.md#upgrade-backup-and-rollback) before reverting the admin code.
 
 Deploy the admin code and refresh open tabs. No map migration, new credentials or backfill are required. Check an initially empty item and confirm a saved version reopens under the same grant. Check an auditor account before inviting editors.
 

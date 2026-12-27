@@ -10,6 +10,8 @@ import { contributionSources, type ContributionSource } from "./workspace-contri
 import { sourceKey, uuid, validRevision } from "./workspace-contribution-store.ts";
 import { documentAccess, type Current } from "./workspace-document-api.ts";
 import { documentStore } from "./workspace-document-store.ts";
+import { experimentLinks } from "./workspace-experiment-api.ts";
+import type { workspaceSecurity } from "./workspace-security.ts";
 import { historyScope, workLinks } from "./workspace-links.ts";
 import { safeTitle, type QueueSources } from "./workspace-queue.ts";
 import { ScopeError } from "./workspace-scope-error.ts";
@@ -26,7 +28,7 @@ function change(value: unknown): value is ContextChange {
 }
 
 export async function contextRequest(current: Current, req: Request, params: URLSearchParams,
-    secret: (cfg: Config) => string, sources: QueueSources = {}) {
+    secret: (cfg: Config) => string, security: ReturnType<typeof workspaceSecurity>, sources: QueueSources = {}) {
   const write = req.method === "POST";
   if (!write && req.method !== "GET") throw new ScopeError("denied");
   const revision = params.get("revision"), ref = params.get("ref"), scope = params.get("scope");
@@ -130,7 +132,15 @@ export async function contextRequest(current: Current, req: Request, params: URL
     if (pin && !visible(pin)) return hidden();
     candidate = row(current, pin);
   }
-  const related = contextConnections(cfg, member, project, generation, root, key, sources, links.linksFor, connection, verify);
+  const related = contextConnections(cfg, member, project, generation, root, key, {
+    ...sources,
+    experiments: target => {
+      const provided = sources.experiments?.(target) ?? [];
+      if (!access.answer || !verify() || !check(index.projects) ||
+          !index.pins.every(p => visible(p) && grant(p)?.editable)) return provided;
+      return [...provided, ...experimentLinks(cfg, identity, login, revision, key, security, access.repo, check, visible)];
+    },
+  }, links.linksFor, connection, verify);
   const version = store.version(index);
   if (version !== store.version(store.read())) throw new ScopeError("stale");
   const notesAvailable = notesReadable(index);

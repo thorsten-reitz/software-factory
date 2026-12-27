@@ -79,11 +79,12 @@ function fixture(t: TestContext, extra: QueueSources = {}) {
   const item = link();
   async function call(login: string, status = 200, options: {
     ref?: string; params?: string; body?: unknown; token?: string; host?: string; method?: string; rev?: string; path?: string;
-    context?: boolean; assistant?: boolean;
+    context?: boolean; assistant?: boolean; experiment?: boolean;
   } = {}) {
     const rev = options.rev ?? revision;
     const params = new URLSearchParams({ revision: rev, scope: historyScope(login, rev), ref: options.ref ?? item });
-    const path = options.path ?? (options.assistant ? "assistant?" : options.context ? "context?" : "document?") + params + (options.params ?? "");
+    const path = options.path ?? (options.experiment ? "experiment?" :
+      options.assistant ? "assistant?" : options.context ? "context?" : "document?") + params + (options.params ?? "");
     const response = await service()(new Request(origin + "/workspace/" + path, {
       method: options.method ?? (options.body === undefined ? "GET" : "POST"),
       headers: { origin: options.host ?? origin, "x-csrf-token": options.token ?? "", "x-forwarded-user": login,
@@ -797,4 +798,298 @@ test("#206 leave capacity for existing reviews and reject oversized changes with
   await send(posted, change(posted, "accept"), 422);
   assert.equal((await get()).turns[0].hunks[0].state, "pending");
   assert.equal((await document()).document.text, initial);
+});
+
+async function experiments(t: TestContext) {
+  const f = await assistant(t);
+  const { call, ref } = f;
+  const list = (login = "editor", status = 200) => call(login, status, { ref, experiment: true });
+  const inspect = (id: string, login = "editor", status = 200) =>
+    call(login, status, { ref, experiment: true, params: "&id=" + id });
+  const submit = (page: any, body: unknown, status = 200, login = "editor") =>
+    call(login, status, { ref, experiment: true, token: page.token, body });
+  const fork = (page: any, label = "Private roads") =>
+    ({ action: "fork", requestId: randomUUID(), base: page.base, label });
+  const branch = (page: any) => ({ id: page.selected.id, version: page.selected.version });
+  const update = (page: any, text = "Alternative text") =>
+    ({ ...branch(page), action: "edit", requestId: randomUUID(), text });
+  const review = (page: any) => ({ ...branch(page), action: "review", base: page.base, resolve: page.selected.diverged });
+  const promote = (page: any) => ({ ...review(page), action: "promote", requestId: randomUUID(), review: page.review });
+  const discard = (page: any) => ({ ...branch(page), action: "discard", requestId: randomUUID() });
+  return { ...f, list, inspect, submit, fork, update, review, promote, discard };
+}
+
+test("#209 two private alternatives from one revision, independent edits and discard never change another author's view", async t => {
+  const f = await experiments(t);
+  const { list, fork, submit, update, discard, inspect, read, document, get } = f;
+  const other = await document("owner"), conversation = await get("owner");
+  const empty = await list();
+  assert.deepEqual(empty.items, []);
+  const first = fork(empty);
+  const a = await submit(empty, first);
+  const b = await submit(empty, fork(empty, "Another alternative"));
+  assert.equal(b.items.length, 2);
+  assert.notEqual(a.selected.id, b.selected.id);
+  assert.equal(a.selected.base, 1);
+  assert.equal(b.selected.original, paragraph);
+  assert.equal((await submit(empty, first)).selected.id, a.selected.id);
+  await submit(empty, { ...first, label: "different" }, 422);
+  const request = update(a);
+  const saved = await submit(a, request);
+  assert.equal((await submit(a, request)).replayed, true);
+  assert.equal(saved.selected.text, request.text);
+  assert.equal(saved.selected.current, paragraph);
+  assert.equal((await inspect(b.selected.id)).selected.text, paragraph);
+  assert.equal((await inspect(a.selected.id)).selected.text, request.text);
+  assert.deepEqual(await document("owner"), other);
+  assert.deepEqual(await get("owner"), conversation);
+  const ownLinks = (await read()).connections.filter((c: any) => c.kind === "experiment");
+  assert.equal(ownLinks.length, 2);
+  const link = await read("&connection=" + ownLinks[0].id);
+  assert.equal(link.detail.locator, a.selected.locator);
+  assert.doesNotMatch(JSON.stringify(link.detail), /Alternative text/);
+  assert.deepEqual((await list("owner")).items, []);
+  await inspect(a.selected.id, "owner", 404);
+  await submit(await list("owner"), request, 404, "owner");
+  await read("&connection=" + ownLinks[0].id, "owner", 404);
+  assert.deepEqual((await read("", "owner")).connections, []);
+  const drop = discard(b), dropped = await submit(b, drop);
+  assert.equal(dropped.selected.status, "discarded");
+  assert.equal(dropped.selected.text, undefined);
+  assert.equal((await submit(b, drop)).replayed, true);
+  assert.equal((await submit(b, update(b), 412)).selected.status, "discarded");
+  assert.equal((await read()).connections.length, 1);
+  assert.equal((await inspect(a.selected.id)).selected.text, request.text);
+  assert.deepEqual(await document("owner"), other);
+  assert.deepEqual(await get("owner"), conversation);
+});
+
+test("#209 replace only the explicitly reviewed comparison, including when the working revision changes twice", async t => {
+  const f = await experiments(t);
+  const { list, submit, fork, update, review, promote, document, call, ref } = f;
+  const initial = await list();
+  const a = await submit(initial, fork(initial));
+  const edited = await submit(a, update(a));
+  const ready = await submit(edited, review(edited));
+  const owner = await document("owner");
+  assert.equal(owner.document.version, 1);
+  await submit(ready, { ...promote(ready), review: "0".repeat(64) }, 403);
+  await call("owner", 200, { ref, token: owner.token, body: edit(1, "Other changes") });
+  const conflict = await submit(ready, promote(ready), 412);
+  assert.equal(conflict.selected.current, "Other changes");
+  assert.equal(conflict.selected.original, paragraph);
+  assert.equal(conflict.selected.diverged, true);
+  assert.equal(conflict.review, undefined);
+  await submit(conflict, { ...review(conflict), resolve: false }, 412);
+  const resolved = await submit(conflict, review(conflict));
+  await call("owner", 200, { ref, token: owner.token, body: edit(2, "Newer changes") });
+  const newer = await submit(resolved, promote(resolved), 412);
+  assert.equal(newer.selected.current, "Newer changes");
+  const merged = await submit(newer, update(newer, "Newer changes\nAlternative text"));
+  const final = await submit(merged, review(merged));
+  const decision = promote(final);
+  const done = await submit(final, decision);
+  assert.equal(done.selected.status, "promoted");
+  assert.equal(done.selected.promotedVersion, 4);
+  assert.equal(done.selected.history.at(-1).previousVersion, 3);
+  assert.equal(done.selected.history.at(-1).resolve, true);
+  assert.equal(done.selected.history.at(-1).actor, "editor");
+  assert.deepEqual(done.selected.history.map((e: any) => e.action), ["fork", "edit", "edit", "promote"]);
+  const original = await document("owner");
+  assert.equal(original.document.text, "Newer changes\nAlternative text");
+  assert.equal(original.document.author, "editor");
+  assert.equal(original.history.length, 4);
+  assert.doesNotMatch(JSON.stringify(original), /Private roads|promotion|experimentId/);
+  await call("owner", 200, { ref, token: owner.token, body: edit(4, "Later work") });
+  const replay = await submit(final, decision);
+  assert.equal(replay.replayed, true);
+  assert.equal(replay.version, 5);
+  assert.equal(replay.selected.promotedVersion, 4);
+  await submit(final, promote(final), 412);
+  await submit(final, f.discard(final), 412);
+  assert.equal((await document()).document.text, "Later work");
+});
+
+test("#209 stale alternative versions, a different branch and a discarded review cannot reuse promotion authority", async t => {
+  const { list, submit, fork, update, review, promote, discard, document } = await experiments(t);
+  const empty = await list();
+  const a = await submit(empty, fork(empty));
+  const b = await submit(empty, fork(empty));
+  const saved = await submit(a, update(a));
+  const second = await submit(b, update(b));
+  const reviewed = await submit(saved, review(saved));
+  await submit(second, { ...promote(reviewed), id: b.selected.id }, 403);
+  const conflict = await submit(a, update(a, "Stale tab"), 412);
+  assert.equal(conflict.selected.text, "Alternative text");
+  const changed = await submit(saved, update(saved, "Replacement"));
+  await submit(reviewed, promote(reviewed), 412);
+  const cancelled = await submit(changed, review(changed));
+  await submit(cancelled, discard(cancelled));
+  await submit(cancelled, promote(cancelled), 412);
+  assert.equal((await document()).document.version, 1);
+});
+
+test("#209 scope, credentials, method and command shape cannot be replaced by a direct request", async t => {
+  const { list, fork, submit, update, call, ref, link, single, document, get } = await experiments(t);
+  const page = await list(), create = fork(page);
+  await list("audit", 403);
+  await list("operator", 403);
+  await call("editor", 403, { ref, experiment: true, method: "PUT" });
+  await call("editor", 404, { ref: link(single), experiment: true });
+  await call("editor", 404, { ref: link(single, true, "shared"), experiment: true });
+  await call("editor", 400, { ref, experiment: true, params: "&project=shared" });
+  await call("editor", 403, { ref, experiment: true, body: create, token: page.token, host: "https://elsewhere.example.org" });
+  await submit(await document(), create, 403);
+  await submit(await get(), create, 403);
+  await submit(page, create, 403, "owner");
+  for (const label of ["", "  ", "line\nbreak", "a".repeat(81)]) await submit(page, fork(page, label), 400);
+  for (const extra of [{ pins: [] }, { action: "handover" }, { action: "publish" }, { action: "resume" },
+    { actor: "owner" }, { policy: "off" }, { text: "not the shared revision" }])
+    await submit(page, { ...create, ...extra }, 400);
+  assert.deepEqual((await list()).items, []);
+  const branch = await submit(page, create);
+  await submit(branch, update(branch, "a".repeat(256 * 1024 + 1)), 400);
+  await submit(branch, { ...update(branch), pins: [] }, 400);
+  await submit(branch, { ...update(branch), action: "handover" }, 400);
+  assert.equal((await document()).document.version, 1);
+});
+
+test("#209 captured pins cannot be removed, repinned or silently promoted with different handling", async t => {
+  const f = await experiments(t);
+  const { list, submit, fork, update, review, promote, document, read, inspect, post, find, shared } = f;
+  const candidate = await read(find);
+  const pinned = await post(candidate.token, action(candidate));
+  const initial = await list();
+  const made = await submit(initial, fork(initial));
+  const edited = await submit(made, update(made));
+  const ready = await submit(edited, review(edited));
+  const id = made.selected.id;
+  assert.equal(ready.selected.pins[0].revision, at);
+  shared.sourceRevision = "2026-12-15T10:00:00.000Z";
+  const stale = await submit(ready, promote(ready), 412);
+  assert.equal(stale.selected.stale, true);
+  assert.equal(stale.selected.canPromote, false);
+  const current = await read();
+  const repinned = await post(pinned.token, action(current, "repin"));
+  const detached = await post(repinned.token, action(repinned, "remove"));
+  const old = await inspect(id);
+  assert.equal(old.selected.pins[0].revision, at);
+  assert.equal(old.selected.editable, false);
+  await submit(old, update(old), 412);
+  await submit(old, review(old), 412);
+  shared.sourceId = "reused-number";
+  await inspect(id, "editor", 404);
+  await submit(ready, promote(ready), 404);
+  assert.equal((await read()).connections.length, 0);
+  assert.equal((await document()).document.version, 1);
+  shared.sourceId = "issue-S7";
+  const discard = await submit(old, f.discard(old));
+  assert.equal(discard.selected.status, "discarded");
+  assert.equal(detached.sources.length, 0);
+});
+
+test("#209 a promotion inherits all contributing restrictions and invalidates older pending suggestions", async t => {
+  const f = await experiments(t);
+  const first = await f.get();
+  await f.send(first, f.change(first));
+  const candidate = await f.read(f.find);
+  await f.post(candidate.token, action(candidate));
+  const list = await f.list(), fork = await f.submit(list, f.fork(list));
+  const changed = await f.submit(fork, f.update(fork));
+  const ready = await f.submit(changed, f.review(changed));
+  const result = await f.submit(ready, f.promote(ready));
+  assert.equal(result.selected.promotedVersion, 2);
+  assert.equal((await f.get()).turns[0].stale, true);
+  const pin = await f.read();
+  await f.post(pin.token, action(pin, "remove"));
+  await f.call("narrow", 404, { ref: f.ref });
+  assert.equal((await f.document("owner")).document.text, "Alternative text");
+});
+
+test("#209 source revision or policy changes between review and promotion cannot overwrite the document", async t => {
+  const { list, submit, fork, update, review, promote, inspect, cfg, state, single, document, read } = await experiments(t);
+  const page = await list(), initial = await submit(page, fork(page));
+  const edited = await submit(initial, update(initial)), ready = await submit(edited, review(edited));
+  const command = promote(ready);
+  single.sourceRevision = "2026-11-12T13:00:00.000Z";
+  assert.equal((await submit(ready, command, 412)).selected.canPromote, false);
+  single.sourceRevision = at;
+  single.terminal = true;
+  await submit(ready, command, 403);
+  single.terminal = false;
+  const original = cfg.securityProfiles;
+  const required = { mode: "off" as const, requiredSources: { off: "mandatory" } };
+  cfg.securityProfiles = required;
+  await inspect(edited.selected.id, "editor", 403);
+  await submit(ready, command, 403);
+  assert.equal((await read()).connections.length, 0);
+  cfg.securityProfiles = original;
+  state.refresh = () => {
+    if (existsSync(join(cfg.dataDir, ".workspace-activating"))) cfg.securityProfiles = required;
+  };
+  await submit(ready, command, 503);
+  state.refresh = () => {};
+  cfg.securityProfiles = original;
+  assert.equal((await document()).document.version, 1);
+  assert.equal((await inspect(edited.selected.id)).selected.status, "active");
+});
+
+test("#209 changed map during inspection and loss of a shared grant hide the experiment and its connections", async t => {
+  const f = await experiments(t);
+  const candidate = await f.read(f.find);
+  await f.post(candidate.token, action(candidate));
+  const initial = await f.list(), branch = await f.submit(initial, f.fork(initial));
+  const saved = await f.submit(branch, f.update(branch));
+  const ready = await f.submit(saved, f.review(saved));
+  const [link] = (await f.read()).connections;
+  f.state.after = () => {
+    f.state.after = () => {};
+    f.draft.memberships = f.draft.memberships.filter(m => m.project !== "shared" || m.login !== "editor");
+    f.publish();
+  };
+  await f.submit(ready, f.promote(ready), 409);
+  await f.inspect(saved.selected.id, "editor", 404);
+  await f.read("&connection=" + link.id, "editor", 404);
+  assert.equal((await f.read()).connections.length, 0);
+  assert.equal((await f.document("owner")).document.version, 1);
+});
+
+test("#209 a historical grant becoming read-only hides only its copies, including in write responses", async t => {
+  const f = await experiments(t);
+  const shared = f.draft.projects.find(p => p.id === "shared")!;
+  shared.repositories.push(r);
+  f.publish();
+  const both = await f.list(), restricted = await f.submit(both, f.fork(both, "Earlier copy"));
+  shared.repositories = [s];
+  f.draft.memberships.find(m => m.project === "shared" && m.login === "editor")!.role = "auditor";
+  f.publish();
+  const page = await f.list();
+  assert.deepEqual(page.items, []);
+  await f.inspect(restricted.selected.id, "editor", 404);
+  const command = f.fork(page);
+  const fresh = await f.submit(page, command);
+  assert.deepEqual(fresh.items.map((item: any) => item.label), ["Private roads"]);
+  assert.equal((await f.submit(page, command)).replayed, true);
+  const saved = await f.submit(fresh, f.update(fresh));
+  const review = await f.submit(saved, f.review(saved));
+  assert.equal((await f.submit(review, f.promote(review))).selected.promotedVersion, 2);
+  assert.equal((await f.document("narrow")).document.text, "Alternative text");
+});
+
+test("#209 read-only inherited context hides private links as well as the experiment endpoint", async t => {
+  const f = await experiments(t);
+  const initial = await f.list();
+  await f.submit(initial, f.fork(initial));
+  assert.equal((await f.read()).connections.length, 1);
+  const shared = f.draft.projects.find(p => p.id === "shared")!;
+  shared.repositories.push(r);
+  f.publish();
+  const context = await f.read();
+  await f.post(context.token, notes(context));
+  shared.repositories = [s];
+  f.draft.memberships.find(m => m.project === "shared" && m.login === "editor")!.role = "auditor";
+  f.publish();
+  await f.list("editor", 403);
+  assert.deepEqual((await f.read()).connections, []);
+  assert.equal((await f.document()).experiments, undefined);
 });

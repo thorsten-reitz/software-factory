@@ -155,10 +155,10 @@ async function walkthrough(t: TestContext, source: string, ...args: string[]) {
     rmSync(home, { force: true, recursive: true, maxRetries: 3 });
   });
   const [line] = await once(demo.stdout, "data");
-  const url = String(line).match(/http:\/\/127\.0\.0\.1:\d+\/workspace/)?.[0];
+  const [url, otherUrl] = String(line).match(/http:\/\/127\.0\.0\.1:\d+\/workspace/g) ?? [];
   assert.ok(url);
   const anotherBrowser = () => browser(chrome!, mkdtempSync(join(home, "second-")), children);
-  return { url, anotherBrowser, ...await browser(chrome!, home, children) };
+  return { url, otherUrl, anotherBrowser, ...await browser(chrome!, home, children) };
 }
 
 test("#166 OFF workspace security by mouse and keyboard at 200% text size", options, async t => {
@@ -2056,3 +2056,229 @@ for (const [mode, reason] of [["source", "source"], ["corrupt", "checkpoint"], [
     assert.equal(await page.evaluate(versionCount), 2);
   });
 }
+
+const experimentPanel = ".experiment-panel > summary", alternativeEditor = ".experiment-editor";
+const experimentState = (state: string) => '.experiment-status[data-state="' + state + '"]';
+const experimentRow = (state: string) => '.experiment-row[data-state="' + state + '"] .experiment-open';
+const decisionState = (state: string) => '.experiment-decision[data-state="' + state + '"]';
+const alternative = 'OFF_PRIVATE_ALT Check road signs. <i id="experiment-unsafe">Verify visibility</i>';
+const privateBranches = /OFF_PRIVATE_ALT|Visibility pilot|Winter road pilot|experiment-unsafe/;
+const alternativeValue = 'document.querySelector(".experiment-editor").value';
+
+async function experimentDemo(t: TestContext, mode = "experiments", language = "en", theme = "navy", pin = false) {
+  const page = await documentDemo(t, mode);
+  const keyboard = theme === "light";
+  const issue = mode === "revoke-experiment" ? "s/issue/7" : "r/issue/7";
+  const link = await openWorkbench(page, issue, language, theme, keyboard);
+  const { evaluate, wait, insertText } = page;
+  const select = reviewControl(page, keyboard);
+  const focus = keyboard ? page.tabTo : page.click;
+  const text = (selector: string) => evaluate("document.querySelector(" + JSON.stringify(selector) + ").textContent");
+  if (pin) {
+    await inspectSource(page, "off-demo/r", 4);
+    await page.click(".context-pin");
+    await wait(pinnedLink);
+  }
+  await selectParagraph(page, keyboard);
+  await select(experimentPanel);
+  await wait(".experiment-name:enabled");
+
+  async function fork(name = "Visibility pilot") {
+    await focus(".experiment-name");
+    await insertText(name);
+    await select(".experiment-fork:enabled");
+    await wait(alternativeEditor + ":focus");
+    assert.equal(await evaluate(alternativeValue), assistantDraft);
+  }
+  async function edit(value = alternative) {
+    await focus(alternativeEditor);
+    await evaluate("document.activeElement.select()");
+    await insertText(value);
+    await wait(experimentState("dirty"));
+    if (mode === "revoke-experiment") return page.clickAndWaitForLoad(".experiment-save:enabled");
+    await select(".experiment-save:enabled");
+    await wait(experimentState("saved"));
+    assert.equal(await evaluate(alternativeValue), value);
+  }
+  async function compare(current = assistantDraft) {
+    await select(".experiment-compare:enabled");
+    await wait(".experiment-alternative");
+    assert.equal(await text(".experiment-base"), assistantDraft);
+    assert.equal(await text(".experiment-current"), current);
+    assert.equal(await text(".experiment-alternative"), alternative);
+    assert.equal(await evaluate('document.querySelectorAll("#experiment-unsafe").length'), 0);
+    assert.doesNotMatch(await evaluate(browserState), privateBranches);
+  }
+  async function unchanged() {
+    assert.equal(await evaluate(draftValue), assistantDraft);
+    assert.equal(await evaluate(versionCount), 1);
+    assert.doesNotMatch(await evaluate(browserState), privateBranches);
+  }
+  return { page, link, select, text, fork, edit, compare, unchanged };
+}
+
+for (const language of ["en", "de"]) for (const theme of ["light", "navy"]) {
+  test("#209 fork twice, discard independently and review promotion at 200% (" + language + ", " + theme + ")", options, async t => {
+    const { page, link, select, text, fork, edit, compare, unchanged } = await experimentDemo(t, "experiments", language, theme);
+    const { wait, evaluate } = page;
+    await fork();
+    await edit();
+    await unchanged();
+    await select(".experiment-back");
+    await fork("Winter road pilot");
+    await select(".experiment-discard");
+    await select(".experiment-confirm:enabled");
+    await wait(decisionState("discarded"));
+    assert.equal(await evaluate('document.querySelectorAll(".experiment-panel ol li").length'), 2);
+    await unchanged();
+    await select(".experiment-back");
+    await wait(experimentRow("discarded"));
+    assert.match(await text(experimentRow("discarded")), /Winter road pilot/);
+    assert.match(await text(experimentRow("active")), /Visibility pilot/);
+
+    await page.navigate(link);
+    await wait(documentState("saved"));
+    await select(experimentPanel);
+    await select(experimentRow("active"));
+    await wait(alternativeEditor + ":focus");
+    assert.equal(await evaluate(alternativeValue), alternative);
+    await compare();
+    assert.ok(await evaluate('[".experiment-panel",".workbench-grid","#work-detail"].every(s => {' +
+      'const node = document.querySelector(s); return node.scrollWidth <= node.clientWidth + 1 })'));
+    await select(".experiment-promote:enabled");
+    await wait(".experiment-confirm:enabled");
+    await unchanged();
+    await select(".experiment-cancel");
+    await wait(".experiment-promote:enabled");
+    await unchanged();
+    await select(".experiment-promote:enabled");
+    await select(".experiment-confirm:enabled");
+    await wait(decisionState("promoted"));
+    await wait(".workbench-history li:nth-child(2)");
+    assert.equal(await evaluate(draftValue), alternative);
+    assert.equal(await evaluate(versionCount), 2);
+    assert.match(await text(".workbench-author"), /demo-contributor/);
+    assert.equal(await evaluate('document.querySelectorAll("#experiment-unsafe,.experiment-promote,.experiment-confirm").length'), 0);
+    await page.navigate(link);
+    await wait(documentState("saved"));
+    await select(experimentPanel);
+    await wait(experimentRow("discarded"));
+    await wait(experimentRow("promoted"));
+    assert.equal(await evaluate('document.querySelectorAll(".experiment-row").length'), 2);
+    await select(experimentRow("promoted"));
+    await wait(decisionState("promoted"));
+    assert.equal(await evaluate('document.querySelectorAll(".experiment-panel ol li").length'), 3);
+    assert.match(await text(".experiment-panel ol li:last-child"), /@demo-contributor/);
+    assert.equal(await evaluate(versionCount), 2);
+    assert.equal(await evaluate(draftValue), alternative);
+    assert.doesNotMatch(await evaluate(browserState), privateBranches);
+  });
+}
+
+test("#209 another author sees no private branch and an intervening save requires fresh approval", options, async t => {
+  const { page, link, select, text, fork, edit, compare } = await experimentDemo(t);
+  await fork();
+  await edit();
+  await compare();
+  await select(".experiment-promote:enabled");
+  await page.wait(".experiment-confirm:enabled");
+  assert.ok(page.otherUrl);
+  const owner = await page.anotherBrowser();
+  const ownerLink = link.replace(page.url, page.otherUrl);
+  await owner.navigate(ownerLink);
+  await owner.wait(documentState("saved"));
+  assert.equal(await owner.evaluate(draftValue), assistantDraft);
+  assert.equal(await owner.evaluate(versionCount), 1);
+  await owner.click(experimentPanel);
+  await owner.wait(".experiment-name:enabled");
+  await owner.click(".context-panel > summary");
+  await owner.wait(contextState("ready"));
+  assert.equal(await owner.evaluate('document.querySelectorAll(".experiment-row,.context-experiment").length'), 0);
+  assert.doesNotMatch(await owner.evaluate("document.body.innerHTML + " + browserState), privateBranches);
+
+  const current = "Record the owner's findings.";
+  await owner.click(editor);
+  await owner.evaluate("document.activeElement.select()");
+  await owner.insertText(current);
+  await owner.saveShortcut();
+  await owner.wait(".workbench-history li:nth-child(2)");
+  await select(".experiment-confirm");
+  await page.wait(experimentState("conflict"));
+  await page.wait(".experiment-replace:enabled");
+  await page.wait(".experiment-promote:disabled");
+  assert.equal(await text(".experiment-base"), assistantDraft);
+  assert.equal(await text(".experiment-current"), current);
+  assert.equal(await text(".experiment-alternative"), alternative);
+  await owner.navigate(ownerLink);
+  await owner.wait(documentState("saved"));
+  assert.equal(await owner.evaluate(draftValue), current);
+  assert.equal(await owner.evaluate(versionCount), 2);
+  await select(".experiment-replace");
+  await select(".experiment-promote:enabled");
+  await select(".experiment-confirm:enabled");
+  await page.wait(decisionState("promoted"));
+  await owner.navigate(ownerLink);
+  await owner.wait(documentState("saved"));
+  assert.equal(await owner.evaluate(draftValue), alternative);
+  assert.equal(await owner.evaluate(versionCount), 3);
+  await owner.click(experimentPanel);
+  await owner.wait(".experiment-name:enabled");
+  assert.equal(await owner.evaluate('document.querySelectorAll(".experiment-row").length'), 0);
+  assert.doesNotMatch(await owner.evaluate("document.body.innerHTML + " + browserState), /Visibility pilot/);
+});
+
+test("#209 returning from a pinned source restores the active alternative and selection privately", options, async t => {
+  const { page, fork, edit, unchanged } = await experimentDemo(t, "experiments", "en", "navy", true);
+  await fork();
+  const sentence = "Check road signs";
+  const second = alternative.length + 1;
+  const text = alternative + "\n" + sentence + " again.";
+  await edit(text);
+  await page.click(alternativeEditor);
+  await page.evaluate('document.activeElement.setSelectionRange(' + second + ',' + (second + sentence.length) + ',"backward")');
+  await page.clickAndWaitForLoad(pinnedLink);
+  await page.wait(documentState("empty"));
+  assert.equal(await page.evaluate('document.querySelector("#item-title").textContent'), "Validate geometry");
+  assert.doesNotMatch(await page.evaluate("document.body.innerHTML + " + browserState), privateBranches);
+  await page.back();
+  await page.wait(documentState("saved"));
+  await page.wait(".experiment-panel[open] .experiment-editor:focus");
+  assert.equal(await page.evaluate(alternativeValue), text);
+  assert.deepEqual(await page.evaluate('((e) => [e.selectionStart,e.selectionEnd,e.selectionDirection])(document.activeElement)'),
+    [second, second + sentence.length, "backward"]);
+  await unchanged();
+});
+
+test("#209 a lost promotion reply can be retried without a second document version", options, async t => {
+  const { page, link, select, fork, edit, compare } = await experimentDemo(t, "lost-experiment");
+  await fork();
+  await edit();
+  await compare();
+  await select(".experiment-promote");
+  await select(".experiment-confirm");
+  await page.wait(experimentState("error"));
+  await select(".experiment-retry:enabled");
+  await page.wait(decisionState("promoted"));
+  await page.wait(".workbench-history li:nth-child(2)");
+  assert.equal(await page.evaluate(versionCount), 2);
+  assert.equal(await page.evaluate(draftValue), alternative);
+  await page.navigate(link);
+  await page.wait(documentState("saved"));
+  await select(experimentPanel);
+  await page.wait(experimentRow("promoted"));
+  assert.equal(await page.evaluate('document.querySelectorAll(".experiment-row").length'), 1);
+  assert.equal(await page.evaluate(versionCount), 2);
+});
+
+test("#209 withdrawing a shared grant while an experiment edit returns clears all private state", options, async t => {
+  const { page, link, fork, edit } = await experimentDemo(t, "revoke-experiment");
+  await fork();
+  await edit();
+  await page.wait('li[data-key="off-demo/r/issue/7"]');
+  const denied = /OFF_PRIVATE|Visibility pilot|Check the roads|off-demo\/s|Review topology|shared-pilot/;
+  assert.doesNotMatch(await page.evaluate("document.body.innerHTML + " + browserState), denied);
+  await page.navigate(link);
+  await page.wait("#work-detail[open] #item-title");
+  assert.equal(await page.evaluate('document.querySelectorAll(".workbench-body,.experiment-panel").length'), 0);
+  assert.doesNotMatch(await page.evaluate("document.body.innerHTML + " + browserState), denied);
+});

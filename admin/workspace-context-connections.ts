@@ -21,8 +21,9 @@ export function contextConnections(cfg: Config, member: ReturnType<Current>["mem
     selected: string | null, recheck: () => void) {
   const { login, revision } = member;
   const connections: Connection[] = [];
-  let detail: (Connection & { summary: string; attempts?: Attempt[] }) | undefined;
-  function offer(kind: Kind, key: string, label: string, inspect: () => { summary: string; attempts?: Attempt[] },
+  type Detail = { summary: string; attempts?: Attempt[]; locator?: string };
+  let detail: (Connection & Detail) | undefined;
+  function offer(kind: Kind, key: string, label: string, inspect: () => Detail,
                  facts?: SessionFacts) {
     const id = createHmac("sha256", secret).update(JSON.stringify([
       "workspace/connection/v1", login.toLowerCase(), revision, project, generation,
@@ -77,7 +78,8 @@ export function contextConnections(cfg: Config, member: ReturnType<Current>["mem
   } catch { /* An unavailable optional provider cannot disable editing. */ }
   for (const row of experiments) {
     if (!row.id || !row.label || typeof row.summary !== "string" || row.summary.length > 4000) continue;
-    offer("experiment", row.id, safeTitle(row.label, repo + "#" + number), () => ({ summary: row.summary }));
+    offer("experiment", row.id, safeTitle(row.label, repo + "#" + number),
+      () => ({ summary: row.summary, ...(row.locator && { locator: row.locator }) }));
   }
   recheck();
   if (selected && !detail) throw new ScopeError("not-found");

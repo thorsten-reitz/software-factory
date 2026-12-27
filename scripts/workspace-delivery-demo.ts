@@ -1,4 +1,4 @@
-// Disposable OFF workspace. Only plans, links, drafts, context and synthetic decisions can change. No runner,
+// Disposable OFF workspace. Only plans, links, drafts, experiments, context and synthetic decisions can change. No runner,
 // production map, GitHub access or operator surface is attached.
 import { randomUUID } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
@@ -34,8 +34,9 @@ if (import.meta.main) {
   const assessmentScenarios = ["assessment", "lost-decision", "stale-decision", "revoke-assessment", "unavailable-assessment"];
   const documentScenarios = ["workbench", "unavailable-document", "failed-document",
     "lost-document", "stale-document", "revoke-document"];
+  const experimentScenarios = ["experiments", "lost-experiment", "revoke-experiment"];
   const contextScenarios = ["context", "stale-context", "revoke-context", "failed-context",
-    "assistant", "revoke-assistant", "lost-assistant"];
+    "assistant", "revoke-assistant", "lost-assistant", ...experimentScenarios];
   const scenarios = ["normal", "lost-response", "revoke", "unavailable", "links", "lost-link", "revoke-shared",
     "handover", "revoke-handover", ...sessionScenarios, ...assessmentScenarios, ...documentScenarios, ...contextScenarios];
   if (!/^\d{1,5}$/.test(port) || Number(port) > 65535 || !roles.includes(role) || !scenarios.includes(scenario) || extra)
@@ -44,6 +45,7 @@ if (import.meta.main) {
   const login = "demo-" + role;
   const assessing = assessmentScenarios.includes(scenario);
   const contextual = contextScenarios.includes(scenario);
+  const experimenting = experimentScenarios.includes(scenario);
   const sessions = assessing || contextual || sessionScenarios.includes(scenario);
   const handover = sessions || scenario === "handover" || scenario === "revoke-handover";
   const workbench = contextual || documentScenarios.includes(scenario);
@@ -108,7 +110,7 @@ if (import.meta.main) {
       handovers: recording?.provider,
       assessments: evidence?.provider,
       // This is a read-only recording of a single authorised experiment.
-      experiments: contextual ? target => {
+      experiments: contextual && !experimenting ? target => {
         if (!publication || target.login !== login || target.project !== roads || target.generation !== generation ||
             target.repo !== publication.repo || target.repoId !== publication.repoId || target.type !== publication.type ||
             target.number !== publication.number || target.sourceId !== publication.sourceId ||
@@ -128,7 +130,7 @@ if (import.meta.main) {
   const plans = "/workspace/deliveries", links = "/workspace/contributions", assessment = "/workspace/delivery-assessment";
   // Populate read-only examples through the same service used by an editor.
   // This is fixture setup before the browser connects. The HTTP adapter
-  // below always binds requests to the role supplied on the command line.
+  // below binds each listener to one fixed identity.
   if (linking && (workbench || sessions || role === "auditor" || role === "mixed" ||
       scenario === "revoke-shared" || scenario === "revoke-handover")) {
     const path = "https://demo.invalid" + links + "?revision=" + revision + "&project=" + roads + "&delivery=" + delivery.id;
@@ -150,10 +152,9 @@ if (import.meta.main) {
     if (sessions) await link(r, false); // R#7 also contributes directly.
   }
   let simulate = true;
-  const server = createServer(async (req, res) => {
+  const serve = (actor: string) => createServer(async (req, res) => {
     try {
-      const address = server.address();
-      if (!address || typeof address === "string" || req.headers.host !== "127.0.0.1:" + address.port)
+      if (!req.socket.localPort || req.headers.host !== "127.0.0.1:" + req.socket.localPort)
         return res.writeHead(403).end();
       const origin = "http://" + req.headers.host;
       const url = new URL(req.url!, origin);
@@ -164,16 +165,18 @@ if (import.meta.main) {
       const isDocument = workbench && url.pathname === "/workspace/document";
       const isContext = workbench && url.pathname === "/workspace/context";
       const isAssistant = workbench && url.pathname === "/workspace/assistant";
-      const headers = new Headers({ "x-forwarded-user": login });
+      const isExperiment = experimenting && url.pathname === "/workspace/experiment";
+      const headers = new Headers({ "x-forwarded-user": actor });
       let body: string | undefined;
       if (req.method === "POST") {
         if ((url.pathname !== plans && url.pathname !== links && !(example && url.pathname === assessment) &&
-            !isDocument && !isContext && !isAssistant) ||
+            !isDocument && !isContext && !isAssistant && !isExperiment) ||
+            (experimenting && !isDocument && !isContext && !isExperiment) ||
             req.headers.origin !== origin) return res.writeHead(403).end();
         headers.set("origin", "https://" + cfg.admin!.domain);
         headers.set("x-csrf-token", String(req.headers["x-csrf-token"] ?? ""));
         headers.set("content-type", String(req.headers["content-type"] ?? ""));
-        const limit = isDocument ? 6 * 256 * 1024 + 1024 : 192 * 1024;
+        const limit = isDocument || isExperiment ? 6 * 256 * 1024 + 4096 : 192 * 1024;
         body = "";
         for await (const chunk of req.setEncoding("utf8")) {
           body += chunk;
@@ -202,6 +205,7 @@ if (import.meta.main) {
       if (simulate && response.ok) {
         const history = url.pathname === "/workspace/delivery-sessions";
         const change = isContext && body ? JSON.parse(body).action : undefined;
+        const experiment = isExperiment && body ? JSON.parse(body).action : undefined;
         if (scenario === "stale-context" && change === "pin") {
           simulate = false;
           sources.find(f => f.repo === r && f.number === 4)!.sourceRevision = "2026-11-10T09:00:00.000Z";
@@ -209,6 +213,7 @@ if (import.meta.main) {
         if ((history && scenario === "unavailable-sessions") || (url.pathname === assessment &&
             (scenario === "unavailable-assessment" || (scenario === "lost-decision" && req.method === "POST"))) ||
             (change === "notes" && scenario === "failed-context") ||
+            (experiment === "promote" && scenario === "lost-experiment") ||
             (isAssistant && scenario === "lost-assistant" && body && JSON.parse(body).action === "accept") ||
             (url.pathname === links && scenario === "lost-link" && req.method === "POST") ||
             (isDocument && scenario === "lost-document" && req.method === "POST")) {
@@ -221,6 +226,7 @@ if (import.meta.main) {
         if (revokeLinks || (history && scenario === "revoke-sessions" && url.searchParams.has("session")) ||
             (url.pathname === assessment && scenario === "revoke-assessment") ||
             (change === "pin" && scenario === "revoke-context") ||
+            (experiment === "edit" && scenario === "revoke-experiment") ||
             (isAssistant && scenario === "revoke-assistant" && req.method === "POST") ||
             (isDocument && scenario === "revoke-document" && req.method === "POST")) {
           simulate = false;
@@ -242,10 +248,19 @@ if (import.meta.main) {
       res.writeHead(response.status, Object.fromEntries(response.headers)).end(Buffer.from(await response.arrayBuffer()));
     } catch { res.writeHead(500).end(); }
   });
-  server.listen(Number(port), "127.0.0.1", () => {
-    const address = server.address();
-    if (address && typeof address !== "string")
-      console.log("OFF deliveries (" + role + ", " + scenario + ") http://127.0.0.1:" + address.port + start);
+  // Exercise privacy and competing edits against the same data directory.
+  // The second identity has its own loopback origin and CSRF protection.
+  const rolesToServe = scenario === "experiments" && role === "contributor" ? [role, "owner"] : [role];
+  const servers = rolesToServe.map(name => serve("demo-" + name));
+  const addresses = await Promise.all(servers.map((server, i) => new Promise<string>(resolve => {
+    server.listen(i ? 0 : Number(port), "127.0.0.1", () => {
+      const address = server.address();
+      if (!address || typeof address === "string") throw new Error("Demo unavailable");
+      resolve("OFF deliveries (" + rolesToServe[i] + ", " + scenario + ") http://127.0.0.1:" + address.port + start);
+    });
+  })));
+  console.log(addresses.join("\n"));
+  for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => {
+    for (const server of servers) server.close();
   });
-  for (const signal of ["SIGINT", "SIGTERM"]) process.once(signal, () => server.close());
 }
