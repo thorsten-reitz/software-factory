@@ -53,6 +53,7 @@ const unique = (list: string[], options: readonly string[]) => Array.isArray(lis
   new Set(list).size === list.length && [...list].every(o => options.includes(o));
 const adoption = (session: string, project: string) => fingerprint(["foss-adoption", sessionKey(session), project]);
 const revocation = (session: string) => fingerprint(["foss-revocation", sessionKey(session)]);
+export const fossSessionRevoked = (cfg: Config, session: string) => hasReceipt(cfg, revocation(session));
 
 function currentScope(cfg: Config, s: FossSession) {
   const { item, actor, binding } = s;
@@ -88,7 +89,7 @@ export function decideFossSession(snapshot: Config, reviewer: string, project: s
   if (!root || root.parent || !grant || !member?.memberships.some(m => m.id === project && m.role === "owner") ||
       (choice !== "adopt" && choice !== "revoke") || choice === "adopt" &&
       (!currentScope(cfg, s) || !grant.projects.includes(s.item.project) ||
-        now >= s.expiresAt || hasReceipt(cfg, revocation(s.session))))
+        now >= s.expiresAt || fossSessionRevoked(cfg, s.session)))
     throw Error("Invalid assistance decision");
   if (choice === "adopt") {
     const { map, revision } = activeWorkspace(cfg);
@@ -155,7 +156,7 @@ export function checkAssistance(cfg: Config, host: FossAuthority | undefined, sc
     return;
   }
   const binding = fingerprint(s);
-  if (hasReceipt(cfg, revocation(s.session))) denied.add("revoked");
+  if (fossSessionRevoked(cfg, s.session)) denied.add("revoked");
   if (!scope.projects.every(p => hasReceipt(cfg, adoption(s.session, p.id), binding))) {
     denied.add("assistance-scope");
     return;

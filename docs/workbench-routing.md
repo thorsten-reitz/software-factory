@@ -12,6 +12,8 @@ Open **Projects** to check assistance for your project and engineering for each 
 
 For a saved issue, see [Review a FOSS Workbench session](foss-assistance.md) for the separate owner decisions, source checks and limits on each call.
 
+To inspect exact passages from a saved project draft or issue, see [Verify a Workbench answer against its sources](workbench-sources.md).
+
 ## Operator checks
 
 Run `sudo factory-admin workspace routes` on the host. The command works before the first [workspace activation](workspace-map.md). Compare `engineering` and `heldIfPoliciesEnforced` before and after each change. This read-only report describes new work. The runner still checks individual jobs, stops, pauses and recovery state at use time.

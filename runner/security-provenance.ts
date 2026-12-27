@@ -9,7 +9,11 @@ import { digest } from "./security-manifest.ts";
 import { eligibleFor } from "./sessions.ts";
 
 export type DataClass = PolicyFacts["data"];
-export type SourceScope = { repo: string; issue: number; projects: string[] };
+// A private draft is bound to its owner, project lifetime and saved version
+// by the host. It has no remote repository or synthetic issue number.
+export type SourceScope = { projects: string[] } & (
+  { repo: string; issue: number; draft?: never } | { draft: string; repo?: never; issue?: never }
+);
 export type Handling = {
   categories: DataClass[]; // empty means unclassified, never public
   obligations: string[];
@@ -63,8 +67,10 @@ const fields = (value: object, names: string[]) => value && typeof value === "ob
   && Object.keys(value).every(key => names.includes(key));
 const list = (values: string[]) => Array.isArray(values) && values.length <= 256 && [...values].every(token)
   && new Set(values).size === values.length;
-const validScope = (s: SourceScope) => fields(s, ["repo", "issue", "projects"])
-  && typeof s.repo === "string" && REPO_NAME.test(s.repo) && Number.isSafeInteger(s.issue) && s.issue > 0 && list(s.projects) && s.projects.length > 0;
+const validScope = (s: SourceScope) => s && list(s.projects) && s.projects.length > 0 &&
+  (s.draft !== undefined ? fields(s, ["draft", "projects"]) && hash(s.draft) :
+    fields(s, ["repo", "issue", "projects"]) && typeof s.repo === "string" && REPO_NAME.test(s.repo) &&
+      Number.isSafeInteger(s.issue) && s.issue > 0);
 export const validRef = (r: SourceRef) => fields(r, ["id", "revision", "fingerprint", "recordDigest"])
   && token(r.id) && token(r.revision) && hash(r.fingerprint) && hash(r.recordDigest);
 export const validHandling = (h: Handling) => fields(h, ["categories", "obligations", "destinations", "audiences"])
@@ -166,7 +172,7 @@ export function resolveProvenance(request: ProvenanceRequest) {
     if (!row || !validRecord(row)) return hold();
     if (row.id !== ref.id || row.revision !== ref.revision || row.fingerprint !== ref.fingerprint ||
         sourceRef(row).recordDigest !== ref.recordDigest) return hold("source-changed");
-    if (row.scope.repo !== scope.repo || row.scope.issue !== scope.issue ||
+    if (row.scope.draft !== scope.draft || row.scope.repo !== scope.repo || row.scope.issue !== scope.issue ||
         row.scope.projects.length !== scope.projects.length || row.scope.projects.some(id => !scope.projects.includes(id)))
       return hold("source-access");
     const live = current(row);

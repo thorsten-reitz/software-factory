@@ -364,6 +364,51 @@ test("#227 inspect reviewed assistance limits by keyboard and pointer at 200% te
   }
 });
 
+test("#228 inspect exact road-check passages at 200% and clear them on close or denial", options, async t => {
+  const { url, navigate, evaluate, wait, click, enter, key } = await walkthrough(t, "workspace-sources-demo.ts");
+  const passages = [
+    ["checks/endpoints.md", "Each road endpoint must match a neighbouring endpoint within one metre."],
+    ["checks/coverage.md", "A local match does not establish network-wide connectivity."],
+  ];
+  const fits = 'Array.from(document.querySelectorAll("html,main,dialog")).every(e => e.scrollWidth <= e.clientWidth + 1)';
+  for (const lang of ["en", "de"]) for (const theme of ["light", "navy"]) {
+    await navigate(url + "?lang=" + lang + "&theme=" + theme);
+    await wait('html[lang="' + lang + '"][data-theme="' + theme + '"] main');
+    assert.equal(await evaluate('document.documentElement.style.fontSize = "200%", getComputedStyle(document.documentElement).fontSize'), "32px");
+    const html = await evaluate("document.documentElement.outerHTML");
+    assert.match(html, lang === "en" ? /Synthetic recording/ : /Synthetische Aufzeichnung/);
+    assert.match(html, lang === "en" ? /all authorised sources/ : /alle freigegebenen Quellen/);
+    assert.match(html, /does not prove network-wide connectivity/);
+    for (const [i, [path, text]] of passages.entries()) {
+      assert.ok(!html.includes(path) && !html.includes(text));
+      const button = "main button:nth-of-type(" + (i + 1) + ")";
+      await (i ? click : enter)(button);
+      await wait('dialog[open] section:not([hidden])');
+      assert.equal(await evaluate('document.querySelector("blockquote").textContent'), text);
+      const [file, revision, range] = await evaluate('Array.from(document.querySelectorAll("dd"), d => d.textContent)');
+      assert.equal(file, path);
+      assert.match(revision, /^[0-9a-f]{40}$/);
+      const bytes = /^\[(\d+), (\d+)\)$/.exec(range);
+      assert.ok(bytes && Number(bytes[2]) - Number(bytes[1]) === Buffer.byteLength(text));
+      assert.ok(await evaluate(fits));
+      if (i) await click("dialog button");
+      else await key("Escape");
+      await wait(button + ":focus");
+      await wait("dialog section[hidden]");
+      assert.ok(await evaluate('Array.from(document.querySelectorAll("blockquote,dd")).every(e => !e.textContent)'));
+    }
+    await evaluate('document.querySelector("main button").dataset.ref = "0".repeat(64)');
+    await click("main button");
+    await wait('dialog[open] [role=status][data-state=denied]');
+    const denied = await evaluate('document.querySelector("dialog [role=status]").textContent');
+    assert.match(denied, lang === "en" ? /Refresh/ : /Aktualisiere/);
+    assert.doesNotMatch(await evaluate("document.body.innerHTML"), /checks\/|within one metre|A local match/);
+    assert.ok(await evaluate(fits));
+    await key("Escape");
+    await wait("main button:focus");
+  }
+});
+
 test("#179 follow source restrictions through an item, branch and export at 200% text size", options, async t => {
   const page = await walkthrough(t, "workspace-action-demo.ts");
   const { evaluate, wait, click, enter, key } = page;
