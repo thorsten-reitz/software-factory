@@ -17,6 +17,20 @@ const LABEL_COLORS: Record<string, string> = {
   working: "F9A03F", accepting: "1D76DB", review: "E99695", done: "0E8A16", failed: "D93F0B", paused: "EDEDED",
 };
 
+/** For this long after it was closed, an issue with a status other than done or rejected is checked for a merged pull request */
+const CLOSED_DAYS = 90;
+/**
+ * Closed issues the factory has not finished, latest change first. Usually their pull request was merged in `review`, but
+ * a human may merge earlier, e.g. during acceptance. Older ones without a merge are not asked about on every pass.
+ */
+export async function closedUnfinished(repo: string, now = Date.now()): Promise<Issue[]> {
+  const labels = Object.keys(LABEL_COLORS).filter((s) => s !== "done" && s !== "rejected").map((s) => `"factory:${s}"`);
+  const since = new Date(now - CLOSED_DAYS * 86400_000).toISOString().slice(0, 10);
+  const found: Issue[] = JSON.parse(await gh(["issue", "list", "-R", repo, "--state", "closed", "--search",
+    `label:${labels.join(",")} closed:>=${since} sort:updated-desc`, "--json", "number,title,body,url,labels,comments", "--limit", "20"]));
+  return found.filter((i) => stageOf(i) !== "done"); // the search can be behind the last label change
+}
+
 // Alte Labels (vor dem neuen Status-Modell) → neue. "waiting" ist seit dem Status "Wartet" wieder ein eigener Status;
 // ein altes factory:waiting ohne Abhängigkeiten verhält sich wie früher eine Rückfrage (wartet auf einen Kommentar).
 export const LEGACY: Record<string, string> = {

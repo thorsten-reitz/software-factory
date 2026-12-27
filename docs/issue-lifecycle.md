@@ -21,8 +21,8 @@ Every status change of a factory issue, with what triggers it and who makes it. 
 | `checking` | `question` | `factory-report question` | agent | `question:check` | – |
 | `checking` | `rejected` | `factory-report rejected` (e.g. feature without spec) | agent | `rejected:check` | – |
 | `approved` | `working` | slot free | runner | – | build, `new` |
-| `waiting` | `checking` | every issue in the needs marker has `factory:done` | runner | `released:check` | check, `dependencies-merged` |
-| `waiting` | `question` | an issue in the needs marker is closed without merge, does not exist or is a PR | runner | `question:check` | – |
+| `waiting` | `checking` | every issue in the needs marker has `factory:done`, or is closed and its factory PR is merged | runner | `released:check` | check, `dependencies-merged` |
+| `waiting` | `question` | an issue in the needs marker is closed and has no merged factory PR, does not exist or is a PR | runner | `question:check` | – |
 | `waiting` | `checking` | trusted human comment | runner | – | check, `answer` |
 | `working` | `working` | `factory-report architecture`, `implementing`, `verifying`: only the board field `Step` changes | agent | – | – |
 | `working` | `accepting` | `factory-report built --pr <url>`, then the build check passes; the CI gate starts for the verified commit | agent | `accepting:build` | accept, `new` (round 1 to `maxReworks` + 1), at once; for a platform spec only once the gate has a result |
@@ -41,7 +41,7 @@ Every status change of a factory issue, with what triggers it and who makes it. 
 | `accepting` | `failed` | App mode: a fourth such change, a broken branch rule, or another PR than the reported one | runner | `failed:accept` or `failed:build` | – |
 | `accepting` | `question` | `factory-report question` | agent | `question:accept` | – |
 | `accepting` or `review` after a build run | `working` | build check: the pushed head or merge commits on the branch come only from others (not "(Software Factory)") | runner | `reverify:build` | build, `reverify` |
-| `review` | `done` | PR from `factory/<n>` merged (also when the issue is already closed); job folder, scenarios and state file are deleted, `features/INDEX.md` is synced | runner | – | – |
+| `review`, or any status except `rejected` once the issue is closed | `done` | PR from `factory/<n>` merged; job folder, scenarios and state file are deleted, `features/INDEX.md` is synced. A merge before the acceptance ends stops that run, and no acceptance report follows. A closed issue is checked for 90 days | runner | – | – |
 | `review` | `working` | trusted human comment and an open PR | runner | – | build, `change-request` |
 | `review` | `review` | open PR is `BEHIND` (no conflict) and the default branch has required checks, once per SHA of the default branch: the runner asks GitHub to rebase (`updatePullRequestBranch`, `REBASE`); no comment, log line `review:rebased` | runner | – | – (CI gate on the rebased commit, board step "waiting for CI") |
 | `review` after the runner's rebase | `review` | the new head has only factory commits, passes the branch rules and the required checks are green: counts as verified | runner | – | – |

@@ -377,6 +377,8 @@ const prViews: Record<number, any> = {};
 const mergedHeads = new Set<string>();
 /** Issues mit factory:done je Repo (gh issue list --label factory:done) */
 const doneIssues: Record<string, any[]> = {};
+/** Geschlossene, nicht fertige Issues je Repo (gh issue list --state closed --search …) */
+const closedIssues: Record<string, any[]> = {};
 /** features/INDEX.md je "<repo>@<ref>" (gh api repos/…/contents/features/INDEX.md?ref=…) */
 const indexFiles: Record<string, string> = {};
 const ALL_STATUS_LABELS =["new", "checking", "question", "rejected", "waiting", "approved", "working", "accepting", "review", "done", "failed", "paused"]
@@ -451,7 +453,7 @@ let recoveryMerged = false, mergeAfterRead = false, recoveryLabel = "factory:pau
       }
     }
     if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "list") {
-      out = cmd.includes("factory:review") ? "[]" : cmd.includes("factory:done") ? JSON.stringify(doneIssues[cmd[cmd.indexOf("-R") + 1]] ?? [])
+      out = cmd.includes("closed") ? JSON.stringify(closedIssues[cmd[cmd.indexOf("-R") + 1]] ?? []) : cmd.includes("factory:done") ? JSON.stringify(doneIssues[cmd[cmd.indexOf("-R") + 1]] ?? [])
         : cmd.includes("incident") ? JSON.stringify(incidentIssues[cmd[cmd.indexOf("-R") + 1]] ?? []) : listIssues;
     }
     if (cmd[0] === "gh" && cmd[1] === "issue" && cmd[2] === "create") out = `https://github.com/${cmd[cmd.indexOf("-R") + 1]}/issues/${nextIssue++}\n`;
@@ -1296,6 +1298,14 @@ test("Wartendes Issue: eine ohne Merge geschlossene oder fehlende Abhängigkeit 
   }
 });
 
+test("a waiting issue counts a dependency merged before its acceptance as merged", async () => {
+  const early = { state: "CLOSED", labels: [{ name: "factory" }, { name: "factory:accepting" }] };
+  mergedHeads.add("a/b:factory/5");
+  try { assert.ok((await tickWaiting([waitingComment("5")], { 5: early })).run?.cmd.includes("sf.mode=dependencies-merged")); }
+  finally { mergedHeads.clear(); }
+  assert.deepEqual((await tickWaiting([waitingComment("5")], { 5: early })).labels, ["factory:question"]); // closed without a merge
+});
+
 test("Wartendes Issue: ein Kommentar des Menschen startet eine neue Prüfung; ohne Angabe wartet es wie eine Rückfrage", async () => {
   const answered = await tickWaiting([waitingComment("3"), c("alex", "#3 ist schon von Hand gebaut")], { 3: depWorking });
   assert.ok(answered.run?.cmd.includes("sf.mode=answer") && answered.run.cmd.includes("PHASE=check"), answered.run?.cmd.join(" "));
@@ -2111,6 +2121,49 @@ test("an unreadable merge state of one issue does not keep a merged one from bei
     assert.ok(calls.some((x) => x.cmd[2] === "edit" && x.cmd[3] === "8" && x.cmd.includes("factory:done")), JSON.stringify(r.logged));
     assert.ok(!calls.some((x) => x.cmd[2] === "edit" && x.cmd[3] === "7"));
     assert.deepEqual(r.logged.filter((l) => l.event === "issue:error").map((l) => l.issue), [7]);
+  } finally { mergedHeads.clear(); }
+});
+
+/** One pass over a/b with closed issues: number → status. `run`: the issue whose acceptance is still running, `held`: a policy holds that run */
+async function tickClosed(stages: Record<number, string>, run?: number, held = false) {
+  const dataDir = tmp();
+  closedIssues["a/b"] = Object.entries(stages).map(([n, stage]) => ({ ...issue([]), number: Number(n), labels: [{ name: "factory" }, { name: "factory:" + stage }] }));
+  if (run) {
+    runningContainers = { ["sf-a-b-" + run]: ["a/b", run, "accept"] };
+    if (held) {
+      containerExtra["sf-a-b-" + run] = { labels: { "sf.session": "11111111-1111-4111-8111-111111111111" } };
+      writeFileSync(join(dataDir, "execution-runs"), ""); // not a folder: whether the run is supervised cannot be read
+    }
+  }
+  calls.length = 0;
+  let logged: any[] = [];
+  try { logged = await captureLog(() => tick(cfg({ dataDir, repos: ["a/b"], maxParallel: 1 }))); }
+  finally { delete closedIssues["a/b"]; runningContainers = {}; if (run) delete containerExtra["sf-a-b-" + run]; }
+  return { logged, search: calls.find((x) => x.cmd[2] === "list" && x.cmd.includes("closed"))!.cmd,
+    killed: calls.filter((x) => x.cmd[1] === "kill").map((x) => x.cmd[2]),
+    done: calls.filter((x) => x.cmd[2] === "edit" && x.cmd.includes("factory:done")).map((x) => [Number(x.cmd[3]), x.cmd.at(-1)]) };
+}
+
+test("a pull request merged before the acceptance ends finishes its closed issue, whatever the status was", async () => {
+  for (const n of [8, 9, 10, 12]) mergedHeads.add("a/b:factory/" + n);
+  try {
+    const r = await tickClosed({ 8: "accepting", 9: "failed", 10: "review", 11: "accepting", 12: "done" }, 8); // 12: the search was behind
+    assert.deepEqual(r.killed, ["sf-a-b-8"]);
+    assert.deepEqual(r.done, [[8, "factory:accepting"], [9, "factory:failed"], [10, "factory:review"]]); // 11 was closed without a merge
+    assert.deepEqual(r.logged.filter((l) => l.event === "job:done").map((l) => [l.issue, l.before]), [[8, "accepting"], [9, "failed"], [10, undefined]]);
+    const search = r.search[r.search.indexOf("--search") + 1];
+    for (const s of ["review", "accepting", "working", "failed", "paused", "question"]) assert.ok(search.includes(`"factory:${s}"`), s);
+    assert.ok(!/factory:(done|rejected)/.test(search), search);
+    assert.match(search, / closed:>=\d{4}-\d\d-\d\d /);
+  } finally { mergedHeads.clear(); }
+});
+
+test("a merged issue keeps its status while a policy holds its run", async () => {
+  mergedHeads.add("a/b:factory/8");
+  try {
+    const r = await tickClosed({ 8: "accepting" }, 8, true);
+    assert.deepEqual(r.done, [], JSON.stringify(r.logged));
+    assert.ok(!r.logged.some((l) => l.event === "job:stopped"), JSON.stringify(r.logged)); // interrupted, but kept for a decision
   } finally { mergedHeads.clear(); }
 });
 

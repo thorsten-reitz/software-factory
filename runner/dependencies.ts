@@ -2,7 +2,7 @@
 
 import type { Config, Issue } from "./config.ts";
 import { gh } from "./shell.ts";
-import { MARK, isFactoryComment, isIntakeComment } from "./issues.ts";
+import { MARK, findPr, isFactoryComment, isIntakeComment } from "./issues.ts";
 
 // ---------- Warten auf Abhängigkeiten (Status "waiting") ----------
 // Die Prüfung meldet `factory-report waiting … --needs "12 15"`. Der Kommentar trägt neben dem Status-Marker
@@ -52,6 +52,8 @@ export async function dependencyStates(repo: string, needs: number[]): Promise<R
     }
     // Eine Nummer, die ein Pull Request ist, zählt wie eine fehlende Abhängigkeit
     result[n] = view && view.number === n ? dependencyState(view) : "missing";
+    // Ein Merge zählt auch, wenn der Status des Issues ihm nicht gefolgt ist (z. B. vor dem Ende der Abnahme gemergt)
+    if (result[n] === "closed" && await findPr(repo, n, "merged")) result[n] = "done";
   }
   return result;
 }
