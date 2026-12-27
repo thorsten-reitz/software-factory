@@ -5,11 +5,11 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import type { Config, Comment, Issue } from "./config.ts";
 import { legacyGate } from "./agent-gate.ts";
-import { log, gh, docker } from "./shell.ts";
+import { isolated, log, gh, docker } from "./shell.ts";
 import { endRunToken, runGitHub } from "./run-tokens.ts";
 import { CONTAINER_UID, redact } from "./jobfiles.ts";
 import { boardText, texts, projectLanguage } from "./language.ts";
-import { MARK, stageOf, isFactoryComment } from "./issues.ts";
+import { MARK, ownPrs, stageOf, isFactoryComment } from "./issues.ts";
 import { imageFor } from "./jobs.ts";
 
 // ---------- Vorschau pro Pull Request (optional) ----------
@@ -171,18 +171,26 @@ export async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
   const max = cfg.preview.max ?? 1;
   let previews = (await listPreviews()).filter((p) => p.repo === repo);
   const wanted = new Map<number, { url: string; number: number; sha: string }>();
+  // An error about one preview must not stop the others. While its PR cannot be read, a running preview stays.
+  const each = (issue: number, work: () => Promise<unknown>) => isolated("preview:error", { repo, issue }, work);
+  const unknown = new Set<number>();
   for (const issue of issues.filter((i) => stageOf(i) === "review")) {
-    const pr = JSON.parse(await gh(["pr", "list", "-R", repo, "--head", `factory/${issue.number}`, "--state", "open", "--json", "number,url,headRefOid"]))[0];
-    if (pr) wanted.set(issue.number, { url: pr.url, number: pr.number, sha: pr.headRefOid });
+    const read = await each(issue.number, async () => {
+      const [pr] = await ownPrs<{ number: number; url: string; headRefOid: string }>(repo, `factory/${issue.number}`, "open", "number,url,headRefOid");
+      if (pr) wanted.set(issue.number, { url: pr.url, number: pr.number, sha: pr.headRefOid });
+    });
+    if (!read) unknown.add(issue.number);
   }
 
   // Neu schreiben auch, wenn ein anderer Dienst seine Site-Datei geändert hat
   let changed = !caddyFresh || sitesSignature() !== caddySites;
   // Weg mit Vorschauen ohne offenen PR, mit altem Stand oder abgestürzt
   for (const key of previewAttempts.keys()) {
-    if (key.startsWith(`${repo}#`) && !wanted.has(Number(key.slice(repo.length + 1)))) previewAttempts.delete(key);
+    const issue = Number(key.slice(repo.length + 1));
+    if (key.startsWith(`${repo}#`) && !wanted.has(issue) && !unknown.has(issue)) previewAttempts.delete(key);
   }
   for (const p of previews) {
+    if (unknown.has(p.issue)) continue;
     const w = wanted.get(p.issue);
     if (!w || w.sha !== p.sha || !p.running) {
       if (w && w.sha === p.sha && !p.running) {
@@ -199,14 +207,9 @@ export async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
   previews = all.filter((p) => p.repo === repo);
   const usedSlots = new Set(all.map((p) => p.slot));
 
-  for (const [issueNr, pr] of wanted) {
-    if (previews.some((p) => p.issue === issueNr)) continue;
+  async function start(issueNr: number, pr: { number: number; sha: string }, slot: number) {
     const key = `${repo}#${issueNr}`;
     const attempt = previewAttempts.get(key);
-    if (attempt?.sha === pr.sha && (attempt.off || attempt.starts >= PREVIEW_MAX_STARTS)) continue;
-    const slot = Array.from({ length: max }, (_, i) => i + 1).find((s) => !usedSlots.has(s));
-    if (!slot) { log("preview:no-slot", { repo, issue: issueNr }); continue; }
-    usedSlots.add(slot);
     const name = `sf-preview-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}-${issueNr}`;
     const image = await imageFor(cfg, repo);
 
@@ -232,7 +235,7 @@ export async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
       usedSlots.delete(slot);
       previewAttempts.set(key, { sha: pr.sha, starts: 0, off: true });
       log("preview:disabled", { repo, issue: issueNr });
-      continue;
+      return;
     }
     const starts = (attempt?.sha === pr.sha ? attempt.starts : 0) + 1;
     previewAttempts.set(key, { sha: pr.sha, starts, off: false, startedAt: Date.now() });
@@ -242,20 +245,29 @@ export async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
       "--label", "sf.preview=1", "--label", `sf.repo=${repo}`, "--label", `sf.issue=${issueNr}`,
       "--label", `sf.sha=${pr.sha}`, "--label", `sf.slot=${slot}`,
       "-p", `127.0.0.1:${INTERNAL_PORT(slot)}:3000`,
-      "--memory", cfg.preview.memory ?? "1500m", "--pids-limit", "2048",
+      "--memory", cfg.preview!.memory ?? "1500m", "--pids-limit", "2048",
       "-v", `${src}/app:/app`, "--entrypoint", "/factory/preview.sh", image]);
     changed = true;
     log("preview:started", { repo, issue: issueNr, pr: pr.number, attempt: starts, url: previewLink(cfg, slot) });
+  }
+  for (const [issueNr, pr] of wanted) {
+    if (previews.some((p) => p.issue === issueNr)) continue;
+    const attempt = previewAttempts.get(`${repo}#${issueNr}`);
+    if (attempt?.sha === pr.sha && (attempt.off || attempt.starts >= PREVIEW_MAX_STARTS)) continue;
+    const slot = Array.from({ length: max }, (_, i) => i + 1).find((s) => !usedSlots.has(s));
+    if (!slot) { log("preview:no-slot", { repo, issue: issueNr }); continue; }
+    usedSlots.add(slot);
+    if (!(await each(issueNr, () => start(issueNr, pr, slot)))) usedSlots.delete(slot);
   }
   if (changed) await writeCaddy(cfg, await listPreviews());
 
   // Den Link erst posten, wenn die Vorschau wirklich antwortet (meist ein, zwei Durchläufe nach dem Start).
   // Startet sie nie (kein HTTP, Absturz), gibt es keinen Kommentar.
-  for (const p of (await listPreviews()).filter((x) => x.repo === repo && x.running)) {
+  for (const p of (await listPreviews()).filter((x) => x.repo === repo && x.running)) await each(p.issue, async () => {
     const w = wanted.get(p.issue);
-    if (!w || w.sha !== p.sha) continue;
+    if (!w || w.sha !== p.sha) return;
     const key = `${repo}#${w.number}`;
-    if (previewNoticePosted.has(key)) continue;
+    if (previewNoticePosted.has(key)) return;
     if (!(await httpAnswers(`http://127.0.0.1:${INTERNAL_PORT(p.slot)}/`))) {
       // Läuft, aber ohne HTTP (z. B. ein Worker): nach einer Frist beenden, Platz und Speicher freigeben
       const attemptKey = `${repo}#${p.issue}`;
@@ -268,7 +280,7 @@ export async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
         log("preview:no-http", { repo, issue: p.issue, minutes: Math.round(PREVIEW_HTTP_TIMEOUT_MS / 60_000) });
         await writeCaddy(cfg, await listPreviews());
       }
-      continue;
+      return;
     }
     const link = previewLink(cfg, p.slot);
     log("preview:published", { repo, issue: p.issue, pr: w.number, url: link });
@@ -278,5 +290,5 @@ export async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
         `${MARK}preview -->\n${texts(await projectLanguage(repo)).preview(link)}`);
     }
     previewNoticePosted.add(key);
-  }
+  });
 }

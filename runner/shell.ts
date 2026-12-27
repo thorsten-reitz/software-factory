@@ -12,6 +12,19 @@ export function checkedEffects<T>(guard: (target?: string) => void, work: () => 
   return checks.run(parent ? target => { parent(target); guard(target); } : guard, work);
 }
 
+/**
+ * One issue of several: an error about it is logged and does not stop the others. When the host checks above no longer
+ * hold, the error is not about the issue, and the whole pass ends. Returns whether the work succeeded.
+ */
+export async function isolated(event: string, data: Record<string, unknown>, work: () => Promise<unknown>): Promise<boolean> {
+  try { await work(); return true; }
+  catch (e) {
+    checks.getStore()?.();
+    log(event, { ...data, error: String(e).slice(0, 500) });
+    return false;
+  }
+}
+
 // Software Factory – Runner: Log-Zeilen und externe Befehle (gh, docker, git)
 
 export function log(event: string, data: Record<string, unknown> = {}) {

@@ -6,7 +6,7 @@ import { join } from "node:path";
 import { adoptionFixture, a, b, ra, rb, rc, repo } from "./security-adoption-fixture.ts";
 import { executionStatus, legacyGate, legacyEffects, manualImprovementAllowed, unattendedHold } from "./agent-gate.ts";
 import { loadConfig, type Config } from "./config.ts";
-import { docker, gh } from "./shell.ts";
+import { docker, gh, isolated } from "./shell.ts";
 import { launch } from "./jobs.ts";
 import { startTriage, syncTriage, triageContainerName, triageInputDir, triageStateDir, triageStateFile } from "./triage.ts";
 import { maybeImprove } from "./improve.ts";
@@ -150,6 +150,22 @@ test("#180 credentials, network and subprocess remain unused when scope changes 
   await syncIncidents({ ...loadConfig(join(cfg.dataDir, "config.json")), incidents: { fallbackRepo: ra } }, []);
   await pipelinesPass(cfg, { latest: async () => { effects.push("release"); return null; } } as any, Date.now(), true);
   assert.deepEqual(effects, []);
+});
+
+test("an error about one issue is contained, a policy that begins to hold the repository during the pass is not", async t => {
+  const { cfg, save } = host(t);
+  const done: number[] = [];
+  const pass = () => legacyEffects(cfg, ra, undefined, async () => {
+    for (const issue of [1, 2, 3]) await isolated("issue:error", { repo: ra, issue }, async () => {
+      if (issue === 1) throw Error("about issue 1");
+      done.push(issue);
+      if (issue === 2 && done.length > 2) { save({ securityProfiles: { mode: "managed" } }); throw Error("any"); }
+    });
+  });
+  await pass();
+  assert.deepEqual(done, [2, 3]);
+  await assert.rejects(pass(), /held: policy/);
+  assert.deepEqual(done, [2, 3, 2]);
 });
 
 test("#180 revoking one requester stops the shared triage container and clears running cards without GitHub calls", async t => {

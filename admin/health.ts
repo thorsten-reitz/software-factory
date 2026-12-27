@@ -70,7 +70,7 @@ export type PipelinesView = {
   unknown?: string[];
 };
 
-const isBump = (p: any) => isBumpBranch(p?.headRefName);
+const isBump = (p: any) => p?.isCrossRepository === false && isBumpBranch(p.headRefName);
 const isRenovate = (p: any) => /renovate/i.test(String(p?.author?.login ?? "")) || String(p?.headRefName ?? "").startsWith("renovate/");
 
 /** Stand je Repo. Ohne Aufruf von factory-pipelines: null (die Karte zeigt nichts). */

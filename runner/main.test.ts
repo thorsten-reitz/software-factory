@@ -17,7 +17,7 @@ import { existsSync, mkdtempSync, mkdirSync, readFileSync, symlinkSync, writeFil
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { buildPrompt } from "./prompt.ts";
-import { caddyConfig, httpAnswers, previewEnabled, sitesSignature } from "./previews.ts";
+import { caddyConfig, httpAnswers, previewEnabled, sitesSignature, syncPreviews } from "./previews.ts";
 import { humanCommentsSinceFactory, lastFactoryMarker, reworksSinceApproval, setFactoryLogin } from "./issues.ts";
 import { languageFromSetup } from "./language.ts";
 import { readJobFile, redact, writeJobFile } from "./jobfiles.ts";
@@ -348,6 +348,8 @@ let mergeShas = "";
 let sinceCompare = "";
 /** Offene Factory-PRs: "<repo>:<branch>" → Antwort von gh pr list (url, mergeable, mergeStateStatus, baseRefName) */
 const openPrs: Record<string, any> = {};
+/** Pull Requests aus Forks mit demselben Branch-Namen, neueste zuerst; GitHub nennt sie neben denen des Repos */
+const forkPrs: Record<string, any[]> = {};
 /** CI des Head-Commits (#59): Pflicht-Checks aus Rulesets und Branch-Schutz, Check-Runs, Commit-Status, Job-Logs */
 const ci: { rules: string[]; classic: string[]; runs: any[]; statuses: any[]; logs: Record<string, string> } = { rules: [], classic: [], runs: [], statuses: [], logs: {} };
 const resetCi = () => { ci.rules = []; ci.classic = []; ci.runs = []; ci.statuses = []; ci.logs = {}; };
@@ -428,7 +430,7 @@ let recoveryMerged = false, mergeAfterRead = false, recoveryLabel = "factory:pau
     if (cmd[0] === "docker" && cmd[1] === "logs") out = containerLog;
     if (cmd[2] === "graphql" && cmd.some(x => x.includes("query Recovery("))) {
       out = JSON.stringify({ data: { repository: { ref: null, pullRequests: { nodes: [] },
-        latest: { nodes: recoveryMerged ? [{ number: 8, state: "MERGED" }] : [] },
+        latest: { nodes: recoveryMerged ? [{ number: 8, state: "MERGED", isCrossRepository: false }] : [] },
         issue: { ...issue([]), state: "OPEN", updatedAt: "2026-12-12T09:10:00Z",
           labels: { totalCount: 2, nodes: [{ name: "factory" }, { name: recoveryLabel }] },
           comments: { totalCount: recoveryComments.length, nodes: recoveryComments } } } } });
@@ -457,8 +459,13 @@ let recoveryMerged = false, mergeAfterRead = false, recoveryLabel = "factory:pau
     if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "comment") out = `https://github.com/${cmd[cmd.indexOf("-R") + 1]}/pull/${cmd[3]}#issuecomment-${nextIssue++}\n`;
     if (cmd[0] === "gh" && cmd[1] === "pr" && cmd[2] === "list") {
       const head = `${cmd[cmd.indexOf("-R") + 1]}:${cmd[cmd.indexOf("--head") + 1]}`;
-      out = cmd.includes("merged") && mergedHeads.has(head) ? JSON.stringify([{ number: 99, url: "https://x/pull/99", state: "MERGED" }])
-        : cmd.includes("open") && openPrs[head] ? JSON.stringify([openPrs[head]]) : "[]";
+      const option = (name: string, missing: string) => cmd.includes(name) ? cmd[cmd.indexOf(name) + 1] : missing;
+      const state = option("--state", "open"), fields = option("--json", "").split(",");
+      const own = state === "merged" && mergedHeads.has(head) ? [{ number: 99, url: "https://x/pull/99", state: "MERGED" }]
+        : state === "open" && openPrs[head] ? [openPrs[head]] : [];
+      // Wie gh: Forks inbegriffen, höchstens --limit Einträge (Standard 30) und nur die verlangten Felder
+      out = JSON.stringify([...(forkPrs[head] ?? []).filter((p) => p.state.toLowerCase() === state), ...own.map((p) => ({ isCrossRepository: false, ...p }))]
+        .slice(0, Number(option("--limit", "30"))).map((p) => Object.fromEntries(Object.entries(p).filter(([k]) => fields.includes(k)))));
     }
     return {
       stdout: new Blob([out]).stream(), stderr: new Blob([""]).stream(), kill() {},
@@ -1915,10 +1922,10 @@ test("CI-Gate: ohne Pflicht-Checks zählen alle Checks; ganz ohne Checks besteht
 });
 
 /** Ein Durchlauf mit Issue 7, offenem PR #8 (Head HEAD) und dem CI-Stand aus `ci` */
-async function tickGate(o: { labels: string[]; comments?: any[]; dataDir?: string; running?: string; extra?: Partial<Config>; body?: string; pr?: Record<string, string> }) {
+async function tickGate(o: { labels: string[]; comments?: any[]; dataDir?: string; running?: string; extra?: Partial<Config>; body?: string; pr?: Record<string, string> | null }) {
   const dataDir = o.dataDir ?? tmp();
   listIssues = JSON.stringify([{ ...issue(o.comments ?? []), body: o.body ?? (rawFiles["features/PROJ-2-ci/spec.md"] ? "Spec: features/PROJ-2-ci/spec.md" : "B"), labels: o.labels.map((name) => ({ name })) }]);
-  openPrs["a/b:factory/7"] = { id: "PR_kw8", url: "https://x/pull/8", number: 8, headRefOid: HEAD, baseRefName: "main", mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", ...(o.pr ?? {}) };
+  if (o.pr !== null) openPrs["a/b:factory/7"] = { id: "PR_kw8", url: "https://x/pull/8", number: 8, headRefOid: HEAD, baseRefName: "main", mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", ...(o.pr ?? {}) };
   if (o.running) runningContainers = { "sf-a-b-7": ["a/b", 7, o.running] };
   calls.length = 0;
   const config = cfg({ dataDir, repos: ["a/b"], maxParallel: 2, ...(o.extra ?? {}) });
@@ -1970,6 +1977,180 @@ test("Gemeldeter Commit überholt: Der Durchlauf wiederholt die Abnahme für den
     const other = await tickGate({ labels: ACCEPTING, comments: built, dataDir: bound({ pr: "https://x/pull/5" }) });
     assert.ok(other.posted[0].startsWith("<!-- software-factory:failed:build -->"), other.posted[0]);
   } finally { recoveryComments = []; resetCi(); }
+});
+
+// ---------- Pull requests from forks: anybody can open one, and its branch may be called factory/<n> too ----------
+
+const FORK_HEAD = "f0".repeat(20);
+/** More of them than one answer of gh lists by default, all newer than the factory's own */
+const forks = (state = "OPEN", change: Record<string, unknown> = {}) => Array.from({ length: 31 }, (_, i) => ({ id: "PR_fork", number: 90 - i,
+  url: `https://x/pull/${90 - i}`, state, headRefOid: FORK_HEAD, baseRefName: "main", mergeable: "MERGEABLE", mergeStateStatus: "CLEAN", isCrossRepository: true, ...change }));
+const FORK_URL = /x\/pull\/(6\d|7\d|8\d|90)\b/;
+const touched = () => calls.filter((x) => FORK_URL.test(x.cmd.join(" ") + x.stdin) || x.cmd.join(" ").includes(FORK_HEAD)).map((x) => x.cmd.join(" "));
+
+test("a pull request from a fork is never accepted, alone or next to the factory's own", async () => {
+  resetCi();
+  ci.runs = [check("test", "success")].map((x) => ({ name: x.name, status: "completed", conclusion: "success" }));
+  forkPrs["a/b:factory/7"] = forks();
+  try {
+    const alone = await tickGate({ labels: ACCEPTING, comments: passed, pr: null });
+    assert.ok(!alone.labels.some((l) => l.includes("factory:review")), alone.labels.join("\n"));
+    assert.equal(alone.state.ci, undefined);
+    assert.deepEqual(touched(), []);
+    const both = await tickGate({ labels: ACCEPTING, comments: passed });
+    assert.ok(both.labels.some((l) => l.includes("factory:review")), both.labels.join("\n"));
+    assert.equal(both.state.ci?.sha, HEAD);
+    assert.deepEqual(touched(), []);
+  } finally { delete forkPrs["a/b:factory/7"]; resetCi(); }
+});
+
+test("a pull request from a fork is not updated, rebased or handed to a run", async () => {
+  for (const status of ["BEHIND", "DIRTY"]) {
+    forkPrs["a/b:factory/7"] = forks("OPEN", { mergeStateStatus: status, mergeable: status === "DIRTY" ? "CONFLICTING" : "MERGEABLE" });
+    try {
+      assert.equal((await tickReview(null)).run, undefined, status);
+      assert.deepEqual(touched(), []);
+      const asked = [c("alex", "<!-- software-factory:review:accept -->\nready"), c("alex", "Please make the button blue")];
+      assert.equal((await tickReview(null, tmp(), asked)).run, undefined, "a change request needs the factory's own pull request");
+      const own = await tickReview({ mergeable: "MERGEABLE", mergeStateStatus: "CLEAN" }, tmp(), asked);
+      const prompt = readFileSync(join(workOf(own.dataDir, "a/b"), "prompt.md"), "utf8");
+      assert.ok(prompt.includes("https://x/pull/8") && !FORK_URL.test(prompt), prompt);
+    } finally { delete forkPrs["a/b:factory/7"]; }
+  }
+});
+
+test("merging a pull request from a fork does not finish the issue", async () => {
+  const review = JSON.stringify([{ ...issue([]), labels: [{ name: "factory" }, { name: "factory:review" }] }]);
+  const done = async () => {
+    listIssues = review;
+    calls.length = 0;
+    try { await tick(cfg({ repos: ["a/b"], maxParallel: 1 })); } finally { listIssues = "[]"; }
+    return calls.some((x) => x.cmd[1] === "issue" && x.cmd[2] === "edit" && x.cmd.includes("factory:done"));
+  };
+  forkPrs["a/b:factory/7"] = forks("MERGED");
+  try {
+    assert.equal(await done(), false);
+    mergedHeads.add("a/b:factory/7");
+    assert.equal(await done(), true);
+  } finally { delete forkPrs["a/b:factory/7"]; mergedHeads.clear(); }
+});
+
+test("a pull request from a fork gets no preview and does not replace the one of the factory's own", async () => {
+  const started = () => calls.filter((x) => x.cmd[0] === "docker" && x.cmd[1] === "run" && x.cmd.some((y) => /^BRANCH=|^sf\.sha=/.test(y)))
+    .map((x) => x.cmd.find((y) => /^BRANCH=|^sf\.sha=/.test(y)));
+  const pass = async (own: boolean) => {
+    if (own) openPrs["a/b:factory/7"] = { number: 8, url: "https://x/pull/8", headRefOid: HEAD };
+    calls.length = 0;
+    // Caddy needs server paths: stop there, after the previews were started
+    failWith = (cmd) => cmd.includes("hash-password") ? "no Caddy in tests" : null;
+    try {
+      await assert.rejects(syncPreviews(cfg({ repos: ["a/b"], preview: { host: "1.2.3.4", password: "x" } }), "a/b",
+        [{ ...issue([]), labels: [{ name: "factory:review" }] }] as any), /no Caddy/);
+    } finally { failWith = () => null; delete openPrs["a/b:factory/7"]; }
+    return started();
+  };
+  forkPrs["a/b:factory/7"] = forks();
+  try {
+    assert.deepEqual(await pass(false), []);
+    assert.deepEqual(await pass(true), ["BRANCH=factory/7", "sf.sha=" + HEAD]);
+  } finally { delete forkPrs["a/b:factory/7"]; }
+});
+
+test("a fork's branch factory/index-status does not keep the factory from opening its own pull request", async () => {
+  doneIssues["idx/fork"] = [doneIssue(21, "PROJ-11-external-check-protocol")];
+  indexFiles["idx/fork@main"] = INDEX_B;
+  forkPrs["idx/fork:" + INDEX_BRANCH] = forks();
+  failWith = (cmd) => cmd[3] === "PUT" ? "Changes must be made through a pull request. (HTTP 409)" : null;
+  calls.length = 0;
+  try { await tick(cfg({ repos: ["idx/fork"], maxParallel: 1 })); }
+  finally { failWith = () => null; delete forkPrs["idx/fork:" + INDEX_BRANCH]; delete doneIssues["idx/fork"]; }
+  assert.ok(calls.some((x) => x.cmd[1] === "pr" && x.cmd[2] === "create" && x.cmd.includes(INDEX_BRANCH)));
+});
+
+// ---------- One issue whose data cannot be read must not stop the others of its repository ----------
+
+/** One pass over issues 7 and 8 of a/b, both ready for acceptance. `fail`: calls that fail, all of them about issue 7 */
+async function tickTwo(fail: (cmd: string[]) => boolean, status = "accepting", gate?: object, extra: Partial<Config> = {}) {
+  const dataDir = tmp();
+  if (gate) {
+    mkdirSync(join(dataDir, "state"), { recursive: true });
+    writeFileSync(join(dataDir, "state", "a__b__7.json"), JSON.stringify({ reportGate: gate }));
+  }
+  listIssues = JSON.stringify([7, 8].map((number) => ({ ...issue(status === "accepting" ? built : []), number, labels: [{ name: "factory" }, { name: "factory:" + status }] })));
+  for (const n of [7, 8]) openPrs["a/b:factory/" + n] = { id: "PR_" + n, url: "https://x/pull/1" + n, number: 10 + n, headRefOid: HEAD, baseRefName: "main" };
+  failWith = (cmd) => fail(cmd) ? "HTTP 502: about issue 7" : null;
+  calls.length = 0;
+  let logged: any[] = [];
+  try { logged = await captureLog(() => tick(cfg({ dataDir, repos: ["a/b"], maxParallel: 3, ...extra }))); }
+  finally { failWith = () => null; listIssues = "[]"; delete openPrs["a/b:factory/7"]; delete openPrs["a/b:factory/8"]; }
+  return { logged, started: calls.filter((x) => x.cmd[0] === "docker" && x.cmd.includes("software-factory=1") && x.cmd[1] === "run").map((x) => x.cmd.find((y) => y.startsWith("sf.issue="))) };
+}
+
+test("an error about one issue is logged and the other issues of the repository go on", async () => {
+  resetCi();
+  const about7 = (...parts: string[]) => (cmd: string[]) => cmd[0] === "gh" && parts.every((p) => cmd.includes(p));
+  const gate = { key: "k-1", marker: "passed:accept", pr: "https://x/pull/17", sha: "beef".repeat(10), base: "main" };
+  for (const [name, fail, state] of [
+    ["the open pull request", about7("--head", "factory/7", "open"), undefined],
+    ["the report target (reportRemote)", about7("graphql", "number=7"), gate],
+    ["the start of its run", (cmd: string[]) => cmd[0] === "docker" && cmd[1] === "run" && cmd.includes("sf.issue=7"), undefined],
+  ] as [string, (cmd: string[]) => boolean, object | undefined][]) {
+    const r = await tickTwo(fail, "accepting", state);
+    assert.ok(r.started.includes("sf.issue=8"), name + ": " + JSON.stringify(r.logged));
+    assert.ok(!r.logged.some((l) => l.event === "repo:error"), name);
+    const errors = r.logged.filter((l) => l.event === "issue:error");
+    assert.deepEqual(errors.map((l) => [l.repo, l.issue]), [["a/b", 7]], name);
+    assert.match(errors[0].error, /about issue 7/);
+  }
+});
+
+test("an unreadable merge state of one issue does not keep a merged one from being finished", async () => {
+  mergedHeads.add("a/b:factory/8");
+  try {
+    const r = await tickTwo((cmd) => cmd.includes("factory/7") && cmd.includes("merged"), "review");
+    assert.ok(calls.some((x) => x.cmd[2] === "edit" && x.cmd[3] === "8" && x.cmd.includes("factory:done")), JSON.stringify(r.logged));
+    assert.ok(!calls.some((x) => x.cmd[2] === "edit" && x.cmd[3] === "7"));
+    assert.deepEqual(r.logged.filter((l) => l.event === "issue:error").map((l) => l.issue), [7]);
+  } finally { mergedHeads.clear(); }
+});
+
+test("when no issue of a repository can be processed, that is an error of the repository", async () => {
+  resetCi();
+  const r = await tickTwo((cmd) => cmd[1] === "pr" && cmd[2] === "list" && cmd.includes("open"));
+  assert.deepEqual(r.started, []);
+  assert.deepEqual(r.logged.filter((l) => l.event === "issue:error").map((l) => l.issue), [7, 8]);
+  assert.equal(r.logged.filter((l) => l.event === "repo:error").length, 1);
+});
+
+test("a preview that cannot be checked is kept, and one that cannot start leaves its slot to the next", async () => {
+  const spawn = (globalThis as any).Bun.spawn;
+  const reply = (out: string) => ({ stdout: new Blob([out]).stream(), stderr: new Blob([""]).stream(), kill() {}, exited: Promise.resolve(0) });
+  let previews: Record<string, string> = { "sf-preview-a-b-7": "7" };
+  const removed: string[] = [];
+  (globalThis as any).Bun.spawn = (cmd: string[], opts: any) => {
+    if (cmd[0] === "docker" && cmd[1] === "ps" && cmd.includes("label=sf.preview=1")) return reply(Object.keys(previews).join("\n"));
+    if (cmd[0] === "docker" && cmd[1] === "inspect" && previews[cmd[2]])
+      return reply(JSON.stringify([{ Config: { Labels: { "sf.repo": "a/b", "sf.issue": previews[cmd[2]], "sf.sha": HEAD, "sf.slot": "1" } }, State: { Running: true } }]));
+    if (cmd[0] === "docker" && cmd[1] === "rm") { removed.push(cmd[3]); delete previews[cmd[3]]; return reply(""); }
+    return spawn(cmd, opts);
+  };
+  const pass = async (fail: (cmd: string[]) => boolean, max: number) => {
+    for (const n of [7, 8]) openPrs["a/b:factory/" + n] = { number: 10 + n, url: "https://x/pull/1" + n, headRefOid: HEAD };
+    failWith = (cmd) => cmd.includes("hash-password") ? "no Caddy in tests" : fail(cmd) ? "HTTP 502: about issue 7" : null;
+    calls.length = 0;
+    try {
+      const lines = await captureLog(() => assert.rejects(syncPreviews(cfg({ repos: ["a/b"], preview: { host: "1.2.3.4", password: "x", max } }), "a/b",
+        [7, 8].map((number) => ({ ...issue([]), number, labels: [{ name: "factory:review" }] })) as any), /no Caddy/));
+      return { errors: lines.filter((l) => l.event === "preview:error").map((l) => l.issue),
+        started: calls.filter((x) => x.cmd.includes("sf.preview=1") && x.cmd[1] === "run").map((x) => x.cmd.find((y) => y.startsWith("sf.issue="))) };
+    } finally { failWith = () => null; delete openPrs["a/b:factory/7"]; delete openPrs["a/b:factory/8"]; }
+  };
+  try {
+    assert.deepEqual(await pass((cmd) => cmd.includes("--head") && cmd.includes("factory/7"), 2), { errors: [7], started: ["sf.issue=8"] });
+    assert.deepEqual(removed, [], "the running preview of issue 7 stays");
+    previews = {};
+    assert.deepEqual(await pass((cmd) => cmd.includes("BRANCH=factory/7"), 1), { errors: [7], started: ["sf.issue=8"] });
+  } finally { (globalThis as any).Bun.spawn = spawn; }
 });
 
 test("Ungültige Konfiguration: Neues wartet, aber Stopps und Zeitlimits gelten weiter, und das Lebenszeichen bleibt aus", async () => {

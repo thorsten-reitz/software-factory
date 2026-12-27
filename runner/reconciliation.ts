@@ -8,6 +8,7 @@ import { evaluateGate, headChecks, requiredChecks } from "./ci.ts";
 import { RecoveryError } from "./recovery.ts";
 
 // Never trust a container's account of remote writes.
+// A pull request here is always one of a branch of the repository itself, never one from a fork (readRemote).
 type Pull = { url: string; state: string; headRefOid: string; baseRefName: string; author?: { login: string } | null;
   isCrossRepository: boolean; comments: { totalCount: number; nodes: Comment[] } };
 type Latest = { number: number; state: string };
@@ -17,6 +18,11 @@ export type Remote = {
   issue?: Issue & { state: string; updatedAt: string };
   branch: string | null; latest?: Latest; pull?: Pull; comments: Comment[]; truncated: boolean; ambiguous?: boolean;
 };
+/**
+ * GitHub finds pull requests by the name of their branch, and in a public repository anybody can open one from a fork
+ * whose branch is called factory/<n> too. Those are read only to be left out. With more pull requests than one answer
+ * holds, the factory's own may be missing: then the target is `ambiguous`, and nothing is resumed or published.
+ */
 export async function readRemote(repo: string, issue: number, includeIssue = false): Promise<Remote> {
   const [owner, name] = repo.split("/");
   const query = `query Recovery($owner:String!,$name:String!,$number:Int!,$branch:String!,$ref:String!) {
@@ -26,11 +32,11 @@ export async function readRemote(repo: string, issue: number, includeIssue = fal
       issue(number:$number) {
         ${includeIssue ? "number title body url state updatedAt labels(first:100) { totalCount nodes { name } }" : ""}
         comments(last:100) { totalCount nodes { id body createdAt updatedAt author { login } } } }
-      latest: pullRequests(headRefName:$branch,last:1,orderBy:{field:CREATED_AT,direction:ASC}) {
-        nodes { number state }
+      latest: pullRequests(headRefName:$branch,last:100,orderBy:{field:CREATED_AT,direction:ASC}) {
+        totalCount nodes { number state isCrossRepository }
       }
-      pullRequests(headRefName:$branch,last:2,states:[OPEN],orderBy:{field:CREATED_AT,direction:ASC}) {
-        nodes { url headRefOid baseRefName state isCrossRepository author { login }
+      pullRequests(headRefName:$branch,last:100,states:[OPEN],orderBy:{field:CREATED_AT,direction:ASC}) {
+        totalCount nodes { url headRefOid baseRefName state isCrossRepository author { login }
           comments(last:100) { totalCount nodes { id body createdAt updatedAt author { login } } } }
       }
     }
@@ -40,15 +46,18 @@ export async function readRemote(repo: string, issue: number, includeIssue = fal
   const r = result.data?.repository, comments = r?.issue?.comments, pulls = r?.pullRequests?.nodes;
   if (result.errors?.length || !Array.isArray(comments?.nodes) || !Array.isArray(pulls) ||
       !Object.hasOwn(r, "ref") || (r.ref && !/^[a-f0-9]{40}$/.test(r.ref.target?.oid))) throw Error("Incomplete recovery inventory");
-  const pull = pulls[0];
+  const own = (p: Pull) => p.isCrossRepository === false;
+  const cut = (list: { totalCount: number; nodes: unknown[] }) => list.totalCount > list.nodes.length;
+  const open: Pull[] = pulls.filter(own), pull = open.at(0), last = r.latest?.nodes?.filter(own).at(-1);
+  const ambiguous = open.length > 1 || cut(r.pullRequests);
   const task = r.issue;
   if (includeIssue && (task.number !== issue || !task.updatedAt || !Array.isArray(task.labels?.nodes) ||
       task.labels.totalCount !== task.labels.nodes.length || !Array.isArray(r.latest?.nodes))) throw Error("Incomplete issue state");
   return { ...(includeIssue ? { issue: { ...task, labels: task.labels.nodes, comments: comments.nodes } } : {}),
-    defaultBranch: r.defaultBranchRef, branch: r.ref?.target.oid ?? null, latest: r.latest?.nodes?.[0], pull, comments: comments.nodes,
-    ambiguous: pulls.length > 1,
-    truncated: pulls.length > 1 || comments.totalCount !== comments.nodes.length ||
-      (!!pull && (pull.isCrossRepository || pull.comments.totalCount !== pull.comments.nodes.length)) };
+    defaultBranch: r.defaultBranchRef, branch: r.ref?.target.oid ?? null,
+    latest: last && { number: last.number, state: last.state }, pull, comments: comments.nodes, ambiguous,
+    truncated: ambiguous || (!last && !!r.latest && cut(r.latest)) || comments.totalCount !== comments.nodes.length ||
+      (!!pull && pull.comments.totalCount !== pull.comments.nodes.length) };
 }
 
 /** GitHub as it was at launch. `reports`: digest over the factory's issue reports and all comments of the open PR */

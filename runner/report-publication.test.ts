@@ -36,7 +36,7 @@ async function fixture(t: TestContext, phase: Phase, mode: "new" | "update" = "n
   const evidence: Comment[] = [], labels: string[] = [], board: string[] = [];
   // The issue's timeline as GitHub keeps it, written only by the publication code itself.
   const timeline: object[] = [{ __typename: "LabeledEvent", id: "label-0", createdAt: when, label: task.labels[1] }];
-  const change = { outage: false, drop: "", behind: 0, sha: head, diff: "", cross: false, uploaded: "", diffs: 0, rotate: false, merges: "", state: "OPEN" };
+  const change = { outage: false, drop: "", behind: 0, sha: head, diff: "", own: true, forks: 0, uploaded: "", diffs: 0, rotate: false, merges: "", state: "OPEN" };
   const old = (globalThis as any).Bun;
   t.after(() => { (globalThis as any).Bun = old; resetBoardForTests(); });
   const conn = <T>(nodes: T[]) => ({ nodes, totalCount: nodes.length });
@@ -45,11 +45,15 @@ async function fixture(t: TestContext, phase: Phase, mode: "new" | "update" = "n
     if (cmd[0] === "docker") return "";
     if (call === "gh api graphql") {
       if (change.outage) throw Error("GitHub unavailable");
+      // Like GitHub: every pull request whose branch has this name, forks included, oldest first, and only the last ones asked for
+      const pull = { number: 12, url: pr, headRefOid: change.sha, state: change.state, author, baseRefName: "main", isCrossRepository: false, comments: conn(evidence) };
+      const pulls = [...(change.own ? [pull] : []), ...Array.from({ length: change.forks }, (_, i) => ({ ...pull, number: 20 + i,
+        url: pr.replace("12", String(20 + i)), headRefOid: "f".repeat(40), author: { login: "stranger" }, isCrossRepository: true, comments: conn([]) }))];
+      const windows = [...cmd.join(" ").matchAll(/pullRequests\(headRefName:\$branch,last:(\d+)/g)].map(m => Number(m[1]));
       return JSON.stringify({ data: { repository: { defaultBranchRef: { name: "main", target: { oid: base } },
-        ref: { target: { oid: change.sha } }, latest: { nodes: [{ number: 12, state: "OPEN" }] },
+        ref: { target: { oid: change.sha } }, latest: { ...conn(pulls), nodes: pulls.slice(-windows[0]) },
         issue: { ...task, labels: conn(task.labels), comments: conn(task.comments) },
-        pullRequests: { nodes: [{ url: pr, headRefOid: change.sha, state: change.state, author, baseRefName: "main",
-          isCrossRepository: change.cross, comments: conn(evidence) }] } } } });
+        pullRequests: { ...conn(pulls), nodes: pulls.slice(-windows[1]) } } } });
     }
     if (call === "gh issue view") return JSON.stringify(task);
     if (call === "gh issue edit") {
@@ -261,7 +265,42 @@ test("wrong PR or head, changed spec, and premature unresolved cannot publish ac
   await f.run();
   assert.deepEqual(f.labels, ["factory:failed"]);
   assert.equal(f.evidence.length, 0);
-  f.change.cross = true;
+});
+
+for (const forks of [1, 60]) test(`${forks} pull request(s) from forks with the same branch name change nothing for the factory's own`, async t => {
+  const f = await fixture(t, "accept");
+  f.change.forks = forks;
+  const remote = await reportRemote(repo, 7);
+  assert.deepEqual([remote.pull?.url, remote.latest?.number, remote.ambiguous, remote.truncated], [pr, 12, false, false]);
+  f.write(f.raw("accepted", "review", { body: "Evidence", pr }));
+  await f.run();
+  assert.deepEqual(lastFactoryMarker(f.task, f.cfg), { status: "passed", phase: "accept" });
+  assert.equal(f.evidence.length, 1);
+  assert.equal(f.state().reportGate?.pr, pr);
+});
+
+test("a pull request from a fork alone is no report target: nothing is published to it", async t => {
+  const f = await fixture(t, "accept");
+  Object.assign(f.change, { own: false, forks: 1 });
+  const remote = await reportRemote(repo, 7);
+  assert.deepEqual([remote.pull, remote.latest, remote.ambiguous, remote.truncated], [undefined, undefined, false, false]);
+  f.write(f.raw("accepted", "review", { body: "Evidence", pr }));
+  await f.run();
+  assert.deepEqual(lastFactoryMarker(f.task, f.cfg), { status: "failed", phase: "accept" });
+  assert.match(f.task.comments.at(-1)!.body, /no longer open/);
+  assert.deepEqual([f.evidence.length, f.state().reportGate], [0, undefined]);
+  // A first build must open its own: a fork's pull request does not count as the result
+  const b = await fixture(t, "build");
+  Object.assign(b.change, { own: false, forks: 1 });
+  b.write(b.raw("built", "accepting", { pr: pr.replace("12", "20") }));
+  b.write({ sha: head, ok: true, results: [{ name: "secret-scan", exit: 0 }] }, "verify.json");
+  await b.run();
+  assert.deepEqual(lastFactoryMarker(b.task, b.cfg), { status: "failed", phase: "build" });
+});
+
+test("more pull requests than GitHub returns at once: the target is unclear, so nothing is published", async t => {
+  const f = await fixture(t, "accept");
+  f.change.forks = 101;
   await assert.rejects(reportRemote(repo, 7), /Ambiguous/);
 });
 

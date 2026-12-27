@@ -2,6 +2,7 @@
 
 import type { Config } from "./config.ts";
 import { legacyGate } from "./agent-gate.ts";
+import { ownPrs } from "./issues.ts";
 import { appGitIdentity, log, gh } from "./shell.ts";
 import { texts, projectLanguage } from "./language.ts";
 
@@ -169,7 +170,7 @@ async function indexPullRequest(repo: string, base: string, text: string, messag
     if (exists) await gh(["api", "-X", "PATCH", `repos/${repo}/git/refs/heads/${INDEX_BRANCH}`, "--input", "-"], JSON.stringify({ sha: commit, force: true }));
     else await gh(["api", "-X", "POST", `repos/${repo}/git/refs`, "--input", "-"], JSON.stringify({ ref: `refs/heads/${INDEX_BRANCH}`, sha: commit }));
   }
-  const open = JSON.parse(await gh(["pr", "list", "-R", repo, "--head", INDEX_BRANCH, "--state", "open", "--json", "number"]) || "[]");
+  const open = await ownPrs(repo, INDEX_BRANCH, "open", "number");
   if (!open.length) await gh(["pr", "create", "-R", repo, "--base", base, "--head", INDEX_BRANCH, "--title", pr.title, "--body-file", "-"], pr.body);
 }
 

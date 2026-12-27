@@ -479,7 +479,7 @@ const ghIssue = (number: number, title: string, status: string, labelledAt: stri
   ...extra,
 });
 const ghPr = (number: number, head: string, title: string, createdAt: string, rollup = "SUCCESS", extra: Record<string, any> = {}) => ({
-  number, title, url: `https://github.com/a/b/pull/${number}`, createdAt, isDraft: false, headRefName: head, author: { login: "someone" },
+  number, title, url: `https://github.com/a/b/pull/${number}`, createdAt, isDraft: false, isCrossRepository: false, headRefName: head, author: { login: "someone" },
   mergeable: "MERGEABLE", mergeStateStatus: "CLEAN",
   commits: { nodes: [{ commit: { statusCheckRollup: { state: rollup, contexts: {
     checkRunCount: 4, checkRunCountsByState: [{ state: rollup === "SUCCESS" ? "SUCCESS" : "IN_PROGRESS", count: 3 }, { state: "SKIPPED", count: 1 }],
@@ -517,8 +517,8 @@ const recorded = () => ({
     ghPr(114, "factory/95", "PROJ-14 In Arbeit", "2026-12-10T09:00:00Z"),
   ] },
   merged: { nodes: [
-    { number: 50, url: "https://github.com/a/b/pull/50", headRefName: "factory/80", mergedAt: "2026-12-09T10:00:00Z" },
-    { number: 49, url: "https://github.com/a/b/pull/49", headRefName: "feature/by-hand", mergedAt: "2026-12-09T09:00:00Z" },
+    { number: 50, url: "https://github.com/a/b/pull/50", isCrossRepository: false, headRefName: "factory/80", mergedAt: "2026-12-09T10:00:00Z" },
+    { number: 49, url: "https://github.com/a/b/pull/49", isCrossRepository: false, headRefName: "feature/by-hand", mergedAt: "2026-12-09T09:00:00Z" },
   ] },
   staging: { nodes: [deployment("2026-12-10T10:00:00Z", "ACTIVE", "main", "def4567aaa"), deployment("2026-12-08T10:00:00Z", "INACTIVE", "main")] },
   production: { nodes: [deployment("2026-12-08T12:00:00Z", "ACTIVE", "v0.3.0")] },
@@ -981,7 +981,7 @@ const oldIssueAnswer = () => ({
       { __typename: "LabeledEvent", createdAt: "2026-11-02T12:00:30Z", label: { name: "factory:done" } },
     ] },
   },
-  pullRequests: { nodes: [{ number: 41, url: "https://github.com/a/b/pull/41", state: "MERGED", mergedAt: "2026-11-02T12:00:00Z" }] },
+  pullRequests: { nodes: [{ isCrossRepository: false, number: 41, url: "https://github.com/a/b/pull/41", state: "MERGED", mergedAt: "2026-11-02T12:00:00Z" }] },
 });
 
 test("Verlauf eines Issues von vor der Einführung: aus den Label-Wechseln und Kommentaren auf GitHub", async () => {
@@ -1270,6 +1270,24 @@ test("Bump-PR der Factory (#68): ein normaler PR-Eintrag, kein Issue-PR, keine A
   assert.ok(!deps.some((d) => d.number === 120));
   const view = pipelinesView(pipelineCalls(workflows({ "d.yml": "uses: thorsten-reitz/factory-pipelines/x.yml@v0.4.0" })), "v9.9.9", graph.prs.nodes)!;
   assert.equal(view.bump?.number, 120, "der Bump der Factory vor dem von Renovate");
+});
+
+test("pull requests from forks with the branch name of the factory are other people's: on the board and for the pipelines", () => {
+  const fork = { isCrossRepository: true, author: { login: "stranger" } };
+  const pr = (graph: any) => derive({ graph }).items.find((i: any) => i.kind === "review" && i.number === 91)?.pr?.number;
+  const graph: any = recorded();
+  graph.prs.nodes.unshift(ghPr(130, "factory/91", "Not the factory's", "2026-12-10T06:00:00Z", "SUCCESS", fork),
+    ghPr(131, "factory/pipelines-v9.9.9", "Not a bump", "2026-12-10T06:00:00Z", "SUCCESS", fork));
+  assert.equal(pr(graph), 58);
+  assert.ok(derive({ graph }).items.some((i: any) => i.kind === "pr" && i.number === 130), "listed like any other pull request");
+  const uses = pipelineCalls(workflows({ "d.yml": "uses: thorsten-reitz/factory-pipelines/x.yml@v0.4.0" }));
+  assert.equal(pipelinesView(uses, "v9.9.9", graph.prs.nodes)!.bump?.number, 112);
+  // Alone: the issue in review has no pull request
+  graph.prs.nodes = graph.prs.nodes.filter((p: any) => p.number !== 58);
+  assert.equal(pr(graph), undefined);
+  // A merged one does not turn the secrets of the issue's build into to-dos
+  graph.merged.nodes = graph.merged.nodes.map((p: any) => ({ ...p, isCrossRepository: true }));
+  assert.ok(!derive({ graph }).items.some((i: any) => i.title === "MAIL_API_KEY"));
 });
 
 test("Board über GitHub: Pipelines-Version aus derselben Abfrage, neueste Veröffentlichung höchstens einmal pro Stunde", async () => {
@@ -2901,8 +2919,13 @@ const HEAD = "a".repeat(40), OLD = "b".repeat(40), MERGE = "c".repeat(40);
 const review = (id: number, login: string, state: string, t: string, commit = HEAD) =>
   ({ databaseId: id, state, submittedAt: t, url: `https://github.com/a/b/pull/12#pullrequestreview-${id}`, author: { login }, commit: { oid: commit } });
 const pr12 = (reviews: any[], merged: string | null = null, extra: Record<string, unknown> = {}) => ({
-  number: 12, url: "https://github.com/a/b/pull/12", state: merged ? "MERGED" : "OPEN", mergedAt: merged, headRefOid: HEAD, baseRefName: "main",
+  isCrossRepository: false, number: 12, url: "https://github.com/a/b/pull/12", state: merged ? "MERGED" : "OPEN", mergedAt: merged, headRefOid: HEAD, baseRefName: "main",
   mergeCommit: merged ? { oid: MERGE } : null, reviews: { pageInfo: { hasNextPage: false }, nodes: reviews }, ...extra,
+});
+
+test("the timeline leaves out a merged pull request from a fork with the branch name of the factory", () => {
+  const g = parseIssueGraph({ data: { repository: specIssue({}, [pr12([], "2026-12-10T07:00:00Z", { number: 130, isCrossRepository: true }), pr12([])]) } })!;
+  assert.deepEqual(g.prs.map((p) => [p.number, p.mergedAt]), [[12, null]]);
 });
 
 test("#87 Spec-Verbindung: genau eine Zeile 'Spec:'; mehrere verschiedene sind mehrdeutig; Titel zählt nicht", () => {

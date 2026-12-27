@@ -63,6 +63,10 @@ Every status change of a factory issue, with what triggers it and who makes it. 
 | any | unchanged | label `factory` removed or issue closed: a running container is killed | runner | – | – |
 | `queued`, `triage`, `investigating`, `implementing`, `verifying`, `pr` | `new`, `checking`, `working`, `working`, `working`, `review` | labels of the first version | runner | – | – |
 
+"PR" in this table is always the one whose branch `factory/<n>` is in the repository itself. Pull requests from forks are ignored, whatever their branch is called.
+
+An error while the runner works on one issue (e.g. GitHub answers with an error, or two open PRs of the same branch make the target unclear) is logged as `issue:error` with the issue's number. The issue keeps its status and is tried again on the next tick; the other issues of the repository go on. Only when no issue could be processed is it an error of the repository (`repo:error`).
+
 ## Actions from the admin board (#48)
 
 The board adds no transition of its own. Each action leads to a trigger in the table above, executed by the runner at the start of its next tick (`runner/actions.ts`, `boardActions`) and only if the issue is still in the status and at the factory comment the board showed; otherwise nothing is written and the board shows why.

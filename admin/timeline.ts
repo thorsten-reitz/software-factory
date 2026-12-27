@@ -719,9 +719,9 @@ export const ISSUE_QUERY = `query($owner: String!, $name: String!, $number: Int!
         nodes { __typename ... on LabeledEvent { createdAt label { name } } ... on IssueComment { createdAt url body author { login } } }
       }
     }
-    pullRequests(headRefName: $head, first: 5, orderBy: {field: CREATED_AT, direction: DESC}) {
+    pullRequests(headRefName: $head, first: 100, orderBy: {field: CREATED_AT, direction: DESC}) {
       nodes {
-        number url state mergedAt headRefOid baseRefName mergeCommit { oid }
+        isCrossRepository number url state mergedAt headRefOid baseRefName mergeCommit { oid }
         reviews(first: 100) { pageInfo { hasNextPage } nodes { databaseId state submittedAt url author { login } commit { oid } } }
       }
     }
@@ -744,7 +744,8 @@ export function parseIssueGraph(data: any): IssueGraph | null {
       at: n.createdAt, login: String(n.author?.login ?? ""), url: n.url ?? null,
       marked: String(n.body ?? "").includes("<!-- software-factory"), body: String(n.body ?? "").slice(0, 20_000),
     })),
-    prs: nodes(r.pullRequests).map((p: any) => ({
+    // GitHub also finds pull requests from forks whose branch has the same name: not the factory's
+    prs: nodes(r.pullRequests).filter((p: any) => p.isCrossRepository === false).map((p: any) => ({
       number: p.number, url: p.url, state: p.state, mergedAt: p.mergedAt ?? null,
       head: p.headRefOid ?? null, base: p.baseRefName ?? null, mergeCommit: p.mergeCommit?.oid ?? null,
       reviews: nodes(p.reviews).map((v: any) => ({
