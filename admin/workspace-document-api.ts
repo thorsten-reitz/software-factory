@@ -124,6 +124,7 @@ export async function documentRequest(current: Current, req: Request, params: UR
     const editable = check([...snapshot.projects, ...state?.projects ?? []]) && allowed && !source.terminal && canEdit;
     return { status: conflict ? 412 : 200, body: {
       login, revision, project, ref, sourceRevision, editable,
+      ...(state && !version && { assistant: true }),
       anchor: historyScope(scope!, ref + "/" + (state?.document.version ?? 0)),
       ...(editable && { token: csrfToken(tokenKey, login) }),
       document: state?.document ?? { version: 0, text: "", sourceRevision }, history: state?.history ?? [],

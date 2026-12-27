@@ -34,7 +34,8 @@ if (import.meta.main) {
   const assessmentScenarios = ["assessment", "lost-decision", "stale-decision", "revoke-assessment", "unavailable-assessment"];
   const documentScenarios = ["workbench", "unavailable-document", "failed-document",
     "lost-document", "stale-document", "revoke-document"];
-  const contextScenarios = ["context", "stale-context", "revoke-context", "failed-context"];
+  const contextScenarios = ["context", "stale-context", "revoke-context", "failed-context",
+    "assistant", "revoke-assistant", "lost-assistant"];
   const scenarios = ["normal", "lost-response", "revoke", "unavailable", "links", "lost-link", "revoke-shared",
     "handover", "revoke-handover", ...sessionScenarios, ...assessmentScenarios, ...documentScenarios, ...contextScenarios];
   if (!/^\d{1,5}$/.test(port) || Number(port) > 65535 || !roles.includes(role) || !scenarios.includes(scenario) || extra)
@@ -162,11 +163,12 @@ if (import.meta.main) {
         return res.writeHead(404).end();
       const isDocument = workbench && url.pathname === "/workspace/document";
       const isContext = workbench && url.pathname === "/workspace/context";
+      const isAssistant = workbench && url.pathname === "/workspace/assistant";
       const headers = new Headers({ "x-forwarded-user": login });
       let body: string | undefined;
       if (req.method === "POST") {
         if ((url.pathname !== plans && url.pathname !== links && !(example && url.pathname === assessment) &&
-            !isDocument && !isContext) ||
+            !isDocument && !isContext && !isAssistant) ||
             req.headers.origin !== origin) return res.writeHead(403).end();
         headers.set("origin", "https://" + cfg.admin!.domain);
         headers.set("x-csrf-token", String(req.headers["x-csrf-token"] ?? ""));
@@ -207,6 +209,7 @@ if (import.meta.main) {
         if ((history && scenario === "unavailable-sessions") || (url.pathname === assessment &&
             (scenario === "unavailable-assessment" || (scenario === "lost-decision" && req.method === "POST"))) ||
             (change === "notes" && scenario === "failed-context") ||
+            (isAssistant && scenario === "lost-assistant" && body && JSON.parse(body).action === "accept") ||
             (url.pathname === links && scenario === "lost-link" && req.method === "POST") ||
             (isDocument && scenario === "lost-document" && req.method === "POST")) {
           simulate = false;
@@ -218,6 +221,7 @@ if (import.meta.main) {
         if (revokeLinks || (history && scenario === "revoke-sessions" && url.searchParams.has("session")) ||
             (url.pathname === assessment && scenario === "revoke-assessment") ||
             (change === "pin" && scenario === "revoke-context") ||
+            (isAssistant && scenario === "revoke-assistant" && req.method === "POST") ||
             (isDocument && scenario === "revoke-document" && req.method === "POST")) {
           simulate = false;
           draft.memberships = draft.memberships.filter(m => m.login !== login || m.project !== shared);

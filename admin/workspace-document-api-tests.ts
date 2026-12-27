@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { loadConfig } from "../runner/config.ts";
 import { adminSecret, createHandler } from "./main.ts";
+import { completeResponse, conversationFull, recordingResponse } from "./workspace-assistant.ts";
 import type { ContributionSource } from "./workspace-contribution-sources.ts";
 import { historyScope, workLinks } from "./workspace-links.ts";
 import { sessionFixture } from "./workspace-session-fixture.ts";
@@ -78,11 +79,11 @@ function fixture(t: TestContext, extra: QueueSources = {}) {
   const item = link();
   async function call(login: string, status = 200, options: {
     ref?: string; params?: string; body?: unknown; token?: string; host?: string; method?: string; rev?: string; path?: string;
-    context?: boolean;
+    context?: boolean; assistant?: boolean;
   } = {}) {
     const rev = options.rev ?? revision;
     const params = new URLSearchParams({ revision: rev, scope: historyScope(login, rev), ref: options.ref ?? item });
-    const path = options.path ?? (options.context ? "context?" : "document?") + params + (options.params ?? "");
+    const path = options.path ?? (options.assistant ? "assistant?" : options.context ? "context?" : "document?") + params + (options.params ?? "");
     const response = await service()(new Request(origin + "/workspace/" + path, {
       method: options.method ?? (options.body === undefined ? "GET" : "POST"),
       headers: { origin: options.host ?? origin, "x-csrf-token": options.token ?? "", "x-forwarded-user": login,
@@ -528,4 +529,272 @@ test("#205 the original shared scope holds before the first document, even witho
   await call("narrow", 404, { ref });
   await read("", "narrow", 404, ref);
   assert.equal((await call("owner", 200, { ref })).document.version, 0);
+});
+
+const selected = "Check the roads", paragraph = "🛣️ Zürich\n" + selected + " · " + selected;
+async function assistant(t: TestContext, initial = paragraph) {
+  const host = workbench(t);
+  const { call, ref } = host;
+  const document = (login = "editor") => call(login, 200, { ref });
+  const { token } = await document();
+  const manual = (version: number, content: string) => call("editor", 200, { ref, token, body: edit(version, content) });
+  await manual(0, initial);
+  const get = (login = "editor", status = 200, item = ref) => call(login, status, { ref: item, assistant: true });
+  const send = (data: any, body: unknown, status = 200, login = "editor") =>
+    call(login, status, { ref, assistant: true, body, token: data.token });
+  const change = (data: any, action = "edit", hunk = 0) => {
+    const start = initial.lastIndexOf(selected);
+    const base = { action, base: data.base, version: data.version, requestId: randomUUID() };
+    return action === "edit" || action === "ask" ?
+      { ...base, lang: "en", prompt: "Review this paragraph", selection: selected, start, end: start + selected.length } :
+      { ...base, turn: data.turns.at(-1).id, ...(action !== "cancel" && { hunk }) };
+  };
+  return { ...host, document, manual, get, send, change };
+}
+
+test("#206 ask and edit are distinct, only an approved hunk creates a version and undo preserves the full history", async t => {
+  const { get, send, change, document, call, ref, read, post, find } = await assistant(t);
+  const candidate = await read(find), pin = await post(candidate.token, action(candidate));
+  const saved = await post(pin.token, notes(pin));
+  const start = await get();
+  assert.deepEqual(start.turns, []);
+  assert.ok(start.editable && start.token);
+  const asked = await send(start, change(start, "ask"));
+  assert.deepEqual(asked.turns[0].hunks, []);
+  assert.ok(asked.turns[0].answer.includes(selected));
+  assert.deepEqual(asked.turns[0].citations, [{ repo: "off/s", number: 7, sourceRevision: at }]);
+  await send(asked, change(asked, "accept"), 412);
+  const proposed = await send(asked, change(asked));
+  assert.equal((await document()).history.length, 1);
+  const accept = change(proposed, "accept");
+  const accepted = await send(proposed, accept);
+  const result = await document();
+  assert.equal(result.document.text, "🛣️ Zürich\nCheck the roads · **Check** the roads");
+  assert.equal(result.document.version, 2);
+  assert.deepEqual(accepted.turns[1].hunks.map((h: any) => h.state), ["accepted", "pending"]);
+  const owner = await get("owner");
+  const rejected = await send(owner, change(owner, "reject", 1), 200, "owner");
+  const resumed = await get();
+  assert.equal(rejected.version, 2);
+  assert.equal(resumed.turns[1].hunks[1].state, "rejected");
+  assert.equal(resumed.turns[1].hunks[1].author, "owner");
+  assert.equal(resumed.turns[1].hunks[0].author, "editor");
+  assert.ok(Date.parse(resumed.turns[1].hunks[0].at));
+  assert.equal(resumed.turns[1].version, 1);
+  const undone = await send(resumed, change(resumed, "undo"));
+  assert.equal(undone.turns[1].hunks[0].state, "undone");
+  assert.equal((await document()).document.text, paragraph);
+  const old = await call("owner", 200, { ref, params: "&version=2" });
+  assert.equal(old.document.text, result.document.text);
+  assert.deepEqual(old.history.map((row: any) => [row.version, row.author, row.sourceRevision]),
+    [1, 2, 3].map(v => [v, "editor", at]));
+  assert.equal((await read()).question, saved.question);
+  assert.equal((await read()).decisions, saved.decisions);
+  assert.doesNotMatch(JSON.stringify(await document()), /Review this|hunks|prompt|turns|requestId/);
+  assert.doesNotMatch(JSON.stringify(undone), /fingerprint|recordDigest|provenance|mapRevision|private provider|issue-S7/);
+});
+
+test("#206 concurrent requests, repeated acceptance and cancellation keep the latest confirmed state", async t => {
+  const { change, get, send, document, manual } = await assistant(t);
+  const first = await get();
+  const edit = change(first);
+  const draft = await send(first, edit);
+  assert.equal((await send(first, edit)).turns.length, 1);
+  const accept = change(draft, "accept", 1);
+  const r = await send(draft, accept);
+  assert.equal((await document()).document.text, "🛣️ Zürich\nCheck the roads · Check the **roads**");
+  await send(draft, { ...accept, hunk: 0 }, 422);
+  await send(draft, change(draft, "reject", 1), 412);
+  await send(r, change(r, "accept", 1), 412);
+  const cancel = await send(r, change(r, "cancel"));
+  const retry = await send(draft, accept);
+  assert.equal(retry.replayed, true);
+  assert.deepEqual(retry.turns, cancel.turns);
+  assert.deepEqual(retry.turns[0].hunks.map((h: any) => h.state), ["cancelled", "accepted"]);
+  await send(retry, change(retry, "accept", 0), 412);
+  const undone = await send(retry, change(retry, "undo", 1));
+  assert.equal((await document()).document.text, paragraph);
+  assert.equal(undone.version, 3);
+  const newer = await send(undone, change(undone));
+  const acceptNew = change(newer, "accept");
+  await manual(3, "Other author");
+  const conflict = await send(newer, acceptNew, 412);
+  assert.equal(conflict.version, 4);
+  assert.equal(conflict.turns[1].stale, true);
+  assert.equal(conflict.turns[1].hunks[0].before, undefined);
+  assert.doesNotMatch(JSON.stringify(conflict), /\*\*Check\*\*/);
+  await send(conflict, change(conflict, "accept"), 412);
+  assert.equal((await send(draft, accept)).version, 4);
+  assert.equal((await document()).document.text, "Other author");
+});
+
+test("#206 multiple accepted hunks remain aligned as earlier edits are undone", async t => {
+  const { change, send, get, document } = await assistant(t);
+  let current = await get();
+  for (const [kind, i, end] of [
+    ["edit", 0, selected], ["accept", 0, "**Check** the roads"], ["accept", 1, "**Check** the **roads**"],
+    ["undo", 0, "Check the **roads**"], ["undo", 1, selected],
+  ] as const) {
+    current = await send(current, change(current, kind, i));
+    assert.equal((await document()).document.text, "🛣️ Zürich\nCheck the roads · " + end);
+  }
+  assert.equal(current.version, 5);
+});
+
+test("#206 reject forged edits, unbound items, wrong project, actor, request token and origin", async t => {
+  const { get, send, change, document, call, link, shared, single, ref } = await assistant(t);
+  const data = await get(), body = change(data);
+  await get("operator", 403);
+  await get("narrow", 404, link(shared, true, "shared"));
+  await get("editor", 404, link(single));
+  await get("editor", 404, link(shared, true));
+  assert.equal((await get("audit")).token, undefined);
+  await send(data, body, 403, "audit");
+  await send(data, body, 403, "owner");
+  await send(await document(), body, 403);
+  await call("editor", 403, { ref, assistant: true, method: "PUT" });
+  await call("editor", 400, { ref, assistant: true, params: "&model=test" });
+  await call("editor", 403, { ref: link(shared, true, "shared"), assistant: true, token: data.token, body });
+  await call("editor", 403, { ref, assistant: true, token: data.token, body, host: "https://elsewhere.invalid" });
+  for (const patch of [{ model: "external" }, { text: "replace" }, { action: "send" }, { prompt: " " },
+    { prompt: "x".repeat(4001) }, { lang: "en-US" }, { start: -1 }, { start: 1, end: 2, selection: "\udee3" },
+    { author: "owner" }, { hunks: [] }, { action: "accept" }, { version: 0 }])
+    await send(data, { ...body, ...patch }, 400);
+  await send(data, { ...body, start: 0, end: 2, selection: "xx" }, 412);
+  assert.deepEqual((await get()).turns, []);
+  const posted = await send(data, body);
+  await send(posted, { ...change(posted, "accept"), after: "unreviewed" }, 400);
+  await send(posted, change(posted, "accept", 12), 412);
+  assert.equal((await document()).document.version, 1);
+});
+
+test("#206 missing, changed and detached sources cannot authorise an old diff or expose a conversation", async t => {
+  const { cfg, get, send, change, read, post, find, shared, single, call, ref, document } = await assistant(t);
+  const start = await get();
+  await send(start, change(start, "ask"));
+  const found = await read(find);
+  await post(found.token, action(found));
+  const withPin = await get();
+  const draft = await send(withPin, change(withPin));
+  const root = join(cfg.dataDir, "workspace-documents");
+  const dir = join(root, readdirSync(root)[0]), raw = readFileSync(join(dir, "index.json"), "utf8");
+  assert.doesNotMatch(raw, /Review this|Check the roads|issue-S7/);
+  const events = JSON.parse(raw).index.conversation.map((id: string) =>
+    JSON.parse(readFileSync(join(dir, id + ".json"), "utf8")));
+  const [first, second] = events.map((e: any) => e.message.provenance);
+  assert.notEqual(first.parent.id, second.parent.id);
+  assert.equal(second.parent.inputs.length, 1);
+  assert.equal(second.excerpt.selection.start, Buffer.byteLength(paragraph.slice(0, paragraph.lastIndexOf(selected))));
+  assert.equal(second.excerpt.selection.end, Buffer.byteLength(paragraph));
+  assert.deepEqual(second.reply.handling.destinations, []);
+  assert.equal(events[1].policy.length, 64);
+  await get("narrow", 404);
+  assert.equal((await get("mixed")).editable, false);
+  await send(draft, change(draft, "accept"), 403, "mixed");
+  const approve = change(draft, "accept");
+  shared.sourceId = "replacement";
+  await get("editor", 404);
+  await send(draft, approve, 404);
+  shared.sourceId = "issue-S7";
+  shared.sourceRevision = "2026-10-12T13:00:00.000Z";
+  const stale = await send(draft, approve, 412);
+  assert.equal(stale.stale, true);
+  assert.equal(stale.turns[1].hunks[0].after, undefined);
+  const current = await read();
+  const revised = await post(current.token, action(current, "repin"));
+  assert.equal((await get()).turns[1].stale, true);
+  await post(revised.token, action(revised, "remove"));
+  await get("narrow", 404);
+  assert.equal((await call("narrow", 200, { ref })).document.text, paragraph);
+  await send(draft, approve, 412);
+  const clean = await get();
+  const next = await send(clean, change(clean));
+  await send(next, change(next, "accept"));
+  await call("narrow", 404, { ref });
+  single.sourceRevision = "2026-10-12T13:00:00.000Z";
+  assert.equal((await get()).stale, true);
+  assert.equal((await document()).document.version, 2);
+});
+
+test("#206 withdrawals during inspection or publication withhold the proposal and leave the document unchanged", async t => {
+  const { state, cfg, draft, publish, get, send, change, document } = await assistant(t);
+  const data = await get(), proposed = await send(data, change(data));
+  state.after = () => {
+    state.after = () => {};
+    draft.memberships = draft.memberships.filter(m => !(m.project === "roads" && m.login === "editor"));
+    publish();
+  };
+  await send(proposed, change(proposed, "accept"), 409);
+  await get("editor", 404);
+  const owner = await get("owner");
+  assert.equal(owner.turns[0].stale, true);
+  const fresh = await send(owner, change(owner), 200, "owner");
+  state.refresh = () => {
+    if (existsSync(join(cfg.dataDir, ".workspace-activating"))) cfg.admin!.workspace!.enabled = false;
+  };
+  await send(fresh, change(fresh, "accept"), 403, "owner");
+  state.refresh = () => {};
+  cfg.admin!.workspace!.enabled = true;
+  assert.equal((await document("owner")).document.text, paragraph);
+  assert.equal((await get("owner")).turns[1].hunks[0].state, "pending");
+});
+
+test("#206 incomplete and invalid responses cannot become a proposal or a question edit", () => {
+  const message = { action: "edit" as const, prompt: "Please review", selection: selected, start: 7, end: 22, lang: "de" as const };
+  const valid = recordingResponse(message), [one, two] = valid.hunks;
+  assert.equal(completeResponse(message, valid)[0].start, 7);
+  assert.throws(() => completeResponse({ ...message, action: "ask" }, valid), /unavailable/);
+  assert.throws(() => completeResponse(message, { ...valid, complete: false }), /unavailable/);
+  for (const hunks of [[], [two, one], [one, one], [{ ...one, before: "Wrong" }], [{ ...one, end: 100 }]])
+    assert.throws(() => completeResponse(message, { ...valid, hunks }), /unavailable/);
+});
+
+test("#206 an unavailable mandatory profile blocks assistance and cannot be bypassed by an old token", async t => {
+  const { cfg, get, send, change, document, state } = await assistant(t);
+  const start = await get(), posted = await send(start, change(start));
+  const accept = change(posted, "accept");
+  const original = cfg.securityProfiles;
+  const required = { mode: "off" as const, requiredSources: { off: "mandatory" } };
+  cfg.securityProfiles = required;
+  const disabled = await get();
+  assert.equal(disabled.editable, false);
+  assert.equal(disabled.token, undefined);
+  assert.equal(disabled.turns[0].hunks[0].after, undefined);
+  await send(posted, accept, 403);
+  cfg.securityProfiles = original;
+  state.refresh = () => {
+    if (existsSync(join(cfg.dataDir, ".workspace-activating"))) cfg.securityProfiles = required;
+  };
+  await send(posted, accept, 403);
+  assert.equal((await document()).document.version, 1);
+});
+
+test("#206 a damaged conversation cannot grant an edit or prevent an independent manual save", async t => {
+  const { cfg, get, send, change, manual, document } = await assistant(t);
+  const start = await get(), posted = await send(start, change(start));
+  const root = join(cfg.dataDir, "workspace-documents");
+  const dir = join(root, readdirSync(root)[0]);
+  const path = join(dir, JSON.parse(readFileSync(join(dir, "index.json"), "utf8")).index.conversation[0] + ".json");
+  const saved = readFileSync(path);
+  writeFileSync(path, JSON.stringify({ ...JSON.parse(saved.toString()), author: "other" }));
+  await get("editor", 503);
+  await send(posted, change(posted, "accept"), 503);
+  await manual(1, "Manual edit");
+  writeFileSync(path, saved);
+  const result = await get();
+  assert.equal(result.turns[0].author, "editor");
+  assert.equal(result.turns[0].stale, true);
+  assert.equal((await document()).document.text, "Manual edit");
+});
+
+test("#206 leave capacity for existing reviews and reject oversized changes without a decision", async t => {
+  assert.ok(!conversationFull(99, 6 * 1024 * 1024));
+  assert.ok(conversationFull(100, 0));
+  assert.ok(conversationFull(2, 6 * 1024 * 1024 + 1));
+  const initial = selected.padStart(256 * 1024, ".");
+  const { get, send, change, document } = await assistant(t, initial);
+  const start = await get(), posted = await send(start, change(start));
+  await send(posted, change(posted, "accept"), 422);
+  assert.equal((await get()).turns[0].hunks[0].state, "pending");
+  assert.equal((await document()).document.text, initial);
 });

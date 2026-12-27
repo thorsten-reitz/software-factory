@@ -13,6 +13,8 @@ Open a [working document](workbench-documents.md). Under **Context**, expand **S
 
 ## Record a decision and return to work
 
+The [Assistant preview](workbench-assistant.md) cites the active pins when you ask about a saved selection or request a change. Accepting a suggestion updates the working document. Record any wider decision or outstanding question here.
+
 Enter the team's decisions and outstanding question under **Decisions and question** and choose **Save notes**. Each field accepts 4,000 UTF-16 code units. These notes belong to this project and work item. Another authorised browser can reopen the confirmed notes and pins through the Workbench link. A question here is a shared note. To answer a factory clarification, use the item's separate reply workflow.
 
 On a competing edit, compare the stored notes with yours before keeping or discarding your edits. After an uncertain save, use **Try again**. It reuses the original request. A newer save by another author still takes precedence until you explicitly reconcile it.

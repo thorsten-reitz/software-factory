@@ -1212,7 +1212,7 @@ for (const language of ["en", "de"]) for (const theme of ["light", "navy"]) {
     await wait(documentState("empty"));
     assert.equal(await evaluate(draftValue), "");
     const shown = await evaluate('document.querySelector(".workbench-body").innerText');
-    for (const text of ["OFF Road network", "Publish roads", "Markdown", language === "en" ? "Not connected" : "Nicht verbunden"])
+    for (const text of ["OFF Road network", "Publish roads", "Markdown", language === "en" ? "Save the document" : "Speichere das Dokument"])
       assert.ok(shown.includes(text), shown);
     assert.equal(await evaluate('document.querySelectorAll(".workbench-assistant :is(button, a, input, textarea)").length'), 0);
     await select(".workbench-context .contributions > summary");
@@ -1595,4 +1595,168 @@ test("#205 inspect the permitted session, factory result and experiment without 
     await click(".context-detail .context-back");
     await wait(contextState("ready"));
   }
+});
+
+const excerpt = "Check the roads";
+// Select the second occurrence. Applying by substring would change the wrong sentence.
+const lead = "Check the roads first.\n\n", tail = " before publication.";
+const assistantDraft = lead + excerpt + tail;
+const pendingHunk = '.assistant-hunk[data-state="pending"]';
+const acceptedHunk = '.assistant-hunk[data-state="accepted"]';
+const rejectedHunk = '.assistant-hunk[data-state="rejected"]';
+const versionCount = 'document.querySelectorAll(".workbench-version").length';
+
+async function selectParagraph(page: WorkbenchPage, keyboard = false) {
+  await page.wait(documentState("empty"));
+  await (keyboard ? page.tabTo : page.click)(editor);
+  await page.insertText(assistantDraft);
+  if (keyboard) await page.saveShortcut();
+  else await page.click(".workbench-save:enabled");
+  await page.wait(documentState("saved"));
+  await page.wait(".assistant-prompt:enabled");
+  await (keyboard ? page.tabTo : page.click)(editor);
+  await page.evaluate("document.activeElement.setSelectionRange(" + lead.length + "," + (lead.length + excerpt.length) + ")");
+}
+
+async function proposeEmphasis(page: WorkbenchPage, keyboard = false) {
+  await (keyboard ? page.tabTo : page.click)(".assistant-prompt:enabled");
+  await page.insertText("Emphasise the first and last words");
+  await (keyboard ? page.enter : page.click)(".assistant-edit:enabled");
+  await page.wait(pendingHunk + " .assistant-accept:enabled");
+  assert.equal(await page.evaluate(draftValue), assistantDraft);
+}
+
+for (const language of ["en", "de"]) for (const theme of ["light", "navy"]) {
+  test("#206 ask, review individual changes and undo at 200% (" + language + ", " + theme + ")", options, async t => {
+    const page = await documentDemo(t, "assistant");
+    const { wait, evaluate, click, tabTo, insertText } = page;
+    const keyboard = theme === "light";
+    async function select(selector: string) {
+      if (!keyboard) return click(selector);
+      await tabTo(selector);
+      assert.ok(await evaluate(`(() => {
+        const el = document.activeElement, rect = el.getBoundingClientRect();
+        return el.matches(":focus-visible") && getComputedStyle(el).outlineStyle !== "none" &&
+          el.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
+      })()`), "Visible keyboard focus on " + selector);
+      await page.key("Enter");
+    }
+    const link = await openWorkbench(page, "r/issue/7", language, theme, keyboard);
+    await inspectSource(page, "off-demo/r", 4, keyboard);
+    await (keyboard ? page.enter : click)(".context-pin");
+    await wait(pinnedLink);
+    await selectParagraph(page, keyboard);
+    await wait('.assistant-status[role="status"]');
+    await wait('label[for="assistant-prompt"]');
+    await (keyboard ? tabTo : click)(".assistant-prompt");
+    await insertText("What needs checking? <b id=unsafe>OFF_PRIVATE</b>");
+    await select(".assistant-ask:enabled");
+    await wait(".assistant-turn .assistant-answer");
+    assert.match(await evaluate('document.querySelector(".assistant-answer").textContent'), /Check the roads/);
+    const message = await evaluate('document.querySelector(".assistant-turn").innerText');
+    assert.match(message, /demo-contributor/);
+    assert.match(message, /off-demo\/r#4.*2026-11-09/);
+    assert.equal(await evaluate('document.querySelectorAll(".assistant-hunk,#unsafe").length'), 0);
+    assert.equal(await evaluate(draftValue), assistantDraft);
+    assert.equal(await evaluate(versionCount), 1);
+
+    await proposeEmphasis(page, keyboard);
+    assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".assistant-hunk"), h => ' +
+      '[h.querySelector("del.assistant-before").textContent, h.querySelector("ins.assistant-after").textContent])'),
+      [["Check", "**Check**"], ["roads", "**roads**"]]);
+    assert.ok(await evaluate('["#work-detail",".workbench-grid",".workbench-assistant"].every(s => {' +
+      'const p = document.querySelector(s); return p.scrollWidth <= p.clientWidth + 1 })'));
+    await select(pendingHunk + " .assistant-accept:enabled");
+    await wait(acceptedHunk);
+    await wait(pendingHunk + " .assistant-reject:enabled");
+    const accepted = lead + "**Check** the roads" + tail;
+    assert.equal(await evaluate(draftValue), accepted);
+    assert.equal(await evaluate(versionCount), 2);
+    await select(pendingHunk + " .assistant-reject:enabled");
+    await wait(rejectedHunk);
+    assert.equal(await evaluate(draftValue), accepted);
+    assert.equal(await evaluate(versionCount), 2);
+    assert.doesNotMatch(await evaluate(browserState), /OFF_PRIVATE|Check the roads|Emphasise/);
+
+    const other = await page.anotherBrowser();
+    await other.navigate(link);
+    await other.wait(acceptedHunk + " .assistant-undo:enabled");
+    await other.wait(rejectedHunk);
+    assert.equal(await other.evaluate(draftValue), accepted);
+    assert.equal(await other.evaluate('document.querySelectorAll(".assistant-turn").length'), 2);
+    assert.match(await other.evaluate('document.querySelector(".workbench-assistant").innerText'), /OFF_PRIVATE/);
+    assert.equal(await other.evaluate('document.querySelectorAll("#unsafe").length'), 0);
+    await other.click(acceptedHunk + " .assistant-undo:enabled");
+    await other.wait('.assistant-hunk[data-state="undone"]');
+    assert.equal(await other.evaluate(draftValue), assistantDraft);
+    assert.equal(await other.evaluate(versionCount), 3);
+    await page.navigate(link);
+    await wait('.assistant-hunk[data-state="undone"]');
+    await wait(rejectedHunk);
+    assert.equal(await evaluate(draftValue), assistantDraft);
+    assert.equal(await evaluate(versionCount), 3);
+  });
+}
+
+test("#206 an edit in another browser invalidates a pending proposal before acceptance", options, async t => {
+  const page = await documentDemo(t, "assistant");
+  const link = await openWorkbench(page);
+  await selectParagraph(page);
+  await proposeEmphasis(page);
+  const other = await page.anotherBrowser();
+  await other.navigate(link);
+  await other.wait(pendingHunk + " .assistant-accept:enabled");
+  await other.click(editor);
+  await other.evaluate("document.activeElement.select()");
+  await other.insertText("Inspect the crossings instead.");
+  await other.saveShortcut();
+  await other.wait(documentState("saved"));
+
+  await page.click(pendingHunk + " .assistant-accept:enabled");
+  await page.wait('.assistant-turn[data-state="stale"]');
+  const unavailable = 'document.querySelectorAll(".assistant-before,.assistant-after,.assistant-accept,.assistant-reject").length';
+  assert.equal(await page.evaluate(unavailable), 0);
+  await page.navigate(link);
+  await page.wait('.assistant-turn[data-state="stale"]');
+  assert.equal(await page.evaluate(unavailable), 0);
+  assert.equal(await page.evaluate(draftValue), "Inspect the crossings instead.");
+  assert.equal(await page.evaluate(versionCount), 2);
+});
+
+test("#206 retry an unconfirmed acceptance once and cancel only the remaining change", options, async t => {
+  const page = await documentDemo(t, "lost-assistant");
+  const link = await openWorkbench(page);
+  await selectParagraph(page);
+  await proposeEmphasis(page);
+  await page.click(pendingHunk + " .assistant-accept:enabled");
+  await page.wait('.assistant-status[data-state="error"]');
+  assert.equal(await page.evaluate(draftValue), assistantDraft);
+  await page.click(".assistant-retry:enabled");
+  await page.wait(acceptedHunk);
+  await page.wait(pendingHunk + " .assistant-accept:enabled");
+  assert.equal(await page.evaluate(versionCount), 2);
+  await page.click(".assistant-cancel:enabled");
+  await page.wait('.assistant-hunk[data-state="cancelled"]');
+  await page.navigate(link);
+  await page.wait('.assistant-hunk[data-state="cancelled"]');
+  await page.wait(acceptedHunk + " .assistant-undo:enabled");
+  assert.equal(await page.evaluate('document.querySelectorAll(".assistant-accept,.assistant-reject").length'), 0);
+  assert.equal(await page.evaluate(draftValue), lead + "**Check** the roads" + tail);
+  assert.equal(await page.evaluate(versionCount), 2);
+});
+
+test("#206 revoke a shared grant while the assistant response is in flight", options, async t => {
+  const page = await documentDemo(t, "revoke-assistant");
+  const link = await openWorkbench(page, "s/issue/7");
+  await selectParagraph(page);
+  await page.click(".assistant-prompt");
+  await page.insertText("OFF_PRIVATE shared question");
+  await page.clickAndWaitForLoad(".assistant-ask:enabled");
+  await page.wait('li[data-key="off-demo/r/issue/7"]');
+  const privateData = /OFF_PRIVATE|Review topology|Check the roads|off-demo\/s|shared-pilot/;
+  assert.doesNotMatch(await page.evaluate("document.body.innerHTML + " + browserState), privateData);
+  await page.navigate(link);
+  await page.wait("#work-detail[open] #item-title");
+  assert.equal(await page.evaluate('document.querySelectorAll(".workbench-body,.assistant-turn").length'), 0);
+  assert.doesNotMatch(await page.evaluate("document.body.innerHTML + " + browserState), privateData);
 });

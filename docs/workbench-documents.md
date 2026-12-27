@@ -1,6 +1,6 @@
 # Write and reopen a Workbench document
 
-In **My Work**, open a GitHub issue or pull request, choose the project if prompted and select **Open Workbench**. You can also follow a [delivery link](delivery-contributions.md). **Context** shows the next step, the original item, its source revision, linked deliveries and the security disclosure. Collapse either side of the editor to make room. The selection stays in the editor. **Assistant** is disconnected.
+In **My Work**, open a GitHub issue or pull request, choose the project if prompted and select **Open Workbench**. You can also follow a [delivery link](delivery-contributions.md). **Context** shows the next step, the original item, its source revision, linked deliveries and the security disclosure. Collapse either side of the editor to make room. The selection stays in the editor. After a save, **Assistant** offers a [local preview of questions and reviewed edits](workbench-assistant.md).
 
 Each project has one shared Markdown document per original item. Your colleagues with access can read the saved text and earlier versions. Linking the same item to two deliveries leaves both links pointing to the same document. Items without a delivery work too. A different project has its own document even when it shares the repository.
 

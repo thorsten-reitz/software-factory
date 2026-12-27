@@ -59,7 +59,7 @@ export function derived(item: DocumentIdentity, pins: Pin[], kind: "document" | 
 
 // A pin's original projects and the current repository grant are both
 // required. A removed pin may still restrict older notes and later copies.
-export function contributors(pins: Pin[], lineage: ProvenanceRecord | undefined) {
+export function contributors(pins: Pin[], lineage: Pick<ProvenanceRecord, "inputs"> | undefined) {
   if (!lineage) return [];
   const byRef = new Map(pins.flatMap(pin => pin.versions.map(row => [sourceRef(row).recordDigest, pin] as const)));
   return [...new Set(lineage.inputs.map(ref => {
