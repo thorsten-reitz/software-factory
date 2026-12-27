@@ -11,6 +11,7 @@ import { ATTENTION, PROGRESS } from "./board.ts";
 import type { workspacePrincipal } from "./workspace-access.ts";
 import { workFacts, type WorkFacts, type WorkFact } from "./workspace-work-facts.ts";
 import type { contributionSources } from "./workspace-contribution-sources.ts";
+import type { HandoverProvider } from "./workspace-handover.ts";
 
 type Member = NonNullable<ReturnType<typeof workspacePrincipal>>;
 type Repository = Member["repositories"][number];
@@ -18,6 +19,8 @@ type Draft = {
   id: string; login: string; repo: string; issue?: number; title: string; updatedAt: string | null; editable: boolean;
 };
 export type QueueSources = {
+  // A read-only host adapter. Live submission belongs to the work item.
+  handovers?: HandoverProvider;
   contributions?: (cfg: Config, repo: string, numbers?: number[]) => ReturnType<typeof contributionSources>;
   read?: WorkFacts;
   reviews?: ReviewProvider;

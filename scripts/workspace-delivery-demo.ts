@@ -9,6 +9,7 @@ import { createHandler } from "../admin/main.ts";
 import type { ContributionSource } from "../admin/workspace-contribution-sources.ts";
 import { completeFixture } from "../admin/workspace-delivery-fixture.ts";
 import { deliveryStore } from "../admin/workspace-delivery-store.ts";
+import { recordingHandover } from "../admin/workspace-handover-fixture.ts";
 import type { WorkspaceMap } from "../admin/workspace-map.ts";
 import { activateWorkspace, previewWorkspace, projectGenerations } from "../admin/workspace-store.ts";
 import { loadConfig } from "../runner/config.ts";
@@ -26,12 +27,14 @@ function issue(repo: string, number: number, title: string, closed = false): Con
 if (import.meta.main) {
   const [port = "0", role = "contributor", scenario = "normal", extra] = process.argv.slice(2);
   const roles = ["contributor", "owner", "auditor", "operator", "mixed"];
-  const scenarios = ["normal", "lost-response", "revoke", "unavailable", "links", "lost-link", "revoke-shared"];
+  const scenarios = ["normal", "lost-response", "revoke", "unavailable", "links", "lost-link", "revoke-shared",
+    "handover", "revoke-handover"];
   if (!/^\d{1,5}$/.test(port) || Number(port) > 65535 || !roles.includes(role) || !scenarios.includes(scenario) || extra)
     throw new Error("Expected [port] [" + roles.join("|") + "] [" + scenarios.join("|") + "]");
 
   const login = "demo-" + role;
-  const linking = ["links", "lost-link", "revoke-shared"].includes(scenario);
+  const handover = scenario === "handover" || scenario === "revoke-handover";
+  const linking = handover || ["links", "lost-link", "revoke-shared"].includes(scenario);
   const sources = linking ? [
     issue(r, 4, "Validate geometry"), issue(r, 7, "Publish roads"), issue(s, 7, "Review topology", true),
   ] : [];
@@ -67,6 +70,7 @@ if (import.meta.main) {
   const publish = () => activateWorkspace(cfg, { draft }, previewWorkspace(cfg, { draft }).approval, "DEMO-1", "demo");
   const { revision } = publish();
   const generation = projectGenerations(cfg, revision).get(roads)!;
+  const recording = handover ? recordingHandover(roads, generation, shared, sources) : undefined;
   const { delivery } = deliveryStore(root, roads, generation).save("demo-owner", revision, {
     requestId: randomUUID(), base: 0, owner: "demo-owner", reopen: false,
     ...(linking ? { name: "Road service release", kind: "release", target: "v2.1.0" } :
@@ -77,6 +81,7 @@ if (import.meta.main) {
   const open = (repo: string) => sources.filter(f => f.repo === repo && !f.terminal);
   const handle = createHandler(() => cfg, undefined,
     async (_, repo) => open(repo).map(f => ({ number: f.number, clarification: false })), {
+      handovers: recording?.provider,
       contributions: async (_, repo, numbers) => ({
         sources: sources.filter(f => f.repo === repo && (!numbers || numbers.includes(f.number))), incomplete: false,
       }),
@@ -90,13 +95,14 @@ if (import.meta.main) {
   // Populate read-only examples through the same service used by an editor.
   // This is fixture setup before the browser connects. The HTTP adapter
   // below always binds requests to the role supplied on the command line.
-  if (linking && (role === "auditor" || role === "mixed" || scenario === "revoke-shared")) {
+  if (linking && (role === "auditor" || role === "mixed" || scenario === "revoke-shared" || scenario === "revoke-handover")) {
     const path = "https://demo.invalid" + links + "?revision=" + revision + "&project=" + roads + "&delivery=" + delivery.id;
     const headers = { "x-forwarded-user": "demo-owner" };
     for (const repo of [r, s]) {
-      const search = await handle(new Request(path + "&q=7", { headers }));
-      const { token, items, planRevision } = await search.json();
-      const item = items?.find((i: { repo: string }) => i.repo === repo);
+      const search = await handle(new Request(path + (handover ? "&q=check" : "&q=7"), { headers }));
+      const { token, items, specifications, planRevision } = await search.json();
+      const item = (handover ? specifications : items)?.find((i: { repo: string; sourceRevision: string }) =>
+        i.repo === repo && (!handover || i.sourceRevision === "v1"));
       if (!item) throw new Error("Demo source unavailable");
       const response = await handle(new Request(path, {
         method: "POST", headers: { ...headers, origin: "https://demo.invalid", "x-csrf-token": token, "content-type": "application/json" },
@@ -137,7 +143,7 @@ if (import.meta.main) {
           simulate = false;
           return res.writeHead(503).end();
         }
-        if (scenario === "revoke-shared" && url.searchParams.has("delivery")) {
+        if ((scenario === "revoke-shared" || scenario === "revoke-handover") && url.searchParams.has("delivery")) {
           simulate = false;
           draft.memberships = draft.memberships.filter(m => m.login !== login || m.project !== shared);
           publish();

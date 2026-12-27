@@ -159,7 +159,7 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
       throw new ScopeError("not-found");
     const links = workLinks(() => secret(cfg));
     const target = ref === undefined ? null : links.resolve(ref);
-    if (ref !== undefined && !target) throw new ScopeError("not-found");
+    if (target?.type === "spec" || (ref !== undefined && !target)) throw new ScopeError("not-found");
     if (inspection?.policy && target?.project !== inspection.policy.project) throw new ScopeError("not-found");
     if (inspection?.history && (target?.type !== "issue" || target.project !== inspection.history.project))
       throw new ScopeError("not-found");
@@ -290,7 +290,7 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
   }
 
   function contributions(req: Request, params: URLSearchParams, secret: (cfg: Config) => string, sources?: QueueSources) {
-    return contributionRequest(current, req, params, secret, sources?.contributions);
+    return contributionRequest(current, req, params, secret, sources?.contributions, sources?.handovers);
   }
 
   return { projects, item, work, projectSecurity, deliveries, contributions };
