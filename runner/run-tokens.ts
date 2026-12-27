@@ -36,22 +36,27 @@ export type RunKind =
   | { kind: "clone" };
 
 /**
- * Rechte eines Laufs (#76). Lesend für Checks, Statuses und Actions, wo der Lauf CI liest (`gh pr checks`, `gh run view`).
- * - Prüfung: liest das Repo, schreibt nur ins Issue (factory-report).
+ * Rechte eines Laufs (#76, #99). Der Runner veröffentlicht die Berichte mit seiner eigenen Identität.
+ * - Prüfung: liest das Repo und sucht Issues für Abhängigkeiten.
  * - Bau (alle Modi): pusht und öffnet den PR. Workflows nur beim Bau einer Plattform-Spec (entscheidet der Runner aus der
  *   Spec auf dem Standard-Branch). Actions schreibend nur in den Modi, in denen das Playbook fehlgeschlagene Jobs neu
  *   startet (`gh run rerun --failed`): CI failed und neuer Versuch.
- * - Abnahme: liest Repo und PR, schreibt ins Issue und als Kommentar in den PR. Kein Push; Screenshots lädt der Runner hoch.
+ * - Abnahme: liest Repo, Issue und PR. CI-Belege nur für Plattform-Specs. Screenshots lädt der Runner hoch.
  * - Verbesserung: nur das Factory-Repo, Branch und PR. Klonen für Vorschau und Triage: nur lesen.
  */
 export function runPermissions(run: RunKind): TokenPermissions {
   if (run.kind === "clone") return { contents: "read" };
   if (run.kind === "improve") return { contents: "write", pull_requests: "write", issues: "write" };
   const ci = { checks: "read", statuses: "read" } as const;
-  if (run.phase === "check") return { contents: "read", issues: "write", actions: "read", ...ci };
-  if (run.phase === "accept") return { contents: "read", pull_requests: "read", issues: "write", actions: "read", ...ci };
+  if (run.kind !== "job") throw new Error("Unknown GitHub run kind");
+  if (run.phase === "check") return { contents: "read", issues: "read" };
+  if (run.phase === "accept") return {
+    contents: "read", pull_requests: "read", issues: "read",
+    ...(run.platform ? { actions: "read", ...ci } : {}),
+  };
+  if (run.phase !== "build") throw new Error("Unknown GitHub job phase");
   return {
-    contents: "write", pull_requests: "write", issues: "write",
+    contents: "write", pull_requests: "write", issues: "read",
     actions: run.mode === "ci-failed" || run.mode === "retry" ? "write" : "read", ...ci,
     ...(run.platform ? { workflows: "write" } : {}),
   };

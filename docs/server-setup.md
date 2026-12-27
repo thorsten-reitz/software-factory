@@ -81,7 +81,7 @@ Register one private app under each account that owns repositories the Factory w
    | Variables | Read-only |
    | Workflows | Read & write |
 
-   These are the most any run may need. Each run gets a token limited to its own repository and to the rights its phase needs (see [Tokens per run](#tokens-per-run)). **Actions: Read & write** only lets a build re-run failed CI jobs. If the app has Actions read-only, those runs start with read access and report the refused re-run as a question.
+   These are the permissions of the controller installation. Keep Issues write for the host, which publishes labels and comments. Individual jobs get [narrower repository tokens](#tokens-per-run). The runner requests Actions write only for builds that may re-run failed CI jobs. If the App has Actions read-only, those runs start with read access and report the refused re-run as a question.
 
    Under **Organization permissions**, set **Projects** to **Read & write** only if the Factory will manage an organization board. (Personal account: skip Projects for personal repositories.) Leave **Account permissions** at **No access**.
 
@@ -258,22 +258,32 @@ Set `url` to `https://app.infisical.com` (US), `https://eu.infisical.com` (EU) o
 
 #### Tokens per run
 
-In App mode, every container that touches GitHub gets its own installation token, limited to its repository and to what its run needs:
+The runner selects the private App mapped to the repository owner. It mints a separate, single-repository token for each job, using the role, mode and spec determined on the host. Changing the model or reporting another phase cannot change this grant. Metadata read is automatic.
 
 | Run | Contents | Pull requests | Issues | Workflows | Actions | Checks, commit statuses |
 | --- | --- | --- | --- | --- | --- | --- |
-| Check | read | – | write | – | read | read |
-| Build, rework, change request, update | write | write | write | – | read (write in modes *CI failed* and *new attempt*, to re-run failed jobs) | read |
-| Build of a platform spec | write | write | write | write | as above | read |
-| Acceptance | read | read | write | – | read | read |
+| Check | read | – | read | – | – | – |
+| Build, rework, change request, update | write | write | read | – | read (write for `ci-failed` and `retry`) | read |
+| Build of a platform spec | write | write | read | write | as above | read |
+| Acceptance | read | read | read | – | – | – |
+| Acceptance of a platform spec | read | read | read | – | read | read |
 | Improvement run (Factory repository only) | write | write | write | – | – | – |
 | Clone for a preview or triage | read | – | – | – | – | – |
 
-The runner decides whether a spec is a platform spec from the spec on the default branch, not from what the agent says. Acceptance runs cannot push, so the runner uploads their screenshots to the `factory-assets` branch after the run.
+The runner loads the spec on the default branch at launch. Check can look up dependencies. Platform acceptance reads the completed CI run as evidence. The host uploads screenshots for read-only jobs. Triage itself receives no GitHub credential.
+
+**Protect the default branch.** Require human review, restrict updates to authorized people and keep the App off all bypass lists. GitHub's [Contents write](https://docs.github.com/en/rest/pulls/pulls#merge-a-pull-request) also covers merging and [Pull requests write](https://docs.github.com/en/rest/issues/comments#create-an-issue-comment) can authorize comments. Removing Issues write from builds narrows the grant but cannot isolate every GitHub operation. The Factory never requests a merge or a bypass.
 
 The token is not in the container's environment. It is a file the runner mounts read-only at `/run/factory/github/token` and replaces before the token expires (GitHub tokens last one hour, runs up to `jobTimeoutMinutes`). The image's `gh` and git credential helper read it on every call. When a run ends, the runner revokes every token it gave that run. The host keeps the token files under `<dataDir>/run-tokens/` while a run is active.
 
-When GitHub refuses a call for lack of rights, the agent asks a question naming the call, and the runner logs it once per run as `github:refused`, for example `journalctl -u software-factory | grep github:refused`. Use the runner and job image from the same release: the token file needs the image's `gh` and `git` wrappers. Repositories without an app entry (login mode) keep using `GH_TOKEN` from `gh auth token` as before.
+When GitHub refuses a call for lack of rights, the agent asks a question naming the call. The runner logs it once per run as `github:refused`. Check with `journalctl -u software-factory | grep github:refused`. Repositories without an App entry keep using `GH_TOKEN` from `gh auth token` and direct publication by the CLI.
+
+#### Rolling out host publication
+
+1. Rebuild the job image and any custom images based on it. Check the image you will run with `docker image inspect --format '{{ index .Config.Labels "software-factory.report" }}' IMAGE`. Expect `1`. An older runner leaves the new protocol unset, so the new image still publishes directly.
+2. Install the matching runner. It requires the image label before starting a new App job and sets `FACTORY_REPORT_PROTOCOL=1` for that attempt. An incompatible image blocks the launch. Rebuild it before retrying. In-flight jobs keep their original publication path. A paused session whose GitHub permissions changed needs a fresh retry.
+3. On a test issue, check that the board shows the active step, a question appears once and acceptance evidence reaches the correct PR. Verify the read-only grants for check and acceptance in `github:run-token` in the runner log.
+4. Before rolling back, stop new starts and let active jobs and pending publications finish on the new runner. Reverting while an App job still has an unpublished report can strand its evidence. Never rerun the CLI manually to recover a pending comment.
 
 ### Legacy GitHub CLI authentication
 

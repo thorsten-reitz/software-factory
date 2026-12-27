@@ -8,7 +8,7 @@ import { checkRequest, pendingRecovery, recoveryHold, stopRequested, type Recove
 import { type Config, type Issue, type Container, type Phase, type Mode, runModel } from "./config.ts";
 import { atomic, LAUNCH_FAILED, type Session } from "./sessions.ts";
 import { capture, render, saveVerification } from "./session-history.ts";
-import { attemptDir, containerWork, evidence, legacyDir, mounts, quarantine, revisionOf, scenarioSource, sessions } from "./session-work.ts";
+import { attemptDir, containerWork, evidence, legacyDir, mounts, quarantine, revisionOf, scenarioSource, sessions, specificationOf } from "./session-work.ts";
 import { log, gh, docker } from "./shell.ts";
 import { REFUSED_LOG, canPush, endRunToken, logRefusals, runGitHub } from "./run-tokens.ts";
 import { uploadScreenshots } from "./screenshots.ts";
@@ -18,7 +18,9 @@ import { inventoryDecision, checkBinding, RecoveryError, recoveryDecision, roleF
 import { providerFailure, retryAt, MAX_RESUMES, limitResumeAt, setLimitUntil } from "./limit.ts";
 import { texts, projectLanguage } from "./language.ts";
 import { MARK, getState, setState, setStage, stageOf, comment, isFactoryComment, keptState, humanCommentsSinceFactory } from "./issues.ts";
-import { isPlatformSpec, startGate } from "./ci.ts";
+import { startGate } from "./ci.ts";
+import { InvalidReport, reportEvents, reportIdentity, reportProtocol, type ReportEvent } from "./report-events.ts";
+import { deliverReport, prepareReport, reportPull, reportRemote } from "./report-publication.ts";
 import { syncBoard } from "./board.ts";
 import { type BranchCommit, checkBuild } from "./build-check.ts";
 import { buildPrompt } from "./prompt.ts";
@@ -184,7 +186,8 @@ export const runningStage = (phase: Phase) => phase === "check" ? "checking" : p
 export async function reconcile(cfg: Config, repo: string, issue: Issue, inventory: Container[]) {
   const state = getState(cfg, repo, issue.number);
   if (state.delivery) {
-    await deliver(cfg, repo, issue, state);
+    if (state.delivery.report) await deliverReport(cfg, repo, issue.number);
+    else await deliver(cfg, repo, issue, state);
     return true;
   }
   const ref = state.active;
@@ -227,7 +230,7 @@ export async function reconcile(cfg: Config, repo: string, issue: Issue, invento
   let work: string | undefined;
   if (last?.attempt === ref.attempt && lstatSync(join(attemptDir(store, s, ref.attempt), "work"), { throwIfNoEntry: false }))
     work = containerWork(cfg, lost);
-  const evidence = work && ["cli-version", "report-intent.json", "checkpoint.json", "status.json", "claude.jsonl"]
+  const evidence = work && ["cli-version", "report-000001.json", "report-intent.json", "checkpoint.json", "status.json", "claude.jsonl"]
     .some(file => lstatSync(join(work!, file), { throwIfNoEntry: false }));
   if (ref.launchFailed && !evidence && !ref.stop) {
     // docker run failed and the inventory shows no container: the attempt never started, no work exists.
@@ -287,7 +290,6 @@ async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode
   const name = containerName(repo, issue.number);
   // Token nur für dieses Repo und diese Phase (#76). Fortsetzung nach dem Limit: Rechte des unterbrochenen Modus.
   // Plattform-Spec entscheidet der Runner aus der Spec auf dem Standard-Branch, nicht der Agent.
-  const platform = phase === "build" ? await isPlatformSpec(cfg, repo, issue) : false;
   const language = await projectLanguage(repo);
   const before = getState(cfg, repo, issue.number);
   if (before.active) throw new Error("Attempt already reserved");
@@ -295,10 +297,11 @@ async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode
   if (before.resume?.restored && !opts.recovery) throw new Error("Restored session requires an admin request");
   const paused = mode === "resume" ? before.resume : undefined;
   const store = sessions(cfg);
-  const revision = await revisionOf(cfg, repo, issue);
+  const { revision, platform } = await specificationOf(cfg, repo, issue);
   const image = await imageFor(cfg, repo);
   const imageDigest = (await docker(["image", "inspect", image, "--format", "{{.Id}}"])).trim();
   if (!/^sha256:[a-f0-9]{64}$/.test(imageDigest)) throw new Error("Invalid job image ID");
+  const identity = await reportProtocol(cfg, repo, imageDigest);
   const attempt = newAttempt(repo, issue.number, phase);
   // Everything that can fail without side effects runs before the reservation (#108)
   for (const f of Object.keys(files)) {
@@ -331,6 +334,13 @@ async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode
   const resume = decision?.action === "resume" ? decision : undefined;
   const initial = baseline(cfg, repo, remote);
   const tokenMode = resume?.session.originalMode ?? mode;
+  const checkout = remote.branch ?? remote.defaultBranch?.target.oid;
+  if (identity && (!remote.defaultBranch?.name || !checkout || !/^[a-f0-9]{40}$/.test(checkout) ||
+      remote.ambiguous || remote.pull?.isCrossRepository || (prUrl && remote.pull?.url !== prUrl) ||
+      (phase === "accept" && (!prUrl || !opts.head || opts.head !== remote.branch || opts.head !== remote.pull?.headRefOid))))
+    throw Error("Cannot bind report to current checkout and PR");
+  const reporting = identity ? { version: 1 as const, identity, mode: tokenMode, base: remote.defaultBranch!.name,
+    checkout: checkout!, pr: remote.pull?.url } : undefined;
   const run = resume ? { model: resume.session.model, effort: resume.session.effort === "default" ? undefined : resume.session.effort }
     : runModel(cfg, phase, mode);
   const chosen = mode === "retry" ? manual?.model ?? opts.model : undefined;
@@ -361,8 +371,8 @@ async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode
       }, "# " + issue.title + "\n\n" + (issue.body ?? ""));
     }
     const sessionId = session.sessionId;
-    setState(cfg, repo, issue.number, { ...before, ready: undefined, resume: paused, recoveryBlocked: undefined, retry: undefined,
-      active: { sessionId, attempt, revision, baseline: initial, head: opts.head, ...(chosen ? { retryModel: chosen } : {}) }, ...(phase === "check" ? { scenarios: undefined } : {}) });
+    setState(cfg, repo, issue.number, { ...before, platform, ready: undefined, resume: paused, recoveryBlocked: undefined, retry: undefined,
+      active: { sessionId, attempt, revision, baseline: initial, head: opts.head, reporting, ...(chosen ? { retryModel: chosen } : {}) }, ...(phase === "check" ? { scenarios: undefined } : {}) });
     // A fresh retry replaces a paused session for good: stop it, so merge cleanup and backup lifetimes apply to it.
     // Its files stay inspectable.
     if (decision?.action === "retry" && decision.parentSessionId) {
@@ -408,6 +418,7 @@ async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode
       "-e", `REPO=${repo}`, "-e", `ISSUE=${issue.number}`, "-e", `BRANCH=factory/${issue.number}`,
       "-e", `MODEL=${run.model}`, ...(run.effort ? ["-e", `EFFORT=${run.effort}`] : []),
       "-e", `WORKFLOW=${cfg.workflow}`, "-e", `PHASE=${phase}`, "-e", `FACTORY_LANGUAGE=${language}`, "-e", `ATTEMPT=${attempt}`,
+      ...(reporting ? ["-e", "FACTORY_REPORT_PROTOCOL=1", "-e", `MODE=${tokenMode}`] : []),
       ...(resume ? ["-e", "RESUME=1", "-e", `RESUME_NATIVE=${resume.nativeId}`, "-e", `RESUME_CLI=${resume.cliVersion}`,
         "-e", `RESUME_WORKSPACE=${resume.fingerprint}`] : []),
       ...(phase === "accept" && head ? ["-e", `ACCEPT_HEAD=${head}`] : []),
@@ -448,18 +459,31 @@ export async function finish(cfg: Config, c: Container, reason?: string, opts: {
     throw new Error("Unexpected session completion");
   }
   const originalMode = c.sessionId ? sessions(cfg).load(c.sessionId).originalMode : c.originMode ?? c.mode;
+  const reporting = reservation?.reporting;
+  if (reporting && (reporting.mode !== originalMode || reporting.identity !== reportIdentity(cfg, c.repo)))
+    throw Error("Report identity or original mode changed");
   let fingerprint: string | undefined, own: string[] = [];
   // Der Lauf ist vorbei: seine Tokens widerrufen (#76), abgelehnte Aufrufe einmal melden, Screenshots einer lesenden Phase hochladen
   await endRunToken(cfg, c.name).catch((e) => log("github:revoke-error", { container: c.name, error: String(e).slice(0, 200) }));
   logRefusals(dir, { repo: c.repo, issue: c.issue, phase: c.phase, mode: originalMode });
-  if (!opts.lost) await uploadScreenshots(c.repo, c.issue, dir).catch((e) => log("screenshot:error", { repo: c.repo, issue: c.issue, error: redact(String(e)).slice(0, 300) }));
-  let status: Partial<Intent> = readJobJson(join(dir, "status.json")) ?? {};
+  if (!reporting && !opts.lost) await uploadScreenshots(c.repo, c.issue, dir).catch((e) => log("screenshot:error", { repo: c.repo, issue: c.issue, error: redact(String(e)).slice(0, 300) }));
+  let events: ReportEvent[] = [];
+  if (reporting && !opts.stopped && !reason) {
+    try { events = reportEvents(dir, c, reservation!); }
+    catch (e) {
+      if (!(e instanceof InvalidReport)) throw e;
+      log("job:invalid-report", { repo: c.repo, issue: c.issue, attempt: c.attempt });
+    }
+  }
+  const event = events.at(-1);
+  // status.json and report-intent.json are compatibility mirrors, never a fallback for v1.
+  let status: Partial<Intent> = reporting ? event ?? {} : readJobJson(join(dir, "status.json")) ?? {};
   const view = async (): Promise<Issue> => opts.lost ?? JSON.parse(await gh(["issue", "view", String(c.issue), "-R", c.repo,
     "--json", "number,title,body,url,labels,comments"]));
   if (reservation?.stop && !reason) reason = texts(await projectLanguage(c.repo)).stoppedBy("?");
   const intentFile = join(dir, "report-intent.json");
   // Before report-sending exists no comment has left the container: only the label may have changed, nothing is published
-  const intended = c.sessionId && lstatSync(intentFile, { throwIfNoEntry: false }) &&
+  const intended = !reporting && c.sessionId && lstatSync(intentFile, { throwIfNoEntry: false }) &&
     lstatSync(join(dir, "report-sending"), { throwIfNoEntry: false });
   const crashed = !!opts.lost || c.exitCode === 137 || c.exitCode === 143;
   let confirmed = false, uncertain = false;
@@ -468,7 +492,7 @@ export async function finish(cfg: Config, c: Container, reason?: string, opts: {
   const intent = intended ? readJobJson(intentFile) : undefined;
   const incomplete = intended && (!intent || status.attempt !== c.attempt || !status.status ||
     status.status !== intent.status || status.at !== intent.at || c.exitCode !== 0);
-  if (c.sessionId && !reason && !opts.stopped && (incomplete || (crashed && terminal(c.phase, originalMode, status.status)))) {
+  if (!reporting && c.sessionId && !reason && !opts.stopped && (incomplete || (crashed && terminal(c.phase, originalMode, status.status)))) {
     const report = intended ? intent : status;
     const issue = await view();
     const remote = await readRemote(c.repo, c.issue);
@@ -481,7 +505,8 @@ export async function finish(cfg: Config, c: Container, reason?: string, opts: {
   const tail = readJobFile(join(dir, "claude.jsonl"), 500_000) ?? "";
   try { result = JSON.parse(tail.trim().split("\n").pop() ?? ""); } catch {}
 
-  const t = texts(await projectLanguage(c.repo));
+  const language = await projectLanguage(c.repo);
+  const t = texts(language);
   let problem = reason ?? null;
   if (!problem && !terminal(c.phase, originalMode, status.status)) problem = t.noResult;
   if (!problem && !confirmed && (c.exitCode !== 0 || result.is_error)) problem = t.cliError(c.exitCode);
@@ -492,10 +517,31 @@ export async function finish(cfg: Config, c: Container, reason?: string, opts: {
   // Bauprüfung als Fakt (#86): Ergebnis, der geprüfte volle SHA aus verify.json, Zeitpunkt der Bestätigung
   let buildCheck: { result: "passed" | "failed" | "reverify"; sha: string | null; at: string } | null = null;
   if (!problem && c.phase === "build" && (status.status === "accepting" || status.status === "review")) {
-    const check = await checkBuild(c.repo, c.issue, dir, t, status.pr);
+    let url = status.pr;
+    if (event) {
+      try { url = reportPull(cfg, c, reservation!, event, await reportRemote(c.repo, c.issue)); }
+      catch (e) {
+        if (!(e instanceof InvalidReport)) throw e;
+        problem = t.recoveryReasons.publication_changed;
+      }
+    }
+    const check = problem ?? (event && event.sha !== readJobJson(join(dir, "verify.json"))?.sha ? t.noVerify
+      : await checkBuild(c.repo, c.issue, dir, t, url, !!reporting));
     if (check && typeof check === "object") reverify = check.reverify;
     else problem = check;
     buildCheck = { result: reverify ? "reverify" : problem ? "failed" : "passed", sha: shaOf(readJobJson(join(dir, "verify.json"))?.sha), at: new Date().toISOString() };
+  }
+  let delivery: Awaited<ReturnType<typeof prepareReport>> | undefined;
+  if (event && !problem && !opts.stopped && !reverify) {
+    try {
+      delivery = await prepareReport(cfg, c, reservation!, event, language, await reportRemote(c.repo, c.issue));
+      if (c.phase !== "build") await uploadScreenshots(c.repo, c.issue, dir, true);
+      if (delivery.marker === "update:accept") status = { ...status, status: "working", update: true };
+    } catch (e) {
+      if (!(e instanceof InvalidReport)) throw e; // GitHub unavailable: keep the reservation and retry.
+      log("job:invalid-target", { repo: c.repo, issue: c.issue, attempt: c.attempt });
+      problem = t.noResult;
+    }
   }
   const ended = !problem && !opts.stopped;
   const errTail = redact(readJobFile(join(dir, "claude.err"), 1500) ?? "");
@@ -529,15 +575,17 @@ export async function finish(cfg: Config, c: Container, reason?: string, opts: {
   // Bricht der Job vor Claude ab (Klonen, Checkout …), steht der Grund nur im Log des Containers
   const containerLog = opts.lost ? "" : redact((await docker(["logs", "--tail", "40", c.name]).catch(() => "")).slice(-1500));
   // Zeit je Schritt eines Bau-Laufs (#59): bis zur Endmeldung, sonst bis zum Ende des Containers
+  const stepInput = reporting ? events.filter(e => e.step).map(({ step, at, attempt }) => JSON.stringify({ step, at, attempt })).join("\n")
+    : readJobFile(join(dir, "steps.jsonl"), 100_000);
   const steps = c.phase === "build"
-    ? stepSeconds(readJobFile(join(dir, "steps.jsonl"), 100_000), Number.isFinite(Date.parse(status.at ?? "")) ? Date.parse(status.at!) : Date.parse(c.finishedAt))
+    ? stepSeconds(stepInput, Number.isFinite(Date.parse(status.at ?? "")) ? Date.parse(status.at!) : Date.parse(c.finishedAt))
     : null;
   // Fakten des Versuchs (#86), gleich in runs/ und metrics.jsonl: Sie überstehen das Aufräumen des Job-Ordners bei done.
   // Abnahme: die Entscheidung für den Head beim Start (sonst den SHA aus verify.json, auch die übernommene Kopie des Baus).
   const decision = c.phase === "accept" && ended
     ? (status.status === "review" ? (status.unresolved ? "unresolved" : "passed") : status.status === "working" ? (status.update ? "passed" : "rework") : null)
     : null;
-  const stepChanges = stepLog(readJobFile(join(dir, "steps.jsonl"), 100_000), attempt);
+  const stepChanges = stepLog(stepInput, attempt);
   const facts = redactDeep({
     ...(c.sessionId ? { sessionId: c.sessionId } : {}),
     attempt, origin: c.origin ?? c.phase, ...(c.continues ? { continues: c.continues } : {}), ...(c.originMode ? { originMode: c.originMode } : {}),
@@ -553,7 +601,7 @@ export async function finish(cfg: Config, c: Container, reason?: string, opts: {
     mkdirSync(runsDir, { recursive: true });
     writeFileSync(join(runsDir, `${new Date().toISOString().replace(/[:.]/g, "-")}__${c.repo.replace("/", "__")}__${c.issue}__${c.phase}.json`), JSON.stringify({
       repo: c.repo, issue: c.issue, phase: c.phase, mode: originalMode, model, effort, exitCode: c.exitCode,
-      status: metricStatus, problem, ...reportData(status), reported: redactDeep(status),
+      status: metricStatus, problem, ...reportData(status), reported: redactDeep(reporting ? { ...status, body: undefined } : status),
       result: typeof result.result === "string" ? redact(result.result.slice(0, 4000)) : null,
       turns: result.num_turns ?? null, costUsd: result.total_cost_usd ?? null, ...(steps ? { steps } : {}), errTail, containerLog, ...facts,
     }, null, 2));
@@ -613,6 +661,15 @@ export async function finish(cfg: Config, c: Container, reason?: string, opts: {
   if (opts.stopped) {
     if (c.sessionId) setState(cfg, c.repo, c.issue, keptState(state));
     // Überholt: Status und Kommentar setzt der Aufrufer
+  } else if (ended && delivery) {
+    // Release the attempt, save the verification/CI binding and queue both comments atomically.
+    // A retry after this write only delivers, never finishes or counts the attempt a second time.
+    const next = keptState(state);
+    if (buildCheck?.result === "passed" && buildCheck.sha) next.ci = { sha: buildCheck.sha, since: buildCheck.at };
+    if (delivery.report?.target && ["accepting:build", "updated:build", "passed:accept", "unresolved:accept"].includes(delivery.marker))
+      next.reportGate = { ...delivery.report.target, marker: delivery.marker, key: delivery.report.key };
+    setState(cfg, c.repo, c.issue, { ...next, delivery });
+    await deliverReport(cfg, c.repo, c.issue);
   } else if (ended) {
     // Für welchen Stand des Standard-Branches der PR schon aktualisiert wurde, bleibt (sonst entstünde eine Schleife),
     // ebenso das CI-Gate des Head-Commits und die Art der Spec
@@ -647,7 +704,7 @@ export async function finish(cfg: Config, c: Container, reason?: string, opts: {
     let detail = typeof result.result === "string" ? result.result.slice(-1500) : "";
     if (!detail) detail = errTail.slice(-800);
     if (!detail) detail = containerLog.slice(-800);
-    if (c.phase !== "build") detail = "";
+    if (c.phase !== "build" || reporting) detail = "";
     detail = redact(detail).replace(/```/g, "'''").trim();
     delete state.resume;
     if (!c.sessionId) setState(cfg, c.repo, c.issue, state);

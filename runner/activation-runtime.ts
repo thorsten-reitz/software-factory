@@ -2,12 +2,11 @@
 import { existsSync } from "node:fs";
 import { Refusal, requireValid } from "./archive-envelope.ts";
 import { regular } from "./archive-files.ts";
-import { isPlatformSpec } from "./ci.ts";
 import { modelConfigErrors, type Config, type Issue } from "./config.ts";
 import { runnerStateFile } from "./control.ts";
 import { appFor } from "./github-app.ts";
-import { getState } from "./issues.ts";
-import { checkedDir } from "./session-work.ts";
+import { checkedDir, specificationOf } from "./session-work.ts";
+import { reportProtocol } from "./report-events.ts";
 import { imageCliVersion, imageFor } from "./jobs.ts";
 import { runtimeBinding } from "./recovery.ts";
 import { defaultDeps, runPermissions } from "./run-tokens.ts";
@@ -38,9 +37,6 @@ export async function stoppedFactory(cfg: Config) {
 }
 
 async function currentBinding(cfg: Config, s: Session, task: Issue) {
-  // isPlatformSpec caches its decision. Only ever let it write into the isolated scratch directory.
-  const platform = s.phase === "build" && await isPlatformSpec(cfg, s.repo, task);
-  if (s.phase === "build") requireValid(getState(cfg, s.repo, task.number).platform === platform, "Cannot verify platform spec");
   if (!appFor(cfg, s.repo)) {
     const token = await defaultDeps.legacy();
     requireValid(token.trim(), "Missing GitHub login");
@@ -52,6 +48,7 @@ async function currentBinding(cfg: Config, s: Session, task: Issue) {
   }
 
   // Mirror runGitHub's actions:read fallback without persisting a token file.
+  const { platform } = await specificationOf(cfg, s.repo, task);
   const permissions = runPermissions({ kind: "job", phase: s.phase, mode: s.originalMode, platform });
   let auth;
   try { auth = await defaultDeps.mint(cfg, s.repo, permissions); }
@@ -68,11 +65,12 @@ async function currentBinding(cfg: Config, s: Session, task: Issue) {
 export async function activationRuntime(cfg: Config, s: Session, task: Issue, scratch: string) {
   requireValid(!modelConfigErrors(cfg).length, "Invalid model configuration");
   requireValid((process.env.CLAUDE_CODE_OAUTH_TOKEN || process.env.ANTHROPIC_API_KEY)?.trim(), "Missing provider credentials");
-  const binding = await currentBinding({ ...cfg, dataDir: scratch }, s, task);
   // A new host has no project image yet, and only a launch would build it. Same build as the runner's, from the default branch.
   const image = await imageFor({ ...cfg, dataDir: scratch }, s.repo, true);
   const imageDigest = (await docker(["image", "inspect", image, "--format", "{{.Id}}"])).trim();
   requireValid(/^sha256:[a-f0-9]{64}$/.test(imageDigest), "Invalid job image ID");
+  await reportProtocol(cfg, s.repo, imageDigest);
+  const binding = await currentBinding({ ...cfg, dataDir: scratch }, s, task);
   const user = (await docker(["run", "--rm", "--network", "none", "--entrypoint", "id", imageDigest, "-u"], undefined, 120_000)).trim();
   requireValid(/^[1-9]\d{0,9}$/.test(user) && Number(user) < 0xffffffff, "Invalid job image UID");
   const last = new SessionStore(scratch).attempts(s).at(-1);

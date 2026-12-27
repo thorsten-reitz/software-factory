@@ -8,6 +8,8 @@ FROM mcr.microsoft.com/playwright:v1.65.0-noble
 #   docker image prune -af --filter "until=24h" --filter "label!=software-factory.keep"
 # Projekt-Images (.factory/Dockerfile, FROM software-factory-job:latest) erben das Label.
 LABEL software-factory.keep="true"
+# Only a runner that opts in via FACTORY_REPORT_PROTOCOL=1 publishes reports.
+LABEL software-factory.report="1"
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update -qq \

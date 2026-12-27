@@ -11,6 +11,7 @@ type Pull = { url: string; state: string; headRefOid: string; baseRefName: strin
   isCrossRepository: boolean; comments: { totalCount: number; nodes: Comment[] } };
 type Latest = { number: number; state: string };
 export type Remote = {
+  defaultBranch?: { name: string; target: { oid: string } };
   /** Only requested for interactive recovery. Never sent to the browser. */
   issue?: Issue & { state: string; updatedAt: string };
   branch: string | null; latest?: Latest; pull?: Pull; comments: Comment[]; truncated: boolean; ambiguous?: boolean;
@@ -19,6 +20,7 @@ export async function readRemote(repo: string, issue: number, includeIssue = fal
   const [owner, name] = repo.split("/");
   const query = `query Recovery($owner:String!,$name:String!,$number:Int!,$branch:String!,$ref:String!) {
     repository(owner:$owner,name:$name) {
+      defaultBranchRef { name target { oid } }
       ref(qualifiedName:$ref) { target { oid } }
       issue(number:$number) {
         ${includeIssue ? "number title body url state updatedAt labels(first:100) { totalCount nodes { name } }" : ""}
@@ -42,7 +44,7 @@ export async function readRemote(repo: string, issue: number, includeIssue = fal
   if (includeIssue && (task.number !== issue || !task.updatedAt || !Array.isArray(task.labels?.nodes) ||
       task.labels.totalCount !== task.labels.nodes.length || !Array.isArray(r.latest?.nodes))) throw Error("Incomplete issue state");
   return { ...(includeIssue ? { issue: { ...task, labels: task.labels.nodes, comments: comments.nodes } } : {}),
-    branch: r.ref?.target.oid ?? null, latest: r.latest?.nodes?.[0], pull, comments: comments.nodes,
+    defaultBranch: r.defaultBranchRef, branch: r.ref?.target.oid ?? null, latest: r.latest?.nodes?.[0], pull, comments: comments.nodes,
     ambiguous: pulls.length > 1,
     truncated: pulls.length > 1 || comments.totalCount !== comments.nodes.length ||
       (!!pull && (pull.isCrossRepository || pull.comments.totalCount !== pull.comments.nodes.length)) };
@@ -128,10 +130,12 @@ export function published(cfg: Config, c: Container, issue: Issue, remote: Remot
 // Commit intent before labels or comments. Once a POST may have left the host, an absent receipt is ambiguous for a
 // while: wait, read the complete comment list, and send again only when the receipt is really missing. The waits grow
 // (3, 6, 12 … 60 minutes), so a comment GitHub keeps refusing neither blocks the issue for good nor floods the API.
-export type Delivery = { attempt: string; stage: string; marker: string; text: string; sent?: string; tries?: number };
-const RESEND_MS = 3 * 60_000;
+export type Delivery = { attempt: string; stage: string; marker: string; text: string; sent?: string; tries?: number;
+  report?: import("./report-publication.ts").Publication };
+export const RESEND_MS = 3 * 60_000;
 export async function deliver(cfg: Config, repo: string, issue: Issue, state: IssueState, now = Date.now()) {
   const d = state.delivery!;
+  if (d.report) throw Error("Report requires guarded delivery");
   const save = () => setState(cfg, repo, issue.number, state);
   save();
   const key = receipt(d.attempt);

@@ -98,13 +98,13 @@ export type BuildCheck = string | null | { reverify: BranchCommit[] };
  * Merge-Commits? Haben andere nach der Prüfung auf den Branch gepusht (z. B. main hineingemergt), ist das kein
  * Fehlschlag: Ein kurzer Lauf rebased, prüft erneut und gibt den PR dann in die Abnahme.
  */
-export async function checkBuild(repo: string, issue: number, dir: string, t: ReturnType<typeof texts>, prUrl?: string): Promise<BuildCheck> {
+export async function checkBuild(repo: string, issue: number, dir: string, t: ReturnType<typeof texts>, prUrl?: string, strict = false): Promise<BuildCheck> {
   const verify = readJobJson(join(dir, "verify.json"));
   if (!verify || verify.ok !== true || !Array.isArray(verify.results) || verify.results.length === 0) return t.noVerify;
   // Ohne Secret-Scan zählt ein Ergebnis nicht (z. B. ein veraltetes Job-Image ohne gitleaks)
   if (!verify.results.some((r: any) => r?.name === SECRET_SCAN_CHECK && r?.exit === 0)) return t.noVerify;
   let head = "";
-  try { head = (await gh(["api", `repos/${repo}/git/ref/heads/factory/${issue}`, "--jq", ".object.sha"])).trim(); } catch {}
+  try { head = (await gh(["api", `repos/${repo}/git/ref/heads/factory/${issue}`, "--jq", ".object.sha"])).trim(); } catch (e) { if (strict) throw e; }
   if (!head) return t.notPushed(`factory/${issue}`);
   if (verify.sha !== head) {
     // Nur Commits anderer seit der Prüfung: erneut prüfen. Eigene ungeprüfte Commits oder umgeschriebene Historie: Fehlschlag.
@@ -112,15 +112,16 @@ export async function checkBuild(repo: string, issue: number, dir: string, t: Re
     if (since?.length && since.every((c) => !isFactoryCommit(c, repo))) return { reverify: since };
     return t.shaMismatch(String(verify.sha).slice(0, 7), head.slice(0, 7));
   }
-  return branchRules(repo, issue, t, prUrl);
+  return branchRules(repo, issue, t, prUrl, strict);
 }
 
 /**
  * Die Regeln für jeden Stand des Factory-Branches, auch den eigenen Rebase des Runners (#60): keine Merge-Commits
  * (die anderer: erneut prüfen), der PR ändert weder Spec noch Ausnahmen vom Secret-Scan.
  */
-export async function branchRules(repo: string, issue: number, t: ReturnType<typeof texts>, prUrl?: string): Promise<BuildCheck> {
+export async function branchRules(repo: string, issue: number, t: ReturnType<typeof texts>, prUrl?: string, strict = false): Promise<BuildCheck> {
   const merges = await mergeCommitsOnBranch(repo, `factory/${issue}`);
+  if (strict && merges === null) throw Error("Cannot verify branch history");
   if (merges?.length) return merges.every((m) => !isFactoryCommit(m, repo)) ? { reverify: merges } : t.mergeCommits(merges.map((m) => m.sha));
   if (prUrl) {
     try {
@@ -130,7 +131,7 @@ export async function branchRules(repo: string, issue: number, t: ReturnType<typ
       const exception = files.find((f) => PROTECTED.scanner.some((r) => r.test(f)));
       if (exception) return t.scannerException(exception);
       if (addedLines(await gh(["pr", "diff", prUrl])).some((l) => PROTECTED.allow.some((r) => r.test(l)))) return t.scannerException("gitleaks:allow");
-    } catch {}
+    } catch (e) { if (strict) throw e; }
   }
   return null;
 }

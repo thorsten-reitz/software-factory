@@ -475,7 +475,14 @@ runner together. The admin service needs no provider credentials.
   push, any comment on the PR, another remote change, an older
   pause without a baseline, multiple matching PRs or incomplete comment
   history (more than 100 comments) can prevent automatic recovery.
-- Each session attempt can publish one terminal comment. The image writes
+- New App jobs queue numbered reports in the attempt's work directory. The host checks
+  the attempt, spec and applicable PR head before recording a pending delivery.
+  It posts PR evidence first, then the issue comment, then updates the label and board.
+  A restart checks each destination for the exact text and controller receipt.
+  A missing receipt after an uncertain POST is checked again after three minutes.
+  A changed target or conflicting receipt blocks publication for operator review.
+  [Upgrade the image before the runner](server-setup.md#rolling-out-host-publication).
+- Login mode and attempts started by older runners keep direct publication. The image writes
   `report-intent.json` before changing labels and `report-sending` right
   before the comment. Until then the agent can repeat the report, for example
   after a failed label change, and the runner treats nothing as published. The
@@ -484,7 +491,7 @@ runner together. The admin service needs no provider credentials.
   transition and applicable PR and verification evidence. Normal build and
   CI checks still apply. Inspect the issue, PR and actual branch before
   using `/factory retry` when publication is uncertain.
-- Runner status changes use a durable `delivery` record in issue state.
+- Other runner status changes use the existing `delivery` record in issue state.
   After a POST with an unknown result the runner waits three minutes and
   reads the complete comment list. A matching factory receipt clears the
   record; if it is missing, the comment is sent again. The wait doubles with
