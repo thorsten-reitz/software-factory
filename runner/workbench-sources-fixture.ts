@@ -16,9 +16,10 @@ export const endpoint = "Each road endpoint must match a neighbouring endpoint w
 export const coverage = "A local match does not establish network-wide connectivity.";
 export const explanation = "Endpoint matching checks neighbouring road ends. It does not prove network-wide connectivity.";
 
-export function sourceFixture(t?: TestContext, draft = true) {
+export function sourceFixture(t?: TestContext, draft = true, recipient?: string) {
   const f = assistanceFixture(t, { adopt: false });
   const { session, binding, now, cfg } = f;
+  if (recipient) session.destination = recipient;
   const { actor, service, destination, provider, model, audience, deployment, installation, expiresAt } = session;
   const item = draft ? { type: "draft" as const, project: a, generation: binding, owner: actor, id: randomUUID(),
     revision: fingerprint(["draft", 1]) } : structuredClone(f.item);

@@ -2,6 +2,7 @@
 // No handle is a grant. Every read and every derivative reopens its parents.
 import { randomBytes } from "node:crypto";
 import { appendReceipt } from "./action-history.ts";
+import type { FossSession } from "./foss-assistance.ts";
 import { fingerprint } from "./security-action-storage.ts";
 import { canonicalJSON } from "./security-catalogue.ts";
 import { digest } from "./security-manifest.ts";
@@ -258,6 +259,16 @@ export function workbenchSources(host: SourceHost) {
     });
   }
 
+  // A provider envelope is a derivative of the released prompt and any
+  // history. Rebuilding the same bytes under the claim must give the same pin.
+  function envelope(content: string, inputs: SourceRef[]) {
+    return safe(() => {
+      requireSource(textSize(content));
+      const { handling } = verify(inputs, "model");
+      return register(derivativeRecord({ scope, kind: "prompt", content, inputs, handling, authority: "workbench",
+        id: fingerprint(["envelope/v1", inputs, digest(content)]), revision: "1" }), () => {});
+    });
+  }
   function derive(kind: "summary" | "model-output" | "note" | "export", content: string, inputs: SourceRef[]) {
     return safe(() => {
       requireSource(["summary", "model-output", "note", "export"].includes(kind) && textSize(content));
@@ -306,6 +317,11 @@ export function workbenchSources(host: SourceHost) {
       return { path: source.kind === "file" ? source.path : "#" + source.number, revision: source.revision, start, end, text };
     });
   }
-  return { search, read, retrieve, propose, modelInput, lineage, derive, reply, answer, open,
+  const matchesSession = (s: FossSession) =>
+    plan.session === s.session && plan.actor === s.actor && plan.binding === s.binding &&
+    plan.deployment === s.deployment && plan.installation === s.installation &&
+    plan.catalogueDigest === s.catalogueDigest && plan.provider === s.provider && plan.model === s.model &&
+    plan.destination === s.destination && plan.audience === s.audience && fingerprint(plan.item) === fingerprint(s.item);
+  return { search, read, retrieve, propose, modelInput, matchesSession, envelope, lineage, derive, reply, answer, open,
     eligible: (ref: SourceRef, use: Use) => !!safe(() => verify([ref], use)) };
 }

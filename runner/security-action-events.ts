@@ -7,6 +7,7 @@ import type { CallContext } from "./agent-limits.ts";
 
 export { fingerprint, syncDirectory } from "./security-action-storage.ts";
 export type Result = "observed" | "changed" | "unknown" | "stopped";
+export type ModelRejection = "refused" | "invalid" | "provider" | "limit";
 export type ActionEvent = {
   execution?: { effect: string; binding: string; attempt: string; run: string; parent?: string };
   detail: { attempt: string; projects: string[]; payload: string; audience?: string; target?: string; rule?: string; mandate?: string };
@@ -19,7 +20,7 @@ export type ActionEvent = {
   | { type: "decision"; status: "allow" | "review" | "deny"; reasons: string[] }
   | { type: "review"; status: "required" }
   | { type: "attempt" }
-  | { type: "outcome"; result: Result }
+  | { type: "outcome"; result: Result; resultRef?: string; response?: ModelRejection }
 );
 
 // All readers use the same reviewed installation settings.
