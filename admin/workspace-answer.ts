@@ -18,9 +18,10 @@ type Input = {
 export type Submit = (cfg: Config, target: AnswerTarget, details: Details) => void;
 const csrfKey = (key: string) => sign(key, "csrf", "workspace");
 const fail = (status: number, error: string) => ({ status, body: { error } });
-const receipt = (entry: RecordEntry) => ({
-  id: entry.id, slot: slotFor(entry), ...entry.decisions.at(-1), url: entry.url,
-});
+function receipt(entry: RecordEntry) {
+  const { at, status, reason } = entry.decisions.at(-1)!;
+  return { id: entry.id, slot: slotFor(entry), at, status, reason, url: entry.url };
+}
 
 export function answerForm(cfg: Config, key: string, target: AnswerTarget, details: Details) {
   const existing = entryAt(pendingFile(cfg, slotFor(target)), key);

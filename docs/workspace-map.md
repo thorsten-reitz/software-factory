@@ -146,18 +146,24 @@ Choose **Continue** on an open factory question. Contributors and owners need pe
 
 | Status | Meaning and next step |
 | --- | --- |
-| Requested | Waiting for the runner. If another answer is uncertain, later requests wait for verification. |
+| Requested | Waiting for the runner. If another answer is uncertain, later requests wait for verification. **Not sent yet** means that GitHub certainly has no comment, for example because the runner got no token or GitHub refused the request. The runner tries again after 3, 6, 12 and up to 60 minutes and checks everything again each time. Other answers do not wait for this one. |
 | Posted | The runner observed the exact comment under its GitHub identity, including the actor, request ID and full body. Follow the link to the response. |
-| Refused | The item or permissions changed, or another answer was verified. Return to the item and check its current state. |
-| Unknown | Publication may have succeeded. Give the reference to an operator. The runner keeps checking without sending again. |
+| Refused | The item or permissions changed, another answer was verified, the answer could not be sent in eight tries (about three and a half hours), or an operator released it. Return to the item and check its current state. After the last two you can answer again. |
+| Unknown | Publication may have succeeded, for example after a timeout. The runner looks for the comment without sending again, at most ten times in about three and a half hours. If the panel says that the runner stopped looking, give the reference to an operator. |
 
 The workspace service accepts only a scoped preview or confirmation. It checks the signed-in account, origin and a separate request token. Only the runner can post. Deploy both services together. Neither workflow changes the operator allowlist, project grants or runner trust.
 
-**Operator investigation.** Inspect the protected decision history in `dataDir/workspace-answers/records/<id>.json` and compare the issue, publisher, actor and marker with the original GitHub comment. Observation checks up to 1,000 recent comments. A timeout, an edited comment or the absence of a match cannot establish that nothing was posted. Keep the claim in place while investigating. There is no automatic retry or manual release control. Resolve the original question on GitHub only after ruling out a prior answer.
+**Release a stuck answer.** An unknown answer reserves its question, so nobody else's answer is posted until it is settled. When the runner stops looking, it logs `workspace:answer-stuck` with the repository, issue and reference. An operator then settles the answer on the host:
 
-Restrict the entire `workspace-answers` directory and its backups to the host services and authorised operators. A pending request contains the sanitised reply until refusal or publication starts. Decision records and publication claims retain references, digests and decisions without the reply or question text. Keep the directory and `dataDir/admin/secret` together across upgrades and restores. Do not replay an older snapshot of pending requests without reviewing possible GitHub activity since the backup.
+1. Run `sudo factory-admin workspace answers`. It lists every open answer with its status, person, issue, the question's comment and the `marker` that the answer's comment starts with. It never shows the reply. The decision history stays in `dataDir/workspace-answers/records/<id>.json`.
+2. Open the issue on GitHub and look for a comment by the factory with this marker, also an edited one. A lookup reads up to 1,000 recent comments, so a timeout or the absence of a match does not prove that nothing was posted.
+3. If there is no such comment, run `sudo factory-admin workspace release-answer ID`. On its next pass the runner looks once more. If it finds the exact comment, the answer counts as posted. Otherwise it refuses the answer with the reason `released`, records who released it, and the question is open again. Waiting answers follow if the question is still current.
 
-To suspend workspace answers, disable workspace entry. On the next pass the updated runner refuses unattempted requests and pauses observation while disabled. Earlier runners ignore the separate queue. Check outstanding requests and preserve decisions before a rollback. Operator requests remain independent.
+If the comment is there but was edited, the runner cannot match it. Release the answer as well: as long as the marker is still in place, the comment counts as this person's answer, and the runner refuses later ones because the question is no longer open. Only answers with the status `unknown` can be released. A release also works while the workspace is disabled or after the repository was detached, then without the last lookup. `workspace:answer-unsent` in the runner log names the kind of failure of a try that certainly posted nothing: `GitHub unavailable` (the checks before the post failed, also without a token), `not started`, `no login`, `no connection` or a refusal such as `HTTP 403`.
+
+Restrict the entire `workspace-answers` directory and its backups to the host services and authorised operators. A pending request contains the sanitised reply until refusal or publication starts, and again while a reply that certainly was not sent waits for its next try. Decision records and publication claims retain references, digests and decisions without the reply or question text. Keep the directory and `dataDir/admin/secret` together across upgrades and restores. Do not replay an older snapshot of pending requests without reviewing possible GitHub activity since the backup.
+
+To suspend workspace answers, disable workspace entry. On the next pass the updated runner refuses requests without a possible comment on GitHub and pauses observation while disabled. Earlier runners ignore the separate queue. Check outstanding requests and preserve decisions before a rollback. Operator requests remain independent.
 
 ### Check the queue after an upgrade
 

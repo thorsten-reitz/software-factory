@@ -10,7 +10,7 @@
 #                                und Site auf den aktuellen Stand bringen und neu starten (ruft factory-rollout auf)
 #   ops/admin/admin.sh status    Zustand von Dienst, Proxy und Site
 #   ops/admin/admin.sh policy    Private Richtlinien abrufen und prüfen (refresh, list, inspect)
-#   ops/admin/admin.sh workspace Private Projektzuordnung prüfen, vergleichen und aktivieren
+#   ops/admin/admin.sh workspace Private Projektzuordnung prüfen, vergleichen und aktivieren, hängende Antworten lösen
 #
 # Aufbau: Browser → Caddy (sf-caddy, HTTPS, admin.domain) → oauth2-proxy (127.0.0.1:4180, GitHub-Login,
 #         Operatoren und aktivierte Workspace-Mitglieder) → software-factory-admin (127.0.0.1:4190, prüft den Login noch einmal)

@@ -3,13 +3,15 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { existsSync, mkdirSync, readFileSync, readdirSync, unlinkSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { actionRequestDir, actionRequestFile, readActionRequests, requestId } from "../runner/actions.ts";
 import { entryAt, pendingDir, pendingFile, recordFile, sign } from "../runner/answer-request.ts";
 import { findAnswer, type Clarification } from "../runner/clarification.ts";
 import { updateRunnerState } from "../runner/control.ts";
 import { boardMarker } from "../runner/issues.ts";
-import { workspaceAnswers } from "../runner/workspace-answers.ts";
+import { github, workspaceAnswers } from "../runner/workspace-answers.ts";
 import { adminSecret, csrfToken } from "./main.ts";
+import { workspaceCommand } from "./workspace-cli.ts";
 import { historyScope } from "./workspace-links.ts";
 import { host } from "./workspace-queue-tests.ts";
 
@@ -52,7 +54,10 @@ function setup(t: TestContext, repo = "example/ra") {
           comments: { nodes: comments, pageInfo: { hasPreviousPage: false } } },
       } } })),
   };
-  const tick = () => workspaceAnswers(cfg, () => cfg, api);
+  const start = Date.now(), minutes = 60_000;
+  /** One runner pass, `at` minutes after the start */
+  const tick = (at = 0) => workspaceAnswers(cfg, () => cfg, api, start + at * minutes);
+  const cli = (...args: string[]) => workspaceCommand(cfg, args, "maintainer") as any;
   const pending = () => existsSync(pendingDir(cfg)) ? readdirSync(pendingDir(cfg)) : [];
   const record = (id: string) => entryAt(recordFile(cfg, id), key);
 
@@ -92,7 +97,7 @@ function setup(t: TestContext, repo = "example/ra") {
   const status = (r: Receipt, login = "alice", expected = 200) => get(login, "/workspace/answer/status?" +
     new URLSearchParams({ revision, scope: historyScope(login, revision), id: r.id, slot: r.slot }), expected);
 
-  return { ...h, repo, url, api, tick, writes, seen, question, key, pending, record, form, submit, preview, status };
+  return { ...h, repo, url, api, tick, cli, writes, seen, question, key, pending, record, form, submit, preview, status };
 }
 
 test("workspace reply shows the verified audience and exact sanitized body before reserving the attributed answer", async t => {
@@ -254,6 +259,213 @@ test("workspace reply keeps simultaneous actors and duplicate clicks distinct af
   assert.equal(refused.url, undefined);
   assert.deepEqual(await h.status(winner, other.login, 404), { error: "not-found" });
   assert.doesNotMatch(JSON.stringify(logs.mock.calls.map(c => c.arguments)), /GH_TOKEN|private-value|Private note/);
+});
+
+// gh as the runner sees it: `result` is what the process prints and returns. Nothing leaves this machine.
+function fakeGh(t: TestContext, result: { exit: number; stderr?: string; stdout?: string } | Error) {
+  const old = (globalThis as any).Bun, calls: { cmd: string[]; input: any }[] = [];
+  t.after(() => { (globalThis as any).Bun = old; });
+  (globalThis as any).Bun = { spawn(cmd: string[], opts: { stdin: Blob }) {
+    if (result instanceof Error) throw result;
+    const { exit, stderr = "", stdout = "" } = result;
+    const exited = opts.stdin.text().then(input => { calls.push({ cmd, input }); return exit; });
+    return { exited, stdout: new Blob([stdout]).stream(), stderr: new Blob([stderr]).stream(), kill() {} };
+  } };
+  return calls;
+}
+
+// The missing token stops the runner at whichever call to GitHub comes first.
+for (const step of ["observe", "question", "post"] as const) test("an unsent reply is retried and blocks nobody, no token to " + step, async t => {
+  const logs = t.mock.method(console, "log", () => {});
+  const h = setup(t);
+  const works = { ...h.api };
+  // The App of this owner has no readable key: the runner gets no token, so gh never starts.
+  h.cfg.githubApps = { example: { appId: 1, installationId: 2, slug: "factory-host", keyFile: "/etc/software-factory/missing.pem" } };
+  const calls = fakeGh(t, { exit: 0 });
+  Object.assign(h.api, { [step]: github[step] });
+  const a = await h.preview("alice");
+  assert.equal((await a.confirm()).status, 202);
+  await h.tick();
+  const { receipt } = await h.status(a);
+  assert.deepEqual([receipt.status, receipt.reason], ["requested", "unsent"]);
+  assert.equal((await a.confirm()).data.receipt.reason, "unsent", "the request stays the same");
+  // Before the wait is over nothing is tried again. Another person's answer does not have to wait for it.
+  Object.assign(h.api, works, { post: async (...args: Parameters<typeof works.post>) => { h.seen(args[3]); return works.post(...args); } });
+  await h.tick(1);
+  assert.deepEqual(h.writes, []);
+  const b = await h.preview("both");
+  assert.equal((await b.confirm()).status, 202);
+  await h.tick(1);
+  assert.equal((await h.status(b, "both")).receipt.status, "posted");
+  await h.tick(4);
+  assert.deepEqual(h.writes.map(w => w.body), [b.body]);
+  assert.equal((await h.status(a)).receipt.reason, "answered");
+  assert.deepEqual(h.pending(), []);
+  assert.deepEqual(calls, []);
+  assert.doesNotMatch(JSON.stringify(logs.mock.calls.map(c => c.arguments)), /Private note|missing\.pem/);
+});
+
+test("an unsent reply is posted once GitHub accepts it, or refused with a reason after a few tries", async t => {
+  t.mock.method(console, "log", () => {});
+  const h = setup(t);
+  const post = h.api.post;
+  const a = await h.preview("alice");
+  assert.equal((await a.confirm()).status, 202);
+  const calls = fakeGh(t, { exit: 1, stderr: "gh: Resource not accessible by integration (HTTP 403)\n" });
+  h.api.post = github.post;
+  await h.tick();
+  assert.deepEqual(calls.map(c => [c.cmd.slice(0, 5), JSON.parse(c.input)]),
+    [[["gh", "api", "-X", "POST", `repos/${h.repo}/issues/7/comments`], { body: a.body }]]);
+  // Every check runs again before the next try. A changed question still refuses the answer.
+  h.api.post = async (...args) => { h.seen(args[3]); return post(...args); };
+  await h.tick(4);
+  assert.equal((await h.status(a)).receipt.status, "posted");
+  assert.deepEqual(h.record(a.id)!.decisions.map(d => d.reason),
+    ["confirmed", "awaiting-observation", "unsent", "awaiting-observation", "observed"]);
+
+  const other = setup(t);
+  const b = await other.preview("alice");
+  assert.equal((await b.confirm()).status, 202);
+  calls.length = 0;
+  other.api.post = github.post;
+  for (let minute = 0; minute < 600; minute++) await other.tick(minute);
+  assert.equal(calls.length, 8);
+  const { receipt } = await other.status(b);
+  assert.deepEqual([receipt.status, receipt.reason], ["refused", "unsent"]);
+  assert.deepEqual(other.pending(), []);
+  assert.doesNotMatch(JSON.stringify(other.record(b.id)), /Private note/);
+  // The same person can answer again right away.
+  other.api.post = async (...args) => { other.seen(args[3]); return post(...args); };
+  const again = await other.preview("alice");
+  assert.equal((await again.confirm()).status, 202);
+  await other.tick(601);
+  assert.equal((await other.status(again)).receipt.status, "posted");
+});
+
+test("only errors that rule out a comment count as unsent", async t => {
+  t.mock.method(console, "log", () => {});
+  const dial = 'Post "https://api.github.com/repos/example/ra/issues/7/comments": dial tcp 192.0.2.1:443: connect: connection refused';
+  for (const [result, status] of [
+    [new Error("Executable not found in $PATH: gh"), "requested"],
+    [{ exit: 4, stderr: "To get started with GitHub CLI, please run:  gh auth login\n" }, "requested"],
+    [{ exit: 1, stderr: "gh: Bad credentials (HTTP 401)\n" }, "requested"],
+    [{ exit: 1, stderr: "gh: Not Found (HTTP 404)\n" }, "requested"],
+    [{ exit: 1, stderr: "error connecting to api.github.com\ncheck your internet connection or https://githubstatus.com\n" }, "requested"],
+    [{ exit: 1, stderr: dial }, "requested"],
+    [{ exit: 1, stderr: "gh: Server Error (HTTP 502)\n" }, "unknown"],
+    [{ exit: 1, stderr: "gh: Request Timeout (HTTP 408)\n" }, "unknown"],
+    [{ exit: 1, stderr: 'Post "https://api.github.com/x": read tcp 192.0.2.1:443: connection reset by peer' }, "unknown"],
+    [{ exit: 1, stderr: "unexpected EOF" }, "unknown"],
+    [{ exit: 0, stdout: '{"id":99}' }, "unknown"],
+  ] as const) {
+    const h = setup(t);
+    const p = await h.preview();
+    assert.equal((await p.confirm()).status, 202);
+    fakeGh(t, result);
+    h.api.post = github.post;
+    await h.tick();
+    assert.equal((await h.status(p)).receipt.status, status, JSON.stringify(result));
+  }
+});
+
+test("lookups for an uncertain reply end, and an operator can then release it for a new answer", async t => {
+  const logs = t.mock.method(console, "log", () => {});
+  const h = setup(t);
+  const post = h.api.post, observe = h.api.observe;
+  let lookups = 0;
+  h.api.observe = async (...args) => {
+    if (h.writes.length && lookups++ % 2) throw new Error("GitHub unavailable");
+    return observe(...args);
+  };
+  h.api.post = async (...args) => { await post(...args); throw new Error("Provider timeout"); };
+  const a = await h.preview("alice"), b = await h.preview("both");
+  assert.equal((await a.confirm()).status, 202);
+  await h.tick();
+  assert.equal((await b.confirm()).status, 202);
+  assert.deepEqual(h.cli("answers").map((x: any) => [x.id, x.login, x.status, x.reason]).sort(),
+    [[a.id, "alice", "unknown", "awaiting-observation"], [b.id, "both", "requested", "confirmed"]].sort());
+  const passes: number[] = [];
+  for (let minute = 1; minute < 3000; minute++) {
+    const before = lookups;
+    await h.tick(minute);
+    if (lookups > before) passes.push(minute);
+  }
+  assert.equal(lookups, 10, "failed lookups count too");
+  assert.deepEqual(passes.slice(0, 5), [1, 2, 5, 11, 23]);
+  const stuck = (await h.status(a)).receipt;
+  assert.deepEqual([stuck.status, stuck.reason], ["unknown", "unconfirmed"]);
+  assert.deepEqual((await h.form("alice")).answer.receipt, stuck);
+  assert.equal(h.writes.length, 1);
+  assert.equal((await h.status(b, "both")).receipt.status, "requested");
+  assert.equal(logs.mock.calls.filter(c => String(c.arguments[0]).includes("workspace:answer-stuck")).length, 1);
+
+  const listed = h.cli("answers").find((x: any) => x.id === a.id);
+  assert.deepEqual([listed.repo, listed.issue, listed.question, listed.marker], [h.repo, 7, h.question.comment, boardMarker("alice", a.id)]);
+  assert.doesNotMatch(JSON.stringify(h.cli("answers")), /Private note|JSON/);
+  for (const [args, error] of [[["release-answer"], /Usage/], [["release-answer", b.id], /unknown/], [["release-answer", "../x"], /unknown/],
+    [["release-answer", a.id, "--force"], /Usage/], [["answers", a.id], /Usage/]] as const)
+    assert.throws(() => h.cli(...args), error);
+  assert.equal(h.cli("release-answer", a.id).release, "requested");
+  assert.equal((await h.status(a)).receipt.reason, "unconfirmed", "only the runner settles an answer");
+  h.api.post = async (...args) => { h.seen(args[3]); return post(...args); };
+  h.api.observe = observe;
+  await h.tick(3000);
+  await h.tick(3001);
+  const released = (await h.status(a)).receipt;
+  assert.deepEqual(Object.keys(released).sort(), ["at", "id", "reason", "slot", "status"], "not who released it");
+  assert.deepEqual([released.status, released.reason], ["refused", "released"]);
+  assert.equal(h.record(a.id)!.decisions.at(-1)!.by, "maintainer");
+  assert.equal((await h.status(b, "both")).receipt.status, "posted");
+  assert.deepEqual(h.writes.map(w => w.body), [a.body, b.body]);
+  assert.deepEqual(h.cli("answers"), []);
+  assert.throws(() => h.cli("release-answer", a.id), /unknown/);
+});
+
+test("a release never overrules a reply that is on GitHub, and works for a detached repository", async t => {
+  t.mock.method(console, "log", () => {});
+  for (const situation of ["found", "disabled", "detached"]) {
+    const h = setup(t);
+    const p = await h.preview();
+    assert.equal((await p.confirm()).status, 202);
+    await h.tick();
+    h.cli("release-answer", p.id);
+    if (situation === "disabled") h.cfg.admin!.workspace!.enabled = false;
+    else if (situation === "detached") h.cfg.repos = h.cfg.repos.filter(r => r !== h.repo);
+    else h.seen(p.body);
+    await h.tick(1);
+    const { status, reason } = h.record(p.id)!.decisions.at(-1)!;
+    assert.deepEqual([status, reason], situation === "found" ? ["posted", "observed"] : ["refused", "released"], situation);
+    assert.deepEqual(h.pending(), []);
+    assert.deepEqual(readdirSync(join(h.cfg.dataDir, "workspace-answers", "releases")), []);
+  }
+});
+
+test("a crash while an unsent reply returns to the queue neither loses nor duplicates it", async t => {
+  t.mock.method(console, "log", () => {});
+  for (const lost of ["none", "record"]) {
+    const h = setup(t);
+    const post = h.api.post;
+    const p = await h.preview();
+    assert.equal((await p.confirm()).status, 202);
+    // Keep what was on disk while the write was running.
+    const claims = join(h.cfg.dataDir, "workspace-answers", "claims");
+    let claim: [string, Buffer] | undefined, record: Buffer | undefined;
+    fakeGh(t, { exit: 1, stderr: "gh: Not Found (HTTP 404)" });
+    h.api.post = (...args) => {
+      const [name] = readdirSync(claims);
+      claim = [join(claims, name), readFileSync(join(claims, name))];
+      record = readFileSync(recordFile(h.cfg, p.id));
+      return github.post(...args);
+    };
+    await h.tick();
+    assert.deepEqual(readdirSync(claims), []);
+    writeFileSync(claim![0], claim![1]);
+    if (lost === "none") writeFileSync(recordFile(h.cfg, p.id), record!);
+    h.api.post = async (...args) => { h.seen(args[3]); return post(...args); };
+    await h.tick(4);
+    assert.equal((await h.status(p)).receipt.status, "posted");
+    assert.deepEqual(h.writes.map(w => w.body), [p.body]);
+  }
 });
 
 test("workspace reply allows another current answer when the first actor loses runner trust", async t => {

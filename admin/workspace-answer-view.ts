@@ -28,11 +28,15 @@ const labels = {
     heading: "Exact GitHub comment", resume: "Posting this answer can resume factory work on this issue.",
     confirm: "Confirm and request posting", edit: "Edit", cancel: "Cancel", check: "Check status", link: "Open posted answer on GitHub",
     requested: "Requested. Waiting for the runner to verify and post your answer.",
-    unknown: "Unknown. The runner will keep checking GitHub without posting again. Ask an operator to investigate before another attempt.",
+    "requested:unsent": "Not sent yet. GitHub could not be reached or did not accept the comment. The runner keeps trying for a few hours.",
+    unknown: "Unknown. The runner is checking GitHub for your answer and does not post it again.",
+    "unknown:unconfirmed": "Unknown. The runner did not find your answer on GitHub and stopped looking. Ask an operator to check the issue and release the question.",
     posted: "Posted. The runner verified your comment on GitHub.",
     authority: "Refused. Access or runner trust changed, or the issue is on hold. Return to the item to check its status.",
     changed: "Refused. The question, options, target or audience changed. Return to the item and reopen it.",
     answered: "Refused. The runner already verified another answer to this question.",
+    unsent: "Refused. Your answer could not be sent after several tries. Reopen the item to answer again, or ask an operator to check the GitHub access.",
+    released: "Refused. An operator withdrew this answer and released the question. Reopen the item to see whether it is still open.",
     busy: "You already requested an answer for this question. Reopen the item to check its status.",
     blank: "Choose an option or enter an answer.", length: "Shorten the text to 2,000 characters or fewer.",
     option: "Select an available option.", failed: "Could not load the preview. Please try again.",
@@ -47,11 +51,15 @@ const labels = {
     heading: "Genauer GitHub-Kommentar", resume: "Diese Antwort kann die Arbeit der Factory am Issue fortsetzen.",
     confirm: "Bestätigen und Veröffentlichung anfordern", edit: "Bearbeiten", cancel: "Abbrechen", check: "Status prüfen", link: "Antwort auf GitHub öffnen",
     requested: "Angefordert. Der Runner prüft und veröffentlicht deine Antwort.",
-    unknown: "Unklar. Der Runner prüft GitHub weiter und sendet kein zweites Mal. Bitte vor einem neuen Versuch den Betrieb um Klärung.",
+    "requested:unsent": "Noch nicht gesendet. GitHub war nicht erreichbar oder hat den Kommentar nicht angenommen. Der Runner versucht es einige Stunden lang weiter.",
+    unknown: "Unklar. Der Runner sucht deine Antwort auf GitHub und sendet sie nicht noch einmal.",
+    "unknown:unconfirmed": "Unklar. Der Runner hat deine Antwort auf GitHub nicht gefunden und sucht nicht weiter. Bitte den Betrieb, das Issue zu prüfen und die Rückfrage wieder freizugeben.",
     posted: "Veröffentlicht. Der Runner hat deinen Kommentar auf GitHub geprüft.",
     authority: "Abgelehnt. Die Berechtigungen haben sich geändert oder das Issue wurde angehalten. Prüfe den Stand in der Aufgabe.",
     changed: "Abgelehnt. Rückfrage, Optionen, Ziel oder Leserkreis haben sich geändert. Öffne die Aufgabe erneut.",
     answered: "Abgelehnt. Der Runner hat bereits eine andere Antwort auf diese Rückfrage bestätigt.",
+    unsent: "Abgelehnt. Deine Antwort ließ sich auch nach mehreren Versuchen nicht senden. Öffne die Aufgabe erneut und antworte noch einmal, oder bitte den Betrieb, den GitHub-Zugang zu prüfen.",
+    released: "Abgelehnt. Der Betrieb hat diese Antwort zurückgezogen und die Rückfrage wieder freigegeben. Öffne die Aufgabe erneut und prüfe, ob sie noch offen ist.",
     busy: "Du hast bereits eine Antwort angefordert. Öffne die Aufgabe erneut, um den Stand zu prüfen.",
     blank: "Wähle eine Option oder gib eine Antwort ein.", length: "Kürze den Text auf höchstens 2.000 Zeichen.",
     option: "Wähle eine verfügbare Option.", failed: "Die Vorschau konnte nicht geladen werden. Versuche es erneut.",
@@ -90,7 +98,7 @@ export const ANSWER_JS = `
       if (!active()) return;
       const {id, slot} = receipt;
       const state = receipt.status;
-      const message = state === "refused" ? x[receipt.reason] : x[state];
+      const message = state === "refused" ? x[receipt.reason] : x[state + ":" + receipt.reason] || x[state];
       box.replaceChildren(el("p", message || x.uncertain), el("code", id));
       if (state === "refused") return;
       if (state === "posted") {
