@@ -66,6 +66,9 @@ export type ActionHost = {
     check: (key: string, cfg: Config, facts: ActionFacts, basis: string, approval?: string, grant?: string) => boolean;
     claim: (key: string, request: string) => boolean;
     recorded: (key: string) => Promise<void>;
+    // Live receivers verify the protected receipt before returning output.
+    // Settle the corresponding effect only after the outcome is durable.
+    settled?: (result: Result) => void;
   };
   review?: ReviewAuthority;
   assistance?: FossAuthority;
@@ -439,11 +442,11 @@ export function actionService(host: ActionHost) {
           attempted = true;
           try {
             const outcome = await host.receive(record);
-            if (record.operation === "model" && outcome && typeof outcome === "object") {
+            if ((record.operation === "model" || record.operation === "source-read") && outcome && typeof outcome === "object") {
               if ("resultRef" in outcome && typeof outcome.resultRef === "string" && /^[a-f0-9]{64}$/.test(outcome.resultRef)) {
                 resultRef = outcome.resultRef;
                 result = "observed";
-              } else if ("response" in outcome && outcome.response) response = outcome.response;
+              } else if (record.operation === "model" && "response" in outcome && outcome.response) response = outcome.response;
               else result = "unknown";
             } else result = outcome === "observed" || outcome === "changed" ||
               record.operation === "model" && outcome === "stopped" ? outcome : "unknown";
@@ -452,6 +455,7 @@ export function actionService(host: ActionHost) {
       }
       append({ ...references, at: host.now(), type: "outcome", result,
         ...(resultRef && { resultRef }), ...(response && { response }) });
+      host.execution?.settled?.(result);
       if (result === "unknown" || result === "stopped") return stopped(result === "unknown" ? "unknown" : "changed");
       return { ...summary, outcome: result };
     } catch { return stopped(attempted ? "unknown" : "unavailable"); }

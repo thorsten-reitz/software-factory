@@ -54,7 +54,7 @@ The exclusive run marker locates the private data directory and registration. Pr
 3. Use `call(host, key).inspect()` for current status and `reviews` for exact independent review. Only a trusted runner can call `dispatch({signal, onEvent})`. It rebuilds the request under the durable claim and sends those exact bytes. The authenticated transport alone adds the credential. Credentials, transport details, raw error bodies and model text stay out of general logs and protected history.
 4. Treat streamed text as provisional private data. Only `completed` carries a validated result. Check `verifiedModelResult` against the registered record and the retained receipt. Preserve all inputs with `sources.derive("model-output", result.text, [prepared.root])` before reusing text in history. Verify citations separately and recheck access before display. A proposed tool requires a new host decision. A proposal, partial response or receipt alone cannot edit a document or perform a read.
 
-The dynamic session, persistence of private results and tool decisions follow in [#230](https://github.com/thorsten-reitz/software-factory/issues/230). The browser conversation follows in [#231](https://github.com/thorsten-reitz/software-factory/issues/231). The admin remains [request-only](decisions/admin-page-only-writes-requests.md).
+The [supervised session](workbench-session.md) persists private results, resolves each proposed operation and requests a cited answer. The browser conversation follows in [#231](https://github.com/thorsten-reitz/software-factory/issues/231). The admin remains [request-only](decisions/admin-page-only-writes-requests.md).
 
 ## Verify, recover and roll back
 

@@ -24,6 +24,7 @@ type Sources = ReturnType<typeof workbenchSources>;
 type Message = { role: "user" | "assistant"; content: string };
 export type ModelInput = {
   proposal: string; history: (Message & { ref: SourceRef })[]; tools: ModelTool[];
+  response?: "cited-answer/v1";
 };
 export type ModelHost = Omit<ActionHost, "control" | "lineage" | "receive"> & {
   sources: Sources;
@@ -35,7 +36,7 @@ export type ModelHost = Omit<ActionHost, "control" | "lineage" | "receive"> & {
 export type ModelProvider = {
   registration: NonNullable<ReturnType<AssistantCatalogue>>;
   limits: ModelLimits; tools: ModelTool[];
-  encode: (messages: Message[], tools: ModelTool[]) => string;
+  encode: (messages: Message[], tools: ModelTool[], response?: ModelInput["response"]) => string;
   send: (body: Uint8Array, tools: ModelTool[], signal: AbortSignal, text: (value: string) => void) =>
     Promise<{ result: ModelResult; providerRef?: string } | { error: Failure }>;
 };
@@ -57,13 +58,13 @@ function compose(provider: ModelProvider, sources: Sources, input: ModelInput) {
     messages.push({ role, content });
   }
   messages.push({ role: "user", content: current.payload.toString("utf8") });
-  const content = provider.encode(messages, tools);
+  const content = provider.encode(messages, tools, input.response);
   if (Buffer.byteLength(content) > provider.limits.maxRequestBytes) return;
   const root = sources.envelope(content, refs);
   if (root) return { root, payload: Buffer.from(content) };
 }
 
-function reference(record: ActionRecord, result: ModelResult, providerRef?: string) {
+export function modelResultRef(record: ActionRecord, result: ModelResult, providerRef?: string) {
   const { payload, ...identity } = record;
   return fingerprint(["workbench-result/v1", identity, digest(payload), result, providerRef]);
 }
@@ -72,7 +73,7 @@ function reference(record: ActionRecord, result: ModelResult, providerRef?: stri
 // actual claimed request and the retained, witness-verified outcome.
 export function verifiedModelResult(host: Pick<ActionHost, "load" | "now">, record: ActionRecord, event: Completed) {
   try {
-    if (reference(record, event.result, event.providerRef) !== event.receipt) return false;
+    if (modelResultRef(record, event.result, event.providerRef) !== event.receipt) return false;
     const item = fingerprint(policyWorkItem(record.repo, "issue", record.issue));
     const { rows } = inspectHistory(host.load(), item, host.now());
     const request = fingerprint(record.request);
@@ -165,7 +166,7 @@ export function modelAdapter(resolve: () => ModelProvider | undefined) {
             if (reply.error === "incomplete") throw Error("Unconfirmed");
             return { response: reply.error };
           }
-          const receipt = reference(record, reply.result, reply.providerRef);
+          const receipt = modelResultRef(record, reply.result, reply.providerRef);
           received = { type: "completed", ...reply, receipt };
           return { resultRef: receipt };
         }).dispatch(key);
@@ -184,5 +185,8 @@ export function modelAdapter(resolve: () => ModelProvider | undefined) {
     }
     return { inspect: () => check.inspect(key), reviews: check.reviews([key]), dispatch };
   }
-  return { catalogue, prepare, call };
+  function limits() {
+    try { return structuredClone(resolve()?.limits); } catch { return; }
+  }
+  return { catalogue, limits, prepare, call };
 }

@@ -398,7 +398,8 @@ function validateEvent(e: ActionEvent) {
     e.reasons.length && e.reasons.every(code => reasons.includes(code)));
   else if (e.type === "review") ensure(e.status === "required");
   else if (e.type === "outcome") ensure(["observed", "changed", "unknown", "stopped"].includes(e.result) &&
-    (e.resultRef === undefined || e.result === "observed" && e.call?.operation === "model" && hash(e.resultRef)) &&
+    (e.resultRef === undefined || e.result === "observed" && hash(e.resultRef) &&
+      (e.call?.operation === "model" || e.call?.operation === "source-read")) &&
     (e.response === undefined || e.result === "stopped" && e.call?.operation === "model" &&
       ["refused", "invalid", "provider", "limit"].includes(e.response)));
   else ensure(e.type === "attempt");
