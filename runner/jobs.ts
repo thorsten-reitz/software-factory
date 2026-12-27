@@ -10,7 +10,8 @@ import { atomic, LAUNCH_FAILED, type Session } from "./sessions.ts";
 import { capture, render, saveVerification } from "./session-history.ts";
 import { attemptDir, containerWork, evidence, legacyDir, mounts, quarantine, revisionOf, scenarioSource, sessions, specificationOf } from "./session-work.ts";
 import { log, gh, docker } from "./shell.ts";
-import { REFUSED_LOG, canPush, endRunToken, logRefusals, runGitHub } from "./run-tokens.ts";
+import { REFUSED_LOG, bindRunSession, canPush, endRunToken, logRefusals, runGitHub } from "./run-tokens.ts";
+import { legacyEffects, legacyGate, requireLegacy } from "./agent-gate.ts";
 import { uploadScreenshots } from "./screenshots.ts";
 import { CONTAINER_UID, readJobFile, writeJobFile, readJobJson, redact } from "./jobfiles.ts";
 import { baseline, checkRemote, deliver, published, readRemote, terminal, type Intent } from "./reconciliation.ts";
@@ -172,12 +173,15 @@ export async function launch(...params: Parameters<typeof start>) {
   const [cfg, repo, issue] = params;
   const key = join(cfg.dataDir, containerName(repo, issue.number));
   const state = getState(cfg, repo, issue.number);
+  const session = params[4] === "resume" ? state.resume?.sessionId : undefined;
+  if (!legacyGate(cfg, repo, session).allowed)
+    throw new RecoveryError({ action: "wait", code: "held", reason: "Runtime lacks per-call controls" });
   if (state.delivery) throw new Error("Pending publication");
   if (launching.has(key) || state.active) throw new Error("Attempt already reserved");
   launching.add(key);
   try {
     if ((await listContainers()).some(c => c.name === containerName(repo, issue.number) || (c.repo === repo && c.issue === issue.number))) throw new Error("Container already exists");
-    await start(...params);
+    await legacyEffects(cfg, repo, session, () => start(...params));
   } finally { launching.delete(key); }
 }
 
@@ -347,7 +351,8 @@ async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode
   if (chosen) run.model = chosen;
   const prompt = buildPrompt(cfg, repo, issue, phase, tokenMode, prUrl, extra, language, !!resume);
   let session: Session;
-  const github = await runGitHub(cfg, name, repo, { kind: "job", phase, mode: tokenMode, platform });
+  const github = await runGitHub(cfg, name, repo, { kind: "job", phase, mode: tokenMode, platform,
+    session: resume?.session.sessionId });
   let ran = false;
   try {
     const binding = runtimeBinding(cfg, repo, github);
@@ -371,6 +376,7 @@ async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode
       }, "# " + issue.title + "\n\n" + (issue.body ?? ""));
     }
     const sessionId = session.sessionId;
+    if (github.app) bindRunSession(cfg, name, sessionId);
     setState(cfg, repo, issue.number, { ...before, platform, ready: undefined, resume: paused, recoveryBlocked: undefined, retry: undefined,
       active: { sessionId, attempt, revision, baseline: initial, head: opts.head, reporting, ...(chosen ? { retryModel: chosen } : {}) }, ...(phase === "check" ? { scenarios: undefined } : {}) });
     // A fresh retry replaces a paused session for good: stop it, so merge cleanup and backup lifetimes apply to it.
@@ -409,6 +415,7 @@ async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode
     await syncBoard(cfg, issue.url, status);
 
     const authVar = process.env.CLAUDE_CODE_OAUTH_TOKEN ? "CLAUDE_CODE_OAUTH_TOKEN" : "ANTHROPIC_API_KEY";
+    requireLegacy(cfg, repo, sessionId);
     ran = true;
     await docker([
       "run", "-d", "--name", name,
@@ -440,7 +447,7 @@ async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode
     }
     throw e;
   }
-  log("job:started", { repo, issue: issue.number, phase, mode, container: name, model: run.model, effort: run.effort ?? null, attempt });
+  log("job:started", { execution: "legacy", repo, issue: issue.number, phase, mode, container: name, model: run.model, effort: run.effort ?? null, attempt });
 }
 
 /**
@@ -449,6 +456,10 @@ async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode
  * festhalten (runs/, metrics.jsonl mit Ergebnis "stopped"), Status und Kommentare setzt der Aufrufer.
  */
 export async function finish(cfg: Config, c: Container, reason?: string, opts: { stopped?: boolean; lost?: Issue } = {}) {
+  return legacyEffects(cfg, c.repo, c.sessionId, () => finishLegacy(cfg, c, reason, opts));
+}
+
+async function finishLegacy(cfg: Config, c: Container, reason: string | undefined, opts: { stopped?: boolean; lost?: Issue }) {
   const dir = containerWork(cfg, c);
   const reservation = getState(cfg, c.repo, c.issue).active;
   if (c.sessionId && (reservation?.sessionId !== c.sessionId || reservation.attempt !== c.attempt)) {

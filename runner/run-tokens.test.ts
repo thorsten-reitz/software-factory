@@ -217,3 +217,53 @@ test("Token je Lauf (#76): fehlt der App Actions schreibend, startet ein CI-fail
   deps.mint = async () => { throw new Error("GitHub App: HTTP 422"); };
   await assert.rejects(runGitHub(cfg, "sf-app-owner-app-5", "app-owner/app", { kind: "job", phase: "build", mode: "new", platform: true }, deps), /422/);
 });
+
+test("#180 no credential on hold, including the legacy login and a policy change during mint", async () => {
+  const f = setup();
+  const repo = "app-owner/app", name = "sf-check-7";
+  const run = { kind: "job", phase: "check", mode: "new", platform: false } as const;
+  f.cfg.securityProfiles = { mode: "managed" };
+  f.deps.legacy = async () => assert.fail("legacy credential contacted");
+  await assert.rejects(runGitHub(f.cfg, name, repo, run, f.deps), /held/);
+  await assert.rejects(runGitHub(f.cfg, name, "login-owner/app", run, f.deps), /held/);
+  assert.equal(f.minted.length, 0);
+  f.cfg.securityProfiles = { mode: "off" };
+  const mint = f.deps.mint;
+  f.deps.mint = async (...args) => {
+    const result = await mint(...args);
+    f.cfg.securityProfiles = { mode: "off", requiredSources: { "app-owner": "private" } };
+    return result;
+  };
+  await assert.rejects(runGitHub(f.cfg, name, repo, run, f.deps), /held/);
+  assert.deepEqual(f.revoked, [f.minted[0].token]);
+  assert.throws(() => f.tokenOf(name), /ENOENT/);
+});
+
+test("#180 recheck the repository, issuer, phase bounds and policy before and after renewal", async () => {
+  for (const fault of ["detached", "issuer", "role", "policy", "in-flight"]) {
+    const f = setup(), name = "sf-reader-7", repo = "app-owner/app";
+    await runGitHub(f.cfg, name, repo, { kind: "job", phase: "accept", mode: "new", platform: false }, f.deps);
+    f.states.set(name, "running");
+    f.advance(35 * 60_000);
+    if (fault === "detached") f.cfg.repos = [];
+    if (fault === "issuer") f.cfg.githubApps = {};
+    if (fault === "role") {
+      const meta = f.meta(name);
+      meta.permissions.issues = "write";
+      writeFileSync(join(f.dataDir, "run-tokens", name + ".json"), JSON.stringify(meta));
+    }
+    if (fault === "policy") f.cfg.securityProfiles = { mode: "managed" };
+    if (fault === "in-flight") {
+      const mint = f.deps.mint;
+      f.deps.mint = async (...args) => {
+        const result = await mint(...args);
+        f.cfg.securityProfiles = { mode: "managed" };
+        return result;
+      };
+    }
+    await maintainRunTokens(f.cfg, f.deps);
+    assert.equal(f.minted.length, fault === "in-flight" ? 2 : 1, fault);
+    assert.deepEqual(f.revoked, f.minted.map(m => m.token), fault);
+    assert.throws(() => f.tokenOf(name), /ENOENT/);
+  }
+});

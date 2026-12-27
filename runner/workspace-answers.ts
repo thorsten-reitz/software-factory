@@ -1,5 +1,6 @@
 // The runner is the sole publisher. A durable Unknown receipt precedes the
 // network call. Following any uncertainty, even a crash, only observe GitHub.
+import { legacyGate } from "./agent-gate.ts";
 import { readFileSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { workspacePrincipal } from "../admin/workspace-access.ts";
@@ -22,7 +23,7 @@ const github = {
 
 function permitted(cfg: Config, r: RecordEntry) {
   const actor = workspacePrincipal(cfg, r.login);
-  return actor?.revision === r.revision && actor.repositories.some(binding =>
+  return legacyGate(cfg, r.repo).allowed && actor?.revision === r.revision && actor.repositories.some(binding =>
     binding.repo === r.repo && binding.projects.includes(r.project) && binding.answer) &&
     trustedByRunner(cfg, r.login, r.repo, readRunnerState(cfg).login) &&
     !getState(cfg, r.repo, r.issue).restoreHold;

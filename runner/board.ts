@@ -2,6 +2,7 @@
 
 import { BOARD } from "./strings.ts";
 import type { Config } from "./config.ts";
+import { legacyGate } from "./agent-gate.ts";
 import { log, gh, repositoryFromUrl } from "./shell.ts";
 import { appFor } from "./github-app.ts";
 import { boardText } from "./language.ts";
@@ -150,6 +151,7 @@ export function boardStatusRestore(items: { id: string; status?: string }[], tex
 export async function syncBoard(cfg: Config, url: string, status: string, step?: string) {
   if (!board || !cfg.project) return;
   const repo = repositoryFromUrl(url);
+  if (repo && !legacyGate(cfg, repo).allowed) return;
   if (repo && appFor(cfg, repo) && repo.split("/")[0].toLowerCase() !== cfg.project.owner.toLowerCase()) return;
   const text = boardText(cfg);
   const optionId = board.status.options[text.status[status]?.name];

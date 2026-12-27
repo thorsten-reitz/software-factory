@@ -6,6 +6,8 @@ import { historyScope } from "../admin/workspace-links.ts";
 import { a, b, c, ra, rc, repo, adoptionFixture } from "./security-adoption-fixture.ts";
 import { actionFixture } from "./security-action-fixture.ts";
 import { actionService, type ActionRecord } from "./security-actions.ts";
+import { recordingAgent } from "./agent-calls.ts";
+import type { AgentJob, AgentMandate } from "./agent-mandates.ts";
 import { fossPolicy } from "./security-foss.ts";
 import { guide } from "./security-source-fixture.ts";
 import { policyWorkItem } from "./security-work-item.ts";
@@ -109,18 +111,25 @@ test("#178 service mandates bind independent jobs, resources, operations and exp
   const { facts, service } = f;
   facts.record.initiator = { job: "triage" };
   assert.deepEqual((await service.dispatch(key)).reasons, ["mandate"]);
-  facts.mandate = {
-    ...facts.inventory, service: facts.record.service, job: "scheduled-release", reviewed: true,
-    repo: ra, projects: [a], operations: ["model"], audiences: ["engine-team"], expiresAt: f.now() + 1,
+  const job: AgentJob = { service: facts.record.service, job: "triage", trigger: "dependency-update",
+    deployment: "test", target: "factory-east", session: facts.record.session, repo: ra, projects: [a] };
+  const mandate: AgentMandate = {
+    ...job, ...facts.inventory, review: "SEC-42", revision: "1", reads: [facts.root.id],
+    operations: ["model"], audiences: ["engine-team"], validFrom: f.now(), expiresAt: f.now() + 1,
   };
-  assert.equal(service.inspect(key).status, "deny");
-  facts.mandate.job = "triage";
-  assert.equal(service.inspect(key).status, "allow");
-  facts.limits.push({ ...facts.mandate, models: [] });
-  assert.deepEqual((await service.dispatch(key)).reasons, ["session-limit"]);
+  // An inline mandate on the action can no longer grant service authority.
+  Object.assign(facts, { mandate: { ...mandate, reviewed: true } });
+  assert.deepEqual(service.inspect(key).reasons, ["mandate"]);
+  f.cfg.agentExecution = { deployment: "test", target: job.target, mandates: [mandate] };
+  const agent = recordingAgent(f.host, [{ key, route: "model" }], job);
+  assert.ok(agent.ready);
+  assert.equal(agent.inspect(key).status, "allow");
+  facts.limits.push({ ...mandate, models: [] });
+  assert.deepEqual((await agent.dispatch(key)).reasons, ["session-limit"]);
   facts.limits = [];
   f.clock.now++;
-  assert.deepEqual((await service.dispatch(key)).reasons, ["expired"]);
+  assert.deepEqual((await agent.dispatch(key)).reasons, ["mandate"]);
+  assert.equal(agent.receipts().length, 0);
   assert.equal(f.received.length, 0);
 });
 

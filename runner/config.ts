@@ -1,3 +1,4 @@
+import { validExecution, type AgentMandate } from "./agent-mandates.ts";
 import type { PolicySource } from "./security-manifest.ts";
 import { createPublicKey } from "node:crypto";
 import type { GitHubAppConfig } from "./github-app.ts";
@@ -44,6 +45,7 @@ export function securitySettings(value: unknown): SecurityProfiles {
 }
 
 export type Config = {
+  agentExecution?: { deployment: "test" | "staging" | "production"; target: string; mandates: AgentMandate[] };
   securityProfiles?: SecurityProfiles;
   policySources?: Record<string, PolicySource>;
   /** Host-owned authentication policy, indexed by GitHub owner. */
@@ -275,6 +277,17 @@ function checkPolicySources(cfg: Config) {
   }
 }
 
+// Production callers keep a reference to the reviewed source, so a long
+// operation cannot use a stale snapshot after a host configuration change.
+const configFiles = new WeakMap<Config, string>();
+export function currentConfig(cfg: Config): Config {
+  const path = configFiles.get(cfg);
+  if (!path) return cfg;
+  const next = loadConfig(path);
+  if (next.dataDir !== cfg.dataDir) throw Error("Factory data directory changed");
+  return next;
+}
+
 export function loadConfig(path = CONFIG_PATH): Config {
   const c = JSON.parse(readFileSync(path, "utf8"));
   if (c.securityProfiles !== undefined) c.securityProfiles = securitySettings(c.securityProfiles);
@@ -289,9 +302,12 @@ export function loadConfig(path = CONFIG_PATH): Config {
     if (legacyUsers.length) c.allowedUsers = [...new Set([...(c.allowedUsers ?? []), ...legacyUsers])];
   }
   if (c.policySources !== undefined) checkPolicySources(c);
-  return {
+  if (c.agentExecution !== undefined && !validExecution(c.agentExecution)) throw Error("Invalid agentExecution configuration");
+  const cfg: Config = {
     label: "factory", maxParallel: 2, model: "opus", workflow: "starter-kit", pollSeconds: 60,
     jobTimeoutMinutes: 90, image: "software-factory-job:latest", dataDir: "/var/lib/software-factory",
     containerMemory: "3g", maxReworks: 2, ciWaitMinutes: 60, ...c,
   };
+  configFiles.set(cfg, path);
+  return cfg;
 }

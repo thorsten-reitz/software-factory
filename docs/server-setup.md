@@ -285,6 +285,16 @@ When GitHub refuses a call for lack of rights, the agent asks a question naming 
 3. On a test issue, check that the board shows the active step, a question appears once and acceptance evidence reaches the correct PR. Verify the read-only grants for check and acceptance in `github:run-token` in the runner log.
 4. Before rolling back, stop new starts and let active jobs and pending publications finish on the new runner. Reverting while an App job still has an unpublished report can strand its evidence. Never rerun the CLI manually to recover a pending comment.
 
+#### Upgrading to supervised calls
+
+No new GitHub App permissions or secrets are needed. Keep `agentExecution` absent for an ordinary legacy installation. A reviewed [mandate](agent-mandates.md) identifies an unattended job and its exact installation. The only supervised adapter currently available records synthetic calls locally. Setting `deployment` to `test` holds legacy jobs on that host. Use a separate test installation.
+
+1. Pause new starts and drain active jobs, triage, improvement and pending reports **before upgrading**. Old token metadata lacks the phase and issuer binding required for renewal. Review any interrupted work before retrying. Upgrade the runner, admin and report-capable images together.
+2. Preserve the private host configuration, workspace map, policy cache and adoption history, `action-events` and `agent-limits` together. Verify the current revisions, access and ownership after restore. Keep these records out of session exports. Never reset a claim or remove a restriction to resolve a hold.
+3. Check the execution notice for each repository. Eligible FOSS and Off jobs show **Legacy**. Mandatory policy on any linked project holds the repository, including reports and previews. A restricted session cannot resume through Claude Code. The runner rechecks at host operations and interrupts an ineligible container on its next cycle. An already running legacy agent has independent network access. Drain it before tightening policy.
+4. Verify a user-requested dependency triage on an eligible repository. The agent receives no GitHub token. Review scheduled improvement separately. Even a valid mandate cannot make the existing image enforce per-call checks, so a due schedule stays held. Manual improvement reads the whole archive and is available only on an eligible legacy host.
+5. Check the [OFF demonstration](security-actions.md) and [session limits](agent-limits.md). For an interrupted publication, compare the destination with the last confirmed step before starting a fresh review. Keep affected jobs, repositories and schedules disabled during a rollback to a version that cannot enforce their policy.
+
 ### Legacy GitHub CLI authentication
 
 For owners without an app mapping, run `gh auth login -s workflow` as root on the server. Choose GitHub.com, HTTPS and browser authentication. For an already authenticated login, use `gh auth refresh -h github.com -s workflow`. The workflow scope lets the Factory update files under `.github/workflows/`.
@@ -760,7 +770,7 @@ Edit `/etc/software-factory/config.json` on the server. See the [example configu
 | `preview.domain` | Unset | HTTPS preview hostname |
 | `preview.domainBlock` | `true` | Set to `false` when a custom Caddy site serves the preview hostname on port 443 |
 | `pipelinesRepo` | Built-in Factory pipelines repository | Source for automated pipeline-version PRs. Set to `""` to disable |
-| `improve.everyDays` | `0` (off) | Interval for scheduled improvement runs |
+| `improve.everyDays` | `0` (off) | Interval for scheduled improvement requests. The legacy image cannot run them unattended. |
 | `heartbeatUrl` | Unset | Runner heartbeat URL |
 | `observability.domain` | Unset | Hostname for Grafana and ingestion endpoints |
 | `incidents.enabled` | `false` | Opens issues for healthchecks.io and Grafana alerts |

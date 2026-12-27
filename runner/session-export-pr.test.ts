@@ -22,8 +22,9 @@ function github() {
     [oid("source"), [folder("5-task")]], [oid("5-task"), [folder("build-" + sessionId)]], [oid("build-" + sessionId), contents],
   ]);
   const state = { interrupt: "", allowed: true, checked: 0, truncated: false };
-  const input = { repo, base: "main", sessionId, path, digest: "sha256:" + "a".repeat(64), files,
+  const input = { repo, base: "main", revision: oid("tip"), sessionId, path, digest: "sha256:" + "a".repeat(64), files,
     description: "**Review** this change", operator: "alice", date: "2026-12-01T12:00:00.000Z", bot,
+    confirmLocal: () => { assert.ok(state.allowed); },
     recheck: async () => { if (!state.allowed) throw Error("revoked"); state.checked++; } };
   const ref = (branch: string) => refs.has(branch)
     ? { ref: "refs/heads/" + branch, object: { type: "commit", sha: refs.get(branch) } } : undefined;
@@ -130,9 +131,27 @@ test("#112 verify write permission before creating objects and before recovering
   f.commits.set(oid("next"), { sha: oid("next"), tree: { sha: oid("next-tree") } });
   f.refs.set("main", oid("next"));
   f.trees.set(oid("next-tree"), [f.folder("unrelated")]);
+  await assert.rejects(f.run, Conflict);
+  assert.equal(f.pulls.length, 0);
+  f.input.revision = oid("next"); // fresh review of the current default branch
   await f.run();
   assert.equal(f.refs.get("main"), oid("next"));
   assert.equal(f.pulls.length, 1);
+});
+
+test("#180 a changed base or a competing branch stops the very next upload", async () => {
+  for (const reference of ["main", branch]) {
+    for (const n of [0, 1, 2, 3]) {
+      const f = github(), original = f.input.recheck;
+      f.input.recheck = async () => {
+        await original();
+        if (f.posts.length === n) f.refs.set(reference, oid("unreviewed"));
+      };
+      await assert.rejects(f.run, Conflict);
+      assert.equal(f.posts.length, n);
+      assert.equal(f.pulls.length, 0);
+    }
+  }
 });
 
 test("#112 reject direct writes, path collisions, symlinks and incomplete tree listings", async () => {

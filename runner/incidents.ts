@@ -1,5 +1,6 @@
 // Software Factory – Runner: Incident-Intake (healthchecks.io, Grafana) und Heartbeat
 
+import { legacyEffects, legacyGate } from "./agent-gate.ts";
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import type { IncidentInfo } from "./strings.ts";
@@ -158,7 +159,12 @@ export async function syncIncidents(cfg: Config, results: { source: IncidentSour
   }
 
   for (const repo of repos) {
-    try {
+    if (!legacyGate(cfg, repo).allowed) continue;
+    try { await legacyEffects(cfg, repo, undefined, () => syncRepo(repo)); }
+    catch (e) { log("incident:repo-error", { repo, error: String(e) }); }
+  }
+
+  async function syncRepo(repo: string) {
       const open: IncidentIssue[] = JSON.parse(await gh(["issue", "list", "-R", repo, "--label", INCIDENT_LABEL, "--state", "open",
         "--json", "number,body,author,createdAt,labels", "--limit", "100"]));
       // Nur Issues, die der Runner selbst angelegt hat (wie bei den Markern in Kommentaren)
@@ -215,9 +221,6 @@ export async function syncIncidents(cfg: Config, results: { source: IncidentSour
         }
         if (!keepOpen) delete state[key];
       }
-    } catch (e) {
-      log("incident:repo-error", { repo, error: String(e) });
-    }
   }
 
   // Vorbei, während das Issue schon (von Hand) geschlossen war: beim nächsten Alarm wieder ein neues Issue

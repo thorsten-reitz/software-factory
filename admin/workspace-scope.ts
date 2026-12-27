@@ -18,6 +18,8 @@ import { preferenceState } from "./workspace-preference-api.ts";
 import { historicalFact } from "./workspace-work-facts.ts";
 import { collectWork, historicalItem, projectWork, type QueueSources } from "./workspace-queue.ts";
 import { workspaceFacts, type WorkspaceFacts } from "./workspace-facts.ts";
+import { csrfToken, postAllowed } from "./request-protection.ts";
+import { requestLimit } from "../runner/agent-limits.ts";
 
 type Member = NonNullable<ReturnType<typeof workspacePrincipal>>;
 type Repository = Member["repositories"][number];
@@ -243,6 +245,24 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
   return { projects, item, work, projectSecurity };
 }
 
+async function readLimit(req: Request) {
+  if (req.headers.get("content-type")?.split(";")[0].trim() !== "application/json") return;
+  const reader = req.body?.getReader();
+  if (!reader) return;
+  let bytes = Buffer.alloc(0);
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    if (bytes.length + value.length > 128) {
+      await reader.cancel();
+      return;
+    }
+    bytes = Buffer.concat([bytes, value]);
+  }
+  // One opaque choice. No principal, session, parent, scope or new rule.
+  return /^\{"review":"([a-f0-9]{64})"\}$/.exec(bytes.toString())?.[1];
+}
+
 export async function workspaceQuery(currentConfig: () => Config, req: Request, url: URL, read: WorkspaceFacts,
                                      secret: (cfg: Config) => string, queue?: QueueSources, loadPolicy?: PolicyLoad) {
   const reader = workspaceReader(currentConfig, req.headers.get("x-forwarded-user"), read, loadPolicy);
@@ -259,7 +279,8 @@ export async function workspaceQuery(currentConfig: () => Config, req: Request, 
         }));
     }
     const project = param("project"), repo = param("repo"), revision = param("revision");
-    if (url.pathname === "/workspace/security") {
+    if (url.pathname === "/workspace/security" || url.pathname === "/workspace/limits") {
+      const limit = url.pathname === "/workspace/limits";
       const ref = param("ref"), stamp = param("stamp"), scope = param("scope"), preview = param("preview");
       const allowed = ["revision", "project", "repo", "scope", "ref", "stamp", "preview", "model", "scenario"];
       const selection = { model: param("model"), scenario: param("scenario") };
@@ -267,14 +288,33 @@ export async function workspaceQuery(currentConfig: () => Config, req: Request, 
         if (option !== undefined && (!loadPolicy?.inspectAction || preview ||
             !/^[A-Za-z0-9][A-Za-z0-9._:-]{0,99}$/.test(option))) throw new ScopeError("not-found");
       }
-      if (req.method !== "GET" || !revision || !project || !scope || (preview !== undefined && preview !== "1") ||
+      if (req.method !== (limit ? "POST" : "GET") || !revision || !project || !scope || (preview !== undefined && preview !== "1") ||
           [...url.searchParams.keys()].some(key => !allowed.includes(key))) throw new ScopeError("not-found");
-      if (repo && ref === undefined && stamp === undefined)
+      if (!limit && repo && ref === undefined && stamp === undefined)
         return { status: 200, body: reader.projectSecurity(project, repo, revision, scope, preview === "1", selection) };
       if (!ref || !stamp || repo !== undefined) throw new ScopeError("not-found");
+      const login = req.headers.get("x-forwarded-user");
+      const key = (cfg: Config, review: string) =>
+        secret(cfg) + "/workspace/limits/v1/" + revision + "/" + ref + "/" + stamp + "/" + review;
+      const review = limit && await readLimit(req);
+      if (limit && (!review || preview || !login || !postAllowed(currentConfig(), req, key(currentConfig(), review), login)))
+        throw new ScopeError("denied");
       const body = await reader.work(secret, revision, queue, ref, {
         kind: "continue", stamp, scope, policy: { project, preview: preview === "1", selection },
       });
+      if (login && "agent" in body && body.agent) {
+        const cfg = currentConfig();
+        const options = body.agent.calls?.flatMap(call => call.options.filter(o => !o.state)) ?? [];
+        if (review) {
+          const target = workLinks(() => secret(cfg)).resolve(ref);
+          if (!target || target.type !== "issue" || !target.number || !options.some(o => o.review === review) ||
+              !postAllowed(cfg, req, key(cfg, review), login) ||
+              !requestLimit(cfg, login, revision, body.repo, target.number, review)) throw new ScopeError("stale");
+          return { status: 202, body: { status: "pending" } };
+        }
+        for (const option of options) Object.assign(option, { token: csrfToken(key(cfg, option.review), login) });
+      }
+      if (limit) throw new ScopeError("denied");
       return { status: 200, body };
     }
     if (url.pathname === "/workspace/action") {

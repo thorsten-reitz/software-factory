@@ -260,3 +260,19 @@ for (const outcome of ["built", "updated", "unverified", "protected", "wrong-pr"
     assert.equal(lastFactoryMarker(f.task, f.cfg)?.status, "cifailed");
   }
 });
+
+test("#180 mandatory policy holds both new reporting and deferred steps after a partial publication", async t => {
+  const f = await fixture(t, "accept");
+  f.write(f.raw("accepted", "review", { body: "Evidence", pr }));
+  f.cfg.securityProfiles = { mode: "managed" };
+  await assert.rejects(f.run(), /held/);
+  assert.deepEqual([f.evidence.length, f.task.comments.length, f.board.length], [0, 0, 0]);
+  f.cfg.securityProfiles = { mode: "foss" };
+  f.change.drop = "pr";
+  await assert.rejects(f.run(), /lost response/);
+  const before = f.state().delivery;
+  f.cfg.securityProfiles = { mode: "off", requiredSources: { one: "private" } };
+  await assert.rejects(deliverReport(f.cfg, repo, 7), /held/);
+  assert.deepEqual([f.evidence.length, f.task.comments.length, f.board.length], [1, 0, 0]);
+  assert.deepEqual(f.state().delivery, before);
+});

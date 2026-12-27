@@ -12,7 +12,8 @@
 
 import { chmodSync, chownSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import type { Config, Mode, Phase } from "./config.ts";
+import { currentConfig, type Config, type Mode, type Phase } from "./config.ts";
+import { manualImprovementAllowed, requireLegacy } from "./agent-gate.ts";
 import { appFor, revokeInstallationToken, type GitHubAuth, type TokenPermissions } from "./github-app.ts";
 import { CONTAINER_UID, readJobFile, redact } from "./jobfiles.ts";
 import { docker, jobGitIdentity, legacyToken, log, mintRunToken } from "./shell.ts";
@@ -31,7 +32,7 @@ const NAME = /^[a-z0-9][a-z0-9_.-]{0,200}$/;
 // ---------- Rechte je Lauf ----------
 
 export type RunKind =
-  | { kind: "job"; phase: Phase; mode: Mode; platform: boolean }
+  | { kind: "job"; phase: Phase; mode: Mode; platform: boolean; session?: string }
   | { kind: "improve" }
   | { kind: "clone" };
 
@@ -67,7 +68,7 @@ export const canPush = (p: TokenPermissions) => p.contents === "write";
 
 // ---------- Token-Dateien ----------
 
-type Meta = { repo: string; permissions: TokenPermissions; expires: number; createdAt: number; tokens: string[] };
+type Meta = { repo: string; run: RunKind; identity: string; permissions: TokenPermissions; expires: number; createdAt: number; tokens: string[] };
 export type RunTokenDeps = {
   mint: (cfg: Config, repo: string, permissions: TokenPermissions) => Promise<GitHubAuth | undefined>;
   revoke: (token: string) => Promise<void>;
@@ -133,6 +134,33 @@ function removeTokenDir(cfg: Config, name: string) {
   rmSync(tokenDir(cfg, name), { recursive: true, force: true });
 }
 
+// The container never supplies the phase, session, issuer or permissions.
+function identity(cfg: Config, repo: string) {
+  const app = appFor(cfg, repo);
+  return app ? [app.appId, app.installationId, app.slug].join("/") : "login";
+}
+
+function checkGrant(cfg: Config, repo: string, run: RunKind, issuer: string, permissions: TokenPermissions) {
+  const live = currentConfig(cfg);
+  requireLegacy(live, repo, run.kind === "job" ? run.session : undefined);
+  if (identity(live, repo) !== issuer || (run.kind === "improve"
+    ? live.factoryRepo !== repo || !manualImprovementAllowed(live)
+    : !live.repos.includes(repo))) throw Error("GitHub run scope changed");
+  const max = runPermissions(run);
+  for (const [key, value] of Object.entries(permissions)) {
+    const grant = max[key as keyof TokenPermissions];
+    if (!grant || (value !== grant && !(value === "read" && grant === "write"))) throw Error("Invalid run grant");
+  }
+}
+
+// A fresh session only exists after credential preparation and reservation.
+export function bindRunSession(cfg: Config, name: string, session: string) {
+  const meta = readMeta(cfg, name);
+  if (meta?.run?.kind !== "job" || (meta.run.session && meta.run.session !== session))
+    throw Error("Run token binding unavailable");
+  writeMeta(cfg, name, { ...meta, run: { ...meta.run, session } });
+}
+
 export type RunGitHub = { args: string[]; env: Record<string, string>; app: boolean; permissions?: TokenPermissions };
 
 /**
@@ -141,14 +169,19 @@ export type RunGitHub = { args: string[]; env: Record<string, string>; app: bool
  * Ein übrig gebliebenes Token desselben Containers wird vorher widerrufen.
  */
 export async function runGitHub(cfg: Config, name: string, repo: string, run: RunKind, deps = defaultDeps): Promise<RunGitHub> {
+  const issuer = identity(cfg, repo);
+  let permissions = runPermissions(run);
+  const check = () => checkGrant(cfg, repo, run, issuer, permissions);
+  check();
   if (!appFor(cfg, repo)) {
     const token = await deps.legacy();
+    check();
     return { args: ["-e", "GH_TOKEN"], env: { GH_TOKEN: token }, app: false };
   }
   if (!NAME.test(name)) throw new Error("run token: invalid container name");
   await endRunToken(cfg, name, deps);
   const leftover = readMeta(cfg, name)?.tokens ?? [];   // nicht widerrufen: bleiben zum Widerrufen am Ende dieses Laufs
-  let permissions = runPermissions(run);
+  check();
   let auth: GitHubAuth | undefined;
   try { auth = await deps.mint(cfg, repo, permissions); }
   catch (e) {
@@ -156,12 +189,15 @@ export async function runGitHub(cfg: Config, name: string, repo: string, run: Ru
     // abgelehnt und als Frage gemeldet. Alle anderen Rechte sind Pflicht.
     if (permissions.actions !== "write" || !/HTTP 422/.test(String(e))) throw e;
     permissions = { ...permissions, actions: "read" };
+    check();
     log("github:permission-missing", { container: name, repo, permission: "actions:write" });
     auth = await deps.mint(cfg, repo, permissions);
   }
   if (!auth) throw new Error("run token: no GitHub App for this repository");
   mkdirSync(root(cfg), { recursive: true, mode: 0o700 });
-  writeMeta(cfg, name, { repo, permissions, expires: auth.expires, createdAt: deps.now(), tokens: [...leftover, auth.token] });
+  writeMeta(cfg, name, { repo, run, identity: issuer, permissions, expires: auth.expires, createdAt: deps.now(), tokens: [...leftover, auth.token] });
+  try { check(); }
+  catch (error) { await endRunToken(cfg, name, deps); throw error; }
   writeToken(cfg, name, auth.token, deps.uid());
   log("github:run-token", { container: name, repo, permissions, expires: new Date(auth.expires).toISOString() });
   return {
@@ -206,11 +242,20 @@ export async function maintainRunTokens(cfg: Config, deps = defaultDeps) {
       await endRunToken(cfg, name, deps);
       continue;
     }
-    if (meta.expires - deps.now() > RENEW_BEFORE_MS) continue;
+    const current = async () => {
+      try { checkGrant(cfg, meta.repo, meta.run, meta.identity, meta.permissions); return true; }
+      catch {
+        await endRunToken(cfg, name, deps);
+        log("github:run-token-held", { container: name, repo: meta.repo });
+        return false;
+      }
+    };
+    if (!await current() || meta.expires - deps.now() > RENEW_BEFORE_MS) continue;
     try {
       const auth = await deps.mint(cfg, meta.repo, meta.permissions);
       if (!auth) throw new Error("no GitHub App for this repository");
       writeMeta(cfg, name, { ...meta, expires: auth.expires, tokens: [...meta.tokens, auth.token] });
+      if (!await current()) continue;
       writeToken(cfg, name, auth.token, deps.uid());
       log("github:run-token-renewed", { container: name, repo: meta.repo, expires: new Date(auth.expires).toISOString() });
     } catch (e) {

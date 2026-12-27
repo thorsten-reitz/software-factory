@@ -20,10 +20,11 @@
 // Ein Triage-Lauf gehört zu keinem Issue: Er ändert keinen Status, kein Label, kein Board-Feld. Die Factory merged,
 // schließt und labelt Abhängigkeits-PRs nie und schreibt keine Befehle an Dependabot.
 
+import { legacyEffects, legacyGate } from "./agent-gate.ts";
 import { appendFileSync, chownSync, existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { type Config, REPO_NAME, isPaused, modelOf } from "./config.ts";
-import { log, gh, docker } from "./shell.ts";
+import { currentConfig, type Config, REPO_NAME, isPaused, modelOf } from "./config.ts";
+import { checkedEffects, log, gh, docker } from "./shell.ts";
 import { endRunToken, runGitHub } from "./run-tokens.ts";
 import { CONTAINER_UID, readJobFile, redact, writeJobFile } from "./jobfiles.ts";
 import { MARK, isTrusted } from "./issues.ts";
@@ -62,7 +63,7 @@ export type TriageRequest = { repo: string; pr: number; login: string; at: strin
 /** Warum eine Triage nichts ergab (das Board zeigt den Code in der Factory-Sprache und `detail` dahinter) */
 export type TriageReasonCode =
   | "invalid" | "no-result" | "cli" | "timeout" | "comment" | "inputs" | "start" | "lost"
-  | "not-watched" | "untrusted" | "not-open" | "not-dependency";
+  | "held" | "not-watched" | "untrusted" | "not-open" | "not-dependency";
 export type TriageReason = { code: TriageReasonCode; detail?: string };
 
 export const VERDICTS = ["merge", "reject", "delay"] as const;
@@ -248,6 +249,22 @@ export async function syncTriage(cfg: Config): Promise<{ running: number; repos:
   }
   for (const c of containers) {
     try {
+      const live = currentConfig(cfg);
+      if (!legacyGate(live, c.repo).allowed || !live.repos.includes(c.repo) || c.prs.some(pr => {
+        const s = readTriageState(cfg, c.repo, pr);
+        return !s || s.status !== "running" || !isTrusted(live, s.login, c.repo);
+      })) {
+        if (c.running) await docker(["kill", c.name]);
+        for (const pr of c.prs) {
+          const s = readTriageState(cfg, c.repo, pr);
+          if (s?.status === "running") writeTriageState(cfg, { ...s, status: "failed",
+            endedAt: new Date().toISOString(), reason: { code: "held" } });
+        }
+        await docker(["rm", "-f", c.name]);
+        rmSync(triageInputDir(cfg, c.repo), { recursive: true, force: true });
+        log("triage:held", { repo: c.repo, prs: c.prs });
+        continue;
+      }
       if (!c.running) { await finishTriage(cfg, c); continue; }
       const minutes = (Date.now() - Date.parse(c.startedAt)) / 60000;
       if (minutes > cfg.jobTimeoutMinutes) {
@@ -354,16 +371,31 @@ export const CLONE_SCRIPT =
 
 /** Ein Lauf für die Anfragen eines Repos. Rückgabe true: Der Container läuft (der Platz ist belegt). */
 export async function startTriage(cfg: Config, repo: string, reqs: TriageRequest[]): Promise<boolean> {
+  if (!legacyGate(cfg, repo).allowed || !cfg.repos.includes(repo)) return false;
+  return legacyEffects(cfg, repo, undefined, () => requestedTriage(cfg, repo, reqs));
+}
+
+function checkRequest(cfg: Config, repo: string, login: string) {
+  const live = currentConfig(cfg);
+  if (!live.repos.includes(repo) || !isTrusted(live, login, repo)) throw Error("Triage request no longer authorised");
+}
+
+async function requestedTriage(cfg: Config, repo: string, reqs: TriageRequest[]) {
   const inputs: PrInput[] = [];
   for (const r of reqs) {
-    if (!isTrusted(cfg, r.login, repo)) { refuse(cfg, r, { code: "untrusted", detail: r.login || "?" }); continue; }
+    if (r.repo !== repo || !isTrusted(cfg, r.login, repo)) { refuse(cfg, r, { code: "untrusted", detail: r.login || "?" }); continue; }
     let got: PrInput | TriageReason;
-    try { got = await prInput(repo, r); } catch (e) { got = { code: "inputs", detail: redact(String(e)).slice(0, 300) }; }
+    try { got = await checkedEffects(() => checkRequest(cfg, repo, r.login), () => prInput(repo, r)); } catch (e) { got = { code: "inputs", detail: redact(String(e)).slice(0, 300) }; }
     if ("code" in got) refuse(cfg, r, got);
     else inputs.push(got);
   }
   if (!inputs.length) return false;
+  return checkedEffects(() => {
+    for (const { req } of inputs) checkRequest(cfg, repo, req.login);
+  }, () => runRequestedTriage(cfg, repo, inputs));
+}
 
+async function runRequestedTriage(cfg: Config, repo: string, inputs: PrInput[]) {
   const input = triageInputDir(cfg, repo), work = triageWorkDir(cfg, repo);
   const language = await projectLanguage(repo);
   const now = new Date().toISOString();
@@ -421,12 +453,16 @@ export async function startTriage(cfg: Config, repo: string, reqs: TriageRequest
       "--entrypoint", "/factory/triage.sh", cfg.image,
     ]);
   } catch (e) { return fail(String(e), "start"); }
-  log("triage:started", { repo, prs, container: name, model: run.model, effort: run.effort ?? null, login: [...new Set(inputs.map((i) => i.req.login))] });
+  log("triage:started", { execution: "legacy", repo, prs, container: name, model: run.model, effort: run.effort ?? null, login: [...new Set(inputs.map((i) => i.req.login))] });
   return true;
 }
 
 /** Wertet einen beendeten Triage-Lauf aus: Form prüfen, je gültigem Urteil ein Kommentar, Zustand je PR, Messung. */
 export async function finishTriage(cfg: Config, c: TriageContainer, reason?: TriageReason) {
+  return legacyEffects(cfg, c.repo, undefined, () => publishTriage(cfg, c, reason));
+}
+
+async function publishTriage(cfg: Config, c: TriageContainer, reason?: TriageReason) {
   const work = triageWorkDir(cfg, c.repo);
   let result: any = {};
   const tail = readJobFile(join(work, "claude.jsonl"), 500_000) ?? "";
@@ -456,6 +492,11 @@ export async function finishTriage(cfg: Config, c: TriageContainer, reason?: Tri
       repo: c.repo, pr, status: "failed", login: before?.login ?? "", requestedAt: before?.requestedAt ?? c.startedAt,
       startedAt: before?.startedAt ?? c.startedAt, endedAt: new Date().toISOString(), ...(before?.sha ? { sha: before.sha } : {}),
     };
+    if (!before || before.status !== "running" || !isTrusted(currentConfig(cfg), before.login, c.repo)) {
+      writeTriageState(cfg, { ...base, reason: { code: "untrusted" } });
+      outcome[pr] = "failed:untrusted";
+      continue;
+    }
     const v = parsed && !("error" in parsed) ? parsed.verdicts.get(pr) : undefined;
     if (problem || !v) {
       const why = problem ?? { code: "invalid" as const, detail: parsed && !("error" in parsed) ? parsed.invalid.get(pr) : undefined };
@@ -464,8 +505,9 @@ export async function finishTriage(cfg: Config, c: TriageContainer, reason?: Tri
       continue;
     }
     try {
-      const url = (await gh(["pr", "comment", String(pr), "-R", c.repo, "--body-file", "-"],
-        triageComment(v, base.sha ?? "", base.login, language))).trim();
+      const url = (await checkedEffects(() => checkRequest(cfg, c.repo, before.login), () =>
+        gh(["pr", "comment", String(pr), "-R", c.repo, "--body-file", "-"],
+          triageComment(v, base.sha ?? "", base.login, language)))).trim();
       writeTriageState(cfg, { ...base, status: "done", verdict: v, comment: /^https:\/\//.test(url) ? url : null });
       counts[v.verdict] = (counts[v.verdict] ?? 0) + 1;
       outcome[pr] = v.verdict;

@@ -1,6 +1,6 @@
 # Checking an agent action
 
-The host decision in [#178](https://github.com/thorsten-reitz/software-factory/issues/178) is available to trusted adapters. The supplied adapter uses an isolated OFF installation, synthetic signed releases and a recording receiver. No production worker, provider, customer document, factory job, merge or deployment is connected. The regular console remains request-only. An installation without an action adapter has no agent controls.
+The host decision in [#178](https://github.com/thorsten-reitz/software-factory/issues/178) is available to trusted adapters. The supplied adapter uses an isolated OFF installation, synthetic signed releases and a recording receiver. No production worker, provider, customer document, factory job, merge or deployment is connected. The regular console remains request-only. The [supervised route matrix](agent-mandates.md) lists which operations can be recorded. The runner holds mandatory work on any unsupported runtime.
 
 ## Try OFF issue 42
 
@@ -18,7 +18,7 @@ Open the printed loopback URL. Under **Projects → OFF Engine → off-demo/engi
 | review-model | Review required. The pair is permitted but the evidence is for another model. |
 | other-model | Denied. The provider is allowed but the model is excluded. Only permitted alternatives appear in the permissions list. |
 
-The three example buttons simulate incoming requests, including prohibited ones. No button performs a call. To see a confirmed observation restart with `node scripts/workspace-action-demo.ts 43178 recorded`. One local call then happens before the web server starts. Compare one observed call and zero confirmed changes with unavailable activity on a fresh empty installation. Stop with Ctrl+C to remove the temporary installation.
+The three example buttons simulate incoming requests, including prohibited ones. No button performs a call. To see a confirmed observation restart with `node scripts/workspace-action-demo.ts 43178 recorded`. The host records one allowed model call and one refusal before the web server starts. Compare one observed call and zero confirmed changes with unavailable activity on a fresh empty installation. In the issue panel the owner can request a [session limit](agent-limits.md) on the observed call. Stop with Ctrl+C to remove the temporary installation.
 
 ## Follow the sources
 

@@ -1,4 +1,6 @@
 import { createHmac, timingSafeEqual } from "node:crypto";
+import { isDeepStrictEqual } from "node:util";
+import { legacyGate } from "../runner/agent-gate.ts";
 import { appFor } from "../runner/github-app.ts";
 import { REPO_NAME, type Config } from "../runner/config.ts";
 import { exportRoot, ensure, inspect } from "../runner/export-safety.ts";
@@ -6,15 +8,18 @@ import { redact } from "../runner/jobfiles.ts";
 import { ExportError, prepareSessionExport } from "../runner/session-export.ts";
 import { SessionStore } from "../runner/sessions.ts";
 import { log } from "../runner/shell.ts";
+import { textLang } from "../runner/strings.ts";
 import { sourceRepository, withDestination, type Repository } from "./export-access.ts";
 import { confirm, receipt, record } from "./export-history.ts";
-import { Conflict, publishPR } from "./export-pr.ts";
+import { baseRevision, Conflict, publishPR } from "./export-pr.ts";
+import { ADMIN_TEXT } from "./strings.ts";
 
 export const exportGitHub = { sourceRepository, withDestination };
 type GitHub = typeof exportGitHub;
 const unavailable = "Cannot verify export access. Check GitHub permissions and configuration.";
 const stale = "This preview has expired or changed. Review a new preview before publishing.";
 const publishing = new Set<string>();
+class Unconfirmed extends ExportError {}
 
 // The operator reads one general message. The cause is for the host's log only: it can name a hidden destination.
 function need(ok: unknown, cause: string, message = unavailable): asserts ok {
@@ -48,6 +53,7 @@ function approve(cfg: Config, source: string, name: string, phase: string) {
   need(typeof dest.repo === "string" && REPO_NAME.test(dest.repo), "the destination needs a repo as owner/name");
   need(appFor(cfg, source), "no GitHub App for the owner of " + source);
   need(appFor(cfg, dest.repo), "no GitHub App for the owner of " + dest.repo);
+  need(legacyGate(cfg, dest.repo).allowed, "destination requires protected export");
   exportRoot(source, dest.path);
   return {
     name, repo: dest.repo, path: dest.path,
@@ -87,9 +93,11 @@ export async function exportHistory(cfg: Config, repo: string, login: string,
   if (!list.length) return views;
   const records = [], store = new SessionStore(cfg.dataDir);
   const lookups = new Set<string>();
-  const exportable = (id: string) => { try { return !store.quarantine(id); } catch { return false; } };
+  const exportable = (id: string) => {
+    try { return !store.quarantine(id) && legacyGate(cfg, repo, id).allowed; } catch { return false; }
+  };
   for (const s of views) {
-    if (s.status !== "completed") continue;
+    if (s.status !== "completed" || !exportable(s.sessionId)) continue;
     for (const name of list) {
       try {
         const d = approve(cfg, repo, name, s.phase);
@@ -132,7 +140,8 @@ export async function sessionExport(cfg: Config, login: string, secret: string, 
     if ("url" in result) note({ result: "published", pr: result.url });
     return result;
   } catch (e) {
-    note({ result: "failed", reason: reasonOf(e) });
+    note({ result: "failed", ...(e instanceof Unconfirmed ? { publication: "unconfirmed", reason: reasonOf(e.cause) } :
+      { reason: reasonOf(e) }) });
     throw e;
   }
 }
@@ -148,36 +157,52 @@ async function handle(cfg: Config, login: string, secret: string, body: any,
   const store = new SessionStore(cfg.dataDir), s = store.load(sessionId);
   need(s.repo === repo && s.issue === issue, "session belongs to another issue");
   need(s.status === "completed" && !store.quarantine(sessionId), "session not completed or in quarantine");
+  need(legacyGate(cfg, repo, sessionId).allowed, "session requires protected export");
   need(names(cfg, repo).length, "no enabled sessionExports entry with destinations for " + repo);
   need(appFor(cfg, repo), "no GitHub App for the owner of " + repo);
   if (action === "options") return { destinations: await options(cfg, repo, s.phase, login, github, names(cfg, repo), hidden) };
   ensure(typeof destination === "string" && typeof prompts === "boolean" && typeof evidence === "boolean" &&
     typeof description === "string" && description.length <= 500 && !/[\r\n\u2028\u2029]/.test(description), invalid);
-  const dest = approve(cfg, repo, destination, s.phase);
+  const grants = (current: Config) => {
+    const dest = approve(current, repo, destination, s.phase);
+    const installations = [repo, dest.repo].map(name => {
+      const app = appFor(current, name)!;
+      return { id: app.appId, installation: app.installationId, slug: app.slug };
+    });
+    return { dest, installations };
+  };
+  const approved = grants(cfg), { dest } = approved;
+  const currentAccess = () => {
+    const current = fresh();
+    ensure(current.dataDir === cfg.dataDir && legacyGate(current, repo, sessionId).allowed &&
+      isDeepStrictEqual(grants(current), approved), stale);
+    return current;
+  };
   need((!prompts || dest.prompts) && (!evidence || dest.evidence), "prompts or evidence not approved");
   const write = action === "publish";
   return github.withDestination(cfg, dest.repo, login, write, async ({ api, target, userId, bot, recheck }) => {
     const same = repo.toLowerCase() === target.repo.toLowerCase();
     const source = same ? target : await github.sourceRepository(cfg, repo);
     need(visible(source, target), audience(source, target));
+    const revision = await baseRevision(api, target.branch);
     inspect(description, "the PR description");
     const selection = { prompts, evidence };
-    const bundle = prepareSessionExport(cfg, sessionId, selection, dest.path);
+    const bundle = prepareSessionExport(currentAccess(), sessionId, selection, dest.path);
     const { digest, path } = bundle.preview;
-    const binding = (current: Config, origin: Repository, bytes: string) => ({
-      login, userId, sessionId, source: origin, target, bot, selection, description, digest: bytes,
-      destination: approve(current, repo, destination, s.phase),
-      installation: appFor(current, dest.repo)?.installationId,
+    const binding = (origin: Repository, bytes: string) => ({
+      login, userId, sessionId, source: origin, target, revision, path, bot, selection, description, digest: bytes,
+      approved,
     });
-    const reviewed = binding(cfg, source, digest);
+    const reviewed = binding(source, digest);
     if (!write) {
       const issued = Date.now();
-      return { ...bundle, target, description, token: issued + "." + confirmation(secret, reviewed, issued) };
+      return { ...bundle, target: { ...target, revision }, description, token: issued + "." + confirmation(secret, reviewed, issued) };
     }
     checkToken(secret, reviewed, token);
     const key = sessionId + "/" + target.id;
     ensure(!publishing.has(key), "Another export is in progress. Check the session history shortly.");
     publishing.add(key);
+    let writing = false;
     try {
       const previous = receipt(cfg, repo, sessionId, target.repo);
       if (previous?.url) {
@@ -187,22 +212,26 @@ async function handle(cfg: Config, login: string, secret: string, body: any,
       }
       const request = { source: repo, sessionId, repo: target.repo, repositoryId: target.id, path,
         operator: login, at: new Date().toISOString(), digest };
-      let writing = false;
-      const url = await publishPR(api, { repo: target.repo, base: target.branch, sessionId, path, digest, files: bundle.files,
+      let origin = source;
+      const url = await publishPR(api, { repo: target.repo, base: target.branch, revision, sessionId, path, digest, files: bundle.files,
         description, operator: login, date: s.createdAt, bot, recheck: async () => {
-          // Git reads can take time. Repeat the checks at the first actual write, including on recovery.
-          const origin = same ? target : await github.sourceRepository(cfg, repo);
+          origin = same ? target : await github.sourceRepository(cfg, repo);
           await recheck();
-          const current = fresh();
-          ensure(current.dataDir === cfg.dataDir, stale);
-          const rebuilt = prepareSessionExport(current, sessionId, selection, dest.path);
-          checkToken(secret, binding(current, origin, rebuilt.preview.digest), token);
+        }, confirmLocal: () => {
+          // Rebuild from the current store after all asynchronous GitHub checks,
+          // including when completing a proposal after a lost response.
+          const rebuilt = prepareSessionExport(currentAccess(), sessionId, selection, dest.path);
+          ensure(rebuilt.preview.path === path && visible(origin, target), stale);
+          checkToken(secret, binding(origin, rebuilt.preview.digest), token);
           // Keep the requester even if GitHub accepts the PR but the reply never reaches us.
-          record(cfg, request);
+          if (!writing) record(cfg, request);
           writing = true;
         } });
       confirm(cfg, request, url, !writing);
       return { url };
+    } catch (cause) {
+      if (writing) throw new Unconfirmed(ADMIN_TEXT[textLang(cfg.language)].exportError, { cause });
+      throw cause;
     } finally { publishing.delete(key); }
   });
 }
