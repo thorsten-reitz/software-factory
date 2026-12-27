@@ -1942,6 +1942,35 @@ const passed = [c("alex", "<!-- software-factory:approved:check -->\nok"), c("al
 const built = [c("alex", "<!-- software-factory:approved:check -->\nok"), c("alex", "<!-- software-factory:accepting:build -->\ngebaut")];
 const ACCEPTING = ["factory", "factory:accepting"];
 
+test("Gemeldeter Commit überholt: Der Durchlauf wiederholt die Abnahme für den neuen Commit, statt zu scheitern", async () => {
+  resetCi();
+  const gate = { key: "k-1", marker: "accepting:build", pr: "https://x/pull/8", sha: "beef000000000000000000000000000000000001", base: "main" };
+  const bound = (change: Partial<typeof gate> = {}) => {
+    const dataDir = tmp();
+    mkdirSync(join(dataDir, "state"), { recursive: true });
+    writeFileSync(join(dataDir, "state", "a__b__7.json"), JSON.stringify({ reportGate: { ...gate, ...change } }));
+    return dataDir;
+  };
+  recoveryComments = built.map((x) => ({ ...x }));
+  try {
+    const moved = await tickGate({ labels: ACCEPTING, comments: built, dataDir: bound() });
+    assert.equal(moved.posted.length, 1, moved.posted.join("\n"));
+    assert.ok(moved.posted[0].startsWith("<!-- software-factory:moved:accept -->"), moved.posted[0]);
+    assert.ok(moved.posted[0].includes(HEAD.slice(0, 7)), moved.posted[0]);
+    assert.ok(!moved.labels.some((l) => l.includes("factory:failed")), moved.labels.join("\n"));
+    assert.equal(moved.run, undefined);                       // Die Abnahme startet im nächsten Durchlauf
+    assert.equal(moved.state.reportGate, undefined);
+    assert.ok(moved.logged.some((l) => l.event === "report:stale" && l.why === "head"));
+    // Gleicher Commit, nur ein weiterer Kommentar der Factory seitdem: nichts zu melden, die Abnahme startet
+    const same = await tickGate({ labels: ACCEPTING, comments: built, dataDir: bound({ sha: HEAD }) });
+    assert.deepEqual(same.posted, []);
+    assert.ok(same.run?.cmd.some((x) => x === "sf.phase=accept"), "Abnahme gestartet");
+    // Ein anderer Pull Request ist nicht dieselbe Arbeit
+    const other = await tickGate({ labels: ACCEPTING, comments: built, dataDir: bound({ pr: "https://x/pull/5" }) });
+    assert.ok(other.posted[0].startsWith("<!-- software-factory:failed:build -->"), other.posted[0]);
+  } finally { recoveryComments = []; resetCi(); }
+});
+
 test("CI-Gate: bestandene Abnahme und grüne Pflicht-Checks → Review; laufend oder rot nie", async () => {
   resetCi();
   ci.rules = ["test"]; ci.runs = [{ name: "test", status: "completed", conclusion: "success", id: 11, url: "https://x/job/11", startedAt: "2026-12-10T10:00:00Z" }];

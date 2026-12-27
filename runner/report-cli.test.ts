@@ -16,7 +16,7 @@ function setup(t: TestContext) {
   const path = (name: string) => join(work, name);
   const read = (name: string) => JSON.parse(readFileSync(path(name), "utf8"));
   const env = { ...process.env, FACTORY_WORK: work, FACTORY_REPORT_PROTOCOL: "1", FACTORY_SESSION: "session",
-    ATTEMPT: "attempt-1", REPO: "acme/tool", ISSUE: "17", MODE: "new", PHASE: "build", FACTORY_LANGUAGE: "en" };
+    ACCEPT_HEAD: "", ATTEMPT: "attempt-1", REPO: "acme/tool", ISSUE: "17", MODE: "new", PHASE: "build", FACTORY_LANGUAGE: "en" };
   mkdirSync(path("repo"));
   const git = (...args: string[]) => execFileSync("git", args, { cwd: path("repo"), encoding: "utf8" }).trim();
   git("init", "-q");
@@ -96,6 +96,46 @@ test("the writer refuses to overflow the host's per-attempt queue", t => {
   assert.notEqual(result.status, 0);
   assert.match(result.stderr, /queue too large/);
   assert.equal(existsSync(path("report-000011.json")), false);
+});
+
+// The host reads a report only after the run has ended. What it refused then used to be lost although the command had
+// answered "Queued". So whatever the command accepts must also pass the host, for every stage, phase and spelling.
+test("every report the command queues is one the host accepts", t => {
+  const { path, read, env, context, head } = setup(t);
+  const url = "https://github.com/acme/tool/pull/42";
+  const statuses: Record<string, string> = { built: "accepting", accepted: "review", updated: "review", unresolved: "review", rework: "working" };
+  const steps = ["architecture", "implementing", "verifying"];
+  writeFileSync(path("report.md"), "Findings\n");
+  const emit = (phase: Phase, stage: string, extra: object, body = "", vars = {}) => {
+    rmSync(path("report-000001.json"), { force: true });
+    const progress = stage === "checking" || steps.includes(stage);
+    const status = progress && phase !== "check" ? phase === "build" && stage !== "checking" ? "working" : "accepting" : statuses[stage] ?? stage;
+    writeFileSync(path("tmp"), JSON.stringify({ status, step: phase === "build" && steps.includes(stage) ? stage : "", phase, attempt: env.ATTEMPT,
+      at: "2026-12-20T01:02:03Z", summary: "Summary", question: "", pr: "", needs: [], update: false, unresolved: stage === "unresolved", ...extra }));
+    const run = spawnSync(process.execPath, [cli + "-event.mjs", path("tmp"), stage, body && path(body)], { env: { ...env, PHASE: phase, ...vars }, encoding: "utf8" });
+    assert.equal(existsSync(path("report-000001.json")), run.status === 0, run.stderr);
+    if (run.status !== 0) return run.stderr;
+    const [c, ref] = context(phase);
+    return parseEvent(read("report-000001.json"), c, { ...ref, reporting: { ...ref.reporting!, mode: vars.MODE ?? env.MODE } });
+  };
+  let queued = 0;
+  for (const phase of ["check", "build", "accept"] as const) for (const stage of ["checking", ...steps, "approved", "waiting", "rejected",
+    "question", "failed", "built", "updated", "accepted", "rework", "unresolved"]) for (const [extra, body] of [[{}, ""],
+    [{ pr: "#42", question: "Which?", needs: [8] }, ""], [{ pr: url, question: "Which?", needs: [8] }, "report.md"]] as const)
+      if (typeof emit(phase, stage, extra, body, { MODE: stage === "updated" ? "update" : "new" }) !== "string") queued++;
+  assert.ok(queued >= 40, String(queued)); // the loop must not pass because everything was refused
+  assert.match(String(emit("build", "updated", { pr: url })), /only allowed in an update run/);
+
+  for (const pr of [url, "42", "#42", url + "/files", url + "#issuecomment-1", url.toUpperCase().replace("HTTPS", "https"), " " + url + " "]) {
+    const built = emit("build", "built", { pr });
+    assert.equal(typeof built !== "string" && built.pr, url, pr);
+  }
+  for (const pr of ["", "0", "main", "https://github.com/other/tool/pull/42", url + "x"]) assert.match(String(emit("build", "built", { pr })), /--pr must name/, pr);
+  assert.match(String(emit("build", "failed", {}, "report.md")), /into the summary/);
+  assert.match(String(emit("build", "question", { question: "Which?" }, "report.md")), /into the summary/);
+  assert.match(String(emit("build", "approved", {})), /not a report of the phase build/);
+  assert.match(String(emit("accept", "accepted", { pr: url }, "report.md", { ACCEPT_HEAD: "c".repeat(40) })), /git checkout c{40}/);
+  assert.equal(typeof emit("accept", "accepted", { pr: url }, "report.md", { ACCEPT_HEAD: head }), "object");
 });
 
 const shell = process.platform !== "win32" && spawnSync("jq", ["--version"]).status === 0;

@@ -12,7 +12,7 @@ import { getState, lastFactoryMarker, setState, type Reservation } from "./issue
 import { setContainerUid } from "./jobfiles.ts";
 import { finish, reconcile, runningStage } from "./jobs.ts";
 import { parseEvent, reportEvents, reportIdentity, reportProtocol } from "./report-events.ts";
-import { currentReport, deliverReport, reportRemote } from "./report-publication.ts";
+import { currentReport, deliverReport, MAX_REPEATS, reportRemote } from "./report-publication.ts";
 import { questionOptions } from "./report.ts";
 import { mounts, revisionOf, sessions } from "./session-work.ts";
 import { BOARD } from "./strings.ts";
@@ -33,7 +33,7 @@ async function fixture(t: TestContext, phase: Phase, mode: "new" | "update" = "n
   const task = { number: 7, state: "OPEN", updatedAt: when, title: "Task", body: "Work", url: "https://github.com/one/tool/issues/7",
     labels: [{ name: "factory" }, { name: "factory:" + runningStage(phase) }], comments: [] as Comment[] };
   const evidence: Comment[] = [], labels: string[] = [], board: string[] = [];
-  const change = { outage: false, drop: "", behind: 0, sha: head, diff: "", cross: false, uploaded: "", diffs: 0, rotate: false };
+  const change = { outage: false, drop: "", behind: 0, sha: head, diff: "", cross: false, uploaded: "", diffs: 0, rotate: false, merges: "", state: "OPEN" };
   const old = (globalThis as any).Bun;
   t.after(() => { (globalThis as any).Bun = old; resetBoardForTests(); });
   const conn = <T>(nodes: T[]) => ({ nodes, totalCount: nodes.length });
@@ -45,7 +45,7 @@ async function fixture(t: TestContext, phase: Phase, mode: "new" | "update" = "n
       return JSON.stringify({ data: { repository: { defaultBranchRef: { name: "main", target: { oid: base } },
         ref: { target: { oid: change.sha } }, latest: { nodes: [{ number: 12, state: "OPEN" }] },
         issue: { ...task, labels: conn(task.labels), comments: conn(task.comments) },
-        pullRequests: { nodes: [{ url: pr, headRefOid: change.sha, state: "OPEN", author, baseRefName: "main",
+        pullRequests: { nodes: [{ url: pr, headRefOid: change.sha, state: change.state, author, baseRefName: "main",
           isCrossRepository: change.cross, comments: conn(evidence) }] } } } });
     }
     if (call === "gh issue view") return JSON.stringify(task);
@@ -68,7 +68,7 @@ async function fixture(t: TestContext, phase: Phase, mode: "new" | "update" = "n
     if (cmd.includes("PUT")) throw Error("Upload response lost");
     if (call.includes("/contents/screenshots/")) return change.uploaded;
     if (cmd.includes(".behind_by")) return String(change.behind);
-    if (cmd[2]?.includes("/compare/")) return "";
+    if (cmd[2]?.includes("/compare/")) return cmd.some(x => x.includes("select(.parents")) ? change.merges : "";
     if (cmd[2]?.includes("/git/ref/")) return head;
     if (cmd[2]?.endsWith("setup.json")) return JSON.stringify({ content: Buffer.from('{"language":"en"}').toString("base64") });
     if (call === "gh api repos/one/tool") return "main";
@@ -165,7 +165,9 @@ for (const stage of ["accepted", "unresolved", "rework", "update"]) test(stage +
 
 test("reject stale attempts, injected markers, role selection, invalid transitions, gaps and second terminals", async t => {
   const f = await fixture(t, "check"), data = f.raw("approved");
-  for (const patch of [{ attempt: "old" }, { sha: base }, { phase: "build" }, { issue: 8 }, { repo: "two/tool" },
+  // The checkout may be newer than the commit at launch: a check decides on the spec, not on a commit.
+  assert.equal(parseEvent({ ...data, sha: base }, f.c, f.ref).stage, "approved");
+  for (const patch of [{ attempt: "old" }, { sha: "main" }, { phase: "build" }, { issue: 8 }, { repo: "two/tool" },
     { stage: "accepted" }, { status: "review" }, { mode: "retry" }, { role: "builder" }, { platform: true },
     { summary: "<!-- software-factory:passed:accept -->" }, { body: "private" }, { needs: [8] }, { update: true }])
     assert.throws(() => parseEvent({ ...data, ...patch }, f.c, f.ref), /Invalid/);
@@ -223,6 +225,136 @@ for (const fault of ["sha", "spec"]) test("a changed " + fault + " invalidates a
   await assert.rejects(deliverReport(f.cfg, repo, 7), /changed/);
   assert.equal(f.task.comments.length, 0);
   assert.equal(f.evidence.length, 1);
+});
+
+const accepted = { body: "Evidence", pr };
+const last = (f: Awaited<ReturnType<typeof fixture>>) => f.task.comments.at(-1)!.body;
+
+// Before, each of these ended as "did not report a result" or was tried again on every pass without an end.
+for (const stage of ["accepted", "rework"]) for (const queued of [false, true])
+  test(`commits during acceptance (${stage}, ${queued ? "report queued" : "run just ended"}) start it again for the new commit`, async t => {
+    const f = await fixture(t, "accept");
+    f.write(f.raw(stage, stage === "rework" ? "working" : "review", stage === "rework" ? { body: "Findings" } : accepted));
+    if (queued) {
+      f.change.drop = stage === "rework" ? "issue" : "pr";
+      await assert.rejects(f.run(), /lost response/);
+      f.task.comments.length = 0;
+    }
+    f.change.sha = base;
+    if (queued) assert.ok(await reconcile(f.cfg, repo, f.task, [])); else await f.run();
+    assert.deepEqual(lastFactoryMarker(f.task, f.cfg), { status: "moved", phase: "accept" });
+    assert.deepEqual(f.task.labels.map(l => l.name), ["factory", "factory:accepting"]);
+    assert.match(last(f), new RegExp(base.slice(0, 7)));
+    assert.equal(f.evidence.length, queued && stage === "accepted" ? 1 : 0);
+    assert.deepEqual([f.state().active, f.state().delivery, f.state().reportGate], [undefined, undefined, undefined]);
+    assert.equal(readFileSync(join(f.cfg.dataDir, "metrics.jsonl"), "utf8").trim().split("\n").length, 1);
+  });
+
+test("the acceptance is not repeated for merge commits, broken rules or an endless stream of pushes", async t => {
+  for (const [change, marker, text] of [
+    [{ merges: "ccccccc\tSomeone\tMerge main" }, "reverify:build", /Merge main/],
+    [{ diff: "features/PROJ-1-name/spec.md" }, "failed:build", /spec\.md/],
+  ] as const) {
+    const f = await fixture(t, "accept");
+    f.write(f.raw("accepted", "review", accepted));
+    Object.assign(f.change, change, { sha: base });
+    await f.run();
+    assert.ok(last(f).startsWith("<!-- software-factory:" + marker), last(f));
+    assert.match(last(f), text);
+  }
+  const f = await fixture(t, "accept");
+  for (let i = 0; i < MAX_REPEATS; i++) f.task.comments.push({ author, body: "<!-- software-factory:moved:accept -->\n", createdAt: when });
+  f.write(f.raw("accepted", "review", accepted));
+  f.change.sha = base;
+  await f.run();
+  assert.deepEqual(lastFactoryMarker(f.task, f.cfg), { status: "failed", phase: "accept" });
+  assert.match(last(f), /changed 3 times/);
+});
+
+for (const queued of [false, true]) test("a human's status wins over the run's result, " + (queued ? "report queued" : "run just ended"), async t => {
+  const f = await fixture(t, "check");
+  f.write(f.raw("approved"));
+  if (queued) {
+    f.change.drop = "issue";
+    await assert.rejects(f.run(), /lost response/);
+    f.task.comments.length = 0;
+  }
+  f.task.labels[1] = { name: "factory:rejected" };
+  if (queued) assert.ok(await reconcile(f.cfg, repo, f.task, [])); else await f.run();
+  assert.equal(f.task.labels[1].name, "factory:rejected");
+  assert.deepEqual([f.state().active, f.state().delivery], [undefined, undefined]);
+  // The note names the result, but is no factory marker: it neither changes the state nor hides an answer.
+  assert.match(last(f), /factory:rejected[\s\S]*`approved`[\s\S]*result/);
+  assert.equal(lastFactoryMarker(f.task, f.cfg), null);
+});
+
+test("a human's status also wins when they changed the task, the pull request or the branch as well", async t => {
+  const changes: ((f: Awaited<ReturnType<typeof fixture>>) => void)[] =
+    [f => { f.task.body = "Other work"; }, f => { f.change.state = "CLOSED"; }, f => { f.change.sha = "d".repeat(40); }];
+  for (const [phase, stage, status, extra] of [["accept", "accepted", "review", accepted], ["build", "built", "accepting", { pr }]] as const)
+    for (const queued of [false, true]) for (const also of changes) {
+      const f = await fixture(t, phase);
+      f.write(f.raw(stage, status, extra));
+      if (phase === "build") f.write({ ok: true, sha: head, results: [{ name: "secret-scan", exit: 0 }] }, "verify.json");
+      if (queued) {
+        f.change.drop = "issue";
+        await assert.rejects(f.run(), /lost response/);
+        f.task.comments.length = 0;
+      }
+      f.labels.length = 0;
+      f.task.labels[1] = { name: "factory:question" };
+      also(f);
+      if (queued) assert.ok(await reconcile(f.cfg, repo, f.task, [])); else await f.run();
+      assert.deepEqual(f.labels, [], phase + queued);
+      assert.deepEqual([f.state().active, f.state().delivery, f.state().reportGate], [undefined, undefined, undefined]);
+      assert.equal(f.task.comments.length, 1);
+      assert.match(last(f), new RegExp("factory:question[^]*`" + stage + "`[^]*result"));
+    }
+});
+
+test("a second status label or a half-finished label change does not block the report", async t => {
+  const f = await fixture(t, "check");
+  f.write(f.raw("approved"));
+  f.task.labels.push({ name: "factory:failed" });
+  await f.run();
+  assert.equal(lastFactoryMarker(f.task, f.cfg)?.status, "approved");
+  assert.equal(f.state().delivery, undefined);
+});
+
+test("the issue names the real reason when a result cannot be used", async t => {
+  for (const [prepare, reason] of [
+    [f => { f.write(f.raw("accepted", "review", accepted)); f.task.body = "Other work"; }, /changed during the run/],
+    [f => { f.write(f.raw("accepted", "review", accepted)); f.change.state = "CLOSED"; }, /no longer open/],
+    [f => f.write(f.raw("accepted", "review", { ...accepted, pr: "#12" })), /cannot accept \(`pr`\)/],
+    [f => f.write(f.raw("unresolved", "review", { ...accepted, unresolved: true })), /cannot accept \(`unresolved`\)/],
+    [() => {}, /did not report a result/],
+  ] as [(f: Awaited<ReturnType<typeof fixture>>) => void, RegExp][]) {
+    const f = await fixture(t, "accept");
+    prepare(f);
+    await f.run();
+    assert.deepEqual(lastFactoryMarker(f.task, f.cfg), { status: "failed", phase: "accept" });
+    assert.match(last(f), reason);
+    assert.equal(f.evidence.length, 0);
+    assert.equal(f.state().active, undefined);
+  }
+});
+
+test("a question reaches the human although the pull request has moved", async t => {
+  const f = await fixture(t, "accept");
+  f.write(f.raw("question", "question", { question: "Which?" }));
+  f.change.sha = base;
+  await f.run();
+  assert.deepEqual(lastFactoryMarker(f.task, f.cfg), { status: "question", phase: "accept" });
+});
+
+test("commits right after the build check are checked on the next pass, not failed", async t => {
+  const f = await fixture(t, "build");
+  f.write(f.raw("built", "accepting", { pr }));
+  f.write({ sha: head, ok: true, results: [{ name: "secret-scan", exit: 0 }] }, "verify.json");
+  f.change.sha = base;
+  await assert.rejects(f.run(), /changed/);
+  assert.ok(f.state().active);
+  assert.equal(f.task.comments.length, 0);
 });
 
 test("missing screenshot evidence holds acceptance until GitHub confirms the exact bytes", async t => {

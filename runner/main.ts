@@ -15,7 +15,7 @@ import { configureGitHub, log, run, gh, docker } from "./shell.ts";
 import { CONTAINER_UID, setContainerUid, readJobJson } from "./jobfiles.ts";
 import { deliver } from "./reconciliation.ts";
 import { reportEvents } from "./report-events.ts";
-import { currentReport, reportRemote } from "./report-publication.ts";
+import { acceptMoved, currentReport, reportRemote } from "./report-publication.ts";
 import { clearRequests, finishRequest, pendingRecovery, requestCurrent, type RecoveryRequest } from "./session-actions.ts";
 import { RecoveryError, retryRequested } from "./recovery.ts";
 import { limitUntil } from "./limit.ts";
@@ -312,11 +312,20 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
         issue.comments = (await reportRemote(repo, issue.number)).comments;
         marker = lastFactoryMarker(issue, cfg, repo);
         if (!currentReport(cfg, repo, issue, bound, gatePr)) {
-          await deliver(cfg, repo, issue, { ...state, reportGate: undefined, delivery: {
-            attempt: bound.key, stage: "failed", marker: "failed:build",
-            text: texts(await projectLanguage(repo)).recoveryReasons.publication_changed,
-          } });
-          continue;
+          const samePr = gatePr?.url === bound.pr && gatePr.baseRefName === bound.base;
+          const decided = current === "working" || marker?.status === "passed" || marker?.status === "unresolved";
+          if (samePr && gatePr!.headRefOid === bound.sha && !decided) {
+            // Same commit, only another comment since (e.g. a retry that did not start). Nothing is accepted yet.
+            setState(cfg, repo, issue.number, { ...state, reportGate: undefined });
+          } else {
+            const t = texts(await projectLanguage(repo));
+            const next = samePr && gatePr!.headRefOid !== bound.sha ? await acceptMoved(cfg, repo, issue, gatePr!)
+              : { problem: samePr ? t.recoveryReasons.publication_changed : t.pullChanged, phase: "build" };
+            log("report:stale", { repo, issue: issue.number, marker: bound.marker, why: samePr ? "head" : "pull" });
+            await deliver(cfg, repo, issue, { ...state, reportGate: undefined, delivery: { attempt: bound.key,
+              ...("problem" in next ? { stage: "failed", marker: "failed:" + next.phase, text: t.failed(next.problem, "") } : next) } });
+            continue;
+          }
         }
       }
       if (gatePr) {

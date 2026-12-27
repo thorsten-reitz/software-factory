@@ -188,6 +188,18 @@ type ProjectText = {
   handover: { criteria: string; contract: string; by: (login: string) => string };
   scannerException: (file: string) => string;
   noResult: string;
+  /** Die Factory konnte die Meldung des Laufs nicht annehmen. `field`: welcher Teil (InvalidReport.field) */
+  invalidReport: (field: string) => string;
+  /** Spec bzw. Issue-Text wurde während des Laufs geändert */
+  taskChanged: string;
+  /** Der Pull Request des Laufs ist nicht mehr offen, zielt auf einen anderen Branch oder ist nicht der gemeldete */
+  pullChanged: string;
+  /** Commits nach dem abgenommenen Stand: Die Abnahme läuft für `sha` noch einmal */
+  acceptAgain: (sha: string) => string;
+  /** Der Stand hat sich so oft geändert, dass die Factory nicht noch einmal von selbst abnimmt */
+  keepsMoving: (times: number) => string;
+  /** Ein Mensch hat den Status während des Laufs geändert: sein Status gilt, das Ergebnis des Laufs steht nur hier */
+  overruled: (stage: string, outcome: string, summary: string) => string;
   cliError: (code: number) => string;
   limitExhausted: (max: number) => string;
   timeout: (minutes: number) => string;
@@ -348,6 +360,17 @@ export const TEXT: Record<Lang, ProjectText> = {
     scannerException: (file) =>
       `Der Pull Request ändert \`${file}\`. Ausnahmen vom Secret-Scan entscheidet der Mensch; die Factory schlägt sie nur im Issue vor.`,
     noResult: "Der Lauf hat kein Ergebnis gemeldet.",
+    invalidReport: (field) => `Der Lauf hat ein Ergebnis gemeldet, das die Factory nicht annehmen kann (\`${field}\`). Es wurde nicht veröffentlicht.`,
+    taskChanged: "Die Spec bzw. der Issue-Text wurde während des Laufs geändert. Das Ergebnis gilt für die alte Fassung und wurde nicht übernommen.",
+    pullChanged: "Der Pull Request ist nicht mehr offen, zielt auf einen anderen Branch oder ist nicht der, an dem der Lauf gearbeitet hat.",
+    acceptAgain: (sha) =>
+      `### 🔄 Neuer Stand im Pull Request, die Abnahme läuft noch einmal\n\n` +
+      `Seit dem letzten geprüften Stand sind Commits dazugekommen. Ein Ergebnis gilt nur für genau einen Stand, ` +
+      `deshalb nimmt die Factory jetzt \`${sha}\` ab.\n\n_Du musst nichts tun._`,
+    keepsMoving: (times) => `Der Pull Request hat sich ${times}-mal während der Abnahme geändert. Die Factory wartet, bis keine Commits mehr dazukommen.`,
+    overruled: (stage, outcome, summary) =>
+      `### ℹ️ Status während des Laufs geändert\n\nDas Issue steht jetzt auf ${stage ? `\`factory:${stage}\`` : "keinem Status"}, und die Factory macht dort weiter. ` +
+      `Der Lauf endete mit \`${outcome}\`, das ändert den Status nicht mehr.` + (summary && `\n\n${summary}`),
     cliError: (code) => `Claude Code wurde mit einem Fehler beendet (Exit-Code ${code}).`,
     limitExhausted: (max) => `Nutzungslimit erreicht, der Lauf wurde bereits ${max}-mal fortgesetzt.`,
     timeout: (minutes) => `Zeitlimit von ${minutes} Minuten überschritten.`,
@@ -495,6 +518,17 @@ export const TEXT: Record<Lang, ProjectText> = {
     scannerException: (file) =>
       `The pull request changes \`${file}\`. Exceptions to the secret scan are a human decision; the factory only proposes them in the issue.`,
     noResult: "The run did not report a result.",
+    invalidReport: (field) => `The run reported a result that the factory cannot accept (\`${field}\`). It was not published.`,
+    taskChanged: "The spec or the issue text was changed during the run. The result belongs to the old version and was not used.",
+    pullChanged: "The pull request is no longer open, targets another branch or is not the one the run worked on.",
+    acceptAgain: (sha) =>
+      `### 🔄 New commits on the pull request, the acceptance runs again\n\n` +
+      `Commits arrived after the last checked commit. A result counts for exactly one commit, ` +
+      `so the factory now checks \`${sha}\`.\n\n_Nothing to do for you._`,
+    keepsMoving: (times) => `The pull request changed ${times} times during acceptance. The factory waits until no more commits arrive.`,
+    overruled: (stage, outcome, summary) =>
+      `### ℹ️ Status changed during the run\n\nThe issue is now at ${stage ? `\`factory:${stage}\`` : "no status"}, and the factory continues there. ` +
+      `The run ended with \`${outcome}\`, which no longer changes the status.` + (summary && `\n\n${summary}`),
     cliError: (code) => `Claude Code exited with an error (exit code ${code}).`,
     limitExhausted: (max) => `Usage limit reached, the run has already been resumed ${max} times.`,
     timeout: (minutes) => `Time limit of ${minutes} minutes exceeded.`,
