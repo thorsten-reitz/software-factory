@@ -255,13 +255,13 @@ export const BOARD_QUERY = `query($owner: String!, $name: String!, $label: Strin
     }
     prs: pullRequests(states: OPEN, first: 50, orderBy: {field: CREATED_AT, direction: ASC}) {
       nodes {
-        number title url createdAt isDraft headRefName headRefOid author { login } mergeable mergeStateStatus
+        number title url createdAt isDraft isCrossRepository headRefName headRefOid author { login } mergeable mergeStateStatus
         labels(first: 10) { nodes { name } }
         commits(last: 1) { nodes { commit { statusCheckRollup { state contexts(first: 1) {
           checkRunCount checkRunCountsByState { state count } statusContextCount statusContextCountsByState { state count } } } } } }
       }
     }
-    merged: pullRequests(states: MERGED, first: 30, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { number url headRefName mergedAt } }
+    merged: pullRequests(states: MERGED, first: 30, orderBy: {field: UPDATED_AT, direction: DESC}) { nodes { number url isCrossRepository headRefName mergedAt } }
     staging: deployments(environments: ["staging"], first: 10, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { ...D } }
     production: deployments(environments: ["production"], first: 10, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { ...D } }
     release: deployments(environments: ["release"], first: 10, orderBy: {field: CREATED_AT, direction: DESC}) { nodes { ...D } }
@@ -521,7 +521,11 @@ export function depUpdateOf(p: any): DepUpdate | null {
   };
 }
 
-const FACTORY_BRANCH = /^factory\/(\d+)$/;
+/** Issue of a factory pull request. One from a fork is somebody else's, even when its branch has the same name. */
+const factoryIssue = (p: any): number | null => {
+  const m = p?.isCrossRepository === false && /^factory\/(\d+)$/.exec(String(p.headRefName ?? ""));
+  return m ? Number(m[1]) : null;
+};
 const statusOf = (i: any) => labelNames(i).find((n) => n.startsWith("factory:"))?.slice("factory:".length);
 
 /**
@@ -570,7 +574,7 @@ export function deriveRepo(repo: string, input: RepoInput, now = Date.now()): { 
   const openFactory = nodes(graph?.factory);
   const openFactoryNumbers = new Set(openFactory.map((i) => i.number));
   const prs = nodes(graph?.prs);
-  const prOf = (n: number) => prs.find((p) => p.headRefName === `factory/${n}`);
+  const prOf = (n: number) => prs.find((p) => factoryIssue(p) === n);
   const prInfo = (p: any) => ({
     number: p.number, url: p.url, checks: checksOf(p), mergeable: p.mergeable ?? null, mergeState: p.mergeStateStatus ?? null,
     ...(p.author?.login ? { author: short(p.author.login, 60) } : {}), ...(p.isDraft ? { draft: true } : {}),
@@ -623,11 +627,11 @@ export function deriveRepo(repo: string, input: RepoInput, now = Date.now()): { 
 
   // Andere offene PRs: alles außer den PRs der Factory zu offenen Factory-Issues. Updates von Dependency-Bots in die Gruppe.
   // Bump-PRs für factory-pipelines (factory/pipelines-…, #68) und der Docs-PR (factory/index-status) sind keine Issue-PRs:
-  // FACTORY_BRANCH passt nur auf factory/<nr>, sie bleiben normale Einträge.
+  // factoryIssue passt nur auf factory/<nr>, sie bleiben normale Einträge. Ebenso PRs aus Forks.
   const deps: DepUpdate[] = [];
   for (const p of prs) {
-    const m = String(p.headRefName ?? "").match(FACTORY_BRANCH);
-    if (m && openFactoryNumbers.has(Number(m[1]))) continue;
+    const issue = factoryIssue(p);
+    if (issue !== null && openFactoryNumbers.has(issue)) continue;
     const dep = depUpdateOf(p);
     if (dep) { deps.push(dep); continue; }
     items.push({ kind: "pr", since: p.createdAt ?? null, title: short(p.title, 200), url: p.url, number: p.number, pr: prInfo(p) });
@@ -649,9 +653,9 @@ export function deriveRepo(repo: string, input: RepoInput, now = Date.now()): { 
   // To-dos aus Secret-Namen gemergter Builds: je Umgebung bis zu deren nächstem grünen Deploy
   const secrets = new Map<string, BoardItem>();
   for (const p of nodes(graph?.merged)) {
-    const m = String(p.headRefName ?? "").match(FACTORY_BRANCH);
-    if (!m || !isStr(p.mergedAt)) continue;
-    const names = (summaries.get(Number(m[1])) ?? []).find((r) => r.phase === "build" && r.fields.secrets)?.fields.secrets ?? [];
+    const issue = factoryIssue(p);
+    if (issue === null || !isStr(p.mergedAt)) continue;
+    const names = (summaries.get(issue) ?? []).find((r) => r.phase === "build" && r.fields.secrets)?.fields.secrets ?? [];
     const envs = Object.keys(lastGreen).filter((env) => before(lastGreen[env], p.mergedAt));
     if (!envs.length) continue;
     for (const name of names) {
@@ -775,7 +779,7 @@ export async function repoCard(cfg: Config, repo: string, now = Date.now()): Pro
   // Lauf-Zusammenfassungen nur für Issues, die sie brauchen: Rückfragen, Reviews, gemergte Factory-PRs
   const wantRuns = new Set<number>();
   for (const i of nodes(graph?.factory)) if (["question", "review"].includes(statusOf(i) ?? "")) wantRuns.add(i.number);
-  for (const p of nodes(graph?.merged)) { const m = String(p.headRefName ?? "").match(FACTORY_BRANCH); if (m) wantRuns.add(Number(m[1])); }
+  for (const p of nodes(graph?.merged)) { const issue = factoryIssue(p); if (issue !== null) wantRuns.add(issue); }
   const { deploys, items, deps, progress, done } = deriveRepo(repo, { graph, specs, waiting, summaries: runSummaries(cfg, repo, wantRuns), config: cfg });
   // factory-pipelines: Aufrufe aus den Workflows (in derselben Abfrage), neueste Version höchstens stündlich
   const calls = pipelineCalls(graph?.workflows);

@@ -817,6 +817,7 @@ Use `factory-stats --seit DATE --bis DATE --modell build=opus` or `--aufwand bui
 | Nothing happens after `/to-factory` | Confirm the repository is attached and the issue has the `factory` label. Run `journalctl -u software-factory -f` |
 | Claude credential is missing | Set one of the values in step 4 and restart the runner |
 | App reports `repo:error` | Run `bun run runner/github-cli.ts OWNER/REPO` from the installation directory. Check the owner mapping, installation access and signing-key source |
+| One issue does not move on, the log has `issue:error` | Read the `error` in that line. The runner tries the issue again on every tick and goes on with the others. `Ambiguous report target`: close every open pull request whose branch is called `factory/<n>`, forks included, except the factory's own |
 | Admin page is unreachable | Check DNS and `factory-admin status`. For `redirect_uri`, check the OAuth callback. For a 403 after sign-in, check `admin.users` |
 | Runner cannot find its job image | Run `factory-rollout` or `factory-rollout --main`. Check scheduled Docker cleanup and exclude images with `--filter "label!=software-factory.keep"` |
 | GitHub Projects reports `unreachable` | Check the app's Projects access or the legacy login's `project` scope. The runner continues using labels |

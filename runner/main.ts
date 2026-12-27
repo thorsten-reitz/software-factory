@@ -11,7 +11,7 @@ import { appFor } from "./github-app.ts";
 import { existsSync, lstatSync, readdirSync, rmSync } from "node:fs";
 import { join } from "node:path";
 import { type Config, type Issue, type Container, type Phase, type Mode, CONFIG_PATH, currentConfig, EFFORTS, FACTORY_DIR, isPaused, loadConfig, modelConfigErrors } from "./config.ts";
-import { configureGitHub, log, run, gh, docker } from "./shell.ts";
+import { configureGitHub, isolated, log, run, gh, docker } from "./shell.ts";
 import { CONTAINER_UID, setContainerUid, readJobJson } from "./jobfiles.ts";
 import { deliver } from "./reconciliation.ts";
 import { reportEvents } from "./report-events.ts";
@@ -24,7 +24,7 @@ import { recordStatus } from "./events.ts";
 import { texts, projectLanguage } from "./language.ts";
 import {
   LEGACY, FACTORY_LOGIN, setFactoryLogin, stateFile, getState, setState, stageOf, setStage, comment, lastFactoryMarker,
-  reworksSinceApproval, humanCommentsSinceFactory, findPr, ensureStatusLabels,
+  reworksSinceApproval, humanCommentsSinceFactory, findPr, ownPrs, ensureStatusLabels,
 } from "./issues.ts";
 import { incidentIntake, heartbeat } from "./incidents.ts";
 import { ensureBoard, syncBoard } from "./board.ts";
@@ -73,9 +73,7 @@ async function lostJob(cfg: Config, repo: string, issue: Issue): Promise<boolean
 /** Offener PR des Factory-Branches mit Head-Commit (für das CI-Gate) und Zustand gegenüber dem Standard-Branch */
 type OpenPr = { id: string; url: string; number: number; headRefOid: string; baseRefName: string; mergeable?: string; mergeStateStatus?: string };
 async function openPr(repo: string, n: number): Promise<OpenPr | undefined> {
-  const pr = JSON.parse(await gh(["pr", "list", "-R", repo, "--head", `factory/${n}`, "--state", "open",
-    "--json", "id,url,number,headRefOid,baseRefName,mergeable,mergeStateStatus"]) || "[]")[0];
-  return pr?.url ? pr : undefined;
+  return (await ownPrs<OpenPr>(repo, `factory/${n}`, "open", "id,url,number,headRefOid,baseRefName,mergeable,mergeStateStatus")).at(0);
 }
 
 /**
@@ -218,29 +216,35 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
   const openNumbers = new Set(issues.map((i) => i.number));
   try { await ensureStatusLabels(cfg, repo); } catch (e) { log("label:error", { repo, error: String(e) }); }
 
+  // An error about one issue must not stop the others of the repository. The issue itself waits for the next pass.
+  const failed = new Set<number>();
+  const each = async (issue: number, work: () => Promise<unknown>) => {
+    if (!failed.has(issue) && !(await isolated("issue:error", { repo, issue }, work))) failed.add(issue);
+  };
+
   // Label entfernt oder Issue geschlossen → laufenden Job stoppen und als beendet erfassen
-  for (const c of containers.filter((c) => c.repo === repo && !openNumbers.has(c.issue))) {
-    if (!containerGate(cfg, c).allowed) continue;
+  for (const c of containers.filter((c) => c.repo === repo && !openNumbers.has(c.issue))) await each(c.issue, async () => {
+    if (!containerGate(cfg, c).allowed) return;
     log("job:stopped", { repo, issue: c.issue, reason: "Label entfernt oder Issue geschlossen" });
     if (c.running) await docker(["kill", c.name]);
     if (c.sessionId) await finish(cfg, { ...c, running: false, finishedAt: new Date().toISOString(), exitCode: 137 }, "Issue closed or detached", { stopped: true });
     else await docker(["rm", c.name]);
     if (!slots.held) slots.free++;
-  }
+  });
 
   // Alte Labels aus der ersten Version umstellen
   for (const issue of issues) {
     const legacy = LEGACY[stageOf(issue) ?? ""];
-    if (legacy) await setStage(cfg, repo, issue, legacy);
+    if (legacy) await each(issue.number, () => setStage(cfg, repo, issue, legacy));
   }
 
   // Review abgeschlossen: PR gemergt → Fertig
   const closed: Issue[] = JSON.parse(await gh(["issue", "list", "-R", repo, "--label", "factory:review", "--state", "closed",
     "--json", "number,title,body,url,labels,comments", "--limit", "20"]));
   const merged: Issue[] = [];
-  for (const issue of [...closed, ...issues.filter((i) => stageOf(i) === "review")]) {
+  for (const issue of [...closed, ...issues.filter((i) => stageOf(i) === "review")]) await each(issue.number, async () => {
     if (await findPr(repo, issue.number, "merged")) {
-      if (containers.some(c => c.repo === repo && c.issue === issue.number && c.running && openNumbers.has(c.issue))) continue;
+      if (containers.some(c => c.repo === repo && c.issue === issue.number && c.running && openNumbers.has(c.issue))) return;
       merged.push(issue);
       await setStage(cfg, repo, issue, "done");
       await syncBoard(cfg, issue.url, "done");
@@ -250,25 +254,24 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       clearRequests(cfg, repo, issue.number);
       log("job:done", { repo, issue: issue.number });
     }
-  }
+  });
   // Status in features/INDEX.md: nach einem Merge gleich, sonst als Nachholen alle 30 Minuten
   try { await syncIndex(cfg, repo, merged); } catch (e) { log("index:error", { repo, error: String(e).slice(0, 500) }); }
 
-  for (const issue of issues) {
-    if (merged.includes(issue)) continue;
+  async function advance(issue: Issue) {
     // A reservation that does not match its session or container concerns only this issue, not the whole repo
     try {
       // Imported pauses require a new admin request. Never replay an old comment or automatic reset.
       const state = getState(cfg, repo, issue.number);
-      if (state.restoreHold) continue;
+      if (state.restoreHold) return;
       const session = state.active?.sessionId ?? state.resume?.sessionId ?? state.lastSession;
       // Only an explicit fresh retry can leave temporary session limits
       // behind. launch() verifies that independently before dispatch.
-      if (session && !legacyGate(cfg, repo, session, state.active || state.delivery ? undefined : "retry").allowed) continue;
-      if (state.resume?.restored && !state.active && !state.delivery && !pendingRecovery(cfg, repo, issue.number)) continue;
-      if (await reconcile(cfg, repo, issue, containers)) continue;
+      if (session && !legacyGate(cfg, repo, session, state.active || state.delivery ? undefined : "retry").allowed) return;
+      if (state.resume?.restored && !state.active && !state.delivery && !pendingRecovery(cfg, repo, issue.number)) return;
+      if (await reconcile(cfg, repo, issue, containers)) return;
     }
-    catch (e) { log("session:reconcile-error", { repo, issue: issue.number, error: String(e).slice(0, 300) }); continue; }
+    catch (e) { log("session:reconcile-error", { repo, issue: issue.number, error: String(e).slice(0, 300) }); return; }
     const status = stageOf(issue);
     const running = containers.find((c) => c.repo === repo && c.issue === issue.number && openNumbers.has(c.issue));
     // Wechsel durch andere (factory-report im Lauf, ein Mensch) seit dem letzten Durchlauf; im Lauf mit dessen Versuch (#86)
@@ -278,7 +281,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     const allowed = recovery && requestCurrent(cfg, repo, issue.number, recovery);
     if (recovery && (running || !["paused", "failed"].includes(status ?? "") || !allowed)) {
       finishRequest(cfg, repo, issue.number, recovery, allowed ? "stale" : "denied");
-      if (!running) continue;
+      if (!running) return;
     }
     if (running) {
       // Genauen Schritt aus dem laufenden Job aufs Board bringen
@@ -301,7 +304,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
           await gateRed(cfg, repo, issue, gate.ci);
         }
       }
-      continue;
+      return;
     }
     if (!status) { await setStage(cfg, repo, issue, "new"); }
     const current = stageOf(issue)!;
@@ -334,23 +337,23 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
             log("report:stale", { repo, issue: issue.number, marker: bound.marker, why: samePr ? "head" : "pull" });
             await deliver(cfg, repo, issue, { ...state, reportGate: undefined, delivery: { attempt: bound.key,
               ...("problem" in next ? { stage: "failed", marker: "failed:" + next.phase, text: t.failed(next.problem, "") } : next) } });
-            continue;
+            return;
           }
         }
       }
       if (gatePr) {
         const done = current === "working" || marker?.status === "passed" || marker?.status === "unresolved";
         const gate = await ciGate(cfg, repo, issue.number, gatePr);
-        if (gate.result === "red") { await gateRed(cfg, repo, issue, gate.ci); continue; }
-        if (gate.result === "timeout") { await gateTimeout(cfg, repo, issue, gate.ci); continue; }
+        if (gate.result === "red") { await gateRed(cfg, repo, issue, gate.ci); return; }
+        if (gate.result === "timeout") { await gateTimeout(cfg, repo, issue, gate.ci); return; }
         const result = gate.result;
         if (done && (result === "green" || result === "none")) {
           await gateToReview(cfg, repo, issue, gatePr.url, current === "working" ? "build" : "accept", gate.ci);
-          continue;
+          return;
         }
         if (done || (result === "pending" && await isPlatformSpec(cfg, repo, issue))) {
           await syncBoard(cfg, issue.url, current, "ci");                                     // "Wartet auf CI"
-          continue;
+          return;
         }
       }
     }
@@ -358,10 +361,10 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     const rebased = current === "review" && !answered ? getState(cfg, repo, issue.number).rebased : undefined;
     if (rebased && !rebased.verified) {
       const pr = await openPr(repo, issue.number);
-      if (pr && await followRebase(cfg, repo, issue, pr, rebased)) continue;
+      if (pr && await followRebase(cfg, repo, issue, pr, rebased)) return;
     }
     await syncBoard(cfg, issue.url, current);
-    if (current === "done") continue;
+    if (current === "done") return;
 
     // Was als Nächstes zu tun ist
     let phase: Phase | null = null;
@@ -397,19 +400,19 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       if (answered) { phase = "check"; mode = "answer"; }                                       // der Mensch hat etwas ergänzt: neu prüfen
       else {
         const needs = waitingFor(issue, cfg, repo);
-        if (!needs.length) continue;                                                            // ohne Angabe: wartet wie eine Rückfrage
+        if (!needs.length) return;                                                            // ohne Angabe: wartet wie eine Rückfrage
         let states: Record<number, DependencyState>;
         try { states = await dependencyStates(repo, needs); }
-        catch (e) { log("waiting:error", { repo, issue: issue.number, error: String(e) }); continue; }
+        catch (e) { log("waiting:error", { repo, issue: issue.number, error: String(e) }); return; }
         const broken = needs.filter((n) => states[n] === "closed" || states[n] === "missing");
         if (broken.length) {                                                                    // würde nie gemergt: der Mensch entscheidet
           await setStage(cfg, repo, issue, "question");
           await syncBoard(cfg, issue.url, "question");
           await comment(repo, issue.number, "question:check", texts(await projectLanguage(repo)).dependencyBroken(broken));
           log("waiting:broken", { repo, issue: issue.number, broken });
-          continue;
+          return;
         }
-        if (needs.some((n) => states[n] !== "done")) continue;                                  // noch nicht alle gemergt
+        if (needs.some((n) => states[n] !== "done")) return;                                  // noch nicht alle gemergt
         phase = "check"; mode = "dependencies-merged"; released = needs;
       }
     }
@@ -418,10 +421,10 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       const r = getState(cfg, repo, issue.number).resume;
       const retry = retryRequested(answers.at(-1)?.body);
       if (!retry && (r?.cause === "model_unavailable" || r?.cause === "uncertain_write" ||
-          (r?.cause === "credentials" && answers.at(-1)?.body.trim() !== "/factory resume"))) continue;
-      if (r && !retry && Date.now() < Date.parse(r.at)) continue;
+          (r?.cause === "credentials" && answers.at(-1)?.body.trim() !== "/factory resume"))) return;
+      if (r && !retry && Date.now() < Date.parse(r.at)) return;
       const blockedAt = Date.parse(getState(cfg, repo, issue.number).recoveryBlocked?.at ?? "");
-      if (!retry && Number.isFinite(blockedAt) && Date.now() - blockedAt < RECOVERY_RECHECK_MS) continue;
+      if (!retry && Number.isFinite(blockedAt) && Date.now() - blockedAt < RECOVERY_RECHECK_MS) return;
       phase = r?.phase ?? (marker?.phase as Phase) ?? "build";
       // An explicit retry needs no resume state: it starts fresh (e.g. after a rolled-back retry or a pre-session pause)
       if (!retry && !r?.sessionId) {
@@ -429,7 +432,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
         await setStage(cfg, repo, issue, "failed");
         await syncBoard(cfg, issue.url, "failed");
         await comment(repo, issue.number, `failed:${phase}`, texts(await projectLanguage(repo)).legacyPaused);
-        continue;
+        return;
       }
       mode = retry ? "retry" : "resume";
       if (phase !== "check") prUrl = (await findPr(repo, issue.number, "open"))?.url;
@@ -443,22 +446,22 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       // selbst, höchstens einmal je Stand des Standard-Branches. Nur PRs der Factory (Branch factory/<nr>).
       const pr = await openPr(repo, issue.number);
       const why = pr ? reviewUpdateReason(pr) : null;
-      if (!pr || !why) continue;
+      if (!pr || !why) return;
       const sha = (await gh(["api", `repos/${repo}/git/ref/heads/${pr.baseRefName}`, "--jq", ".object.sha"])).trim();
       const st = getState(cfg, repo, issue.number);
-      if (!sha || st.updatedFor === sha) continue;
+      if (!sha || st.updatedFor === sha) return;
       // Nur veraltet, ohne Konflikt, und Pflicht-Checks prüfen den neuen Stand: GitHub rebased, ohne Agent und ohne Platz (#60).
       // Ohne Pflicht-Checks würde nichts den neuen Commit prüfen: dann wie bisher der Update-Lauf.
       if (why === "behind" && st.noRebaseFor !== sha) {
         let required: string[] | null = null;
         try { required = await requiredChecks(repo, pr.baseRefName); }
-        catch (e) { log("review:required-error", { repo, issue: issue.number, error: String(e).slice(0, 300) }); continue; }
+        catch (e) { log("review:required-error", { repo, issue: issue.number, error: String(e).slice(0, 300) }); return; }
         if (required.length) {
           try {
             await requestRebase(pr, repo);
             setState(cfg, repo, issue.number, { ...getState(cfg, repo, issue.number), updatedFor: sha,
               rebased: { from: pr.headRefOid, base: sha, at: new Date().toISOString() } });
-            continue;
+            return;
           } catch (e) {
             // z. B. Konflikt, den GitHub erst jetzt sieht, oder fehlende Rechte: dann der Update-Lauf des Agents
             log("review:rebase-error", { repo, issue: issue.number, error: String(e).slice(0, 300) });
@@ -467,11 +470,11 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       }
       phase = "build"; mode = "update"; prUrl = pr.url; reviewUpdate = { why, base: pr.baseRefName, sha };
     }
-    if (!phase) continue;
+    if (!phase) return;
     // Ein gemeinsamer Platz-Pool für alle Phasen. Ohne freien Platz bleibt das Issue in seinem Status und kommt beim nächsten Durchlauf dran.
-    if (slots.stopped.has(containerName(repo, issue.number))) continue;
-    if (slots.free <= 0) { markReady(cfg, repo, issue.number, phase, mode); continue; }          // nur ein Fakt (#86), kein Einfluss auf den Ablauf
-    if (lost && !(await lostJob(cfg, repo, issue))) continue;
+    if (slots.stopped.has(containerName(repo, issue.number))) return;
+    if (slots.free <= 0) { markReady(cfg, repo, issue.number, phase, mode); return; }          // nur ein Fakt (#86), kein Einfluss auf den Ablauf
+    if (lost && !(await lostJob(cfg, repo, issue))) return;
 
     if (phase === "accept") {
       if (mode === "resume" || mode === "retry" || mode === "answer") {
@@ -481,7 +484,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
             reason: "Acceptance needs an open pull request with a known head." });
           if (recovery) finishRequest(cfg, repo, issue.number, recovery, "missing_pr");
           else await recoveryBlocked(cfg, repo, issue, phase, "missing_pr");
-          continue;
+          return;
         }
         prUrl = gatePr.url;
       }
@@ -520,7 +523,12 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     }
   }
 
+  const pending = issues.filter((issue) => !merged.includes(issue));
+  for (const issue of pending) await each(issue.number, () => advance(issue));
+
   await syncPreviews(cfg, repo, issues).catch((e) => log("preview:error", { repo, error: String(e) }));
+  // Not about one issue any more, e.g. GitHub refuses every write: the repository counts as failed (githubHealth, triage)
+  if (pending.length && pending.every((issue) => failed.has(issue.number))) throw new Error("No issue could be processed, see issue:error");
 }
 
 /** Since when a drained runner settles its issues, per data folder, and how long it tries (reports are resent after 3 and 6 minutes) */

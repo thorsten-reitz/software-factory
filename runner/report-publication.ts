@@ -228,7 +228,7 @@ export async function settleReport(cfg: Config, repo: string, n: number, now = D
 // Do not infer absence from a partial page, including after a lost POST response.
 export async function reportRemote(repo: string, n: number) {
   const remote = await readRemote(repo, n, true);
-  if (remote.ambiguous || remote.pull?.isCrossRepository) throw Error("Ambiguous report target");
+  if (remote.ambiguous) throw Error("Ambiguous report target");
   if (!remote.truncated) return remote;
   const all = async (id: number): Promise<Comment[]> => {
     const pages = JSON.parse(await gh(["api", "--paginate", "--slurp", "repos/" + repo + "/issues/" + id + "/comments?per_page=100"]));

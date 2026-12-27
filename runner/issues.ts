@@ -210,9 +210,19 @@ export function humanCommentsSinceFactory(cfg: Config, issue: Issue, repo = repo
   return issue.comments.slice(last + 1).filter((c) => !c.body.includes(MARK) && isTrusted(cfg, speakerOf(c, cfg, repo), repo));
 }
 
+/**
+ * Pull requests of a branch of this repository, newest first. `gh pr list --head` compares only the name, and in a public
+ * repository anybody can open a pull request from a fork whose branch has the same one. Never look one up without this.
+ * The limit is above gh's 30, so that pull requests from forks cannot push the real one out of the list.
+ */
+export async function ownPrs<T extends object>(repo: string, branch: string, state: "open" | "merged" | "all", fields: string): Promise<T[]> {
+  const prs = JSON.parse(await gh(["pr", "list", "-R", repo, "--head", branch, "--state", state, "--limit", "1000",
+    "--json", `${fields},isCrossRepository`]) || "[]");
+  return prs.filter((p: { isCrossRepository?: boolean }) => p.isCrossRepository === false);
+}
+
 export async function findPr(repo: string, n: number, state: "open" | "merged" | "all") {
-  const prs = JSON.parse(await gh(["pr", "list", "-R", repo, "--head", `factory/${n}`, "--state", state, "--json", "number,url,state"]));
-  return prs[0] as { number: number; url: string; state: string } | undefined;
+  return (await ownPrs<{ number: number; url: string; state: string }>(repo, `factory/${n}`, state, "number,url,state")).at(0);
 }
 
 /** Legt fehlende Labels factory:<status> an (einmal pro Repo und Runner-Start). Ohne Label scheitert jeder Statuswechsel dorthin. */
