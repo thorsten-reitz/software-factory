@@ -45,6 +45,7 @@ const operations = ["source-read", "model", "tool-read", "tool-write", "transfer
 const kinds = ["allowed", "blocked", "pending", "review", "approved", "refused", "expired", "restricted",
   "cancelled", "dispatch", "observed", "changed", "unknown", "stopped", "reconciled"];
 const reasons = ["allowed", "unsupported", "authority", "expired", "session-limit", "mandate", "inventory",
+  "access-review", "independent-owner", "assistance-scope", "assistance-content", "budget",
   "audience", "approval", "publication", "verification", "source-access", "source-review", "source-changed",
   "source-unavailable", "source-session", "source-audience", "source-destination", "excluded-model",
   "excluded-provider", "excluded-tool", "excluded-destination", "policy", "unavailable", "review", "required",
@@ -390,7 +391,7 @@ function validateEvent(e: ActionEvent) {
     hash(e.execution.binding) && e.execution.attempt === e.detail.attempt);
   const c = e.call;
   if (c !== undefined) ensure(shape(c, ["session", "operation", "purpose", "cuts"]) &&
-    ["build", "accept", "check", "export", "triage", "improvement", "other"].includes(c.purpose) &&
+    ["build", "accept", "check", "export", "triage", "improvement", "workbench", "other"].includes(c.purpose) &&
     c.cuts.every(cut => shape(cut, ["field", "value"]) && hash(cut.value) &&
       ["source", "provider", "model", "tool", "destination"].includes(cut.field)));
   if (e.type === "decision") ensure(["allow", "deny", "review"].includes(e.status) &&

@@ -65,7 +65,7 @@ const list = (values: string[]) => Array.isArray(values) && values.length <= 256
   && new Set(values).size === values.length;
 const validScope = (s: SourceScope) => fields(s, ["repo", "issue", "projects"])
   && typeof s.repo === "string" && REPO_NAME.test(s.repo) && Number.isSafeInteger(s.issue) && s.issue > 0 && list(s.projects) && s.projects.length > 0;
-const validRef = (r: SourceRef) => fields(r, ["id", "revision", "fingerprint", "recordDigest"])
+export const validRef = (r: SourceRef) => fields(r, ["id", "revision", "fingerprint", "recordDigest"])
   && token(r.id) && token(r.revision) && hash(r.fingerprint) && hash(r.recordDigest);
 export const validHandling = (h: Handling) => fields(h, ["categories", "obligations", "destinations", "audiences"])
   && list(h.categories) && h.categories.every(c => classes.includes(c))

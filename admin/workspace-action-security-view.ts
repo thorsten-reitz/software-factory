@@ -10,6 +10,13 @@ const copy = {
       unknown: "Restricted pending review",
     },
     inherited: "Inherited rules", user: "Initiated by", service: "Acting service", expires: "Check valid until",
+    assistance: {
+      title: "Assistance session limits", operations: "Allowed operations", classes: "Allowed classifications",
+      sources: "Pinned sources", maxCalls: "Maximum calls", maxBytes: "Maximum bytes", expiry: "Session expires",
+      exclusions: "Excluded", excluded: {
+        writes: "Writes", publication: "Publication", restricted: "Restricted material", unclassified: "Unclassified content",
+      },
+    },
     pending: "Pending decision", review: "Review required", permissions: "Permitted choices",
     sources: "Sources", tools: "Tools", writes: "Writes", destinations: "Destinations", models: "Permitted models",
     activity: "Recorded activity for this item", observed: "Observed calls", changes: "Confirmed changes", missing: "Activity data unavailable",
@@ -39,6 +46,12 @@ const copy = {
       unsupported: "The host cannot check this operation.",
       mandate: "The service needs a current mandate for this job.",
       "session-limit": "This session restricts the requested action.",
+      "access-review": "Ask a project owner to review the current repository permissions. Approving a prompt cannot replace that review.",
+      "independent-owner": "No eligible independent owner can review this request. Ask the project lead to check reviewer access.",
+      "assistance-scope": "This request falls outside the reviewed session. Request fresh authorisation for the changed scope.",
+      "assistance-content": "Restricted or unclassified material cannot be sent. Keep the work local or start again with authorised sources.",
+      budget: "This session has reached its usage limit. Continue locally or request a new session.",
+      revoked: "The session authorisation was revoked. Check with a project owner before requesting a new session.",
       expired: "The check has expired.",
       inventory: "The requested capability is unavailable on this host.",
       audience: "The content cannot be shared with the entire audience.",
@@ -67,6 +80,13 @@ const copy = {
       unknown: "Bis zur Prüfung eingeschränkt",
     },
     inherited: "Geerbte Regeln", user: "Veranlasst von", service: "Ausführender Dienst", expires: "Prüfung gültig bis",
+    assistance: {
+      title: "Grenzen der Assistenzsitzung", operations: "Zulässige Vorgänge", classes: "Zulässige Einstufungen",
+      sources: "Gebundene Quellen", maxCalls: "Maximale Aufrufe", maxBytes: "Maximale Datenmenge in Byte", expiry: "Sitzungsende",
+      exclusions: "Ausgeschlossen", excluded: {
+        writes: "Schreibzugriffe", publication: "Veröffentlichung", restricted: "Geschützte Inhalte", unclassified: "Ungeprüfte Inhalte",
+      },
+    },
     pending: "Offene Entscheidung", review: "Prüfung erforderlich", permissions: "Zulässige Optionen",
     sources: "Quellen", tools: "Werkzeuge", writes: "Schreibzugriffe", destinations: "Ziele", models: "Zulässige Modelle",
     activity: "Erfasste Aktivität für diesen Eintrag", observed: "Beobachtete Aufrufe", changes: "Bestätigte Änderungen", missing: "Aktivitätsdaten nicht verfügbar",
@@ -96,6 +116,12 @@ const copy = {
       unsupported: "Der Host kann diesen Vorgang nicht prüfen.",
       mandate: "Der Dienst benötigt einen gültigen Auftrag für diese Aufgabe.",
       "session-limit": "Diese Sitzung schränkt die gewünschte Aktion ein.",
+      "access-review": "Bitte die Projektleitung, die aktuellen Repository-Rechte zu prüfen. Eine Prompt-Freigabe ersetzt diese Prüfung nicht.",
+      "independent-owner": "Niemand mit den nötigen Rechten kann diese Anfrage unabhängig prüfen. Bitte die Projektleitung, die Rollen zu prüfen.",
+      "assistance-scope": "Die Anfrage liegt außerhalb des geprüften Rahmens. Beantrage eine neue Freigabe für den geänderten Umfang.",
+      "assistance-content": "Geschützte oder ungeprüfte Inhalte dürfen nicht gesendet werden. Arbeite lokal weiter oder beginne mit zugelassenen Quellen neu.",
+      budget: "Das Nutzungslimit der Sitzung ist erreicht. Arbeite lokal weiter oder beantrage eine neue Sitzung.",
+      revoked: "Die Freigabe wurde widerrufen. Sprich vor einer neuen Sitzung mit der Projektleitung.",
       expired: "Die Prüfung ist abgelaufen.",
       inventory: "Die gewünschte Funktion ist auf diesem Host nicht verfügbar.",
       audience: "Der Inhalt darf nicht mit dem gesamten Empfängerkreis geteilt werden.",
@@ -125,7 +151,8 @@ export const AGENT_SECURITY_JS = `
     const list = values => values.join(" · ") || common.none;
     const classes = values => values.map(value => t.classes[value] || t.classes.unknown).join(" · ") || t.classes.unknown;
     const count = n => Number.isSafeInteger(n) && n >= 0 ? n : t.missing;
-    const until = Date.parse(agent.validUntil);
+    const limits = agent.assistance;
+    const until = Math.min(Date.parse(agent.validUntil), limits ? limits.expiresAt : Infinity);
     if (!Number.isSafeInteger(until) || !Number.isSafeInteger(agent.evaluatedAt) ||
         !["allow", "review", "deny"].includes(agent.status) || !Object.hasOwn(t.next, agent.next)) throw new Error();
 
@@ -187,6 +214,26 @@ export const AGENT_SECURITY_JS = `
     }
     line(box, t.expires, until > 0 ? new Date(until).toLocaleString(lang, { dateStyle:"medium", timeStyle:"medium" }) : common.status.unavailable);
     line(box, t.pending, agent.pending ? t.review : common.none);
+
+    if (limits) {
+      const x = t.assistance, calls = callLabels[lang];
+      const section = el("div", null, "sec-assistance");
+      section.append(el("h4", x.title));
+      line(section, common.revision, limits.revision);
+      line(section, calls.purpose, calls.purposes[limits.purpose] || calls.purposes.other);
+      line(section, common.fields.provider, limits.provider);
+      line(section, common.fields.model, limits.model);
+      line(section, common.fields.destination, limits.destination);
+      line(section, common.fields.audience, limits.audience);
+      line(section, x.operations, list(limits.operations.map(k => calls.operations[k] || calls.operations.unsupported)));
+      line(section, x.classes, classes(limits.classifications));
+      line(section, x.sources, count(limits.sources));
+      line(section, x.maxCalls, count(limits.maxCalls));
+      line(section, x.maxBytes, count(limits.maxBytes).toLocaleString(lang));
+      line(section, x.expiry, new Date(limits.expiresAt).toLocaleString(lang, { dateStyle:"medium", timeStyle:"medium" }));
+      line(section, x.exclusions, list(limits.exclusions.map(k => x.excluded[k] || common.invalid)));
+      box.append(section);
+    }
 
     box.append(el("h4", t.permissions));
     for (const key of ["sources", "tools", "writes", "destinations"]) line(box, t[key], list(agent[key]));

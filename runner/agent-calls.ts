@@ -17,6 +17,8 @@ export type CallControl = (key: string, cfg: Config, facts: ActionFacts) => {
 type Host = Omit<ActionHost, "control" | "receive">;
 type Plan = { key: string; route: AgentRoute }[];
 type Receipt = { route: AgentRoute; request: string; bytes: number; digest: string; arguments?: string };
+const recordingReceivers = new WeakSet<ActionHost["receive"]>();
+export const isRecordingReceiver = (receive: ActionHost["receive"]) => recordingReceivers.has(receive);
 
 // Pin the actual call rather than the caller's description. The host may
 // refresh evidence or narrow permissions between launch and dispatch.
@@ -107,10 +109,11 @@ function preflight(host: Host, plan: Plan, independent?: AgentJob) {
   // The closure owns the receiver. Even a host object that also has a live
   // receive method cannot turn this execution into a real deployment.
   function service(key: string, route: AgentRoute) {
-    return actionService({
+    const recording: ActionHost = {
       load: () => host.load(), now: () => host.now(), lineage: r => host.lineage(r),
       visible: (reader, ref) => host.visible(reader, ref),
       lookup: k => host.lookup(k), control, execution: host.execution, get review() { return host.review; },
+      get assistance() { return host.assistance; },
       async receive(r: ActionRecord) {
         if (planned.get(key)?.route !== route) throw Error("Unknown recording");
         received.push({ route, request: r.request, bytes: r.payload.length, digest: digest(r.payload),
@@ -118,7 +121,9 @@ function preflight(host: Host, plan: Plan, independent?: AgentJob) {
         if (host.execution) await host.execution.recorded(key);
         return ["write-note", "report", "handover", "triage", "improvement"].includes(route) ? "changed" : "observed";
       },
-    });
+    };
+    recordingReceivers.add(recording.receive);
+    return actionService(recording);
   }
 
   // Inspect every planned step before allowing the session to start. Late

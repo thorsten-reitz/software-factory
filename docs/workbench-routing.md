@@ -10,6 +10,8 @@ Open **Projects** to check assistance for your project and engineering for each 
 | Engineering · Legacy | Eligible jobs submitted independently use the existing runner. If the policy is under observation, enforcing it would hold the job. |
 | Held or unavailable | Follow the reason in the panel. Check project access, source revisions, policy and session history before retrying. A failed live request cannot turn into a recording, a local answer or a job. |
 
+For a saved issue, see [Review a FOSS Workbench session](foss-assistance.md) for the separate owner decisions, source checks and limits on each call.
+
 ## Operator checks
 
 Run `sudo factory-admin workspace routes` on the host. The command works before the first [workspace activation](workspace-map.md). Compare `engineering` and `heldIfPoliciesEnforced` before and after each change. This read-only report describes new work. The runner still checks individual jobs, stops, pauses and recovery state at use time.

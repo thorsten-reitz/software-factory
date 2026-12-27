@@ -5,6 +5,7 @@ import { fossPolicy } from "../runner/security-foss.ts";
 import type { PolicyInspection } from "../runner/security-inspection.ts";
 import { resolvePolicy, type PolicyScope } from "../runner/security-policy.ts";
 import { createHandler } from "./main.ts";
+import { AGENT_SECURITY_JS } from "./workspace-action-security-view.ts";
 import { CALLS_JS } from "./workspace-calls-view.ts";
 import { EXECUTION_JS } from "./workspace-execution-view.ts";
 import { historyScope } from "./workspace-links.ts";
@@ -226,6 +227,54 @@ test("#166 production defaults are read-only and distinguish missing, switched o
   assert.deepEqual(await get("audit", path, 503, failed), { error: "unavailable" });
   const drift = serve(() => { cfg.securityProfiles = { mode: "foss" }; return { now }; });
   await get("audit", path, 409, drift);
+});
+
+test("#227 reviewed assistance shows only host-projected limits and expires with the earliest check", () => {
+  const assistance = {
+    revision: "FOSS-ASSISTANT:1", purpose: "workbench", provider: "Example", model: "example-model",
+    destination: "Model gateway", audience: "Contributors", sources: 2, maxCalls: 6, maxBytes: 16384, expiresAt: now + 30000,
+    operations: ["model", "source-read", "tool-read"], classifications: ["public", "synthetic"],
+    exclusions: ["writes", "publication", "restricted", "unclassified"], privateNotes: canary,
+  };
+  const base = {
+    evaluatedAt: now, validUntil: new Date(now + 60000).toISOString(), status: "allow", next: "proceed",
+    reasons: ["allowed"], inherited: [], classification: ["public"], sources: [], tools: [], writes: [], destinations: [], models: [],
+    user: "Contributor", service: "Agent", provider: "Example", model: "example-model", observed: 0, changes: 0,
+  };
+  for (const lang of ["en", "de"]) {
+    const en = lang === "en", values: string[] = [];
+    const el = (tag: string, text: string) => {
+      assert.notEqual(tag, "button");
+      if (text) values.push(text);
+      return { dataset: {}, setAttribute() {}, append() {} };
+    };
+    const line = (_box: unknown, _field: string, value: string) => values.push(value);
+    const show = new Function("el", "line", "labels", "let sequence = 0;" + CALLS_JS + AGENT_SECURITY_JS + "; return agentView;")(
+      el, line, { [lang]: { none: "-", fields: {}, reasons: {}, invalid: "invalid" } });
+    assert.equal(show(base, lang).ttl, 60000);
+    assert.doesNotMatch(values.join(" "), /Assistance session limits|Assistenzsitzung/);
+    values.length = 0;
+    assert.equal(show({ ...base, assistance }, lang).ttl, 30000);
+    const summary = values.join(" ");
+    assert.match(summary, en ? /Assistance session limits/ : /Grenzen der Assistenzsitzung/);
+    assert.match(summary, en ? /Workbench assistance/ : /Workbench-Assistenz/);
+    assert.match(summary, en ? /Model call · Source read · Tool read/ : /Modellaufruf · Quelle lesen · Mit Werkzeug lesen/);
+    assert.match(summary, en ? /Public · Synthetic/ : /Öffentlich · Synthetisch/);
+    assert.match(summary, en ? /Writes · Publication · Restricted material · Unclassified content/ :
+      /Schreibzugriffe · Veröffentlichung · Geschützte Inhalte · Ungeprüfte Inhalte/);
+    assert.ok(summary.includes("Example example-model Model gateway Contributors"));
+    assert.ok(summary.includes("2 6 " + assistance.maxBytes.toLocaleString(lang)));
+    assert.ok(!summary.includes(canary));
+    assert.equal(show({ ...base, assistance: { ...assistance, expiresAt: now + 90000 } }, lang).ttl, 60000);
+    values.length = 0;
+    show({ ...base, status: "deny", next: "change", reasons: [
+      "access-review", "independent-owner", "assistance-scope", "assistance-content", "budget", "revoked",
+    ] }, lang);
+    const guidance = values.join(" ");
+    assert.match(guidance, en ? /project owner.*repository permissions.*independent owner/ : /Projektleitung.*Repository-Rechte.*unabhängig prüfen/);
+    assert.match(guidance, en ? /fresh authorisation.*work local.*usage limit.*revoked/ : /neue Freigabe.*lokal.*Nutzungslimit.*widerrufen/);
+    assert.ok(!guidance.includes("invalid"));
+  }
 });
 
 test("#182 all six execution states show safe guidance, including observation-only unknown results", () => {

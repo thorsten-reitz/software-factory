@@ -1,14 +1,15 @@
 // Isolated OFF demo. The optional recording happens once before serving.
 import { createServer } from "node:http";
 import { actionFixture } from "../runner/security-action-fixture.ts";
+import { assistanceFixture } from "../runner/foss-assistance-fixture.ts";
 import { recordingAgent } from "../runner/agent-calls.ts";
 import { processLimits } from "../runner/agent-limits.ts";
 
 if (import.meta.main) {
   const [port = "0", mode = "empty", extra] = process.argv.slice(2);
-  if (!/^\d{1,5}$/.test(port) || Number(port) > 65535 || !["empty", "recorded"].includes(mode) || extra)
-    throw Error("Expected [port] [empty|recorded]");
-  const f = await actionFixture();
+  if (!/^\d{1,5}$/.test(port) || Number(port) > 65535 || !["empty", "recorded", "assistance"].includes(mode) || extra)
+    throw Error("Expected [port] [empty|recorded|assistance]");
+  const f = mode === "assistance" ? assistanceFixture() : await actionFixture();
   process.on("exit", f.cleanup);
   f.host.now = Date.now;
   if (mode === "recorded") {

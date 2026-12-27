@@ -8,20 +8,22 @@ import { randomUUID } from "node:crypto";
 import { workspacePrincipal } from "../admin/workspace-access.ts";
 import { permittedRepositories } from "../admin/workspace-map.ts";
 import { activeWorkspace } from "../admin/workspace-store.ts";
-import type { Config } from "./config.ts";
+import { currentConfig, type Config } from "./config.ts";
 import { readRunnerState } from "./control.ts";
 import { trustedByRunner } from "./issues.ts";
-import { resolveProvenance, type ProvenanceRequest, type SourceRef } from "./security-provenance.ts";
-import { policyWorkItem } from "./security-work-item.ts";
+import { resolveProvenance, type ProvenanceRecord, type ProvenanceRequest, type SourceRef } from "./security-provenance.ts";
+import { assistanceView, checkAssistance, fossReady, type FossAuthority } from "./foss-assistance.ts";
+import { readFossAccess } from "./foss-access.ts";
+import { issueScope, policyWorkItem } from "./security-work-item.ts";
 import { digest } from "./security-manifest.ts";
 import { localPolicy } from "./security-local.ts";
-import { resolvePolicy, type PolicyAction, type PolicyScope } from "./security-policy.ts";
+import { resolvePolicy, type PolicyAction } from "./security-policy.ts";
 import type { Evidence } from "./security-evidence.ts";
 import { verifyIntent } from "./action-history.ts";
 import { actionJournal, fingerprint, type ActionEvent, type Result } from "./security-action-events.ts";
 import { callContext, projectCalls, sessionDenial } from "./agent-limits.ts";
 import { executionHeld } from "./execution-scope.ts";
-import type { CallControl } from "./agent-calls.ts";
+import { isRecordingReceiver, type CallControl } from "./agent-calls.ts";
 import { resolveMandate } from "./agent-mandates.ts";
 
 const checks = {
@@ -45,7 +47,7 @@ export type ActionRecord = {
 export type ActionFacts = {
   record: ActionRecord; expiresAt: number;
   // The top-level pin covers the actual bytes, including generated prompts.
-  root: SourceRef; argumentRoot?: SourceRef; phase: NonNullable<ProvenanceRequest["target"]>;
+  root: SourceRef; argumentRoot?: SourceRef; phase: NonNullable<ProvenanceRequest["target"]> | "workbench";
   // Verified resource ACLs and workflow authority are separate from project roles.
   resourceAccess: boolean; workflow: boolean;
   inventory: Pick<Limits, "models" | "tools" | "destinations">;
@@ -66,6 +68,7 @@ export type ActionHost = {
     recorded: (key: string) => Promise<void>;
   };
   review?: ReviewAuthority;
+  assistance?: FossAuthority;
   lookup: (key: string) => ActionFacts;
   lineage: (request: ActionRecord) => Pick<ProvenanceRequest, "lookup" | "current" | "review">;
   visible: (reader: string, ref: SourceRef) => boolean;
@@ -87,23 +90,17 @@ const next = (status: string, reasons: string[]) =>
 function scopeFor(cfg: Config, record: ActionRecord) {
   const { map, revision } = activeWorkspace(cfg);
   const { project, repo, issue, initiator, operation } = record;
-  const links = map.projects.filter(p => p.repositories.some(r => r.toLowerCase() === repo.toLowerCase()));
-  if (!cfg.admin?.workspace?.enabled || !cfg.repos.includes(repo) || !links.some(p => p.id === project) ||
+  if (!cfg.admin?.workspace?.enabled || !cfg.repos.includes(repo) ||
       revision !== record.binding || !Number.isSafeInteger(issue) || issue < 1) return;
+  const scope = issueScope(map, revision, repo, issue);
+  if (!scope.projects.some(p => p.id === project)) return;
   if (valid(initiator.user)) {
     const grant = permittedRepositories(map, initiator.user, cfg.repos).find(g => g.repo === repo);
     const reading = operation === "source-read" || operation === "edit-offline";
     if (initiator.job !== undefined || !grant || (!reading && (!grant.answer ||
         !trustedByRunner(cfg, initiator.user, repo, readRunnerState(cfg).login)))) return;
   } else if (initiator.user !== undefined || !valid(initiator.job)) return;
-  return {
-    revision, organisation: map.organisation.id, repo,
-    workItem: policyWorkItem(repo, "issue", issue),
-    projects: links.map(p => ({
-      id: p.id, offerings: p.offerings, repositories: p.repositories,
-      owners: map.memberships.filter(g => g.project === p.id && g.role === "owner").map(g => g.login),
-    })),
-  } satisfies PolicyScope;
+  return scope;
 }
 
 function within(bounds: Limits, r: ActionRecord) {
@@ -113,10 +110,11 @@ function within(bounds: Limits, r: ActionRecord) {
     (!r.audience || bounds.audiences.includes(r.audience));
 }
 
-function assess(host: ActionHost, key: string) {
-  const cfg = host.load();
+function assess(host: ActionHost, key: string, dispatching = false) {
   const facts = host.lookup(key);
   const { record: r, inventory, target } = facts;
+  const workbench = facts.phase === "workbench" || r.service === "workbench-assistant";
+  const cfg = workbench ? currentConfig(host.load()) : host.load();
   const now = host.now();
   const denied = new Set<string>(), review = new Set<string>();
   let deadline = facts.expiresAt;
@@ -146,24 +144,33 @@ function assess(host: ActionHost, key: string) {
     denied.add("inventory");
   if (sends) {
     if (!target || !valid(target.audience) || target.audience !== audience) denied.add("audience");
-    if (operation === "export" || target?.newAudience || target?.routine !== true || target.publication !== false) review.add("publication");
+    if (operation === "export" || target?.newAudience || target?.routine !== true || target.publication !== false ||
+        workbench && target.visibility !== "private") review.add("publication");
   }
 
   const payloadDigest = digest(r.payload);
   // Recheck every original for the actual initiator on each inspection and
   // again under the claim. Only a complete, host-built graph can pass.
   const { root, argumentRoot, phase } = facts;
-  if (!["build", "check", "accept", "export"].includes(phase)) denied.add("source-session");
+  if (!workbench && !["build", "check", "accept", "export"].includes(phase)) denied.add("source-session");
   const { lookup, current, review: verify } = host.lineage(r);
-  const rule = host.review?.rule(r);
-  if (host.review && !rule) denied.add("unavailable");
+  const baseRule = host.review?.rule(r);
+  const rule = workbench && baseRule ? { ...baseRule, independent: true,
+    require: baseRule.require === "session" ? "exact" as const : baseRule.require } : baseRule;
+  if ((workbench || host.review) && !rule) denied.add("unavailable");
+  if (workbench && rule) cut(rule.expiresAt);
+  const rows = new Map<string, ProvenanceRecord>();
   let redactionBinding: string | undefined;
   const sourceGrants: string[] = [];
   const sources = resolveProvenance({
     scope: { repo: r.repo, issue: r.issue, projects: scope?.projects.map(p => p.id) ?? [] },
     refs: scope && facts.resourceAccess === true ? [root, ...(argumentRoot ? [argumentRoot] : [])] : [],
-    target: operation === "export" ? "export" : phase,
-    lookup, current, review: rule?.require === "redaction" ? input => {
+    target: phase === "workbench" ? undefined : operation === "export" ? "export" : phase,
+    lookup: workbench ? ref => {
+      const row = lookup(ref);
+      if (row) rows.set(ref.recordDigest, row);
+      return row;
+    } : lookup, current, review: workbench ? undefined : rule?.require === "redaction" ? input => {
       if (input.purpose === "redaction" && fingerprint(input.ref) === fingerprint(root)) redactionBinding = input.binding;
       return undefined;
     } : verify && (input => {
@@ -176,6 +183,10 @@ function assess(host: ActionHost, key: string) {
     }), ...(sends && { audience, destination }),
   });
   if (sessionDenial(cfg, r, sources.refs)) denied.add("session-limit");
+  const assistance = workbench && scope ? checkAssistance(cfg, host.assistance, scope, facts, sources, rows, now, denied) : undefined;
+  if (assistance) cut(assistance.session.expiresAt);
+  if (dispatching && assistance?.session.deployment === "test" && !isRecordingReceiver(host.receive))
+    denied.add("unsupported");
   const control = host.control?.(key, cfg, facts);
   if (control?.reason) denied.add(control.reason);
   if (r.initiator.job !== undefined) {
@@ -197,16 +208,25 @@ function assess(host: ActionHost, key: string) {
     if (sources.status !== "allow")
       for (const reason of sources.reasons) (sources.status === "review" ? review : denied).add(reason);
   }
+  const grantRevision = workbench ? scope && host.assistance?.grantRevision(r.repo) || "" : r.binding;
   const inputs: Record<string, string> = {
-    operation, sourceRevision, payloadDigest, artefactDigest: payloadDigest, resource: r.repo, grantRevision: r.binding,
+    operation, sourceRevision, payloadDigest, artefactDigest: payloadDigest, resource: r.repo, grantRevision,
     ...(destination && { destination }), ...(audience && { audience }), ...(provider && { provider }),
     ...(model && { model }), ...(tool && { tool }), ...(args && { argumentDigest: digest(args) }),
   };
   // A more specific record never grants a broader operation, even if
   // the TOM only mandates a subset of its bindings.
   const evidence = facts.evidence.filter(row =>
+    (!workbench || row.measure.id !== "FOSS-ACCESS") &&
     ["operation", "provider", "model", "tool", "argumentDigest", "audience"].every(name =>
       !Object.hasOwn(row.inputs, name) || row.inputs[name] === inputs[name]));
+  if (workbench && scope) evidence.push(...readFossAccess(cfg, scope, grantRevision, now));
+  if (workbench && scope && evidence.some(row => row.result === "failed" &&
+      ["FOSS-DISCLOSURE", "FOSS-PUBLIC"].includes(row.measure.id) && row.measure.revision === 1 &&
+      row.repo === r.repo && row.workItem === scope.workItem && row.bindingRevision === r.binding &&
+      scope.projects.some(p => p.id === row.project) && row.projectRevision === "FOSS:1" &&
+      ["sourceRevision", "payloadDigest", "destination", "audience"].every(key => row.inputs[key] === inputs[key])))
+    denied.add("verification");
   const policies: ReturnType<typeof resolvePolicy>[] = [];
   if (scope && supported) {
     const data = localPolicy(cfg, { now: () => now })(scope, checks[operation][0]);
@@ -217,10 +237,12 @@ function assess(host: ActionHost, key: string) {
     for (const notice of data.notices ?? []) if (notice.effectiveAt > now) cut(notice.effectiveAt);
     const actions: PolicyAction[] = [...checks[operation]];
     if (operation === "tool-read") actions.push("send");
+    if (workbench && operation === "model") actions.push("review-access");
     for (const action of actions) {
       const policy = resolvePolicy(scope, action, { ...data, inputs, evidence },
         cfg.securityProfiles, false, { usesModel, usesTool });
       policies.push(policy);
+      if (workbench && !fossReady(policy)) denied.add("policy");
       if (policy.mode === "off" && !policy.reasons.length) continue;
       if (!policy.policyReady) denied.add(policy.reasons.some(reason =>
         /^(missing-|invalid-|ambiguous-|unresolved-|incomplete-)/.test(reason)) ? "unavailable" : "policy");
@@ -238,7 +260,13 @@ function assess(host: ActionHost, key: string) {
       }
       for (const check of policy.checks) {
         if (!check.verified) {
-          if (check.kind === "manual-review") review.add("approval");
+          // Only the pinned, routine disclosure has an alternate procedure.
+          // Never synthesise FOSS-PUBLIC evidence or relax a managed measure.
+          if (workbench && check.measure.id === "FOSS-ACCESS") denied.add("access-review");
+          else if (assistance && operation === "model" && check.kind === "manual-review" &&
+              check.measure.id === "FOSS-DISCLOSURE" && check.measure.revision === 1 &&
+              !rule?.require && !review.size && !denied.size) continue;
+          else if (check.kind === "manual-review") review.add("approval");
           else denied.add("verification");
         }
         for (const record of check.records) if (record.expiresAt !== undefined) cut(record.expiresAt);
@@ -253,8 +281,9 @@ function assess(host: ActionHost, key: string) {
     sources, phase, inputs, expiresAt: deadline, target,
     authority: fingerprint([facts.workflow, facts.limits, control, inventory]),
     mandate: control?.grant, rule: rule && fingerprint(rule),
-    policy: policies.map(p => ({ action: p.action, mode: p.mode, revision: p.policyRevision })),
-    evidence: fingerprint([evidence, sourceGrants]),
+    policy: policies.map(p => ({ action: p.action, mode: p.mode, revision: p.policyRevision,
+      ...(assistance && { assistance: assistance.pin }) })),
+    evidence: fingerprint([evidence, sourceGrants, ...(assistance ? [assistance.screen] : [])]),
   };
   let plan: Plan | undefined, grant: string | undefined;
   if (rule && scope && !denied.size && (review.size || rule.require)) {
@@ -263,7 +292,7 @@ function assess(host: ActionHost, key: string) {
       const prepared = prepareReview({ host, key, facts, rule, scope, sources, policies, review,
         redactionBinding, deadline, now, policy: descriptor.policy, evidence: descriptor.evidence, sourceGrants,
         control: control && { grant: control.grant, trigger: control.trigger } });
-      if ("reason" in prepared) denied.add(prepared.reason);
+      if ("reason" in prepared) denied.add(workbench && prepared.reason === "authority" ? "independent-owner" : prepared.reason);
       else {
         plan = prepared.plan;
         const decision = reviewGrant(host, plan);
@@ -274,7 +303,7 @@ function assess(host: ActionHost, key: string) {
       }
     }
   }
-  if (host.execution && review.size && !plan) denied.add("unavailable");
+  if ((host.execution || workbench && !denied.size) && review.size && !plan) denied.add("unavailable");
   if (host.execution ? !host.execution.check(key, cfg, facts, fingerprint({ descriptor, approval: plan?.scope }), plan?.scope, grant)
       : executionHeld(cfg, r.session)) denied.add("authority");
   const status: "deny" | "review" | "allow" = denied.size ? "deny" : review.size ? "review" : "allow";
@@ -286,7 +315,7 @@ function assess(host: ActionHost, key: string) {
     modes: sorted(policies.map(p => p.mode)),
   };
   return { cfg, descriptor: { ...descriptor, expiresAt: deadline,
-    ...(plan && { approval: plan.scope, grant }) }, summary, record: r, plan };
+    ...(plan && { approval: plan.scope, grant }) }, summary, record: r, plan, assistance };
 }
 
 const stopped = (reason: string) => ({
@@ -296,9 +325,9 @@ const stopped = (reason: string) => ({
 export function actionService(host: ActionHost) {
   function inspection(key: string, readable?: ReadonlySet<string>) {
     try {
-      const { cfg, descriptor, summary } = assess(host, key);
+      const { cfg, descriptor, summary, assistance } = assess(host, key);
       const activity = actionJournal(cfg, host.now).activity(fingerprint(descriptor.scope.workItem ?? null), readable);
-      return { view: { ...summary, ...activity }, descriptor };
+      return { view: { ...summary, ...activity }, descriptor, session: assistance?.session };
     } catch {
       return { view: { ...stopped("unavailable"), inherited: [], modes: [], evaluatedAt: 0, validUntil: new Date(0).toISOString() } };
     }
@@ -311,7 +340,7 @@ export function actionService(host: ActionHost) {
     const member = workspacePrincipal(host.load(), reader);
     if (member?.revision !== item.revision || !member?.repositories.some(r => r.repo === item.repo)) return;
     const readable = new Set(member.memberships.map(m => fingerprint(m.id)));
-    const { view, descriptor: current } = inspection(key, readable);
+    const { view, descriptor: current, session } = inspection(key, readable);
     if (current && (current.scope.repo !== item.repo || current.scope.binding !== item.revision ||
         policyWorkItem(current.scope.repo, "issue", current.scope.issue) !== item.workItem)) return;
     const label = (id?: string) => id && labels.get(id) || "—";
@@ -331,6 +360,8 @@ export function actionService(host: ActionHost) {
     const provenance = disclose ? current.sources.view : undefined;
     return {
       ...view, provenance, classification: provenance?.categories ?? [],
+      ...(disclose && session && session.sources.every(ref => host.visible(reader, ref)) &&
+        { assistance: assistanceView(session, label) }),
       calls: projectCalls(host, reader, item, labels, current?.sources.refs),
       user: label(current?.initiator.user), service: label(current?.service),
       provider: label(current?.inputs.provider), model: label(current?.inputs.model),
@@ -347,7 +378,7 @@ export function actionService(host: ActionHost) {
     let attempted = false;
     try {
       if (host.review) expireReviews(host, key);
-      const { cfg, descriptor: d, summary, record: r, plan } = assess(host, key);
+      const { cfg, descriptor: d, summary, record: r, plan, assistance } = assess(host, key, true);
       // Even a revoked actor's denial belongs to the original work item.
       // Keep all audience projects, never a grant inferred from the denial.
       const projects = d.scope.projects ?? activeWorkspace(cfg).map.projects
@@ -390,11 +421,12 @@ export function actionService(host: ActionHost) {
       if (host.execution && !host.execution.claim(key, references.request)) return claimed();
       if (plan?.kind === "exact" && !reviewStore(cfg.dataDir).claim(plan.scope, references.request))
         return claimed();
+      if (assistance && !assistance.usage.reserve()) return claimed();
       try { append({ ...references, at, type: "attempt" }); }
       catch (error) {
         return (error as NodeJS.ErrnoException).code === "EEXIST" ? claimed() : stopped("unavailable");
       }
-      const fresh = assess(host, key);
+      const fresh = assess(host, key, true);
       let result: Result = "stopped";
       if (fresh.cfg.dataDir === cfg.dataDir && fresh.summary.status === "allow" &&
           fingerprint(fresh.descriptor) === references.descriptor) {
