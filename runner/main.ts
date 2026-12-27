@@ -24,7 +24,7 @@ import { recordStatus } from "./events.ts";
 import { texts, projectLanguage } from "./language.ts";
 import {
   LEGACY, FACTORY_LOGIN, setFactoryLogin, stateFile, getState, setState, stageOf, setStage, comment, lastFactoryMarker,
-  reworksSinceApproval, humanCommentsSinceFactory, findPr, ownPrs, ensureStatusLabels,
+  reworksSinceApproval, humanCommentsSinceFactory, findPr, ownPrs, closedUnfinished, ensureStatusLabels,
 } from "./issues.ts";
 import { incidentIntake, heartbeat } from "./incidents.ts";
 import { ensureBoard, syncBoard } from "./board.ts";
@@ -223,8 +223,9 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
   };
 
   // Label entfernt oder Issue geschlossen → laufenden Job stoppen und als beendet erfassen
+  const kept = new Set<number>(); // a policy holds the run: its issue waits for that decision
   for (const c of containers.filter((c) => c.repo === repo && !openNumbers.has(c.issue))) await each(c.issue, async () => {
-    if (!containerGate(cfg, c).allowed) return;
+    if (!containerGate(cfg, c).allowed) { kept.add(c.issue); return; }
     log("job:stopped", { repo, issue: c.issue, reason: "Label entfernt oder Issue geschlossen" });
     if (c.running) await docker(["kill", c.name]);
     if (c.sessionId) await finish(cfg, { ...c, running: false, finishedAt: new Date().toISOString(), exitCode: 137 }, "Issue closed or detached", { stopped: true });
@@ -238,12 +239,12 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     if (legacy) await each(issue.number, () => setStage(cfg, repo, issue, legacy));
   }
 
-  // Review abgeschlossen: PR gemergt → Fertig
-  const closed: Issue[] = JSON.parse(await gh(["issue", "list", "-R", repo, "--label", "factory:review", "--state", "closed",
-    "--json", "number,title,body,url,labels,comments", "--limit", "20"]));
+  // PR gemergt → Fertig. Beim geschlossenen Issue zählt der Merge in jedem Status, auch vor dem Ende der Abnahme
+  const closed = (await closedUnfinished(repo)).filter((i) => !openNumbers.has(i.number) && !kept.has(i.number));
   const merged: Issue[] = [];
   for (const issue of [...closed, ...issues.filter((i) => stageOf(i) === "review")]) await each(issue.number, async () => {
     if (await findPr(repo, issue.number, "merged")) {
+      const before = stageOf(issue);
       if (containers.some(c => c.repo === repo && c.issue === issue.number && c.running && openNumbers.has(c.issue))) return;
       merged.push(issue);
       await setStage(cfg, repo, issue, "done");
@@ -252,7 +253,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
       for (const f of sessions(cfg).markMerged(repo, issue.number)) log("retention:error", { repo, issue: issue.number, ...f });
       rmSync(stateFile(cfg, repo, issue.number), { force: true });
       clearRequests(cfg, repo, issue.number);
-      log("job:done", { repo, issue: issue.number });
+      log("job:done", { repo, issue: issue.number, ...(before !== "review" && { before }) });
     }
   });
   // Status in features/INDEX.md: nach einem Merge gleich, sonst als Nachholen alle 30 Minuten
