@@ -26,9 +26,32 @@ Item readers see safe status and reasons. The timeline and individual redacted r
 
 Console access alone gives no access to project content. Run `node scripts/action-history.ts verify` for installation integrity, counts and any affected sequence range. To inspect interrupted work, append the existing opaque execution reference from [execution recovery](execution-recovery.md). The additional output is limited to status, time, reason, stop request and last confirmed effect. Keep diagnostics private.
 
+## When a change is noticed
+
+The runner and the admin each keep the history they have verified in memory and read only what was added since. The files and the witness remain the only authority. Nothing is written from memory.
+
+| Change to the receipts, the witness or the position | Noticed at the latest |
+| --- | --- |
+| New receipt from the runner, the admin or the assistant | On the next check in every process |
+| File added, removed or renamed, position rolled back, origin or witness replaced | On the next check, including every job gate check |
+| Older file overwritten in place | Before the next receipt is written, on the next read of receipts and on the next runner tick. In every process within one minute, on its next check. A job gate check until then answers from the verified copy, never from the changed file. |
+| Damage on the storage that leaves size and change time untouched | On the next complete verification |
+
+Any mismatch discards the copy and verifies the complete history again. If that fails, the affected work is held. The complete history is also verified when a process starts and once a day, on its next check. `node scripts/action-history.ts verify` always reads everything.
+
+Between complete verifications, a file counts as unchanged if its identity, size, owner, permissions and times are the same. Every check compares them for all files, except a job gate check that finds both folders unchanged and the last comparison less than a minute old. A comparison always rereads files changed within the last two seconds. Change times come from the file system. A witness on another machine needs a synchronized clock, and a mount that caches file attributes delays the third row by its cache time.
+
+Measured on Linux in a container, in milliseconds:
+
+| Receipts | Job gate check | First one after a new receipt | Read an item | Write a receipt | Complete verification |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 100 | 0.1 | 2 | 0.6 | 1 | 10 |
+| 1,000 | 0.1 | 5 | 3 | 4 | 43 |
+| 10,000 | 0.1 | 44 | 37 | 45 | 395 |
+
 ## Retention and deletion
 
-The runner checks retention on each tick. Reads filter expired receipts immediately, including activity projections and drill-downs. There is no separate receipt index to purge. To verify a change on an isolated host, pause the runner, run `verify` and review the effective days, retained count and number due. Run `node scripts/action-history.ts prune` and then `verify`. No client can set a cutoff or choose a range. Expect zero due, no pending erasure and a matching increase in the pruned count for newly authorized deletions.
+The runner checks retention on each tick. Reads filter expired receipts immediately, including activity projections and drill-downs. There is no separate receipt index to purge. A process drops an erased receipt from memory on its next check. To verify a change on an isolated host, pause the runner, run `verify` and review the effective days, retained count and number due. Run `node scripts/action-history.ts prune` and then `verify`. No client can set a cutoff or choose a range. Expect zero due, no pending erasure and a matching increase in the pruned count for newly authorized deletions.
 
 The witness keeps chained commitments, opaque replay and recovery keys and the time, policy and sequence ranges of approved deletions. It retains no copy of the deleted receipt. The host verifies this authorization before removing files. An interrupted deletion or a restored copy with the matching digest stays hidden. Run `prune` again to finish, even if retention has since returned to zero. Keep backups under a separate reviewed lifecycle. Pruning the live host cannot erase independent snapshots.
 

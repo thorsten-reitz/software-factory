@@ -120,94 +120,193 @@ export function initializeHistory(cfg: Config) {
 
 // Claims and proof of authorised pruning survive the receipt. The witness
 // keeps opaque one-way keys and ranges, never a second searchable history.
-function scan(cfg: Config) {
-  const witness = witnessPath(cfg);
+type Commit = Extract<Reference, { type: "commit" }>;
+type Stamp = { id: string; settled: boolean };
+type Verified = {
+  origin?: string; at: number; looked: number; pos: Position; lastPrune: { sequence: number; previous: string };
+  refs: Map<number, Commit>; once: Map<string, string | undefined>;
+  claims: Set<string>; outstanding: Map<string, string>; removed: Set<number>;
+  // Exactly what was read and verified, by sequence. Rows leave with their file.
+  heads: Map<number, string>; rows: Map<number, Entry>;
+  stamps: Map<string, Stamp>; witness?: Stamp; events?: Stamp;
+};
+const blank = (): Verified => ({
+  at: Date.now(), looked: Date.now(), pos: { sequence: 0, head: "" }, lastPrune: { sequence: 0, previous: "" }, refs: new Map(), once: new Map(),
+  claims: new Set(), outstanding: new Map(), removed: new Set(), heads: new Map(), rows: new Map(), stamps: new Map(),
+});
+// Each process keeps what it has verified itself. The files stay the only
+// authority: nothing is written from here, and any doubt starts from nothing.
+const verified = new Map<string, Verified>();
+
+// The change time moves with every write, rename, link and permission change.
+// A second write within the clock's resolution does not show, so a recent
+// stamp (or one from a clock that runs ahead) never counts as unchanged.
+function stamp(path: string): Stamp | undefined {
+  const s = lstatSync(path, { bigint: true, throwIfNoEntry: false });
+  return s && { id: [s.dev, s.ino, s.mode, s.uid, s.nlink, s.size, s.mtimeNs, s.ctimeNs].join(":"),
+    settled: Number((s.mtimeNs > s.ctimeNs ? s.mtimeNs : s.ctimeNs) / 1000000n) < Date.now() - 2000 };
+}
+const unchanged = (before: Stamp | undefined, now: Stamp | undefined) => !!before?.settled && before.id === now?.id;
+function freeze<T>(value: T): T {
+  if (value && typeof value === "object") Object.values(Object.freeze(value)).forEach(freeze);
+  return value;
+}
+
+function accept(s: Verified, n: number, ref: Reference) {
+  ensure(ref.previous === s.pos.head && ref.sequence === n);
+  if (ref.type === "commit") {
+    ensure(hash(ref.digest));
+    if (ref.once !== undefined) {
+      ensure(hash(ref.once) && !s.once.has(ref.once) && (ref.binding === undefined || hash(ref.binding)));
+      s.once.set(ref.once, ref.binding);
+    }
+    if (ref.claim) {
+      const { request, approval, effect } = ref.claim;
+      for (const key of [request, approval].filter(k => k !== undefined)) {
+        ensure(hash(key) && !s.claims.has(key));
+        s.claims.add(key);
+      }
+      if (effect) {
+        ensure(hash(effect) && !s.outstanding.has(effect));
+        s.outstanding.set(effect, request);
+      }
+    }
+    if (ref.release) {
+      const { effect, request } = ref.release;
+      ensure(hash(effect) && hash(request) && s.outstanding.get(effect) === request);
+      s.outstanding.delete(effect);
+    }
+    s.refs.set(n, ref);
+  } else {
+    ensure(ref.type === "prune" && time(ref.at) && historyDays(ref.days) > 0 && ref.ranges.length);
+    for (const { first, last } of ref.ranges) {
+      ensure(Number.isSafeInteger(first) && Number.isSafeInteger(last) && first > 0 && first <= last && last < n);
+      for (let i = first; i <= last; i++) {
+        ensure(s.refs.has(i) && !s.removed.has(i));
+        s.removed.add(i);
+      }
+    }
+    s.lastPrune = { sequence: n, previous: ref.previous };
+  }
+  s.pos = { sequence: n, head: fingerprint(ref) };
+  s.heads.set(n, s.pos.head);
+}
+function entry(dir: string, n: number, ref: Commit) {
+  const row = read<Entry>(join(dir, slot(n)));
+  ensure(row.receipt.sequence === n && row.previous === ref.previous && fingerprint(row) === ref.digest);
+  validate(row.receipt);
+  return freeze(row);
+}
+
+// Verify everything that `s` does not hold yet, and that the rest is still in
+// place. With an empty `s` that is the complete history. `quick` relies on the
+// two folders for older files, so it does not notice one overwritten in place.
+// It still answers from the verified copy, and `scan` limits it to one minute.
+function verify(cfg: Config, key: string, s: Verified, quick: boolean) {
+  const witness = witnessPath(cfg), dir = events(cfg), fresh = s.origin === undefined;
   ensure(directory(witness));
   const origin = read<Position>(join(witness, "origin"));
-  ensure(origin.sequence === 0 && hash(origin.head));
+  ensure(origin.sequence === 0 && hash(origin.head) && (fresh || origin.head === s.origin));
   let local: Position;
   try {
     local = read<Position>(position(cfg));
     ensure(Number.isSafeInteger(local.sequence) && local.sequence >= 0 && hash(local.head));
   } catch { throw new Damage(0); }
-  const refs = new Map<number, Extract<Reference, { type: "commit" }>>();
-  const once = new Map<string, string | undefined>();
-  const claims = new Set<string>(), outstanding = new Map<string, string>(), removed = new Set<number>();
-  const files = readdirSync(witness).filter(name => name !== "origin").sort();
-  let { head, sequence } = origin;
-  let lastPrune = 0;
-  for (const name of files) {
-    const n = ++sequence;
-    try {
-      ensure(name === slot(n));
-      const ref = read<Reference>(join(witness, name));
-      ensure(ref.previous === head && ref.sequence === n);
-      if (ref.type === "commit") {
-        ensure(hash(ref.digest));
-        if (ref.once !== undefined) {
-          ensure(hash(ref.once) && !once.has(ref.once) && (ref.binding === undefined || hash(ref.binding)));
-          once.set(ref.once, ref.binding);
-        }
-        if (ref.claim) {
-          const { request, approval, effect } = ref.claim;
-          for (const key of [request, approval].filter(k => k !== undefined)) {
-            ensure(hash(key) && !claims.has(key));
-            claims.add(key);
-          }
-          if (effect) {
-            ensure(hash(effect) && !outstanding.has(effect));
-            outstanding.set(effect, request);
-          }
-        }
-        if (ref.release) {
-          const { effect, request } = ref.release;
-          ensure(hash(effect) && hash(request) && outstanding.get(effect) === request);
-          outstanding.delete(effect);
-        }
-        refs.set(n, ref);
-      } else {
-        ensure(ref.type === "prune" && time(ref.at) && historyDays(ref.days) > 0 && ref.ranges.length);
-        for (const { first, last } of ref.ranges) {
-          ensure(Number.isSafeInteger(first) && Number.isSafeInteger(last) && first > 0 && first <= last && last < n);
-          for (let i = first; i <= last; i++) {
-            ensure(refs.has(i) && !removed.has(i));
-            removed.add(i);
-          }
-        }
-        lastPrune = n;
-      }
-      head = fingerprint(ref);
-    } catch { throw new Damage(n, Math.max(n, files.length, local.sequence)); }
+  if (fresh) {
+    s.origin = origin.head;
+    s.pos = origin;
   }
+  function restamp(path: string, check: () => void) {
+    const now = stamp(path);
+    if (!fresh && unchanged(s.stamps.get(path), now)) return;
+    check();
+    s.stamps.set(path, now!);
+  }
+
+  const before = s.pos.sequence, folder = stamp(witness);
+  let total = before;
+  if (!unchanged(s.witness, folder) || local.sequence !== before) {
+    const files = readdirSync(witness).filter(name => name !== "origin").sort();
+    total = files.length;
+    if (!fresh) {
+      // Another process may be between its files. Look before changing `s`.
+      ensure(total >= before && files.slice(0, before).every((name, i) => name === slot(i + 1)));
+      ensure(total === local.sequence || total === local.sequence + 1 &&
+        read<Reference>(join(witness, slot(total))).type === "prune");
+      ensure(total === before || !exists(join(dir, slot(total + 1))));
+      if (total > before) verified.delete(key);
+    }
+    for (let n = before + 1; n <= total; n++) {
+      try {
+        ensure(files[n - 1] === slot(n));
+        restamp(join(witness, slot(n)), () => accept(s, n, read<Reference>(join(witness, slot(n)))));
+      } catch { throw new Damage(n, Math.max(n, total, local.sequence)); }
+    }
+  }
+  const { sequence, head } = s.pos;
   // Publishing a prune authorisation precedes erasure. A crash immediately
   // after that publication is recoverable without trusting the local copy.
-  const interrupted = sequence > 0 && lastPrune === sequence && local.sequence === sequence - 1 &&
-    local.head === read<Reference>(join(witness, slot(sequence))).previous;
+  const interrupted = sequence > 0 && s.lastPrune.sequence === sequence && local.sequence === sequence - 1 &&
+    local.head === s.lastPrune.previous;
   if (!interrupted && (sequence !== local.sequence || head !== local.head))
     throw new Damage(Math.min(sequence, local.sequence) + (sequence === local.sequence ? 0 : 1), Math.max(sequence, local.sequence));
 
-  const dir = events(cfg);
-  const names = new Set(directory(dir) ? readdirSync(dir) : []);
-  const rows: Entry[] = [], purge: number[] = [];
-  for (const [n, ref] of refs) {
-    const name = slot(n), present = names.delete(name);
-    if (!present && removed.has(n)) continue;
-    if (!present) {
-      let last = n;
-      for (const i of refs.keys()) if (i > n && !removed.has(i) && !names.has(slot(i))) last = i;
-      throw new Damage(n, last);
+  const shelf = stamp(dir);
+  if (fresh || sequence !== before || (shelf || s.events) && !unchanged(s.events, shelf)) {
+    const names = new Set(directory(dir) ? readdirSync(dir) : []);
+    for (const [n, ref] of s.refs) {
+      const name = slot(n), present = names.delete(name);
+      if (!present && s.removed.has(n)) {
+        s.rows.delete(n);
+        s.stamps.delete(join(dir, name));
+        continue;
+      }
+      if (!present) {
+        let last = n;
+        for (const i of s.refs.keys()) if (i > n && !s.removed.has(i) && !names.has(slot(i))) last = i;
+        throw new Damage(n, last);
+      }
+      if (s.rows.has(n)) continue;
+      try { restamp(join(dir, name), () => s.rows.set(n, entry(dir, n, ref))); }
+      catch { throw new Damage(n); }
     }
-    try {
-      const row = read<Entry>(join(dir, name));
-      ensure(row.receipt.sequence === n && row.previous === ref.previous && fingerprint(row) === ref.digest);
-      validate(row.receipt);
-      if (removed.has(n)) purge.push(n);
-      else rows.push(row);
-    } catch { throw new Damage(n); }
+    if (names.size) throw new Damage(sequence + 1, sequence + names.size);
   }
-  if (names.size) throw new Damage(sequence + 1, sequence + names.size);
-  if (exists(join(witness, slot(sequence + 1)))) throw Error("History changed");
-  return { rows, pos: { sequence, head }, once, claims, outstanding, removed, purge, interrupted };
+  // A new receipt changes both folders. So does an exchanged older file.
+  if (!fresh && (!quick || s.witness?.id !== folder?.id || s.events?.id !== shelf?.id)) {
+    for (const [n, expected] of s.heads) restamp(join(witness, slot(n)), () =>
+      ensure(fingerprint(read(join(witness, slot(n)))) === expected));
+    for (const n of s.rows.keys()) restamp(join(dir, slot(n)), () => entry(dir, n, s.refs.get(n)!));
+  }
+  if (fresh && exists(join(witness, slot(sequence + 1)))) throw Error("History changed");
+  if (!quick) s.looked = Date.now();
+  s.witness = folder;
+  s.events = shelf;
+  return interrupted;
+}
+
+// `patient` leaves a doubt about a kept copy to the caller, which waits for a
+// writer to finish. Otherwise the complete history is verified at once.
+function scan(cfg: Config, quick = false, patient = false) {
+  const key = resolve(cfg.dataDir);
+  let s = verified.get(key), interrupted: boolean | undefined;
+  if (s && Math.abs(Date.now() - s.looked) >= 60000) quick = false;
+  // Unreported changes on the storage itself have no stamp. Reread them daily.
+  if (s && !quick && Math.abs(Date.now() - s.at) >= day) s = undefined;
+  if (s) {
+    try { interrupted = verify(cfg, key, s, quick); }
+    catch (error) { if (patient && verified.has(key)) throw error; }
+  }
+  if (!s || interrupted === undefined) {
+    verified.delete(key);
+    s = blank();
+    interrupted = verify(cfg, key, s, false);
+  }
+  verified.set(key, s);
+  const { pos, once, claims, outstanding, removed } = s, kept = quick ? [] : [...s.rows];
+  return { pos, once, claims, outstanding, removed, interrupted,
+    rows: kept.filter(([n]) => !removed.has(n)).map(([, row]) => row),
+    purge: kept.filter(([n]) => removed.has(n)).map(([n]) => n) };
 }
 
 // The admin page and the runner share this history. Another process holding
@@ -228,12 +327,13 @@ function exclusive<T>(cfg: Config, fn: () => T) {
 }
 // For readers without the lock. A receipt, its commitment and the position are
 // three files: a scan that meets a writer between them is repeated.
-function settledScan(cfg: Config) {
-  for (let left = 5; ; left--) {
-    const before = exists(lockPath(cfg));
-    try { return scan(cfg); }
+function settledScan(cfg: Config, quick = false) {
+  const until = performance.now() + 500;
+  for (let first = true; ; first = false) {
+    const before = exists(lockPath(cfg)), late = performance.now() >= until;
+    try { return scan(cfg, quick, first || before && !late); }
     catch (error) {
-      if (!left || (!before && !exists(lockPath(cfg)) && left < 5)) throw error;
+      if (!first && (late || !before && !exists(lockPath(cfg)))) throw error;
       pause(20);
     }
   }
@@ -290,7 +390,7 @@ function append(cfg: Config, input: Input, event?: ActionEvent, once?: string, b
 
 export function hasReceipt(cfg: Config, once: string, binding?: string) {
   ensure(hash(once));
-  const state = settledScan(cfg);
+  const state = settledScan(cfg, true);
   return state.once.has(once) && (binding === undefined || state.once.get(once) === binding);
 }
 export function appendReceipt(cfg: Config, input: Input, once?: string, binding?: string) {
@@ -384,7 +484,8 @@ export function sweepHistory(cfg: Config, unavailable: () => void) {
 }
 
 // Keep #178 activity, review and owner controls on the same verified read.
-// No separate unpruned index, dashboard snapshot or receipt cache.
+// No separate unpruned index or dashboard snapshot. The verified copy above
+// answers only after the files were checked again.
 export function actionEvents(cfg: Config, item: string, now: number) {
   return current(cfg, now).retained.flatMap(({ receipt, previous, ...event }) =>
     receipt.item === item && event.type !== "lifecycle" ? [event as ActionEvent] : []);
