@@ -12,8 +12,9 @@ import { currentConfig, type Config } from "./config.ts";
 import { results, type Change, type Check, type Context, type EngineeringHost,
   type Execution, type Fact, type Observation } from "./engineering-contract.ts";
 import { validOrigin } from "./engineering-origin.ts";
-import { executionItem, sessionReadable } from "./execution-scope.ts";
+import { executionItem } from "./execution-scope.ts";
 import { fingerprint } from "./security-action-storage.ts";
+import { engineeringReadable } from "./supervised-pickup.ts";
 import { sessionStore } from "./workbench-session-store.ts";
 
 const service = fingerprint("factory-engineering-observation/v1");
@@ -239,9 +240,9 @@ export function engineeringHistory(host: EngineeringHost, login: string) {
     return entries.flatMap(entry => {
       const { reference, observation: o } = entry;
       const { origin, pr } = o.change, { execution: e } = o.check;
-      if (!origin.projects.every(p => memberships.includes(p)) || origin.project !== project ||
+      if (origin.project !== project ||
           origin.generation !== context.change.origin.generation || !verified(history, entry) ||
-          !sessionReadable(cfg, { sessionId: e.session, repo: issue.repo, issue: issue.number }, project, memberships) ||
+          !engineeringReadable(cfg, origin, e, memberships) ||
           host.visible(reader.login, reference) !== true) return [];
       const fact = facts.find(f => f.reference === reference);
       return [{ reference, route: origin.route, handover: origin.handover, specification: origin.specification.pin,

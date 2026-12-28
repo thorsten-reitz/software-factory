@@ -27,11 +27,12 @@ const files = {
 };
 
 export async function checkoutFixture(t: TestContext, phase: Phase = "build",
-    configure?: (profile: CheckoutProfile) => void) {
-  const { repository, commit } = checkoutRepository(t, { ...files, "private/scenarios.txt": "PRIVATE_SCENARIO",
+    configure?: (profile: CheckoutProfile) => void, source = files, setup?: string) {
+  const { repository, commit } = checkoutRepository(t, { ...source, ...(setup && { ".factory/setup.json": setup }),
+    "private/scenarios.txt": "PRIVATE_SCENARIO",
     "other/roads.cjs": "OTHER_PROJECT", ".env": "PRIVATE_CREDENTIAL" });
   const grantRevision = fingerprint("reviewed-acl");
-  const f = await pickupFixture(t, commit, grantRevision);
+  const f = await pickupFixture(t, commit, grantRevision, source[spec]);
   const { cfg, pickup, issue, revision, planPickup, worker } = f;
   const { repo, repoId, number } = issue, projects = ["off-engine", "off-portal"];
   const registration = { provider: "off-example", model: "engineer", destination: "off-recording",
@@ -41,7 +42,7 @@ export async function checkoutFixture(t: TestContext, phase: Phase = "build",
     destinations: [registration.destination], audiences: [registration.audience] };
   const profile: CheckoutProfile = {
     phase, repo, repoId, commit, grantRevision, maxCalls: 6, maxBytes: 100000,
-    files: Object.entries(files).map(([path, content]) => ({ path, source: sourceRecord({
+    files: Object.entries(source).map(([path, content]) => ({ path, source: sourceRecord({
       id: fileId(repoId, path), revision: commit, scope: { repo, issue: number, projects },
       authority: "off-source", handling, content,
     }) })),
@@ -50,7 +51,7 @@ export async function checkoutFixture(t: TestContext, phase: Phase = "build",
       bindingRevision: revision, project, projectRevision: "FOSS:1", repo,
       workItem: policyWorkItem(repo, "issue", number), measure: { id: "FOSS-DISCLOSURE", revision: 1 },
       at: f.now(), reviewer: "author", source: "disclosure-review", kind: "manual-review", result: "passed",
-      inputs: { ...registration, sourceRevision: commit, payloadDigest: digest(prompt), operation: "model" },
+      inputs: { ...registration, sourceRevision: commit, payloadDigest: digest(source[spec]), operation: "model" },
     })) },
   };
   configure?.(profile);
@@ -80,5 +81,5 @@ export async function checkoutFixture(t: TestContext, phase: Phase = "build",
   }
   decision.worker = worker.revision = checkoutRevision(profile);
   const lease = start(phase);
-  return { ...f, checkout: host, profile, lease, receiver, rights, review: access };
+  return { ...f, checkout: host, profile, lease, receiver, rights, review: access, start, repository };
 }

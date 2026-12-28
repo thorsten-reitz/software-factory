@@ -62,13 +62,15 @@ function observe(a: Authority, execution: Execution, tool: string, result: Resul
 // One disposable checkout per started attempt. A second driver, including
 // one recovering a lost reply, must reconcile the witnessed record first.
 export async function runCheckout(host: CheckoutHost, owner: Lease,
-    next: (previous?: ToolReply) => unknown): Promise<CheckoutResult> {
+    next: (previous?: ToolReply) => unknown, brief?: string): Promise<CheckoutResult> {
   let tree: ReturnType<typeof prepareTree> | undefined;
   try {
     const lease = structuredClone(owner), { execution } = lease;
     const start = checkoutAuthority(host, lease, false);
     if (!start || (start.profile.test && !sandboxAvailable(start.profile.test))) return held;
     const { cfg, origin, profile, worker, repository, receiver, actor } = start;
+    if (profile.build ? profile.phase !== "build" || !brief || digest(brief) !== profile.build.brief :
+        brief !== undefined) return held;
     const { issue } = origin;
     const binding = fingerprint([origin, execution, worker]);
     const journal = sessionStore<Checkpoint>(cfg, checkoutKey(execution));
@@ -84,8 +86,12 @@ export async function runCheckout(host: CheckoutHost, owner: Lease,
     }
     if (!authority()) return held;
     tree = prepareTree(repository, profile.commit, profile.files.map(f => f.path));
+    const actual = tree.snapshot();
+    if (profile.files.some(f => digest(actual[f.path]) !== f.source.fingerprint)) return held;
+    // Check the complete reviewed source before replacing it with the
+    // permitted projection. Neither a read nor a test can see the original.
+    if (brief !== undefined) tree.write(origin.specification.path, brief);
     const initial = tree.snapshot();
-    if (profile.files.some(f => digest(initial[f.path]) !== f.source.fingerprint)) return held;
     const operations: string[] = [];
     let reply: ToolReply | undefined;
     for (;;) {

@@ -19,6 +19,10 @@ export type CheckoutProfile = {
   repo: string; repoId: string; commit: string; phase: Execution["phase"]; grantRevision: string;
   files: { path: string; source: ProvenanceRecord }[];
   edits: string[]; test?: TestCommand;
+  build?: {
+    brief: string; setup: string; scanner: string; image: string; timeoutMs: number;
+    checks: { name: string; path: string }[];
+  };
   model?: { registration: Registration; path: string; disclosure: Evidence[] };
   maxCalls: number; maxBytes: number;
 };
@@ -104,5 +108,6 @@ export function checkoutAuthority(host: CheckoutHost, lease: Lease, registered =
       provenance.handling.categories.some(c => c !== "public" && c !== "synthetic") ||
       provenance.handling.obligations.length) return;
   return { cfg, origin, worker, profile, repository, receiver, record, actor, revision, access, until,
+    prior: run.prior, dependencies: run.dependencies,
     lineage, handling: provenance.handling };
 }

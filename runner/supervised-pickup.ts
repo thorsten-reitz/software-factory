@@ -7,12 +7,12 @@ import { join } from "node:path";
 import { workspacePrincipal } from "../admin/workspace-access.ts";
 import { projectGenerations } from "../admin/workspace-store.ts";
 import { witnessPath } from "./action-history.ts";
-import { sessionKey } from "./agent-limits.ts";
+import { registration, sessionKey } from "./agent-limits.ts";
 import { currentConfig, type Config } from "./config.ts";
 import { containerIssue, containerName, heldUntil, stopRequests } from "./control.ts";
 import type { Execution } from "./engineering-contract.ts";
 import type { EngineeringOrigin } from "./engineering-origin.ts";
-import { sessionReadable } from "./execution-scope.ts";
+import { sessionReadable, supervision } from "./execution-scope.ts";
 import { handoverHeld } from "./handover-store.ts";
 import { limitUntil } from "./limit.ts";
 import { draining } from "./migration-host.ts";
@@ -21,7 +21,7 @@ import { inventoryDecision } from "./recovery.ts";
 import { fingerprint } from "./security-action-storage.ts";
 import { sessionStore } from "./workbench-session-store.ts";
 
-type Outcome = "passed" | "failed" | "rework" | "clarification";
+type Outcome = "passed" | "failed" | "rework" | "clarification" | "waiting";
 type Job = {
   origin: EngineeringOrigin; execution: Execution; decision: string; previous?: string;
   requested: number; capacityWait?: true; owner?: { key: string; until: number; reattached: boolean }; started?: number;
@@ -145,7 +145,7 @@ function owned(host: PickupHost, lease: Lease) {
   const q = queue(s.cfg), job = q.latest(s.origin.handover);
   if (!job || !active(job) || !same(job, s) || !job.owner || job.owner.until <= Date.now() ||
       job.owner.key !== fingerprint(lease.token) || fingerprint(job.execution) !== fingerprint(lease.execution)) return;
-  return { cfg: s.cfg, q, job, worker: s.decision.worker };
+  return { cfg: s.cfg, q, job, worker: s.decision.worker, dependencies: s.decision.dependencies };
 }
 
 // Host-only capability check. A view, session id or expired lease cannot
@@ -155,7 +155,9 @@ export function runningPickup(host: PickupHost, lease: Lease) {
   if (!state) return;
   const { cfg, job, worker } = state;
   if (!job.started || pause(cfg, job) || !enrolled(cfg, job)) return;
-  return { cfg, origin: job.origin, worker, until: job.owner!.until };
+  const prior = state.q.jobs.filter(j => j.origin.handover === job.origin.handover && j.confirmed)
+    .map(j => ({ execution: j.execution, ...j.confirmed! }));
+  return { cfg, origin: job.origin, worker, until: job.owner!.until, prior, dependencies: state.dependencies };
 }
 
 // Enrol through the same witnessed session boundary as #182. Even a fresh
@@ -185,7 +187,7 @@ export function startPickup(host: PickupHost, lease: Lease): boolean {
 
 export function completePickup(host: PickupHost, lease: Lease, outcome: Outcome, reference: string) {
   try {
-    if (!["passed", "failed", "rework", "clarification"].includes(outcome) ||
+    if (!["passed", "failed", "rework", "clarification", "waiting"].includes(outcome) ||
         typeof reference !== "string" || !/^[a-f0-9]{64}$/.test(reference)) return false;
     const state = owned(host, lease);
     if (!state || !state.job.started || pause(state.cfg, state.job) === "stopped" ||
@@ -257,6 +259,21 @@ export function schedulePickups(cfg: Config, slots: { free: number; held: boolea
   }
 }
 
+// A checkout registers a limits grant without creating a dispatcher run.
+// Only a matching witnessed pickup can account for that registration.
+// Keep dispatcher-owned sessions subject to their full lineage checks.
+export function engineeringReadable(cfg: Config, origin: EngineeringOrigin, execution: Execution, memberships: string[]) {
+  const { issue, projects, project } = origin, { session } = execution;
+  if (!projects.every(p => memberships.includes(p))) return false;
+  const grant = registration(cfg, sessionKey(session));
+  if (!grant || origin.route !== "recording" || supervision(cfg, session, true) !== "free")
+    return sessionReadable(cfg, { sessionId: session, repo: issue.repo, issue: issue.number }, project, memberships);
+  const job = queue(cfg).jobs.find(j => j.execution.session === session);
+  return !!job?.started && !grant.parent && grant.repo === issue.repo && grant.issue === issue.number &&
+    fingerprint(grant.owner.toLowerCase()) === origin.actor && fingerprint(job.origin) === fingerprint(origin) &&
+    fingerprint(job.execution) === fingerprint(execution) && enrolled(cfg, job);
+}
+
 // A scoped read does not enqueue, claim, reattach, renew or start anything.
 export function pickupView(host: PickupHost, login: string) {
   try {
@@ -265,13 +282,12 @@ export function pickupView(host: PickupHost, login: string) {
     const { cfg, request, pin } = item;
     const q = queue(cfg), job = q.latest(request);
     if (!job || job.origin.specification.pin !== pin) return;
-    const { project, generation, projects, issue } = job.origin;
+    const { project, generation, issue } = job.origin;
     const member = workspacePrincipal(cfg, login);
     if (!member || !member.repositories.some(r => r.repo === issue.repo && r.projects.includes(project)) ||
         projectGenerations(cfg, member.revision).get(project) !== generation ||
-        !projects.every(p => member.memberships.some(m => m.id === p)) ||
-        !sessionReadable(cfg, { sessionId: job.execution.session, repo: issue.repo, issue: issue.number },
-          project, member.memberships.map(m => m.id)) || host.visible(member.login) !== true) return;
+        !engineeringReadable(cfg, job.origin, job.execution, member.memberships.map(m => m.id)) ||
+        host.visible(member.login) !== true) return;
     const selected = selection(host);
     const last = q.jobs.findLast(j => j.origin.handover === request && j.confirmed);
     let reason: Reason | undefined;
@@ -288,6 +304,9 @@ export function pickupView(host: PickupHost, login: string) {
       reason === "dependency" ? "dependency" : reason === "recovery" && job.owner?.reattached ? "operator" :
       reason === "recovery" || reason === "capacity" ? "runner" :
       reason ? "operator" : job.confirmed?.outcome === "clarification" ? "owner" :
+      job.confirmed?.outcome === "waiting" ? "dependency" :
+      job.execution.phase === "check" && job.confirmed?.outcome === "passed" ? "builder" :
+      job.execution.phase === "check" && job.confirmed?.outcome === "failed" ? "author" :
       job.confirmed ? "reviewer" : job.owner ? "worker" : "runner";
     return { state, reason, next, route: job.origin.route, requested: job.requested,
       ...job.execution, previous: job.previous, started: job.started,

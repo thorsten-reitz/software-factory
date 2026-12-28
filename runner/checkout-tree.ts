@@ -77,6 +77,15 @@ function objects(repository: string, commit: string, home: string, files: Set<st
   return entries;
 }
 
+// The verifier reads this single control file from the parent. It is never
+// mounted in the worker, executed as a script or replaced by an edit.
+export function verificationSetup(repository: string, commit: string) {
+  const path = ".factory/setup.json";
+  const home = mkdtempSync(join(realpathSync.native(tmpdir()), "sf-setup-"));
+  try { return objects(repository, commit, home, new Set([path])).get(path)!.value; }
+  finally { rmSync(home, { recursive: true, force: true }); }
+}
+
 export function prepareTree(repository: string, commit: string, paths: readonly string[]) {
   let home: string;
   try { home = mkdtempSync(join(realpathSync.native(tmpdir()), "sf-checkout-")); }

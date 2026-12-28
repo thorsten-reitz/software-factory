@@ -2,6 +2,7 @@
 // GitHub, credential or publication adapter on the engineering tool surface.
 import { scan } from "./archive-files.ts";
 import { runIsolatedTest } from "./checkout-sandbox.ts";
+import type { TestCommand } from "./checkout-sandbox.ts";
 import type { Authority, CheckoutProfile } from "./checkout-scope.ts";
 import type { prepareTree } from "./checkout-tree.ts";
 import type { Execution } from "./engineering-contract.ts";
@@ -33,11 +34,21 @@ export function approvedCall(input: unknown, profile: CheckoutProfile): Call | u
   }
 }
 
+export function verificationCommand(profile: CheckoutProfile, name: string): TestCommand | undefined {
+  const plan = profile.build, check = plan?.checks.find(c => c.name === name);
+  if (!plan || !check || profile.phase !== "build" || !profile.files.some(f => f.path === check.path) ||
+      profile.edits.includes(check.path)) return;
+  return { image: plan.image, timeoutMs: plan.timeoutMs,
+    argv: ["/usr/local/bin/node", "--test", "--test-reporter=tap", check.path] };
+}
+
 type Tree = ReturnType<typeof prepareTree>;
 export async function dispatchTool(authority: Authority, execution: Execution, tree: Tree, call: Call,
-    index: number, current: () => boolean) {
+    index: number, current: () => boolean, verification?: { name: string; revision: string }) {
   const { cfg, actor, origin, revision, profile, until, handling, lineage, worker } = authority;
-  const { issue, projects, project } = origin, { repo, commit, grantRevision, model, test } = profile;
+  const { issue, projects, project } = origin, { repo, commit, grantRevision, model } = profile;
+  const test = verification ? verificationCommand(profile, verification.name) : profile.test;
+  if (verification && (call.tool !== "test" || !test)) return;
   const { phase, session, attempt } = execution;
   const before = tree.snapshot(), input = fingerprint(before);
   const path = call.tool === "model" ? model!.path : call.tool !== "test" ? call.path : undefined;
@@ -46,12 +57,12 @@ export async function dispatchTool(authority: Authority, execution: Execution, t
   const target = call.tool === "model" ? model!.registration : undefined;
   // Request exact, pre-reviewed source bytes only. Edits, tool logs and
   // repository instructions cannot add attachments or enter this envelope.
-  const body = target ? before[model!.path] : canonicalJSON(call.tool === "test" ? { input, test } :
+  const body = target ? before[model!.path] : canonicalJSON(call.tool === "test" ? { input, test, revision: verification?.revision } :
     call.tool === "edit" ? call : { path, content: before[path!] });
   const args = call.tool === "test" ? canonicalJSON(test) : undefined;
   const request = fingerprint([worker, attempt, index, operation, input, digest(body)]);
   const record: ActionRecord = {
-    request, session, attempt, correlation: origin.handover, service: "engineering-worker",
+    request, session, attempt, correlation: origin.handover, service: verification ? "engineering-verifier" : "engineering-worker",
     initiator: { user: actor }, project, repo, issue: issue.number, binding: revision, sourceRevision: commit,
     operation, payload: Buffer.from(body),
     ...(target && { provider: target.provider, model: target.model, destination: target.destination, audience: target.audience }),
@@ -79,6 +90,7 @@ export async function dispatchTool(authority: Authority, execution: Execution, t
   const valid = () => current() && fingerprint(tree.snapshot()) === input && usage().available;
   let reply: ToolReply | undefined;
   let receipt: string | undefined;
+  let report: string | undefined;
   const startedAt = Date.now();
   const host = { load: () => cfg, now: Date.now };
   const service = actionService({
@@ -110,7 +122,9 @@ export async function dispatchTool(authority: Authority, execution: Execution, t
           return { resultRef: receipt };
         }
         case "test": {
-          const { status } = await runIsolatedTest(tree.root, test!, valid);
+          const { status, output } = await runIsolatedTest(tree.root, test!, valid, !!verification);
+          if (verification && !output) return "stopped";
+          report = output;
           if (status !== "passed" && status !== "failed") return "stopped";
           reply = { status };
           return "observed";
@@ -123,5 +137,5 @@ export async function dispatchTool(authority: Authority, execution: Execution, t
       result.outcome !== (call.tool === "edit" ? "changed" : "observed")) return;
   if (target && (!receipt || reply.status !== "ok" || !reply.content ||
       !verifiedModelResult(host, record, { type: "completed", receipt, result: { text: reply.content } }))) return;
-  return { request, reply, input, startedAt, output: fingerprint(tree.snapshot()) };
+  return { request, reply, input, startedAt, output: fingerprint(tree.snapshot()), report };
 }
