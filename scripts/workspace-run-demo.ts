@@ -48,6 +48,19 @@ export function workbenchServer(login: "owner" | "author", { domain, endpoint, h
   const writes = login === "author" ? ["/workspace/review"] :
     ["/workspace/document", "/workspace/context", "/workspace/assistant", endpoint];
   if (login === "owner" && endpoint === "/workspace/run") writes.push("/workspace/stop");
+  return workspaceServer(login, domain, writes, async request => {
+    const response = await handle(request);
+    if (loseReply && request.method === "POST" && new URL(request.url).pathname === endpoint && response.ok) {
+      loseReply = false;
+      return new Response(null, { status: 503 });
+    }
+    return response;
+  });
+}
+
+// Synthetic walkthroughs only. Admission, login and the POST allowlist
+// belong to the local test server, never to the incoming request.
+export function workspaceServer(login: string, domain: string, writes: string[], handle: Walkthrough["handle"]) {
   const server = createServer(async (req, res) => {
     try {
       const address = server.address();
@@ -71,10 +84,6 @@ export function workbenchServer(login: "owner" | "author", { domain, endpoint, h
         }
       } else if (req.method !== "GET") return res.writeHead(403).end();
       const response = await handle(new Request(url, { method: req.method, headers, body }));
-      if (loseReply && req.method === "POST" && url.pathname === endpoint && response.ok) {
-        loseReply = false;
-        return res.writeHead(503).end();
-      }
       res.writeHead(response.status, Object.fromEntries(response.headers)).end(Buffer.from(await response.arrayBuffer()));
     } catch { res.writeHead(500).end(); }
   });

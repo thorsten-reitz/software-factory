@@ -5,6 +5,7 @@ import { pickupOccupancy, schedulePickups, stopPickups } from "./supervised-pick
 import { recheckExecutions } from "./execution-runner.ts";
 import { sweepHistory } from "./action-history.ts";
 import { processLimits } from "./agent-limits.ts";
+import { pollContextSources } from "./context-watch-access.ts";
 import { appFor } from "./github-app.ts";
 // Software Factory – Runner
 // Läuft dauerhaft auf dem Server. Holt GitHub Issues mit dem Label "factory",
@@ -591,7 +592,7 @@ async function settled(cfg: Config): Promise<boolean> {
   return true;
 }
 
-const ticking = new Set<string>(), activating = new Set<string>();
+const ticking = new Set<string>(), activating = new Set<string>(), watching = new Set<string>();
 async function tick(cfg: Config, pickups: readonly PickupHost[] = []) {
   if (ticking.has(cfg.dataDir)) return;
   // A session is being activated, or an activation was cut off (#103): schedule nothing until its folder is gone
@@ -602,6 +603,12 @@ async function tick(cfg: Config, pickups: readonly PickupHost[] = []) {
     return;
   }
   activating.delete(scratch);
+  // A slow context-only installation must not delay container supervision.
+  if (cfg.contextSources && !watching.has(cfg.dataDir) && !draining(cfg, false)) {
+    watching.add(cfg.dataDir);
+    void pollContextSources(cfg).catch(() => log("context:watch-unavailable"))
+      .finally(() => watching.delete(cfg.dataDir));
+  }
   ticking.add(cfg.dataDir);
   try { await runTick(cfg, pickups); } finally { ticking.delete(cfg.dataDir); }
 }
@@ -700,7 +707,7 @@ async function runTick(cfg: Config, pickups: readonly PickupHost[]) {
     // A held, stopped container cannot be finished through the old route.
     // Let settled() carry its unresolved reservation into migration review.
     const pending = containers.some(c => c.running || containerGate(cfg, c).allowed) || pickupOccupancy(cfg) > 0;
-    if (!pending && !improving && triage?.running === 0 && await settled(cfg)) draining(cfg, true);
+    if (!pending && !watching.has(cfg.dataDir) && !improving && triage?.running === 0 && await settled(cfg)) draining(cfg, true);
     return;
   }
   settling.delete(cfg.dataDir);

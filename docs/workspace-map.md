@@ -8,6 +8,8 @@ Run `sudo factory-admin workspace routes` before and after a map change to compa
 
 Use [delivery plans](project-deliveries.md) to describe a release or outcome in an existing project. Editing a plan leaves the reviewed map and policy adoption unchanged.
 
+Use [Common Context watches](context-watches.md) to connect a reviewed Markdown source to the organisation or an offering. Explicitly authorised readers and maintainers can open Common Context before a project exists. The watch does not enrol repositories or grant project access.
+
 ## Try the synthetic example
 
 The [example map](../workspace-map.example.json) uses two projects with the same display name, a shared repository and a third project without an offering. Use a disposable host configuration for the walkthrough. **Never enable the example accounts on a live host.** This exercise uses the same entry point as `factory-admin workspace` and makes no GitHub calls. Run it from the checkout on a host with Bun and jq.
@@ -102,7 +104,7 @@ Before rolling back to a version that predates these optional map fields, activa
 
 ## Use My Work
 
-Open `/workspace` as a project member. Operators still land in the console at `/` and need their own project grant to switch to the workspace.
+Open `/workspace` as a project member. Operators still land in the console at `/` and need their own project grant to see project work.
 
 **Decisions** combines eligible work across every permitted project. The default order is incidents and critical failures, clarifications, failed or interrupted work, reviews, then routine dependency updates. Older decisions come first within each priority. A confirmed clarification answer can resume work. My Work cannot change assignments.
 

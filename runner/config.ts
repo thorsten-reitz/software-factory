@@ -2,6 +2,7 @@ import { validExecution, type AgentMandate } from "./agent-mandates.ts";
 import type { PolicySource } from "./security-manifest.ts";
 import { createPublicKey } from "node:crypto";
 import type { GitHubAppConfig } from "./github-app.ts";
+import type { ContextSource } from "./context-watch.ts";
 import type { InfisicalConfig } from "./credentials.ts";
 // Software Factory – Runner: Konfiguration (config.json), gemeinsame Typen und Pfade
 
@@ -78,6 +79,9 @@ export type Config = {
   securityProfiles?: SecurityProfiles;
   enforcePolicies?: EnforcePolicies;
   policySources?: Record<string, PolicySource>;
+  /** Independent read-only catalogue. Validate at the watch boundary so an invalid
+   * context reader never disables unrelated jobs or makes a project grant. */
+  contextSources?: Record<string, ContextSource>;
   /** Host-owned authentication policy, indexed by GitHub owner. */
   githubApps?: Record<string, GitHubAppConfig>;
   infisical?: InfisicalConfig;

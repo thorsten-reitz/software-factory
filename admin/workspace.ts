@@ -4,6 +4,7 @@ import { historyScope } from "./workspace-links.ts";
 import { ADOPTION_CSS } from "./workspace-adoption-view.ts";
 import { SECURITY_CSS } from "./workspace-security-view.ts";
 import { DELIVERY_CSS } from "./workspace-delivery-view.ts";
+import { WATCH_CSS } from "./workspace-watch-view.ts";
 import { workHtml, WORK_CSS } from "./workspace-work.ts";
 import { PREFERENCES_CSS, preferenceLabels } from "./workspace-preference-view.ts";
 import type { preferenceState } from "./workspace-preference-api.ts";
@@ -24,7 +25,7 @@ const copy = {
     language: "Default language", theme: "Default theme", en: "English", de: "German",
     source: "Set by", thisProject: "this project", organisation: "the organisation",
     work: ["My Work"],
-    context: ["Common Context", "No shared context is available yet.", "This space will bring together the documents and decisions your projects share."],
+    context: ["Common Context", "No shared context is available yet.", "Contact a source maintainer to connect documents or check your access.", "Checking source access."],
     projects: ["Projects"], activeProject: "Selected project",
   },
   de: {
@@ -41,7 +42,7 @@ const copy = {
     language: "Standardsprache", theme: "Standarddesign", en: "Englisch", de: "Deutsch",
     source: "Vorgabe durch", thisProject: "dieses Projekt", organisation: "die Organisation",
     work: ["Meine Arbeit"],
-    context: ["Gemeinsamer Kontext", "Es gibt noch keinen gemeinsamen Kontext.", "Hier findest du künftig Dokumente und Entscheidungen, die mehrere Projekte betreffen."],
+    context: ["Gemeinsamer Kontext", "Es gibt noch keinen gemeinsamen Kontext.", "Wer die Quellen verwaltet, kann Dokumente verknüpfen oder deinen Zugriff prüfen.", "Zugriff auf Quellen wird geprüft."],
     projects: ["Projekte"], activeProject: "Ausgewähltes Projekt",
   },
 };
@@ -134,7 +135,7 @@ export function workspaceHtml(login: string, operator: boolean, params: URLSearc
   const t = copy[lang], labels = preferenceLabels[lang];
   const ignored = Object.values(prefs).some(p => p.ignored) || !!(asked && lang !== asked || mode && theme !== mode);
   const section = sections.find(s => params.get("view") === s) ??
-    (params.has("item") ? "work" : params.has("delivery") ? "projects" : prefs.view.value);
+    (params.has("item") ? "work" : params.has("delivery") ? "projects" : access.memberships.length ? prefs.view.value : "context");
   const otherTheme = theme === "light" ? "navy" : "light";
   const otherLang = lang === "de" ? "en" : "de";
   const projectParam = active ? "&amp;project=" + encodeURIComponent(active.id) : "";
@@ -142,10 +143,15 @@ export function workspaceHtml(login: string, operator: boolean, params: URLSearc
   const label = t[section][0];
   const reviews = new Set(access.memberships
     .filter(p => section === "projects" && p.role === "owner" && managed.includes(p.id)).map(p => p.id));
-  const content = section === "work" ? workHtml(lang, label, prefs.order) :
+  const hasWork = section === "work" && access.memberships.length > 0;
+  const content = section === "work" ? (hasWork ? workHtml(lang, label, prefs.order) : `<h1>${label}</h1><p>${t.noGrants}</p>`) :
     `<h1>${label}</h1>` + (section === "projects" ? projectsHtml(lang, access, reviews, active) :
       (active ? `<p class="context-project"><strong class="active-project">${t.activeProject}</strong> ${h(active.name)} <code>${h(active.id)}</code></p>` : "") +
-      `<div class="empty">${icon(section)}<h2>${t.context[1]}</h2><p>${t.context[2]}</p></div>`);
+      `<div id="watches">
+        <p id="watch-status" role="status" tabindex="-1">${t.context[3]}</p>
+        <div id="watch-panel"></div>
+        <div id="watch-empty" class="empty" hidden>${icon(section)}<h2>${t.context[1]}</h2><p>${t.context[2]}</p></div>
+      </div>`);
   return `<!doctype html>
 <html lang="${lang}" data-theme="${theme}">
 <head>
@@ -156,9 +162,10 @@ export function workspaceHtml(login: string, operator: boolean, params: URLSearc
 <link rel="stylesheet" href="/workspace/style.css">
 <script src="/workspace/session.js" defer></script>
 <script src="/workspace/preferences.js" defer></script>
-${section === "work" || section === "projects" ? '<script src="/workspace/security.js" defer></script>' : ""}
+${hasWork || section === "projects" ? '<script src="/workspace/security.js" defer></script>' : ""}
 ${reviews.size ? '<script src="/workspace/adoption.js" defer></script>' : ""}
-${section === "work" ? '<script src="/workspace/work.js" defer></script>' : ""}
+${hasWork ? '<script src="/workspace/work.js" defer></script>' : ""}
+${section === "context" ? '<script src="/workspace/watches.js" defer></script>' : ""}
 ${section === "projects" && access.memberships.length ? '<script src="/workspace/projects.js" defer></script>' : ""}
 </head>
 <body data-login="${h(login)}" data-session="/workspace/session" data-operator="${operator}" data-revision="${h(access.revision)}" data-history="${historyScope(login, access.revision)}">
@@ -254,6 +261,7 @@ ${PREFERENCES_CSS}
 ${SECURITY_CSS}
 ${ADOPTION_CSS}
 ${DELIVERY_CSS}
+${WATCH_CSS}
 @media (max-width:48rem) {
   .layout { grid-template-columns:minmax(0,1fr) }
   nav { display:flex; flex-wrap:wrap; gap:.5rem }

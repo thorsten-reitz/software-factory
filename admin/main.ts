@@ -27,7 +27,10 @@ import { configureGitHub, run } from "../runner/shell.ts";
 import { textLang } from "../runner/strings.ts";
 import { ADMIN_TEXT } from "./strings.ts";
 import { PAGE_CSS, PAGE_JS, pageHtml } from "./page.ts";
-import { workspaceAccess } from "./workspace-access.ts";
+import { workspaceShellAccess } from "./workspace-access.ts";
+import { watchRequest } from "./workspace-watch-api.ts";
+import { WATCH_JS } from "./workspace-watch-view.ts";
+import type { WatchReader } from "../runner/context-watch.ts";
 import { workspaceFacts } from "./workspace-facts.ts";
 import type { PolicyLoad } from "./workspace-security.ts";
 import { SECURITY_JS } from "./workspace-security-view.ts";
@@ -820,9 +823,13 @@ const text = (status: number, body: string, type = "text/plain") =>
 /** Workspace routes are explicit. Everything else requires an operator. */
 export function createHandler(getConfig: (strict?: boolean) => Config, github = exportGitHub,
                               readIssues = workspaceFacts, queue?: QueueSources, loadPolicy?: PolicyLoad,
-                              adoptionOptions?: AdoptionOptions) {
+                              adoptionOptions?: AdoptionOptions, watches?: WatchReader) {
   return async (req: Request): Promise<Response> => {
     const url = new URL(req.url);
+    if (url.pathname === "/workspace/watches") {
+      const out = await watchRequest(() => getConfig(true), req, adminSecret, watches);
+      return json(out.status, out.body);
+    }
     if (url.pathname === "/workspace/context" || url.pathname === "/workspace/document" || url.pathname === "/workspace/experiment" ||
         url.pathname === "/workspace/assistant" || url.pathname === "/workspace/conversation" ||
         url.pathname === "/workspace/run" || url.pathname === "/workspace/continuation" ||
@@ -845,7 +852,7 @@ export function createHandler(getConfig: (strict?: boolean) => Config, github = 
       return json(out.status, out.body);
     }
     const home = req.method === "GET" && url.pathname === "/";
-    const workspace = req.method === "GET" && ["/workspace", "/workspace/session", "/workspace/session.js",
+    const workspace = req.method === "GET" && ["/workspace", "/workspace/session", "/workspace/session.js", "/workspace/watches.js",
       "/workspace/projects.js", "/workspace/adoption.js", "/workspace/security.js", "/workspace/work.js", "/workspace/preferences.js", "/workspace/style.css"].includes(url.pathname);
     const asked = url.searchParams.get("lang");
     let cfg: Config;
@@ -861,10 +868,10 @@ export function createHandler(getConfig: (strict?: boolean) => Config, github = 
     }
     const lang = asked === "de" || asked === "en" ? asked : textLang(cfg.language);
     const login = loginOf(cfg, req);
-    let member: ReturnType<typeof workspaceAccess> = null;
+    let member: ReturnType<typeof workspaceShellAccess> = null;
     if (current && (home || workspace)) {
       try {
-        member = workspaceAccess(cfg, req);
+        member = workspaceShellAccess(cfg, req);
       } catch {
         // An inaccessible map disables only the workspace. Never reuse a prior decision.
         if (workspace || !login) {
@@ -885,6 +892,7 @@ export function createHandler(getConfig: (strict?: boolean) => Config, github = 
         case "/workspace/preferences.js": return text(200, PREFERENCES_JS, "text/javascript");
         case "/workspace/session": return json(200, { login: member.login, operator: !!login, revision: member.revision });
         case "/workspace/session.js": return text(200, SESSION_JS, "text/javascript");
+        case "/workspace/watches.js": return text(200, WATCH_JS, "text/javascript");
         case "/workspace/adoption.js": return text(200, ADOPTION_JS, "text/javascript");
         case "/workspace/security.js": return text(200, SECURITY_JS, "text/javascript");
         case "/workspace/work.js": return text(200, WORK_JS, "text/javascript");

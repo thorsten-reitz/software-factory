@@ -7,6 +7,7 @@ import { activeWorkspace, projectGenerations } from "../admin/workspace-store.ts
 import { validExecution } from "./agent-mandates.ts";
 import { owns, registration, sessionKey, sessionLimited } from "./agent-limits.ts";
 import { currentConfig, REPO_NAME } from "./config.ts";
+import { currentWatchFile } from "./context-watch-passage.ts";
 import { readFossAccess } from "./foss-access.ts";
 import { assistanceRevision, fossReady, fossSessionRevoked, type FossSession } from "./foss-assistance.ts";
 import { fingerprint } from "./security-action-storage.ts";
@@ -157,6 +158,7 @@ export function sourcePolicy(host: SourceHost, plan: SourcePlan, pin?: SourcePin
     let origin: string[];
     if (pin.watch) {
       requireSource(pin.kind === "file" && id(pin.watch.id) && !repositoryScope(map, pin.repo).projects.length &&
+        (!pin.watch.id.startsWith("context:") || currentWatchFile(cfg, actor, pin)) &&
         !cfg.repos.some(r => r.toLowerCase() === pin.repo.toLowerCase()) &&
         principal.memberships.some(m => m.id === pin.project) &&
         map.projects.some(p => p.id === pin.project && p.offerings.includes(pin.watch!.offering)));
