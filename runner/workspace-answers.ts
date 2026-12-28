@@ -2,6 +2,7 @@
 // network call. Following any uncertainty, even a crash, only observe GitHub.
 // Only an error that rules out a comment puts the answer back into the queue.
 import { legacyGate } from "./agent-gate.ts";
+import { handoverHeld } from "./handover-store.ts";
 import { rmSync } from "node:fs";
 import { join } from "node:path";
 import { workspacePrincipal } from "../admin/workspace-access.ts";
@@ -46,7 +47,8 @@ function unsent(e: unknown) {
 
 function permitted(cfg: Config, r: RecordEntry) {
   const actor = workspacePrincipal(cfg, r.login);
-  return legacyGate(cfg, r.repo).allowed && actor?.revision === r.revision && actor.repositories.some(binding =>
+  return legacyGate(cfg, r.repo).allowed && !handoverHeld(cfg, r.repo, r.issue) &&
+    actor?.revision === r.revision && actor.repositories.some(binding =>
     binding.repo === r.repo && binding.projects.includes(r.project) && binding.answer) &&
     trustedByRunner(cfg, r.login, r.repo, readRunnerState(cfg).login) &&
     !getState(cfg, r.repo, r.issue).restoreHold;

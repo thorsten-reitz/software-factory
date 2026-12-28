@@ -5,6 +5,7 @@ import { uuid, validRevision, validSource } from "../admin/workspace-contributio
 import type { DocumentIdentity } from "../admin/workspace-document-store.ts";
 import { projectGenerations } from "../admin/workspace-store.ts";
 import { legacyGate } from "./agent-gate.ts";
+import { handoverHeld } from "./handover-store.ts";
 import { validExecution } from "./agent-mandates.ts";
 import { agentRoutes } from "./agent-routes.ts";
 import { currentConfig, isPaused, type Config } from "./config.ts";
@@ -109,7 +110,8 @@ export function itemEngineering(cfg: Config, repo: string, item: DocumentIdentit
   if (item.type !== "issue") return engineeringStatus(cfg, repo);
   try {
     const state = getState(cfg, repo, item.number);
-    if (state.restoreHold || state.recoveryBlocked || state.active?.stop || stopRequested(cfg, repo, item.number))
+    if (handoverHeld(cfg, repo, item.number) || state.restoreHold || state.recoveryBlocked || state.active?.stop ||
+        stopRequested(cfg, repo, item.number))
       return { mode: "held", reason: "unavailable" } as const;
     const session = state.active?.sessionId ?? state.resume?.sessionId ?? (state.delivery ? state.lastSession : undefined);
     const status = engineeringStatus(cfg, repo, session);

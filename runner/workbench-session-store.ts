@@ -81,5 +81,5 @@ export function sessionStore<T>(cfg: Config, key: string) {
       }, request, head);
     } catch { return false; }
   }
-  return { read, append };
+  return { read, append, slots, limit };
 }
