@@ -11,9 +11,12 @@ import { fingerprint } from "./security-action-storage.ts";
 import { derivativeRecord, sourceRecord, sourceRef } from "./security-provenance.ts";
 import { policyWorkItem } from "./security-work-item.ts";
 import { handoverRecords, type HandoverHost } from "./supervised-handover.ts";
+import type { Registration } from "./supervised-activation.ts";
+import { imageFixture } from "./supervised-compatibility-fixture.ts";
+import { confirmSupervision, previewSupervision } from "./supervised-operations.ts";
 
 export function handoverFixture(t: TestContext, head = "a".repeat(40), grantRevision = "access-1",
-    content = "Report disconnected road components.") {
+    content = "Report disconnected road components.", activate = true) {
   const f = adoptionFixture(t);
   const cfg = { ...f.cfg, allowedUsers: ["owner"], policySources: {}, securityProfiles: { mode: "foss" as const },
     agentExecution: { deployment: "staging" as const, target: "off-east", mandates: [] } };
@@ -68,7 +71,20 @@ export function handoverFixture(t: TestContext, head = "a".repeat(40), grantRevi
     },
     observe: () => structuredClone(events),
   };
-  const host: HandoverHost = { load: () => cfg, actor: scope.login, producer, resolve: () => plan, sources: provider };
+  const registration: Registration = {
+    repo, repoId, deployment: producer.deployment, target: producer.target,
+    projects: projects.map(id => ({ id, generation })),
+    capabilities: { handover: producer.revision, worker: "worker-1", checkout: "checkout-1", verification: "verify-1",
+      reports: "reports-1", publication: "publication-1", acceptance: "accept-1", ci: "ci-1" },
+    credentials: { repoId, target: producer.target, grantRevision, version: "acl-1", expiresAt: Date.now() + 86400000 },
+    images: imageFixture(),
+  };
+  const registry = (r: string) => r === repo ? registration : undefined;
+  const operator = { load: () => cfg, actor: "operator", registry };
+  if (activate && confirmSupervision(operator, previewSupervision(operator, repo, "enabled")?.confirmation) !== "confirmed")
+    throw Error("Fixture activation refused");
+  const host: HandoverHost = { load: () => cfg, actor: scope.login, producer, resolve: () => plan, sources: provider, registry };
   const links = () => specifications(provider, scope);
-  return { ...f, cfg, host, producer, plan, access, example, delivery, publication, issue, received, events, links };
+  return { ...f, cfg, host, producer, plan, access, example, delivery, publication, issue, received, events, links,
+    registration, operator };
 }

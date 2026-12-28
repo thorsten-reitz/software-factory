@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { readdirSync, readFileSync, unlinkSync } from "node:fs";
+import { readFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
 import { appendReceipt, inspectHistory, pruneHistory } from "./action-history.ts";
@@ -17,6 +17,14 @@ const fact = (host: EngineeringHost, control: string) =>
   engineeringFacts(host)!.facts.find(f => f.control === control)!;
 const rows = (host: EngineeringHost) => inspectHistory(host.load(), evidenceItem(host.current()!.change)).rows;
 const recorded = (host: EngineeringHost) => assert.equal(importEngineeringEvidence(host), "recorded");
+
+// The activation journal shares this private directory. Target the exact
+// evidence checkpoint, independent of directory enumeration order.
+function evidenceFile(host: EngineeringHost) {
+  const key = evidenceItem(host.current()!.change);
+  const id = fingerprint([fingerprint("workbench-session/v1"), key]);
+  return join(host.load().dataDir, "workbench-sessions", id, "1.json");
+}
 
 test("#243 review and publish remain separate from tested, merge and release across equal issue and PR numbers", t => {
   const { first, second } = engineeringFixture(t);
@@ -66,8 +74,7 @@ test("#243 retain original private results, merge SHA and distinct attempts behi
   assert.equal(check.revision, context.change.pr!.merge);
   assert.equal(check.head, context.change.pr!.head);
   assert.equal(check.result, "skipped");
-  const root = join(cfg.dataDir, "workbench-sessions"), file = join(root, readdirSync(root)[0], "1.json");
-  const privateRows = JSON.parse(readFileSync(file, "utf8")).value;
+  const privateRows = JSON.parse(readFileSync(evidenceFile(host), "utf8")).value;
   assert.deepEqual(privateRows.map((e: { observation: Observation }) => e.observation), [...originals.values()]);
   assert.doesNotMatch(JSON.stringify(links), /PRIVATE|source-|scanner|run-ci|owner|off-east/);
   hidden.add(check.reference);
@@ -292,8 +299,7 @@ test("#243 private snapshot loss, contradictory receipts and retention never res
     const { cfg, second: { host } } = engineeringFixture(t);
     recorded(host);
     if (damage === "snapshot") {
-      const root = join(cfg.dataDir, "workbench-sessions");
-      unlinkSync(join(root, readdirSync(root)[0], "1.json"));
+      unlinkSync(evidenceFile(host));
     } else if (damage === "receipt") {
       const { sequence, ...row } = rows(host)[0];
       appendReceipt(cfg, { ...row, result: fingerprint("failure") });

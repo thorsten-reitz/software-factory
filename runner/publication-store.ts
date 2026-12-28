@@ -9,6 +9,7 @@ import { sessionStore } from "./workbench-session-store.ts";
 
 export type PublicationRow = {
   kind: PublicationEffect["kind"]; key: string; payload: string;
+  unknown?: true;
   intent?: { at: number; payload: string; actor: string; scope: string; policy: string; evidence: string };
   observed?: { at: number; reference: string };
 };

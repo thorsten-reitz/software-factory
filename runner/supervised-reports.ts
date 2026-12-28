@@ -15,7 +15,8 @@ import { reportAuthority, type ReportPolicy } from "./report-authority.ts";
 import { reportEffects, type ReportEffect, type ReportRequest } from "./report-effects.ts";
 import { readReport, sendReport, type ReportReceiver } from "./report-receiver.ts";
 import { fingerprint } from "./security-action-storage.ts";
-import { runningPickup } from "./supervised-pickup.ts";
+import { runningPickup, supervisedDispatch } from "./supervised-pickup.ts";
+import { observationLease } from "./supervised-reconciliation.ts";
 import { implementationHead } from "./supervised-publication.ts";
 import { reportStatus, reportStore, type ReportRecord, type ReportRow } from "./supervised-report-store.ts";
 
@@ -68,7 +69,7 @@ function observe(remote: Remote, record: ReportRecord, target: string, initial: 
   if (!remote.open || !remote.complete || fingerprint(remote.target) !== target) return;
   let label = initial, board = initial;
   const references = new Map<string, string>();
-  for (const r of record.effects) {
+  for (const r of [...record.preceding ?? [], ...record.effects]) {
     const matches = remote.writes.filter(w => w.effect.key === r.key);
     if (!matches.length && !r.observed) continue;
     const w = matches[0];
@@ -113,7 +114,7 @@ function follows(last: ReportRecord | undefined, sequence: number, stage: string
   return !steps.includes(stage) || steps.indexOf(stage) > steps.indexOf(last.stage);
 }
 
-function publish(host: ReportHost, lease: Lease, input: unknown, resume: boolean) {
+function publish(host: ReportHost, lease: Lease, input: unknown, resume: boolean, reconcileOnly = false) {
   const start = runningPickup(host.checkout.pickup, lease);
   if (!start) return held;
   const request = structuredClone(host.resolve());
@@ -162,6 +163,10 @@ function publish(host: ReportHost, lease: Lease, input: unknown, resume: boolean
   const journal = reportStore(start.cfg, lease.execution), prior = journal.read();
   let version = prior?.version ?? 0, record: ReportRecord;
   const previous = prior?.value;
+  if (reconcileOnly) {
+    if (!previous || previous.sequence !== sequence) return held;
+    resume = !!previous.answer;
+  }
   const save = (value: ReportRecord) => {
     if (!journal.append(version, value, Date.now())) throw Error("Report checkpoint unavailable");
     version++;
@@ -173,14 +178,20 @@ function publish(host: ReportHost, lease: Lease, input: unknown, resume: boolean
   } else {
     // A build can acquire its first PR. Once present, a changed base, head
     // or PR needs another reviewed attempt, even at a higher sequence.
+    if (!supervisedDispatch(checkout.pickup)) return held;
     if (resume || previous?.pull && previous.pull !== pull && previous.pull !== implementation()?.priorPull ||
         !follows(previous, sequence, stage, recipient)) return rejected;
-    record = { binding, sequence, stage, progress, recipient, pull, state: "held", effects: effects.map(row) };
+    record = { binding, sequence, stage, progress, recipient, pull, state: "held", effects: effects.map(row),
+      ...(previous && { preceding: previous.effects }) };
+    // Retain the last confirmed operation across a restart between
+    // sequences. A missing or edited receipt holds the next publication.
+    if (previous && !current()) return held;
     save(record);
   }
 
   const question = record.effects.find(r => r.kind === "question")?.observed?.reference;
   if (resume) {
+    if (!record.answer && !supervisedDispatch(checkout.pickup)) return held;
     if (!question || !record.answer && record.state !== "published") return rejected;
     const pin = answer(host, start.cfg, request, question);
     if (!pin || record.answer && pin !== record.answer) return held;
@@ -191,7 +202,7 @@ function publish(host: ReportHost, lease: Lease, input: unknown, resume: boolean
   }
 
   function current() {
-    const live = runningPickup(checkout.pickup, lease);
+    const live = checkoutAuthority(checkout, lease);
     if (!live || live.cfg.dataDir !== start!.cfg.dataDir || live.worker !== start!.worker ||
         fingerprint(live.origin) !== fingerprint(plan.origin) || host.receiver !== receiver ||
         fingerprint([host.resolve(), input]) !== binding || !matchesImplementation() ||
@@ -207,32 +218,47 @@ function publish(host: ReportHost, lease: Lease, input: unknown, resume: boolean
     const r = record.effects[i];
     if (r.payload !== fingerprint(effect)) return held;
     const archived = () => archive(start.cfg, checkout.pickup.handover.actor, request, effect, record.effects[i]);
+    const approved = () => {
+      const proof = reportAuthority(checkout, lease, host.policy, effect);
+      return !!proof && !!r.intent && fingerprint({ ...proof, at: r.intent.at }) === fingerprint(r.intent);
+    };
+    const uncertain = () => {
+      const row = record.effects[i];
+      if (row.intent && !row.unknown) {
+        row.unknown = true;
+        save(record);
+      }
+      return stop();
+    };
     if (r.observed) {
+      if (!approved()) return stop();
       if (record.state === "held" && !archived()) return stop();
       continue;
     }
     let seen = current();
-    if (!seen) return stop();
+    if (!seen) return uncertain();
     if (!r.intent) {
+      if (reconcileOnly || !supervisedDispatch(checkout.pickup)) return stop();
       const proof = reportAuthority(checkout, lease, host.policy, effect);
-      if (!proof || !current()) return stop();
+      if (!proof || !current() || !supervisedDispatch(checkout.pickup)) return stop();
       const intent = { ...proof, at: Date.now() };
       record.effects[i] = { ...r, intent };
       save({ ...record, state: "uncertain" });
       try {
         sendReport(receiver, effect, () => {
           const live = reportAuthority(checkout, lease, host.policy, effect);
-          return !!live && fingerprint(live) === fingerprint(proof) && !!current();
+          return !!live && fingerprint(live) === fingerprint(proof) && !!current() && supervisedDispatch(checkout.pickup);
         });
-      } catch { return result(record); }
+      } catch { return uncertain(); }
       seen = current();
     }
     // Once intent exists the only recovery operation is observation.
     const reference = seen?.get(effect.key);
-    if (!reference) return result(record);
+    if (!reference) return uncertain();
     record.effects[i] = { ...record.effects[i], observed: { reference, at: Date.now() } };
+    delete record.effects[i].unknown;
     save({ ...record, state: "held" });
-    if (!archived()) return stop();
+    if (!archived() || r.intent && !approved()) return stop();
   }
   if (!current()) return stop();
   if (record.state === "held") save({ ...record, state: resume ? "answered" : "published" });
@@ -241,6 +267,13 @@ function publish(host: ReportHost, lease: Lease, input: unknown, resume: boolean
 
 export function publishReport(host: ReportHost, lease: Lease, event: unknown) {
   try { return publish(host, structuredClone(lease), structuredClone(event), false); }
+  catch { return held; }
+}
+
+// Settle already dispatched effects, including a pending continuation.
+// Neither an answer nor a later sequence can enter via this recovery path.
+export function reconcileReport(host: ReportHost, lease: Lease, event: unknown) {
+  try { return publish(host, observationLease(lease), structuredClone(event), false, true); }
   catch { return held; }
 }
 

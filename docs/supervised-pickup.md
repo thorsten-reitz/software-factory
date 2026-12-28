@@ -4,6 +4,8 @@
 
 ## Host contract
 
+Follow the [repository activation and drain procedure](supervised-operations.md) before accepting work. The worker registration names the reviewed installation capability. The worker revision still identifies the exact phase profile. A missing, disabled or incompatible registration holds the attempt.
+
 1. Supply a trusted [pickup host](../runner/pickup-scope.ts) for each reviewed item. Resolve the original receiver, actor, immutable default-branch specification, current permissions across linked projects, approvals and policy through #242. The [engineering origin](engineering-evidence.md) must still match the observed repository and issue identities, installation and retained receipt. The host independently inspects the open issue, label and dependencies. Its reviewed phase decision binds the handover, policy, dependency digest, worker revision, expiry and any predecessor. Keep these inputs private to the host.
 2. Call [`signalPickup`](../runner/supervised-pickup.ts) for a poll, webhook, retry or restart. Only the signal type comes from the transport. A duplicate finds the same request. Dependencies and clarification can clear while the attempt waits. A changed decision, head or grant cannot replace the reviewed inputs. Investigate the discrepancy before resuming.
 3. Pass the registered hosts to the runner tick. The scheduler shares capacity with existing work and observes pauses, stop requests, limits and migration drain. A successful claim returns an owner token to the worker. Only its digest is stored. The host rechecks authority after session enrolment and immediately before the durable start. The optional start notification can be lost without losing the start.

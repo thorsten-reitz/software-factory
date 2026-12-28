@@ -9,7 +9,7 @@ import { REPO_NAME, type Config } from "./config.ts";
 import { fingerprint } from "./security-action-storage.ts";
 import { sessionStore } from "./workbench-session-store.ts";
 
-type Reservation = { repo: string; pin: string; request: string; path: string; existing: number[] };
+type Reservation = { repo: string; pin: string; request: string; path: string; existing: number[]; activation?: string };
 type Entry = Omit<Reservation, "repo"> & {
   issue?: Handover["issue"];
   conflict?: true;
@@ -27,11 +27,12 @@ function journal(cfg: Config, repo: string) {
 
 export function reserveHandover(cfg: Config, input: Reservation) {
   const { repo, pin, request, path, existing } = input;
-  if (!hash(request) || !hash(pin) || !/^features\/[a-zA-Z0-9][a-zA-Z0-9._-]*\/spec\.md$/.test(path) ||
+  if (!hash(request) || !hash(pin) || input.activation !== undefined && !hash(input.activation) ||
+      !/^features\/[a-zA-Z0-9][a-zA-Z0-9._-]*\/spec\.md$/.test(path) ||
       !Array.isArray(existing) || !existing.every(valid)) return false;
   const store = journal(cfg, repo), before = store.read(), rows = before?.value ?? [];
   if (rows.some(r => r.request === request || r.pin === pin || r.path === fingerprint(path))) return false;
-  const entry = { request, pin, path: fingerprint(path), existing: [...new Set(existing)] };
+  const entry = { request, pin, path: fingerprint(path), existing: [...new Set(existing)], activation: input.activation };
   const next = [...rows, entry], version = before?.version ?? 0;
   // Leave a slot and space for each pending typed result (two bounded
   // node IDs plus repository, type and number) and the snapshot header.
@@ -43,6 +44,12 @@ export function reserveHandover(cfg: Config, input: Reservation) {
 
 export function reservation(cfg: Config, repo: string, pin: string) {
   return journal(cfg, repo).read()?.value.find(row => row.pin === pin);
+}
+
+export function handoverInventory(cfg: Config, repo: string) {
+  const snapshot = journal(cfg, repo).read(), entries = snapshot?.value ?? [];
+  return { binding: fingerprint([snapshot]), reserved: entries.length,
+    unresolved: entries.filter(e => !e.issue || e.conflict).length };
 }
 
 // Only the worker that just won the reservation may call this, and only

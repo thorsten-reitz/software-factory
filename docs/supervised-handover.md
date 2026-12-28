@@ -4,6 +4,8 @@
 
 ## Interface for #137
 
+First [review and enable this repository](supervised-operations.md). A registered producer alone cannot open intake. Supply the same trusted registry to the handover and pickup hosts. Draining closes new submissions while retaining existing issue reservations.
+
 Use the [host contract](../runner/supervised-handover.ts) with the [synthetic OFF fixture](../runner/supervised-handover-fixture.ts). #137 owns the draft, shared pre-check, preview screen, human confirmation and trusted receiver. The host resolves the signed-in actor, reviewed default branch and current head, approved issue content, grant revision, source records and installation. Never construct the host, evidence or receiver from browser fields.
 
 1. Call `previewHandover`. Show the route, recording status, outstanding prerequisites, required reviews and reason alongside the exact reviewed content from the draft. The scope and policy revision are opaque digests. The host checks the active project lifetime, write access across every linked project, runner trust, optional delivery revision, #179 lineage and both disclosure and access reviews. A held draft has no confirmation. Independent Legacy work retains its existing route.

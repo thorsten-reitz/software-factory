@@ -256,7 +256,8 @@ test("#242 a missing journal suffix cannot clear the hold, grant a link or repea
   const { cfg, host, received, issue, links } = handoverFixture(t);
   const c = previewHandover(host).confirmation!;
   assert.equal(await confirmHandover(host, c), "confirmed");
-  const root = join(cfg.dataDir, "workbench-sessions"), folder = join(root, readdirSync(root)[0]);
+  const root = join(cfg.dataDir, "workbench-sessions");
+  const folder = join(root, readdirSync(root).find(dir => readdirSync(join(root, dir)).includes("2.json"))!);
   const file = join(folder, "2.json");
   assert.doesNotMatch(readFileSync(file, "utf8"), /PRIVATE|disjoint|access-1|recorder-1/);
   unlinkSync(file);

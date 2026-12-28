@@ -21,6 +21,8 @@ import { resolvePolicy } from "./security-policy.ts";
 import { resolveProvenance, type SourceRef } from "./security-provenance.ts";
 import { issueScope, policyWorkItem } from "./security-work-item.ts";
 import { engineeringStatus } from "./workbench-routing.ts";
+import { supervisionMode, type Registry } from "./supervised-activation.ts";
+import { queue } from "./supervised-queue.ts";
 
 type Publication = { title: string; body: string; labels: string[] };
 type Prerequisite = "dependency" | "clarification" | "review" | "validation";
@@ -40,6 +42,7 @@ type Producer = {
   observe(request: string): Observation[];
 };
 export type HandoverHost = {
+  registry?: Registry;
   load(): Config; actor: string;
   // Host-owned reviewed draft, target, disclosure evidence and source lookups.
   resolve(): Plan | undefined;
@@ -62,7 +65,7 @@ type Preview = {
 const held = (reason: Reason): Preview => ({ format: version, route: "held", reason, pending: [], approvals: [] });
 const text = (s: string) => typeof s === "string" && s.trim().length > 0 && s.isWellFormed();
 
-function resolve(host: HandoverHost) {
+function resolve(host: HandoverHost, beforeDispatch = false) {
   const cfg = currentConfig(host.load());
   const member = workspacePrincipal(cfg, host.actor);
   const plan = member && host.resolve();
@@ -135,17 +138,25 @@ function resolve(host: HandoverHost) {
       producer.target !== installation.target || producer.deployment !== installation.deployment ||
       producer.repoId !== repoId || producer.audience !== audience || !text(producer.revision)) return { preview };
 
+  // A disabled or draining host may still observe an existing handover.
+  // Admission of the actual job independently checks the current queue.
+  const existing = reservation(cfg, repo, pin);
+  const q = !existing || beforeDispatch ? queue(cfg) : undefined;
+  const modeNow = q && supervisionMode(cfg, host, plan, q);
+  if (modeNow !== "enabled" && !existing) return { preview };
+  const currentActivation = q?.route(repo)?.review;
+  const activation = existing ? existing.activation : currentActivation;
   const evidence = fingerprint(decisions.map(d => d.checks));
   const request = fingerprint({ version, actor, revision, projects, pin, defaultBranch, head, contentDigest,
     delivery: delivery && [delivery.id, delivery.revision], payload, audience, grantRevision, policy, evidence,
     sources: provenance.refs, handling: provenance.handling, mode, deployment: installation.deployment,
-    target: installation.target, producer: producer.revision });
+    target: installation.target, producer: producer.revision, activation });
   preview.route = "supervised";
   preview.reason = "ready";
   preview.producer = "recording";
   preview.confirmation = { format: version, request };
   return { preview, ready: { cfg, ref, request, pin, actor, projects, policy, evidence, payload,
-    audience, publication, producer } };
+    audience, publication, producer, modeNow, activation, currentActivation, existing } };
 }
 
 type Ready = NonNullable<ReturnType<typeof resolve>["ready"]>;
@@ -153,8 +164,8 @@ export function previewHandover(host: HandoverHost): Preview {
   try {
     const { preview, ready } = resolve(host);
     if (!ready) return preview;
-    const { cfg, ref, pin, request } = ready;
-    const prior = reservation(cfg, ref.repo, pin);
+    const { cfg, ref, request } = ready;
+    const prior = ready.existing;
     if (prior) {
       if (prior.conflict || prior.request !== request) return held("conflict");
       return held(prior.issue && hasReceipt(cfg, once(request, "observed")) ? "confirmed" : "pending");
@@ -251,13 +262,17 @@ export async function confirmHandover(host: HandoverHost, confirmation: Confirma
       return prior.request === request ? reconcileHandover(cfg, ref, producer) : "conflict";
     };
     if (reservation(cfg, ref.repo, pin)) return reopen();
-    if (!reserveHandover(cfg, { repo: ref.repo, request, pin, path: ref.path, existing: producer.existing() }))
+    if (ready.modeNow !== "enabled") return "held";
+    if (!reserveHandover(cfg, { repo: ref.repo, request, pin, path: ref.path, existing: producer.existing(),
+        activation: ready.activation }))
       return reopen();
     let sent = false;
     try {
       if (!pending(ready)) return "held";
-      const current = resolve(host).ready;
-      if (!current || current.request !== request || current.cfg.dataDir !== cfg.dataDir) return "stale";
+      const current = resolve(host, true).ready;
+      if (!current || current.modeNow !== "enabled" || current.currentActivation !== ready.activation ||
+          current.request !== request ||
+          current.cfg.dataDir !== cfg.dataDir) return "stale";
       sent = true;
       await current.producer.create(request, current.publication);
     } catch { return sent ? "pending" : "held"; }
