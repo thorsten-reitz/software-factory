@@ -61,3 +61,57 @@ test("#103 a rebuilt private checkout passes the container's resume check before
   writeFileSync(join(restored, "new file"), "modified");
   assert.throws(() => invoke(after, "--verify", fingerprint));
 });
+
+test("a file that Git only converts on checkout is neither captured nor scanned; a real change to it still is", t => {
+  const root = mkdtempSync(join(tmpdir(), "sf-converted-"));
+  t.after(() => rmSync(root, { recursive: true, force: true }));
+  const workspace = join(root, "workspace");
+  mkdirSync(join(workspace, "tools"), { recursive: true });
+  const git = (...args: string[]) => execFileSync("git", ["-c", "user.name=Test", "-c", "user.email=t@example.org",
+    ...args], { cwd: workspace, encoding: "utf8", stdio: "pipe" }).trim();
+  // Ordinary code in a pushed script, as in the Maven wrapper: the heuristic scan would take it for a credential
+  const script = "@REM wrapper\r\nString password = System.getenv(\"MVNW_PASSWORD\");\r\n";
+  const put = (path: string, text: string | Buffer) => writeFileSync(join(workspace, path), text);
+  git("init", "-q", "-b", "factory/7");
+  put(".gitattributes", "* text=auto eol=lf\n*.cmd text eol=crlf\n*.txt text working-tree-encoding=UTF-16LE eol=lf\n");
+  put("mvnw.cmd", script);
+  put("tools/run.cmd", "echo one\r\necho two\r\n");
+  put("tools/mixed.cmd", "echo one\r\necho two\r\n");
+  put("tools/note.txt", Buffer.from("note\n", "utf16le"));
+  put("plain", "text\n");
+  git("add", ".");
+  git("commit", "-qm", "pushed");
+  git("update-ref", "refs/remotes/origin/factory/7", "HEAD");
+  assert.ok(!git("cat-file", "blob", "HEAD:mvnw.cmd").includes("\r"), "stored with LF");
+
+  const capture = () => {
+    const files = new Files();
+    captureGit(root, files);
+    const bytes = (name: string) => Buffer.from(files.entries.find(e => e.path === name)!.data, "base64");
+    return { files, bytes, info: readGitInfo(bytes(GIT_INFO)) };
+  };
+  assert.deepEqual(capture().info.tracked, []);
+
+  put("tools/run.cmd", "echo one\r\necho three\r\n");
+  put("tools/mixed.cmd", "echo one\necho two\r\n"); // Git reports no change, but a checkout would not give these bytes
+  put("plain", "text\r\n");
+  const { files, bytes, info } = capture();
+  assert.deepEqual(info.tracked, ["plain", "tools/mixed.cmd", "tools/run.cmd"]);
+  assert.ok(!files.entries.some(e => e.path === "workspace/mvnw.cmd"));
+
+  // Without the converted files in the archive, the restored working tree still has the same bytes
+  const base = join(root, "base"), restored = join(root, "restored");
+  git("clone", "-q", "--mirror", "--no-hardlinks", workspace, base);
+  assert.ok(rebuildGit(restored, info, bytes(BUNDLE), base, restoreWorkingTree(restored, info, files.entries, true)));
+  for (const path of ["mvnw.cmd", "tools/run.cmd", "tools/mixed.cmd", "tools/note.txt", "plain"])
+    assert.deepEqual(readFileSync(join(restored, path)), readFileSync(join(workspace, path)), path);
+
+  // The scan stays as strict as before for everything that is not on GitHub
+  put("mvnw.cmd", script + "set TOKEN=" + "ghp_" + "x".repeat(36) + "\r\n");
+  assert.throws(capture, /credential/);
+  put("mvnw.cmd", script);
+  put("plain", "text\n");
+  put("tools/run.cmd", "set PASSWORD=" + "unpushed-value\r\n");
+  git("commit", "-qam", "unpushed");
+  assert.throws(capture, /credential/);
+});

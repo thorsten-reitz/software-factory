@@ -269,7 +269,9 @@ the branch, HEAD, the bundle's prerequisite commits, a digest of the bundled
 objects, and the changed and deleted tracked files. The optional
 `untrackedModes` records ordinary permission bits for untracked files so
 activation can reproduce the workspace fingerprint. Staging keeps private
-permissions. Unchanged tracked files are not archived.
+permissions. Unchanged tracked files are not archived. That includes files
+that differ from the stored version only because Git converts them on checkout,
+such as `*.cmd text eol=crlf` in `.gitattributes`.
 The exclusion list (credentials, `.env*`, `.claude`, `vendor`,
 caches, dependencies and similar) applies to untracked files only: tracked
 content is already on GitHub. Hooks, remotes, Git config and alternates are
