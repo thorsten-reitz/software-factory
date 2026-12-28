@@ -13,6 +13,8 @@ Use the [host contract](../runner/supervised-handover.ts) with the [synthetic OF
 
 ## What Legacy may pick up
 
+The [engineering evidence contract](engineering-evidence.md) reads the confirmed binding and its original receipt. It preserves the recording route when linking checks to an issue.
+
 | State | Behaviour in the target repository |
 | --- | --- |
 | No reservation | Existing Legacy rules apply. |
