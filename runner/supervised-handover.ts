@@ -49,6 +49,7 @@ export type HandoverHost = {
 
 const version = "factory-handover-route/v1";
 const service = fingerprint(version);
+export { service as handoverService };
 type Confirmation = { format: typeof version; request: string };
 type Reason = "access" | "stale" | "source" | "prerequisite" | "policy" | "approval" |
   "unavailable" | "paused" | "conflict" | "pending" | "confirmed" | "independent" | "ready";
@@ -173,7 +174,8 @@ export function handoverRecords(cfg: Config, ref: SpecificationRef): Handover[] 
     [{ ...base, status: "unresolved" }];
 }
 
-function receiverKey(p: Producer) {
+export type HandoverReceiver = Pick<Producer, "kind" | "revision" | "deployment" | "target" | "repoId" | "audience">;
+export function receiverKey(p: HandoverReceiver) {
   return fingerprint([p.kind, p.revision, p.deployment, p.target, p.repoId, p.audience]);
 }
 const once = (request: string, phase: "pending" | "observed") => fingerprint([version, request, phase]);
