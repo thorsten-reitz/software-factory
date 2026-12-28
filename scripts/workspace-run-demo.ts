@@ -38,50 +38,59 @@ if (import.meta.main) {
 }
 
 // Both synthetic walkthroughs keep the scheduler independent of HTTP.
-export async function serveWorkbench({ port, mode, domain, endpoint, handle, step }: {
+type Walkthrough = {
   port: number; mode: string; domain: string; endpoint: "/workspace/run" | "/workspace/continuation" | "/workspace/conversation";
   handle: (request: Request) => Promise<Response>; step: () => Promise<void>;
-}) {
-  let closing = false, loseReply = mode === "lost";
+};
+
+export function workbenchServer(login: "owner" | "author", { domain, endpoint, handle, mode }: Omit<Walkthrough, "port" | "step">) {
+  let loseReply = mode === "lost";
+  const writes = login === "author" ? ["/workspace/review"] :
+    ["/workspace/document", "/workspace/context", "/workspace/assistant", endpoint];
+  if (login === "owner" && endpoint === "/workspace/run") writes.push("/workspace/stop");
+  const server = createServer(async (req, res) => {
+    try {
+      const address = server.address();
+      if (!address || typeof address === "string" || req.headers.host !== "127.0.0.1:" + address.port)
+        return res.writeHead(403).end();
+      const origin = "http://" + req.headers.host, url = new URL(req.url!, origin);
+      if (url.origin !== origin || (url.pathname !== "/workspace" && !url.pathname.startsWith("/workspace/")))
+        return res.writeHead(404).end();
+      const headers = new Headers({ "x-forwarded-user": login });
+      let body: string | undefined;
+      if (req.method === "POST") {
+        if (!writes.includes(url.pathname) || req.headers.origin !== origin) return res.writeHead(403).end();
+        headers.set("origin", "https://" + domain);
+        headers.set("x-csrf-token", String(req.headers["x-csrf-token"] ?? ""));
+        headers.set("content-type", String(req.headers["content-type"] ?? ""));
+        const limit = url.pathname === "/workspace/document" ? 6 * 256 * 1024 + 1024 : 192 * 1024;
+        body = "";
+        for await (const chunk of req.setEncoding("utf8")) {
+          body += chunk;
+          if (body.length > limit) return res.writeHead(413).end();
+        }
+      } else if (req.method !== "GET") return res.writeHead(403).end();
+      const response = await handle(new Request(url, { method: req.method, headers, body }));
+      if (loseReply && req.method === "POST" && url.pathname === endpoint && response.ok) {
+        loseReply = false;
+        return res.writeHead(503).end();
+      }
+      res.writeHead(response.status, Object.fromEntries(response.headers)).end(Buffer.from(await response.arrayBuffer()));
+    } catch { res.writeHead(500).end(); }
+  });
+  return server;
+}
+
+export async function serveWorkbench(options: Walkthrough) {
+  const { port, mode, step } = options;
+  let closing = false;
   async function cycle() {
     await step();
     if (!closing) setTimeout(cycle, 250).unref();
   }
 
   function serve(login: "owner" | "author", port: number) {
-    const writes = login === "author" ? ["/workspace/review"] :
-      ["/workspace/document", "/workspace/context", "/workspace/assistant", endpoint];
-    if (login === "owner" && endpoint === "/workspace/run") writes.push("/workspace/stop");
-    const server = createServer(async (req, res) => {
-      try {
-        const address = server.address();
-        if (!address || typeof address === "string" || req.headers.host !== "127.0.0.1:" + address.port)
-          return res.writeHead(403).end();
-        const origin = "http://" + req.headers.host, url = new URL(req.url!, origin);
-        if (url.origin !== origin || (url.pathname !== "/workspace" && !url.pathname.startsWith("/workspace/")))
-          return res.writeHead(404).end();
-        const headers = new Headers({ "x-forwarded-user": login });
-        let body: string | undefined;
-        if (req.method === "POST") {
-          if (!writes.includes(url.pathname) || req.headers.origin !== origin) return res.writeHead(403).end();
-          headers.set("origin", "https://" + domain);
-          headers.set("x-csrf-token", String(req.headers["x-csrf-token"] ?? ""));
-          headers.set("content-type", String(req.headers["content-type"] ?? ""));
-          const limit = url.pathname === "/workspace/document" ? 6 * 256 * 1024 + 1024 : 192 * 1024;
-          body = "";
-          for await (const chunk of req.setEncoding("utf8")) {
-            body += chunk;
-            if (body.length > limit) return res.writeHead(413).end();
-          }
-        } else if (req.method !== "GET") return res.writeHead(403).end();
-        const response = await handle(new Request(url, { method: req.method, headers, body }));
-        if (loseReply && req.method === "POST" && url.pathname === endpoint && response.ok) {
-          loseReply = false;
-          return res.writeHead(503).end();
-        }
-        res.writeHead(response.status, Object.fromEntries(response.headers)).end(Buffer.from(await response.arrayBuffer()));
-      } catch { res.writeHead(500).end(); }
-    });
+    const server = workbenchServer(login, options);
     return server.listen(port, "127.0.0.1", () => {
       const address = server.address();
       if (address && typeof address !== "string")

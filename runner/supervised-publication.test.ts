@@ -3,6 +3,7 @@ import { test, type TestContext } from "node:test";
 import { acceptanceFeedback, acceptanceStore } from "./acceptance-store.ts";
 import { checkoutTestImage } from "./checkout-sandbox-fixture.ts";
 import { checkoutAuthority } from "./checkout-scope.ts";
+import { canary, recordRoadCI, rehearseHandover } from "./off-journey-engineering-fixture.ts";
 import { readPrEvidence } from "./pr-evidence.ts";
 import { recordingPrSource } from "./pr-recording.ts";
 import { publicationPolicyFixture } from "./publication-authority-fixture.ts";
@@ -12,10 +13,12 @@ import { publicationStore } from "./publication-store.ts";
 import { reportPolicyFixture } from "./report-authority-fixture.ts";
 import { recordingReports } from "./report-receiver.ts";
 import { fingerprint } from "./security-action-storage.ts";
+import { digest } from "./security-manifest.ts";
 import { verifyImplementation } from "./supervised-acceptance.ts";
 import { buildCandidate, boundCandidate } from "./supervised-build.ts";
-import { buildFixture, review, solution } from "./supervised-build-fixture.ts";
-import { code, edit, spec } from "./supervised-checkout-fixture.ts";
+import { brief, buildFixture, criterion, review, solution } from "./supervised-build-fixture.ts";
+import { code, edit, model, spec } from "./supervised-checkout-fixture.ts";
+import type { BeforeHandover } from "./supervised-pickup-fixture.ts";
 import { completePickup, currentAcceptance, pickupView, signalPickup } from "./supervised-pickup.ts";
 import { implementationHead, publishCandidate, reconcilePublication, type PublicationHost } from "./supervised-publication.ts";
 import { executionEffects } from "./supervised-reconciliation.ts";
@@ -24,10 +27,10 @@ import { continueReport, publishReport, type ReportHost } from "./supervised-rep
 import { acceptanceScenarios, builderInput, checkSpecification } from "./supervised-specification.ts";
 import { pilotGit } from "./workbench-release-sources.ts";
 
-async function fixture(t: TestContext, image?: string) {
+async function fixture(t: TestContext, image?: string, beforeHandover?: BeforeHandover) {
   const now = Date.now();
   t.mock.method(Date, "now", () => now);
-  const f = await buildFixture(t, image);
+  const f = await buildFixture(t, image, beforeHandover);
   f.cfg.maxReworks = 1;
   const approved = await checkSpecification(f.checkout, f.lease, review);
   assert.equal(approved.status, "approved");
@@ -88,10 +91,17 @@ test("#248 no builder claim, stale lease or invented checkout can produce a loca
 });
 
 const docker = { skip: process.env.FACTORY_DOCKER_TEST !== "1" && "pending Linux verification" };
-test("#248 reconcile commit, push, PR creation and #249 independent rework after lost replies on one PR", docker, async t => {
-  const f = await fixture(t, checkoutTestImage());
+test("#248 reconcile commit, push, PR creation and #249 independent rework on one PR in the #252 OFF journey", docker, async t => {
+  const { startOffJourney } = await import("./off-journey-fixture.ts");
+  const journey = await startOffJourney(t);
+  assert.equal(journey.criterion, criterion);
+  const f = await fixture(t, checkoutTestImage(), rehearseHandover);
   const { host, state, build, checkout, plan, git, controls, store } = f;
-  const edits = [{ ...edit, content: incomplete }];
+  assert.ok(git("show", f.profile.commit + ":" + spec).split("\n").includes(journey.criterion));
+  const links = f.links();
+  assert.deepEqual(links.map(link => link.issue), [f.issue]);
+  assert.deepEqual(f.received, [f.publication]);
+  const edits = [model, { ...edit, content: incomplete }];
   const candidate = await buildCandidate(checkout, build, () => edits.shift());
   assert.equal(candidate.status, "verified", JSON.stringify(candidate));
   const replay = () => publishCandidate({ ...host }, build);
@@ -284,15 +294,18 @@ test("#248 reconcile commit, push, PR creation and #249 independent rework after
   assert.equal(state.pulls[0].open, true);
   assert.equal(state.head, updated.pr.head);
   assert.equal(state.target.base, f.profile.commit);
-  assert.equal(f.reporter(second, updated.pr).send().status, "published");
+  const built = f.reporter(second, updated.pr);
+  assert.equal(built.send().status, "published");
   assert.ok(completePickup(f.pickup, second, "passed", updated.reference));
   const independent = f.accept(second, updated.reference);
+  const scenario = acceptanceScenarios(checkout, independent)!.scenarios[0];
   const accepted = await verifyImplementation(checkout, independent);
   assert.equal(accepted.status, "accepted", JSON.stringify(accepted));
   assert.equal(accepted.tested, false);
   assert.equal(accepted.observations[0].check.revision, updated.pr.head);
   assert.notEqual(accepted.reference, rejected.reference);
-  assert.equal(f.reporter(independent, updated.pr).send().status, "published");
+  const verified = f.reporter(independent, updated.pr);
+  assert.equal(verified.send().status, "published");
   state.head = first.pr.head;
   assert.ok(!completePickup(f.pickup, independent, "passed", accepted.reference));
   state.head = updated.pr.head;
@@ -313,10 +326,53 @@ test("#248 reconcile commit, push, PR creation and #249 independent rework after
   assert.ok(observed.checks.every(c => c.result === "success"));
   assert.doesNotMatch(JSON.stringify(observed), /PRIVATE|two loops|Two components/);
   assert.equal(pickupView(f.pickup, "owner")?.acceptance?.stage, "accepted");
+
+  // #212 Product, Delivery, Domain correctness. Follow the agreed AC-1
+  // through rework to the assessor's comparison on the exact second head.
+  assert.equal(scenario.criterion, "AC-1");
+  assert.deepEqual(scenario.probe, { path: code, edges: [[1, 2], [2, 3], [3, 1], [4, 5], [5, 6], [6, 4]], expected: 2 });
+  for (const [lease, pr, decision, raw] of [
+    [acceptance, first, rejected, "mismatch"], [independent, updated, accepted, "matched"],
+  ] as const) {
+    const record = acceptanceStore(f.cfg, lease.execution).read()!.value;
+    assert.equal(record.publication, pr.reference);
+    assert.deepEqual(record.examples, [
+      { criterion: "AC-1", scenario: fingerprint(scenario), observation: decision.observations[0] },
+    ]);
+    assert.equal(record.examples[0].observation.raw, raw);
+  }
+  assert.deepEqual(f.starts, [f.lease, build, acceptance, second, independent].map(l => l.execution));
+  const ci = recordRoadCI(f.pickup, updated.pr, independent.execution);
+  const history = ci.history();
+  assert.deepEqual(f.events, [{ request: updated.observation.change.origin.handover,
+    payload: fingerprint(f.publication), issue: f.issue }]);
+  assert.ok(history.every(row => row.route === "recording" && row.handover === f.events[0].request &&
+    row.specification === links[0].pin));
+  for (const original of [first.observation, rejected.observations[0], updated.observation, accepted.observations[0]]) {
+    const row = history.find(r => r.reference === fingerprint(original))!;
+    assert.equal(row.head, original.check.revision);
+    assert.equal(row.attempt, fingerprint(original.check.execution.attempt));
+    assert.equal(row.state, row.head === updated.pr.head ? "success" : "stale");
+  }
+  assert.deepEqual(history.filter(r => r.kind === "check" && r.state === "success").map(r => r.head), [updated.pr.head]);
+  await journey.inspect(f.cfg, ci.source, f.issue.number, updated.pr);
+
+  // The model stores no raw prompt. Compare the entire received byte
+  // string by size and digest against the permitted brief, then inspect
+  // every recorded issue, push, PR and report (including failed attempts).
+  assert.deepEqual(f.receiver.receipts().map(({ bytes, digest }) => ({ bytes, digest })),
+    [{ bytes: Buffer.byteLength(brief), digest: digest(brief) }]);
+  const reports = [recording, feedback, built, verified].map(r => r.state.writes);
+  assert.ok(reports.every(writes => writes.length > 0));
+  assert.ok(!JSON.stringify([brief, f.received, state.writes, state.pulls, reports, ci.evidence(), history]).includes(canary));
+  assert.equal(state.pulls[0].open, true);
   state.head = first.pr.head;
+  assert.equal(ci.evidence(), undefined);
+  assert.deepEqual(ci.history(), []);
   assert.equal(currentAcceptance(f.pickup), undefined);
   assert.equal(evidence(), undefined);
   assert.equal(pickupView(f.pickup, "owner")?.acceptance?.stage, "held");
+  assert.equal(pickupView(f.pickup, "owner")?.reason, "stale");
   state.head = updated.pr.head;
   f.pickup.handover.resolve()!.head = "f".repeat(40);
   assert.equal(currentAcceptance(f.pickup), undefined);
@@ -324,6 +380,7 @@ test("#248 reconcile commit, push, PR creation and #249 independent rework after
   f.review("off-portal", "failed");
   assert.equal(currentAcceptance(f.pickup), undefined);
   assert.equal(evidence(), undefined);
+  assert.equal(ci.evidence(), undefined);
   assert.equal(git("remote"), "");
   assert.doesNotMatch(JSON.stringify([state, first, updated, store.read()]), /PRIVATE_|Count two loops|Two components/);
 });
