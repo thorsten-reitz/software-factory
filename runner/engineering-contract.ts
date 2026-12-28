@@ -52,6 +52,9 @@ export type Decision = Binding & {
 // producers/runs independently of any report or previous decision.
 export type EngineeringHost = {
   load(): Config; actor: string;
+  // For PR inspection only. Original commit checks precede PR creation.
+  // Allow the reader to join those exact receipts without reissuing them.
+  joinCommitChecks?: true;
   current(): Context | undefined;
   original(check: Check): Observation | "missing" | "unavailable" | "withdrawn";
   decide(input: GateInput): Decision | undefined;

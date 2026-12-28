@@ -3,6 +3,8 @@ import { test, type TestContext } from "node:test";
 import { acceptanceFeedback, acceptanceStore } from "./acceptance-store.ts";
 import { checkoutTestImage } from "./checkout-sandbox-fixture.ts";
 import { checkoutAuthority } from "./checkout-scope.ts";
+import { readPrEvidence } from "./pr-evidence.ts";
+import { recordingPrSource } from "./pr-recording.ts";
 import { publicationPolicyFixture } from "./publication-authority-fixture.ts";
 import { publicationTarget, type PublicationPlan } from "./publication-effects.ts";
 import { recordingPublication } from "./publication-receiver.ts";
@@ -275,9 +277,24 @@ test("#248 reconcile commit, push, PR creation and #249 independent rework after
   state.head = updated.pr.head;
   assert.ok(completePickup(f.pickup, independent, "passed", accepted.reference));
   assert.equal(currentAcceptance(f.pickup)?.reference, accepted.reference);
+  const source = recordingPrSource(f.pickup, {
+    inventory: () => ({ requirements: fingerprint("pending CI"), ci: [], rows: [] }),
+    permitted: () => true, visible: () => true, decide: () => undefined,
+  });
+  const targetPR = { ...updated.pr, pr: updated.pr.number };
+  const evidence = () => readPrEvidence(source, "owner", targetPR);
+  const observed = evidence()!;
+  assert.equal(observed.route, "recording");
+  assert.equal(observed.tested, false);
+  assert.equal(observed.head, updated.pr.head);
+  assert.equal(observed.delivery?.id, f.delivery.id);
+  assert.deepEqual(observed.checks.map(c => c.kind), ["effect", "secret-scan", "test", "acceptance"]);
+  assert.ok(observed.checks.every(c => c.result === "success"));
+  assert.doesNotMatch(JSON.stringify(observed), /PRIVATE|two loops|Two components/);
   assert.equal(pickupView(f.pickup, "owner")?.acceptance?.stage, "accepted");
   state.head = first.pr.head;
   assert.equal(currentAcceptance(f.pickup), undefined);
+  assert.equal(evidence(), undefined);
   assert.equal(pickupView(f.pickup, "owner")?.acceptance?.stage, "held");
   state.head = updated.pr.head;
   f.pickup.handover.resolve()!.head = "f".repeat(40);
@@ -285,6 +302,7 @@ test("#248 reconcile commit, push, PR creation and #249 independent rework after
   f.pickup.handover.resolve()!.head = f.profile.commit;
   f.review("off-portal", "failed");
   assert.equal(currentAcceptance(f.pickup), undefined);
+  assert.equal(evidence(), undefined);
   assert.equal(git("remote"), "");
   assert.doesNotMatch(JSON.stringify([state, first, updated, store.read()]), /PRIVATE_|Count two loops|Two components/);
 });

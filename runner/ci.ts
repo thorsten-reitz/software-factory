@@ -42,9 +42,21 @@ export const ciWaitMinutes = (cfg: Config) => (Number.isFinite(cfg.ciWaitMinutes
 /** So oft gibt ein rotes Gate je Freigabe zurück in die Entwicklung, danach entscheidet der Mensch */
 export const MAX_CI_RETURNS = 2;
 
+// Keep the original distinctions until the caller applies its own gate.
+// The Legacy summary continues to group skipped and neutral with success.
+export function runResult(status: string | null | undefined, conclusion: string | null | undefined) {
+  if (status !== "completed") return "pending" as const;
+  switch (conclusion) {
+    case "success": case "neutral": case "skipped": case "cancelled": case "stale": return conclusion;
+    case "failure": case "timed_out": case "action_required": case "startup_failure": return "failure" as const;
+    default: return "unknown" as const;
+  }
+}
 const OK_CONCLUSIONS = new Set(["success", "neutral", "skipped"]);
-export const runState = (status: string | null | undefined, conclusion: string | null | undefined): CheckState =>
-  status !== "completed" ? "pending" : OK_CONCLUSIONS.has(String(conclusion)) ? "success" : "failure";
+export function runState(status: string | null | undefined, conclusion: string | null | undefined): CheckState {
+  const result = runResult(status, conclusion);
+  return result === "pending" ? "pending" : OK_CONCLUSIONS.has(result) ? "success" : "failure";
+}
 export const statusState = (state: string | null | undefined): CheckState =>
   state === "success" ? "success" : state === "failure" || state === "error" ? "failure" : "pending";
 

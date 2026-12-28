@@ -107,6 +107,23 @@ export function currentAcceptance(host: PickupHost) {
   } catch { return; }
 }
 
+// Read the last confirmed build only while it is still the current
+// subject. Starting a replacement makes its predecessor historical.
+export function publishedBuild(host: PickupHost) {
+  try {
+    const s = selection(host);
+    if (!s || s.reason) return;
+    const q = queue(s.cfg), job = q.latest(s.origin.handover);
+    if (!job || !same(job, s) || pause(s.cfg, job)) return;
+    const build = job.execution.phase === "accept" ? q.jobs.find(j => j.execution.attempt === job.previous) : job;
+    if (!build || build.execution.phase !== "build" || build.confirmed?.outcome !== "passed" ||
+        !enrolled(s.cfg, build) || fingerprint(build.origin) !== fingerprint(s.origin)) return;
+    const publication = publicationStore(s.cfg, build.execution).read()?.value;
+    if (publication?.reference === build.confirmed.reference && publication.origin === fingerprint(s.origin))
+      return { cfg: s.cfg, origin: s.origin, publication };
+  } catch { return; }
+}
+
 function pause(cfg: Config, job: Job): Reason | undefined {
   if (job.stopped || stopRequests(cfg).has(name(job))) return "stopped";
   if (heldUntil(cfg) || limitUntil(cfg) > Date.now() || draining(cfg, false) ||

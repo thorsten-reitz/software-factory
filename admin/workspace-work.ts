@@ -170,10 +170,12 @@ export const WORK_JS = `
     const li = el("li"), button = el("button", null, "work-row");
     li.dataset.key = item.key;
     const meta = el("span", null, "work-meta"), context = el("span", null, "work-meta");
+    const proof = prProof(item);
     const tone = ["incident","critical","failed"].includes(item.reason) ? "urgent" : item.reason === "question" ? "question" : "";
-    meta.append(el("b", t.reason[item.reason], tone), el("span", t.next + " · " + t.actor[item.actor]),
+    meta.append(el("b", t.reason[item.reason], tone), el("span", t.next + " · " + (proof?.next ?? t.actor[item.actor])),
       el("span", t[item.assignment]), age(item.since));
     context.append(el("code", ref(item)), el("span", item.projects.map(id => projects.get(id)).join(" · ")));
+    if (proof) context.append(proof.badge, el("code", proof.e.head.slice(0, 10)));
     button.type = "button";
     button.append(meta, el("strong", itemTitle(item)), context);
     if (item.approval) button.dataset.approval = item.approval;

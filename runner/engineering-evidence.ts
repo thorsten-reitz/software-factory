@@ -93,12 +93,26 @@ function slot(o: Observation) {
   return fingerprint([o.change.origin.route, control, producer, source, run, attempt]);
 }
 
-function original(host: EngineeringHost, change: Change, check: Check) {
+// The build verifier knows the candidate before a PR exists. The publisher
+// and assessor know the PR before CI observes a merge SHA. Only the reader
+// may join these narrower originals, never a different candidate or route.
+function sameSubject(change: Change, check: Check, produced: Change, join: boolean) {
+  if (fingerprint(produced) === fingerprint(change)) return true;
+  const { origin, candidate, pr } = change;
+  if (!join || !pr || !candidate?.tree || candidate.commit !== pr.head || check.revision !== pr.head) return false;
+  if (check.kind === "test" || check.kind === "secret-scan")
+    return fingerprint(produced) === fingerprint({ origin, candidate });
+  if (check.kind !== "acceptance" && !(check.kind === "effect" && check.control === "publication")) return false;
+  const { merge, ...head } = pr;
+  return fingerprint(produced) === fingerprint({ origin, candidate, pr: head });
+}
+
+function original(host: EngineeringHost, change: Change, check: Check, join = false) {
   try {
     const o = structuredClone(host.original(structuredClone(check)));
     if (o === "missing" || o === "withdrawn" || o === "unavailable") return o;
     if (fields(o, ["format", "change", "check", "startedAt", "observedAt", "expiresAt", "result", "raw", "original"]) &&
-        o.format === "factory-engineering-observation/v1" && fingerprint(o.change) === fingerprint(change) &&
+        o.format === "factory-engineering-observation/v1" && sameSubject(change, check, o.change, join) &&
         fingerprint(o.check) === fingerprint(check) && time(o.startedAt) && time(o.observedAt) && time(o.expiresAt) &&
         o.startedAt <= o.observedAt && o.observedAt <= Date.now() && o.observedAt < o.expiresAt &&
         results.includes(o.result) && hash(o.original) && typeof o.raw === "string" &&
@@ -200,7 +214,7 @@ function snapshot(host: EngineeringHost, state: NonNullable<ReturnType<typeof cu
       ...(fingerprint(prior.observation.change) === fingerprint(change) &&
           fingerprint(prior.observation.check) === fingerprint(check) && { reference: prior.reference }),
     } : {};
-    const o = original(host, change, check);
+    const o = original(host, change, check, host.joinCommitChecks === true);
     if (typeof o === "string") return { control, ...last, result: o === "unavailable" ? "unknown" :
       o === "missing" ? "missing" : "stale" };
     const key = slot(o), entry = entries.findLast(e => e.slot === key);
@@ -227,7 +241,8 @@ export function engineeringFacts(host: EngineeringHost) {
 
 // #139 / #212 receive references for permitted rows only. A reference is
 // not a download grant. Re-authorise the original at its owning service.
-export function engineeringHistory(host: EngineeringHost, login: string) {
+export function engineeringHistory(host: EngineeringHost, login: string,
+    permitted?: (login: string, change: Change, control: string) => boolean) {
   try {
     const state = current(host);
     if (!state) return [];
@@ -243,7 +258,8 @@ export function engineeringHistory(host: EngineeringHost, login: string) {
       if (origin.project !== project ||
           origin.generation !== context.change.origin.generation || !verified(history, entry) ||
           !engineeringReadable(cfg, origin, e, memberships) ||
-          host.visible(reader.login, reference) !== true) return [];
+          host.visible(reader.login, reference) !== true ||
+          permitted && !permitted(reader.login, structuredClone(o.change), o.check.control)) return [];
       const fact = facts.find(f => f.reference === reference);
       return [{ reference, route: origin.route, handover: origin.handover, specification: origin.specification.pin,
         phase: e.phase, session: sessionKey(e.session), attempt: fingerprint(e.attempt), kind: o.check.kind,

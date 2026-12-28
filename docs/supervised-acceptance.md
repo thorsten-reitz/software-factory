@@ -25,6 +25,8 @@ The checker stores each private scenario with a criterion and a bounded data exa
 
 The [existing limit](decisions/acceptance-stays-independent.md) counts confirmed rework returns since approval. The default is two. Zero sends the first failed acceptance to a human. A final successful attempt can still pass.
 
+See [Inspect an implementation PR](supervised-pr-evidence.md) for the current CI results, review permissions and outstanding human decisions.
+
 ## Verification and recovery
 
 Run the following with Node 24 and Git. Enable the pinned Gitleaks and Docker settings from [Linux CI](../.github/workflows/session-isolation.yml) for the container and publication tests. No model service or live GitHub credentials are required.
