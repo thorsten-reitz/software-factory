@@ -6,6 +6,7 @@ import { recheckExecutions } from "./execution-runner.ts";
 import { sweepHistory } from "./action-history.ts";
 import { processLimits } from "./agent-limits.ts";
 import { pollContextSources } from "./context-watch-access.ts";
+import { tickProjectSetup } from "./project-setup-worker.ts";
 import { appFor } from "./github-app.ts";
 // Software Factory – Runner
 // Läuft dauerhaft auf dem Server. Holt GitHub Issues mit dem Label "factory",
@@ -603,6 +604,8 @@ async function tick(cfg: Config, pickups: readonly PickupHost[] = []) {
     return;
   }
   activating.delete(scratch);
+  if (cfg.projectSetup && !draining(cfg, false))
+    void tickProjectSetup(cfg).catch(() => log("workspace:setup-unavailable"));
   // A slow context-only installation must not delay container supervision.
   if (cfg.contextSources && !watching.has(cfg.dataDir) && !draining(cfg, false)) {
     watching.add(cfg.dataDir);

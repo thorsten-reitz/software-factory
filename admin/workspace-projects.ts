@@ -11,6 +11,7 @@ export const PROJECTS_JS = `
     unavailable: "Die Projektübersicht ist momentan nicht verfügbar.",
     empty: "Für dich sind in diesem Projekt keine Repositorys sichtbar.",
     noMatch: "Keine passenden Projekte gefunden.",
+    count: "Sichtbare Projekte",
     heading: "Repositorys", open: "Offene Factory-Issues", questions: "Rückfragen",
     allowed: "Du darfst Rückfragen beantworten.",
     "read-only": "Nur Lesezugriff.",
@@ -23,6 +24,7 @@ export const PROJECTS_JS = `
     unavailable: "The project overview is temporarily unavailable.",
     empty: "No repositories are visible to you in this project.",
     noMatch: "No matching projects.",
+    count: "Visible projects",
     heading: "Repositories", open: "Open factory issues", questions: "Clarifications",
     allowed: "You are eligible to answer clarifications.",
     "read-only": "Read-only access.",
@@ -49,8 +51,8 @@ export const PROJECTS_JS = `
       card.hidden = !matches || ![...names].some(node => node.textContent.toLowerCase().includes(query));
     }
     // Local deliveries also filter while GitHub is still loading or unavailable. Keep that message.
-    if (cards.every(card => card.hidden)) status.textContent = t.noMatch;
-    else if (status.textContent === t.noMatch) status.textContent = notice;
+    const count = cards.filter(card => !card.hidden).length;
+    status.textContent = !count ? t.noMatch : notice || t.count + " · " + count + "/" + cards.length;
   }
   function purge() {
     ++generation;

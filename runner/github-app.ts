@@ -81,7 +81,7 @@ export function appTokenIssuer(fetcher = fetch, now = Date.now, readKey = localK
   });
 
   async function mint(cfg: AuthConfig, owner: string, repo: string | undefined, app: GitHubAppConfig,
-                      permissions?: TokenPermissions, readOnlyInstallation = false): Promise<GitHubAuth> {
+                      permissions?: TokenPermissions, mode?: "dedicated-contents-read" | "project-owner-read"): Promise<GitHubAuth> {
     const { appId, installationId, slug, keyRef, keyFile } = app;
     if (!Number.isSafeInteger(appId) || appId <= 0 || !Number.isSafeInteger(installationId) || installationId <= 0 ||
         !slug || !/^[a-z0-9-]+$/.test(slug) || Boolean(keyRef) === Boolean(keyFile)) {
@@ -101,10 +101,21 @@ export function appTokenIssuer(fetcher = fetch, now = Date.now, readKey = localK
     }
     // Importing trusted policy requires a dedicated read-only installation.
     // Limiting a token minted by a write-capable App would not be sufficient.
+    const readOnlyInstallation = mode === "dedicated-contents-read";
     if (readOnlyInstallation && (installation.repository_selection !== "selected" ||
         installation.permissions?.contents !== "read" || Object.entries(installation.permissions).some(
           ([name, level]) => (name !== "contents" && name !== "metadata") || level !== "read"))) {
       throw new Error("GitHub App: expected a selected, contents-read-only installation");
+    }
+    // A proposed repository does not exist yet. The preview needs the
+    // template tree and (only for orgs) the actor's membership, never the
+    // installation's authority to create repositories. Keep this separate
+    // from TokenPermissions, which also describes credentials for jobs.
+    const ownerRead = mode === "project-owner-read";
+    if (ownerRead) {
+      if (!["Organization", "User"].includes(installation.account.type))
+        throw new Error("GitHub App: unknown project owner type");
+      permissions = { contents: "read", ...(installation.account.type === "Organization" ? { members: "read" } : {}) };
     }
     const result = await request(`/app/installations/${installationId}/access_tokens`, jwt,
       { ...(repo ? { repositories: [repo] } : {}), ...(permissions ? { permissions } : {}) });
@@ -122,9 +133,9 @@ export function appTokenIssuer(fetcher = fetch, now = Date.now, readKey = localK
       const repos = result.repositories;
       const oneRepo = result.repository_selection !== "all" &&
         (!Array.isArray(repos) || (repos.length === 1 && String(repos[0]?.name).toLowerCase() === repo));
-      const invalidReadToken = readOnlyInstallation && (result.repository_selection !== "selected" ||
-        (result.permissions?.metadata !== undefined && result.permissions.metadata !== "read"));
-      if (!same || !oneRepo || invalidReadToken) {
+      const invalidReadToken = readOnlyInstallation && result.repository_selection !== "selected" ||
+        !!mode && result.permissions?.metadata !== undefined && result.permissions.metadata !== "read";
+      if (!same || (!ownerRead && !oneRepo) || invalidReadToken) {
         await revokeInstallationToken(result.token, fetcher).catch(() => {});
         throw new Error("GitHub App: token permissions or repositories differ from the requested ones");
       }
@@ -140,7 +151,7 @@ export function appTokenIssuer(fetcher = fetch, now = Date.now, readKey = localK
 
   /** `permissions`: a new token limited to them (for one run, #76); implies fresh. */
   return async (cfg: AuthConfig, target: string, fresh = false,
-                permissions?: TokenPermissions | "dedicated-contents-read"): Promise<GitHubAuth | undefined> => {
+                permissions?: TokenPermissions | "dedicated-contents-read" | "project-owner-read"): Promise<GitHubAuth | undefined> => {
     const app = appFor(cfg, target);
     if (!app) return undefined;
     const [owner, repo, extra] = target.toLowerCase().split("/");
@@ -149,7 +160,11 @@ export function appTokenIssuer(fetcher = fetch, now = Date.now, readKey = localK
     }
     if (permissions === "dedicated-contents-read") {
       if (!repo) throw new Error("GitHub App: expected a single repository");
-      return mint(cfg, owner, repo, app, { contents: "read" }, true);
+      return mint(cfg, owner, repo, app, { contents: "read" }, permissions);
+    }
+    if (permissions === "project-owner-read") {
+      if (repo) throw new Error("GitHub App: expected a project owner");
+      return mint(cfg, owner, undefined, app, undefined, permissions);
     }
     if (permissions) return mint(cfg, owner, repo, app, permissions);
     if (fresh) return mint(cfg, owner, repo, app);

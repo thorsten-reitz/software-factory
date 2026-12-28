@@ -65,6 +65,30 @@ write_unit() {
   echo "  ✓ Dienst software-factory-admin (127.0.0.1:$(admin_port))"
 }
 
+# Keep the running proxy until the replacement is ready to start. When
+# admission fails, the lead still needs a browser in which to retry.
+replace_admission() (
+  local old="$PROXY_NAME-previous"
+  if docker inspect --type container "$old" >/dev/null 2>&1; then
+    # Interrupted switch. Keep the last known serving configuration.
+    docker rm -f "$PROXY_NAME" >/dev/null 2>&1 || true
+    docker rename "$old" "$PROXY_NAME"
+    docker start "$PROXY_NAME" >/dev/null
+  fi
+  docker rename "$PROXY_NAME" "$old"
+  rollback_proxy() {
+    docker rm -f "$PROXY_NAME" >/dev/null 2>&1 || true
+    docker rename "$old" "$PROXY_NAME"
+    docker start "$PROXY_NAME" >/dev/null
+  }
+  trap rollback_proxy EXIT
+  docker stop -t 8 "$old" >/dev/null
+  docker run -d --name "$PROXY_NAME" --network host --restart unless-stopped --env-file "$PROXY_ENV" "$PROXY_IMAGE" >/dev/null
+  curl -fsS --retry 8 --retry-connrefused --retry-delay 1 --max-time 3 "http://127.0.0.1:$PROXY_PORT/ping" >/dev/null
+  trap - EXIT
+  docker rm "$old" >/dev/null
+)
+
 # oauth2-proxy prüft die Anmeldung. Der Dienst prüft Konsole und Workspace getrennt.
 write_proxy() {
   local users
@@ -97,6 +121,10 @@ OAUTH2_PROXY_PASS_USER_HEADERS=true
 OAUTH2_PROXY_SHOW_DEBUG_ON_ERROR=false
 EOF
   install -m 600 "$tmp" "$PROXY_ENV"; rm -f "$tmp"
+  if [ "${1:-}" = admission ]; then
+    replace_admission
+    return
+  fi
   docker pull -q "$PROXY_IMAGE" >/dev/null
   docker rm -f "$PROXY_NAME" >/dev/null 2>&1 || true
   docker run -d --name "$PROXY_NAME" --network host --restart unless-stopped --env-file "$PROXY_ENV" "$PROXY_IMAGE" >/dev/null
@@ -217,6 +245,11 @@ case "${1:-}" in
     exec flock -w 60 "$CONFIG.lock" /root/.bun/bin/bun run "$FACTORY_DIR/admin/workspace-cli.ts" "$@"
     ;;
   install) install_all ;;
+  admission)
+    # Nur die Anmeldeliste erneuern. Der Workspace-Dienst bleibt verfügbar.
+    check_config
+    write_proxy admission
+    ;;
   refresh)
     # Hier und nicht in ops/rollout.sh: Nur refresh läuft bei jedem Rollout schon in der Fassung der neuen Version
     bash "$FACTORY_DIR/ops/install-commands.sh" || echo "  ! Befehle factory-* nicht erneuert (ops/install-commands.sh)" >&2

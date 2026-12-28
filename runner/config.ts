@@ -71,6 +71,8 @@ export function historyDays(value: unknown): number {
 }
 
 export type Config = {
+  /** Optional, limited project registration authority. Checked at the setup boundary. */
+  projectSetup?: import("./project-setup-types.ts").ProjectSetup;
   /** Private protected action receipts only. Zero means keep indefinitely. */
   actionHistoryDays?: number;
   agentExecution?: { deployment: "test" | "staging" | "production"; target: string; mandates: AgentMandate[] };

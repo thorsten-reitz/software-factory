@@ -165,6 +165,7 @@ export const WATCH_JS = `
       empty.hidden = !!data.scopes.length;
       for (const scope of data.scopes) {
         const group = el("section"), heading = el("div", null, "watch-scope");
+        if (scope.kind === "offering") group.id = "offering-" + scope.id;
         heading.append(el("p", t[scope.kind], "watch-caption"), el("h2", scope.name));
         group.append(heading);
         for (const source of scope.sources) {
@@ -175,6 +176,8 @@ export const WATCH_JS = `
         panel.append(group);
       }
       status.textContent = recheck ? t.stale : message;
+      if (location.hash.startsWith("#offering-") && !recheck && !attempts)
+        document.getElementById(location.hash.slice(1))?.scrollIntoView();
       if (pending && attempts < 8) poll = setTimeout(() => list(message, attempts + 1), 1200);
     }, false, recheck);
   }
@@ -298,6 +301,8 @@ export const WATCH_JS = `
           article.append(facts([[commit === s.previous ? "previous" : "current", commit]]),
             el("pre", data.text, "watch-passage"));
           if (commits.length) return next(commits.shift());
+          const project = window.workspaceSetup?.start(() => ({reference:data.reference}), scope.kind === "offering" ? scope.id : undefined);
+          if (project && data.reference) article.append(project);
           article.append(button("close", () => list()));
           open(article, title);
         });

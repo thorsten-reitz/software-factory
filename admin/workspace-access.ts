@@ -5,6 +5,7 @@ import { checkContextSources, listed } from "../runner/context-watch.ts";
 import { GITHUB_LOGIN } from "../runner/issues.ts";
 import { membershipsFor, permittedRepositories, type WorkspaceMap } from "./workspace-map.ts";
 import { activeWorkspace } from "./workspace-store.ts";
+import { setupLogins, setupWorkspace } from "../runner/project-setup-access.ts";
 import { resolvePreferences, type AccountPreferences } from "./workspace-preferences.ts";
 
 export function workspaceAccess(cfg: Config, req: Request) {
@@ -33,9 +34,10 @@ export function workspacePrincipal(cfg: Config, login: string | null) {
 
 function principal(cfg: Config, login: string | null, shell: boolean) {
   if (!login || !GITHUB_LOGIN.test(login) || cfg.admin?.workspace?.enabled !== true) return null;
-  const { revision, map } = activeWorkspace(cfg);
+  const { revision, map } = shell ? setupWorkspace(cfg) : activeWorkspace(cfg);
   const memberships = membershipsFor(map, login);
-  if (!memberships.length && !(shell && listed(contextLogins(cfg, map), login))) return null;
+  if (!memberships.length && !(shell && (listed(setupLogins(cfg, map), login) ||
+      revision !== "initial" && listed(contextLogins(cfg, map), login)))) return null;
   return {
     login, revision, memberships, organisation: map.organisation.id,
     repositories: permittedRepositories(map, login, cfg.repos),
@@ -63,9 +65,10 @@ export function proxyUsers(cfg: Config): string {
   const users = new Set(admin.users);
   if (admin.workspace?.enabled === true) {
     try {
-      const { map } = activeWorkspace(cfg);
+      const { map, revision } = setupWorkspace(cfg);
       for (const grant of map.memberships) users.add(grant.login);
-      for (const login of contextLogins(cfg, map)) users.add(login);
+      for (const login of setupLogins(cfg, map)) users.add(login);
+      if (revision !== "initial") for (const login of contextLogins(cfg, map)) users.add(login);
     } catch {
       console.error("Workspace map unavailable. Only operators can sign in. Check factory-admin workspace inspect.");
     }
