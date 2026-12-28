@@ -12,6 +12,8 @@ import { agentRoutes, routeStatus, type AgentRoute } from "./agent-routes.ts";
 export type CallControl = (key: string, cfg: Config, facts: ActionFacts) => {
   reason?: "unsupported" | "changed" | "mandate";
   binding?: string; trigger?: AgentJob["trigger"]; grant?: string;
+  // Trusted repository ACL snapshot, independent of the workspace map.
+  grantRevision?: string;
 };
 
 type Host = Omit<ActionHost, "control" | "receive">;

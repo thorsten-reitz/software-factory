@@ -211,7 +211,8 @@ function assess(host: ActionHost, key: string, dispatching = false) {
     if (sources.status !== "allow")
       for (const reason of sources.reasons) (sources.status === "review" ? review : denied).add(reason);
   }
-  const grantRevision = workbench ? scope && host.assistance?.grantRevision(r.repo) || "" : r.binding;
+  const grantRevision = workbench ? scope && host.assistance?.grantRevision(r.repo) || "" :
+    control?.grantRevision ?? r.binding;
   const inputs: Record<string, string> = {
     operation, sourceRevision, payloadDigest, artefactDigest: payloadDigest, resource: r.repo, grantRevision,
     ...(destination && { destination }), ...(audience && { audience }), ...(provider && { provider }),
