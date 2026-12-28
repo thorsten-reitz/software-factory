@@ -180,17 +180,19 @@ export function workbenchSession(host: SessionHost) {
         },
       };
     }
-    let result: Step["result"] | undefined;
+    let result: Step["result"] | undefined, incomplete = false;
     const read: ActionHost = {
       ...common, lineage: () => context.sources.lineage(),
       // Search remains local to the host. Its literal argument and the
       // exact descriptor, grant evidence and prefix are part of the claim.
       control: () => ({ binding }),
       async receive(actual) {
-        requireStep(intent.operation !== "model" && actual.operation === "source-read" &&
-          actual.request === request && allowed(), "changed");
+        // A local read that stops here has sent nothing. Say so, instead of leaving an unknown delivery to investigate.
+        if (intent.operation === "model" || actual.operation !== "source-read" || actual.request !== request || !allowed())
+          return "stopped";
         result = context.sources.fetch(intent.id, intent.query);
-        requireStep(result, "incomplete");
+        incomplete = !result;
+        if (!result) return "stopped";
         return { resultRef: fingerprint([request, result]) };
       },
     };
@@ -199,6 +201,7 @@ export function workbenchSession(host: SessionHost) {
       inspect: () => service.inspect(request), reviews: service.reviews([request]),
       async dispatch(_signal: AbortSignal) {
         const decision = await service.dispatch(request);
+        requireStep(!incomplete, "incomplete");
         requireStep(decision.status !== "review", "approval");
         requireStep(!decision.reasons.some(r => r === "claimed" || r === "unknown"), "uncertain");
         requireStep(result && "outcome" in decision && decision.outcome === "observed", "permission");

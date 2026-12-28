@@ -25,7 +25,7 @@ Use this example for the isolated staging pilot. Replace the target with the exa
   "operations": ["model"],
   "tools": ["read", "search"],
   "limits": {
-    "maxRequestBytes": 8192,
+    "maxRequestBytes": 32768,
     "maxResponseBytes": 65536,
     "maxOutputTokens": 256,
     "timeoutMs": 30000
@@ -33,7 +33,7 @@ Use this example for the isolated staging pilot. Replace the target with the exa
 }
 ```
 
-The [adapter](../runner/anthropic-model.ts) caps these positive integers at 65,536 request bytes, 1,048,576 response bytes including stream framing, 4,096 output tokens and 120,000 ms. The deadline includes the policy checks. The provider receives the output token ceiling. Observed usage can be absent and cannot grant more budget. The [FOSS session](foss-assistance.md) also limits aggregate calls and outgoing bytes. Replacing the key, model, request settings or receiver invalidates the registration. Recheck the account, update the credential pin and obtain a new reviewed session before resuming.
+The [adapter](../runner/anthropic-model.ts) caps these positive integers at 65,536 request bytes, 1,048,576 response bytes including stream framing, 4,096 output tokens and 120,000 ms. The deadline includes the policy checks. A request repeats the passages read so far, so allow for several reads of up to 8 KiB each. The provider receives the output token ceiling. Observed usage can be absent and cannot grant more budget. The [FOSS session](foss-assistance.md) also limits aggregate calls and outgoing bytes. Replacing the key, model, request settings or receiver invalidates the registration. Recheck the account, update the credential pin and obtain a new reviewed session before resuming.
 
 ## Rehearse one live call separately
 

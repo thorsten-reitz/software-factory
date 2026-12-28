@@ -10,6 +10,8 @@ type Options = {
 type Failure = { error: "refused" | "provider" | "invalid" | "limit" | "incomplete" };
 const invalid = { error: "invalid" } as const;
 const limit = { error: "limit" } as const;
+const events = new Set(["message_start", "content_block_start", "content_block_delta", "content_block_stop",
+  "message_delta", "message_stop", "ping", "error"]);
 const object = (x: unknown): x is Record<string, unknown> => !!x && typeof x === "object" && !Array.isArray(x);
 const count = (x: unknown): x is number => typeof x === "number" && Number.isSafeInteger(x) && x >= 0;
 
@@ -48,7 +50,10 @@ function message(options: Options) {
 
   function event(name: string, raw: string): Failure | undefined {
     const e: unknown = JSON.parse(raw);
-    if (done || !object(e) || (name && name !== e.type)) return invalid;
+    if (!object(e) || typeof e.type !== "string" || (name && name !== e.type)) return invalid;
+    // The API may add event types at any time and asks clients to skip them. Known ones stay strictly checked.
+    if (!events.has(e.type)) return;
+    if (done) return invalid;
     if (e.type === "error") return { error: "provider" };
     if (e.type === "ping") return;
     if (!started) {

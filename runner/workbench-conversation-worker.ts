@@ -3,7 +3,9 @@
 import { completeLiveResponse, type LiveReply } from "../admin/workspace-assistant.ts";
 import { projectGenerations } from "../admin/workspace-store.ts";
 import type { ReviewProvider } from "./action-reviews.ts";
+import { sessionLimited } from "./agent-limits.ts";
 import type { ContinuationSettings } from "./execution-scope.ts";
+import { fossSessionRevoked } from "./foss-assistance.ts";
 import { fingerprint } from "./security-action-storage.ts";
 import {
   conversationInbox, currentObjective, followUp, savedConversation, type Offer, type Subject, type Update,
@@ -205,7 +207,8 @@ export function conversationWorker(registration: Registration) {
       attempt = result.attempts;
       const reason = result.reason;
       if (result.operations) steps = result.operations.map((op, i) => summary(op, "confirmed", result.steps[i].evidence));
-      const unknown = reason === "uncertain" || reason === "timeout";
+      // A deadline after sending arrives as "uncertain". A plain timeout means that nothing left the host.
+      const unknown = reason === "uncertain";
       if (result.pending) steps.push(summary(result.pending, unknown ? "unknown" :
         result.status === "review" ? "review" : result.pending.sent ? "sent" :
         reason === "cancelled" ? "cancelled" : "refused"));
@@ -252,11 +255,14 @@ export function conversationWorker(registration: Registration) {
       const controller = new AbortController();
       // A separate admin process can withdraw work while the provider is
       // awaiting a response. The guard also runs synchronously under claim.
+      // A single failed read must not discard a call already paid for.
+      let unreadable = 0;
       const watch = setInterval(() => {
         try {
-          if (requests.read()?.value.stopped || objective && !currentObjective(cfg, objective))
+          if (requests.read()?.value.stopped || objective && (sessionLimited(cfg, objective) || fossSessionRevoked(cfg, objective)))
             controller.abort();
-        } catch { controller.abort(); }
+          unreadable = 0;
+        } catch { if (++unreadable >= 5) controller.abort(); }
       }, 150);
       watch.unref();
       try {

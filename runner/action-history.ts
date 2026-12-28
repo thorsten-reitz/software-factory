@@ -210,10 +210,33 @@ function scan(cfg: Config) {
   return { rows, pos: { sequence, head }, once, claims, outstanding, removed, purge, interrupted };
 }
 
+// The admin page and the runner share this history. Another process holding
+// the lock for one receipt is normal: wait for it briefly. An abandoned lock
+// still refuses the write, and damage that stays is still reported.
+const lockPath = (cfg: Config) => join(cfg.dataDir, ".action-history-lock");
+const pause = (ms: number) => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); };
 function exclusive<T>(cfg: Config, fn: () => T) {
-  const lock = join(cfg.dataDir, ".action-history-lock");
-  mkdirSync(lock, { mode: 0o700 });
+  const lock = lockPath(cfg);
+  for (let left = 50; ; left--) {
+    try { mkdirSync(lock, { mode: 0o700 }); break; }
+    catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== "EEXIST" || !left) throw error;
+      pause(20);
+    }
+  }
   try { return fn(); } finally { rmdirSync(lock); }
+}
+// For readers without the lock. A receipt, its commitment and the position are
+// three files: a scan that meets a writer between them is repeated.
+function settledScan(cfg: Config) {
+  for (let left = 5; ; left--) {
+    const before = exists(lockPath(cfg));
+    try { return scan(cfg); }
+    catch (error) {
+      if (!left || (!before && !exists(lockPath(cfg)) && left < 5)) throw error;
+      pause(20);
+    }
+  }
 }
 function commit(cfg: Config, ref: Reference) {
   write(join(witnessPath(cfg), slot(ref.sequence)), ref);
@@ -267,7 +290,7 @@ function append(cfg: Config, input: Input, event?: ActionEvent, once?: string, b
 
 export function hasReceipt(cfg: Config, once: string, binding?: string) {
   ensure(hash(once));
-  const state = scan(cfg);
+  const state = settledScan(cfg);
   return state.once.has(once) && (binding === undefined || state.once.get(once) === binding);
 }
 export function appendReceipt(cfg: Config, input: Input, once?: string, binding?: string) {
@@ -277,7 +300,7 @@ export function appendReceipt(cfg: Config, input: Input, once?: string, binding?
 function current(cfg: Config, now: number) {
   const days = historyDays(currentConfig(cfg).actionHistoryDays);
   ensure(time(now));
-  const state = scan(cfg);
+  const state = settledScan(cfg);
   const retained = state.rows.filter(({ receipt }) => !expired(receipt.at, now, days));
   return { ...state, days, retained };
 }
