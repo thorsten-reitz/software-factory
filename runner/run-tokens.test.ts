@@ -1,11 +1,13 @@
 import assert from "node:assert/strict";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import type { Config, Issue } from "./config.ts";
 import { boardMarker, setState } from "./issues.ts";
 import { stopDir } from "./control.ts";
+import { initializeHistory, witnessPath } from "./action-history.ts";
+import { reserveHandover } from "./handover-store.ts";
 import { specificationOf } from "./session-work.ts";
 import type { TokenPermissions } from "./github-app.ts";
 import { RENEW_BEFORE_MS, TOKEN_FILE, TOKEN_MOUNT, canPush, endRunToken, maintainRunTokens, refusedCalls, runGitHub, runPermissions,
@@ -285,6 +287,25 @@ test("#182 renewal rechecks operator access and reservation ownership, even duri
     assert.deepEqual(f.revoked, f.minted.map(m => m.token), fault);
     assert.throws(() => f.tokenOf(name), /ENOENT/);
   }
+});
+
+test("#244 an older container without session metadata cannot renew credentials for a newly reserved issue", async t => {
+  const f = setup(), name = "sf-app-owner-app-7", repo = "app-owner/app";
+  t.after(() => {
+    rmSync(witnessPath(f.cfg), { recursive: true, force: true });
+    rmSync(f.dataDir, { recursive: true, force: true });
+  });
+  initializeHistory(f.cfg);
+  await runGitHub(f.cfg, name, repo, { kind: "job", phase: "build", mode: "new", platform: false }, f.deps);
+  const { run, identity, ...earlier } = f.meta(name);
+  writeFileSync(join(f.dataDir, "run-tokens", name + ".json"), JSON.stringify(earlier));
+  f.states.set(name, "running");
+  f.advance(35 * 60_000);
+  assert.ok(reserveHandover(f.cfg, { repo, request: "7".repeat(64), pin: "8".repeat(64),
+    path: "features/PROJ-57/spec.md", existing: [6] }));
+  await maintainRunTokens(f.cfg, f.deps);
+  assert.equal(f.minted.length, 1);
+  assert.deepEqual(f.revoked, [f.minted[0].token]);
 });
 
 test("an upgrade keeps the token of a container the previous version started, and renews it with the same rights", async () => {

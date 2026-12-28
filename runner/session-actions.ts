@@ -3,7 +3,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { linkSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { currentConfig, isPaused, modelConfigErrors, runModel, type Comment, type Config, type Phase } from "./config.ts";
-import { legacyGate } from "./agent-gate.ts";
+import { legacyIssueGate } from "./agent-gate.ts";
 import { containerName, heldUntil, stopRequests } from "./control.ts";
 import { boardComment, getState, GITHUB_LOGIN, isFactoryComment, isTrusted, loginOf, stageOf, type IssueState } from "./issues.ts";
 import { limitUntil } from "./limit.ts";
@@ -132,7 +132,7 @@ export function requestCurrent(snapshot: Config, repo: string, issue: number, r:
 // Re-read the local owner after asynchronous preparation, immediately before reserving a new attempt.
 export function checkRequest(snapshot: Config, repo: string, issue: number, r: RecoveryRequest, remote: Remote, revision: string) {
   const cfg = currentConfig(snapshot);
-  if (!requestCurrent(cfg, repo, issue, r) || !legacyGate(cfg, repo, r.sessionId, r.action).allowed) return false;
+  if (!requestCurrent(cfg, repo, issue, r) || !legacyIssueGate(cfg, repo, issue, r.sessionId, r.action).allowed) return false;
   const state = getState(cfg, repo, issue);
   const s = sessions(cfg).load(r.sessionId);
   return s.repo === repo && s.issue === issue && s.phase === r.phase && !!r.token &&

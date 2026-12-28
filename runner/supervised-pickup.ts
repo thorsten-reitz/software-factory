@@ -1,0 +1,286 @@
+// One installation-wide queue for the recording worker. Signals can only
+// request work. A single witnessed compare-and-append arbitrates capacity,
+// ownership, the start, cancellation and completion across runner processes.
+import { randomUUID } from "node:crypto";
+import { lstatSync } from "node:fs";
+import { join } from "node:path";
+import { workspacePrincipal } from "../admin/workspace-access.ts";
+import { projectGenerations } from "../admin/workspace-store.ts";
+import { witnessPath } from "./action-history.ts";
+import { sessionKey } from "./agent-limits.ts";
+import { currentConfig, type Config } from "./config.ts";
+import { containerIssue, containerName, heldUntil, stopRequests } from "./control.ts";
+import type { Execution } from "./engineering-contract.ts";
+import type { EngineeringOrigin } from "./engineering-origin.ts";
+import { sessionReadable } from "./execution-scope.ts";
+import { handoverHeld } from "./handover-store.ts";
+import { limitUntil } from "./limit.ts";
+import { draining } from "./migration-host.ts";
+import { identity, selection, type Lease, type PickupHost, type Reason } from "./pickup-scope.ts";
+import { inventoryDecision } from "./recovery.ts";
+import { fingerprint } from "./security-action-storage.ts";
+import { sessionStore } from "./workbench-session-store.ts";
+
+type Outcome = "passed" | "failed" | "rework" | "clarification";
+type Job = {
+  origin: EngineeringOrigin; execution: Execution; decision: string; previous?: string;
+  requested: number; capacityWait?: true; owner?: { key: string; until: number; reattached: boolean }; started?: number;
+  stopped?: number; confirmed?: { outcome: Outcome; reference: string; at: number };
+};
+type Signal = "poll" | "webhook" | "retry" | "restart";
+type Selected = NonNullable<ReturnType<typeof selection>>;
+const queueKey = fingerprint("factory-supervised-pickup/v1");
+const leaseMs = 60000;
+const active = (j: Job) => !!j.owner && !j.stopped && !j.confirmed && (!!j.started || j.owner.until > Date.now());
+const name = (j: Job) => containerName(j.origin.issue.repo, j.origin.issue.number);
+
+function queue(cfg: Config) {
+  const store = sessionStore<Job[]>(cfg, queueKey), before = store.read();
+  const jobs = before?.value ?? [], version = before?.version ?? 0;
+  const latest = (handover: string) => jobs.findLast(j => j.origin.handover === handover);
+  function save() {
+    // Keep enough space for outstanding starts and outcomes. A running
+    // attempt keeps its capacity slot even if its owner is lost.
+    const reserved = jobs.reduce((n, j) => n + (j.stopped || j.confirmed ? 0 :
+      j.started ? 1 : j.owner ? 2 : 3), 0);
+    return version + 1 + reserved <= store.slots &&
+      Buffer.byteLength(JSON.stringify(jobs)) + reserved * 512 + 256 <= store.limit &&
+      store.append(version, jobs, Date.now());
+  }
+  return { jobs, latest, save };
+}
+
+function same(job: Job, s: Selected) {
+  return job.decision === fingerprint(s.decision) && fingerprint(job.origin) === fingerprint(s.origin);
+}
+function follows(prior: Job | undefined, { decision: d }: Selected) {
+  if (!prior) return d.phase === "check" && !d.previous && !d.rework;
+  if (!prior.confirmed || prior.execution.attempt !== d.previous) return false;
+  const { phase } = prior.execution;
+  if (d.rework) return prior.confirmed.outcome !== "passed" &&
+    (d.phase === phase || phase === "accept" && d.phase === "build");
+  return prior.confirmed.outcome === "passed" &&
+    (phase === "check" && d.phase === "build" || phase === "build" && d.phase === "accept");
+}
+
+function pause(cfg: Config, job: Job): Reason | undefined {
+  if (job.stopped || stopRequests(cfg).has(name(job))) return "stopped";
+  if (heldUntil(cfg) || limitUntil(cfg) > Date.now() || draining(cfg, false) ||
+      lstatSync(join(cfg.dataDir, ".activation"), { throwIfNoEntry: false })) return "paused";
+}
+
+// No transport-specific identity and no caller-selected phase or token.
+// Repeated signals merely locate the existing request, even after success.
+export function signalPickup(host: PickupHost, signal: Signal) {
+  return intake(host, signal);
+}
+
+function intake(host: PickupHost, signal: Signal, stopped?: ReadonlySet<string>): Reason | "requested" | "existing" {
+  try {
+    if (!["poll", "webhook", "retry", "restart"].includes(signal)) return "unbound";
+    const s = selection(host);
+    if (!s) return "unbound";
+    const { cfg, origin, decision } = s;
+    const q = queue(cfg), prior = q.latest(origin.handover);
+    const target = containerName(origin.issue.repo, origin.issue.number);
+    const cancelled = s.reason === "stopped" || stopped?.has(target) || stopRequests(cfg).has(target);
+    if (prior && !prior.confirmed && !prior.stopped && cancelled) {
+      prior.stopped = Date.now();
+      return q.save() ? "stopped" : "unavailable";
+    }
+    if (prior?.stopped) return "stopped";
+    if (prior && same(prior, s)) return s.reason ?? "existing";
+    if (!follows(prior, s)) return "stale";
+    if (!cancelled && s.reason && !["dependency", "clarification", "validation", "review", "runtime"].includes(s.reason))
+      return s.reason;
+    const previous = prior?.execution.attempt;
+    const attempt = fingerprint([queueKey, origin.handover, origin.issue, decision.phase, previous]);
+    const job: Job = { origin, decision: fingerprint(decision), requested: Date.now(), previous,
+      execution: { phase: decision.phase, session: randomUUID(), attempt } };
+    if (cancelled) job.stopped = Date.now();
+    q.jobs.push(job);
+    if (!q.save()) return "unavailable";
+    return job.stopped ? "stopped" : s.reason ?? "requested";
+  } catch { return "unavailable"; }
+}
+
+// capacity is the runner's budget after subtracting non-pickup jobs. It is
+// never provided by the webhook or a client. Reclaim the same session after
+// expiry. A running recording is reattached, never launched a second time.
+export function claimPickup(host: PickupHost, capacity: number): Lease | undefined {
+  try {
+    const s = selection(host);
+    if (!s || s.reason || !Number.isSafeInteger(capacity)) return;
+    const { cfg, origin } = s, q = queue(cfg), job = q.latest(origin.handover);
+    if (!job || job.confirmed || !same(job, s) || pause(cfg, job)) return;
+    const now = Date.now();
+    if (job.owner) {
+      if (job.owner.until > now) return;
+      if (job.started && !enrolled(cfg, job)) return;
+      const recovery = inventoryDecision({ live: !!job.started, published: false,
+        uncertain: false, stopped: false, checkpoint: !!job.decision });
+      if (recovery.action !== (job.started ? "reattach" : "resume")) return;
+    }
+    if (!job.started && (!Number.isSafeInteger(cfg.maxParallel) ||
+        q.jobs.filter(active).length >= Math.min(capacity, cfg.maxParallel))) {
+      // Readers cannot infer Legacy, triage or improvement occupancy from
+      // this private queue. Record the scheduler's refusal once per wait.
+      if (!job.capacityWait) {
+        job.capacityWait = true;
+        q.save();
+      }
+      return;
+    }
+    const token = randomUUID();
+    delete job.capacityWait;
+    job.owner = { key: fingerprint(token), until: Math.min(now + leaseMs, s.decision.validUntil),
+      reattached: !!job.started };
+    return q.save() ? { execution: job.execution, token } : undefined;
+  } catch { return; }
+}
+
+function owned(host: PickupHost, lease: Lease) {
+  const s = selection(host);
+  if (!s || s.reason) return;
+  const q = queue(s.cfg), job = q.latest(s.origin.handover);
+  if (!job || !active(job) || !same(job, s) || !job.owner || job.owner.until <= Date.now() ||
+      job.owner.key !== fingerprint(lease.token) || fingerprint(job.execution) !== fingerprint(lease.execution)) return;
+  return { cfg: s.cfg, q, job };
+}
+
+// Enrol through the same witnessed session boundary as #182. Even a fresh
+// Legacy retry cannot adopt this session. The recording worker has no CLI,
+// checkout, credentials, network or external dispatch method.
+function enrolled(cfg: Config, job: Job, create = false) {
+  const key = sessionKey(job.execution.session);
+  const binding = fingerprint([queueKey, job.origin, job.decision, job.execution]);
+  const store = sessionStore<string>(cfg, key), saved = store.read();
+  return saved ? saved.value === binding : create && store.append(0, binding, Date.now());
+}
+
+export function startPickup(host: PickupHost, lease: Lease): boolean {
+  try {
+    const state = owned(host, lease);
+    if (!state || state.job.started || !enrolled(state.cfg, state.job, true)) return false;
+    // Recheck after enrolment. The start itself is the recording worker's
+    // atomic write. No intent-to-external-process gap exists in this adapter.
+    const ready = owned(host, lease);
+    if (!ready || ready.job.started || pause(ready.cfg, ready.job)) return false;
+    ready.job.started = Date.now();
+    if (!ready.q.save()) return false;
+    host.worker?.started?.(structuredClone(lease.execution));
+    return true;
+  } catch { return false; }
+}
+
+export function completePickup(host: PickupHost, lease: Lease, outcome: Outcome, reference: string) {
+  try {
+    if (!["passed", "failed", "rework", "clarification"].includes(outcome) ||
+        typeof reference !== "string" || !/^[a-f0-9]{64}$/.test(reference)) return false;
+    const state = owned(host, lease);
+    if (!state || !state.job.started || pause(state.cfg, state.job) === "stopped" ||
+        !enrolled(state.cfg, state.job)) return false;
+    state.job.confirmed = { outcome, reference, at: Date.now() };
+    return state.q.save();
+  } catch { return false; }
+}
+
+function installed(cfg: Config) {
+  return [witnessPath(cfg), join(cfg.dataDir, "workbench-sessions"), join(cfg.dataDir, "action-position")]
+    .some(path => lstatSync(path, { throwIfNoEntry: false }));
+}
+
+// Persist stop requests before the runner removes their files, even if no
+// worker is currently registered. A stale callback cannot undo the stop.
+export function stopPickups(cfg: Config, stops: ReadonlyMap<string, unknown>, pending = new Set<string>()) {
+  if (!stops.size || !installed(cfg)) return true;
+  const q = queue(cfg);
+  // A stop can arrive before the first poll or while the worker registry
+  // is offline. Retain the request until a protected checkpoint exists.
+  for (const target of stops.keys()) {
+    if (q.jobs.some(j => name(j) === target && !j.confirmed)) continue;
+    for (const repo of cfg.repos) {
+      const issue = containerIssue(repo, target);
+      if (issue && handoverHeld(cfg, repo, issue)) pending.add(target);
+    }
+  }
+  let changed = false;
+  for (const job of q.jobs) {
+    if (!job.confirmed && !job.stopped && stops.has(name(job))) {
+      job.stopped = Date.now();
+      changed = true;
+    }
+  }
+  return !changed || q.save();
+}
+
+export function pickupOccupancy(cfg: Config) {
+  return installed(cfg) ? queue(cfg).jobs.filter(active).length : 0;
+}
+
+export function schedulePickups(cfg: Config, slots: { free: number; held: boolean; stopped: ReadonlySet<string> },
+                                hosts: readonly PickupHost[]) {
+  try {
+    for (const registered of hosts) {
+      try {
+        // A warm registry cannot keep an old deployment or grant alive.
+        // Use the runner's current configuration at every admission.
+        if (currentConfig(registered.handover.load()).dataDir !== cfg.dataDir) continue;
+        const host = { ...registered, handover: { ...registered.handover, load: () => cfg } };
+        intake(host, "poll", slots.stopped);
+        const current = identity(host);
+        if (slots.held || !current || draining(cfg, false)) continue;
+        const job = queue(cfg).latest(current.request);
+        // One automatic reattachment. If that worker also disappears, wait
+        // for explicit recovery instead of filling the journal on every poll.
+        if (!job || job.owner?.reattached || slots.stopped.has(name(job))) continue;
+        const lease = claimPickup(host, slots.free);
+        if (!lease) continue;
+        if (job.started || startPickup(host, lease)) host.worker?.owned?.(lease);
+      } catch { /* A missing registration holds this request. */ }
+    }
+    slots.free -= pickupOccupancy(cfg);
+  } catch {
+    // An unknown occupancy cannot release a slot or end an unrelated run.
+    slots.free = 0;
+    slots.held = true;
+  }
+}
+
+// A scoped read does not enqueue, claim, reattach, renew or start anything.
+export function pickupView(host: PickupHost, login: string) {
+  try {
+    const item = identity(host);
+    if (!item) return;
+    const { cfg, request, pin } = item;
+    const q = queue(cfg), job = q.latest(request);
+    if (!job || job.origin.specification.pin !== pin) return;
+    const { project, generation, projects, issue } = job.origin;
+    const member = workspacePrincipal(cfg, login);
+    if (!member || !member.repositories.some(r => r.repo === issue.repo && r.projects.includes(project)) ||
+        projectGenerations(cfg, member.revision).get(project) !== generation ||
+        !projects.every(p => member.memberships.some(m => m.id === p)) ||
+        !sessionReadable(cfg, { sessionId: job.execution.session, repo: issue.repo, issue: issue.number },
+          project, member.memberships.map(m => m.id)) || host.visible(member.login) !== true) return;
+    const selected = selection(host);
+    const last = q.jobs.findLast(j => j.origin.handover === request && j.confirmed);
+    let reason: Reason | undefined;
+    if (job.stopped) reason = "stopped";
+    else if (!job.confirmed) {
+      reason = !selected ? "unavailable" : !same(job, selected) ? "stale" : selected.reason ?? pause(cfg, job);
+      if (!reason && job.capacityWait) reason = "capacity";
+      if (!reason && job.owner && job.owner.until <= Date.now()) reason = "recovery";
+      if (!reason && !job.owner && q.jobs.filter(active).length >= cfg.maxParallel) reason = "capacity";
+    }
+    const state = reason ? "held" : job.confirmed ? "confirmed" : job.started ? "running" :
+      job.owner ? "claimed" : "requested";
+    const next = reason === "clarification" || reason === "review" ? "owner" :
+      reason === "dependency" ? "dependency" : reason === "recovery" && job.owner?.reattached ? "operator" :
+      reason === "recovery" || reason === "capacity" ? "runner" :
+      reason ? "operator" : job.confirmed?.outcome === "clarification" ? "owner" :
+      job.confirmed ? "reviewer" : job.owner ? "worker" : "runner";
+    return { state, reason, next, route: job.origin.route, requested: job.requested,
+      ...job.execution, previous: job.previous, started: job.started,
+      last: last?.confirmed && { attempt: last.execution.attempt, outcome: last.confirmed.outcome, at: last.confirmed.at } };
+  } catch { return; }
+}

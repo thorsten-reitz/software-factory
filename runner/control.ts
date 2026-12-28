@@ -20,6 +20,12 @@ export function heldUntil(cfg: Config, now = Date.now()): number {
 /** Container-Namen der Factory-Läufe (sf-<repo>-<issue>). Nur solche Namen werden als Stopp-Anfrage angenommen. */
 export const containerName = (repo: string, n: number) => `sf-${repo.replace(/[^a-zA-Z0-9]+/g, "-").toLowerCase()}-${n}`;
 export const CONTAINER_NAME = /^sf-[a-z0-9][a-z0-9-]{0,100}$/;
+// Only for refusals. A pre-upgrade token or stop file may have no session
+// metadata. A name alone never establishes identity or permits a start.
+export function containerIssue(repo: string, name: string) {
+  const n = Number(name.slice(name.lastIndexOf("-") + 1));
+  return Number.isSafeInteger(n) && n > 0 && containerName(repo, n) === name ? n : undefined;
+}
 /** Stopp-Anfragen für einzelne Läufe: <dataDir>/stop/<container>.json mit dem Login, der stoppen ließ */
 export const stopDir = (cfg: Config) => join(cfg.dataDir, "stop");
 export function stopRequests(cfg: Config): Map<string, { login: string }> {

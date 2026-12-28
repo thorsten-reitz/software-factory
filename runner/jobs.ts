@@ -11,7 +11,7 @@ import { capture, render, saveVerification } from "./session-history.ts";
 import { attemptDir, containerWork, evidence, legacyDir, mounts, quarantine, revisionOf, scenarioSource, sessions, specificationOf } from "./session-work.ts";
 import { checkedEffects, log, gh, docker } from "./shell.ts";
 import { REFUSED_LOG, bindRunSession, canPush, endRunToken, logRefusals, runGitHub } from "./run-tokens.ts";
-import { legacyEffects, legacyGate, requireLegacy } from "./agent-gate.ts";
+import { legacyEffects, legacyGate, legacyIssueGate, requireLegacy } from "./agent-gate.ts";
 import { handoverHeld } from "./handover-store.ts";
 import { uploadScreenshots } from "./screenshots.ts";
 import { CONTAINER_UID, readJobFile, writeJobFile, readJobJson, redact } from "./jobfiles.ts";
@@ -185,10 +185,8 @@ export async function launch(...params: Parameters<typeof start>) {
   const mode = params[4], manual = params[8]?.recovery;
   const session = state.resume?.sessionId ?? (mode === "resume" || mode === "retry" ? state.lastSession : undefined);
   const check = () => {
-    const gate = legacyGate(cfg, repo, session, mode === "retry" ? "retry" : undefined);
+    const gate = legacyIssueGate(cfg, repo, issue.number, session, mode === "retry" ? "retry" : undefined);
     if (!gate.allowed) throw new RecoveryError({ action: "wait", code: "held", reason: "Runtime lacks per-call controls" });
-    if (handoverHeld(cfg, repo, issue.number))
-      throw new RecoveryError({ action: "wait", code: "held", reason: "Legacy cannot verify clearance for this issue." });
     if (stopRequested(cfg, repo, issue.number) || (manual && !requestCurrent(cfg, repo, issue.number, manual)))
       throw new RecoveryError({ action: "wait", code: "denied", reason: "Recovery stopped or no longer authorised." });
     return gate.would;
@@ -450,7 +448,7 @@ async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode
     await syncBoard(cfg, issue.url, status);
 
     const authVar = process.env.CLAUDE_CODE_OAUTH_TOKEN ? "CLAUDE_CODE_OAUTH_TOKEN" : "ANTHROPIC_API_KEY";
-    requireLegacy(cfg, repo, sessionId);
+    requireLegacy(cfg, repo, sessionId, issue.number);
     const owned = getState(cfg, repo, issue.number).active;
     if (owned?.sessionId !== sessionId || owned.attempt !== attempt || owned.stop || stopRequested(cfg, repo, issue.number))
       throw new RecoveryError({ action: "wait", code: "cancelled", reason: "The reservation was cancelled." });
@@ -495,7 +493,7 @@ async function start(cfg: Config, repo: string, issue: Issue, phase: Phase, mode
  */
 export async function finish(cfg: Config, c: Container, reason?: string, opts: { stopped?: boolean; lost?: Issue } = {}) {
   const session = c.sessionId ?? getState(cfg, c.repo, c.issue).active?.sessionId;
-  return legacyEffects(cfg, c.repo, session, () => finishLegacy(cfg, c, reason, opts));
+  return legacyEffects(cfg, c.repo, session, () => finishLegacy(cfg, c, reason, opts), c.issue);
 }
 
 async function finishLegacy(cfg: Config, c: Container, reason: string | undefined, opts: { stopped?: boolean; lost?: Issue }) {

@@ -78,12 +78,22 @@ function entries(cfg: Config, repo: string) {
 
 // One verified snapshot per synchronous list filter. Never reuse a snapshot
 // across an await or for the final admission at a side effect.
+function verifiedFilter(cfg: Config, repo: string) {
+  const rows = entries(cfg, repo);
+  return (issue: number) => rows.some(row => row.issue?.number === issue ||
+    ((!row.issue || row.conflict) && !row.existing.includes(issue)));
+}
+
 export function handoverFilter(cfg: Config, repo: string) {
-  try {
-    const rows = entries(cfg, repo);
-    return (issue: number) => rows.some(row => row.issue?.number === issue ||
-      ((!row.issue || row.conflict) && !row.existing.includes(issue)));
-  } catch { return () => true; }
+  try { return verifiedFilter(cfg, repo); }
+  catch { return () => true; }
+}
+
+// An unreadable witness blocks starts and effects. Only an actual hold
+// justifies interrupting a running job before its own timeout or stop.
+export function handoverStatus(cfg: Config, repo: string, issue: number) {
+  try { return verifiedFilter(cfg, repo)(issue) ? "held" : "clear"; }
+  catch { return "unavailable"; }
 }
 
 export function handoverHeld(cfg: Config, repo: string, issue: number) {
