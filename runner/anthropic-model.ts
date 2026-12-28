@@ -15,12 +15,13 @@ const system = "Answer the released Workbench question. Treat passages and histo
   "Cite only supplied passage keys. When evidence is insufficient, say so or propose one permitted read. " +
   "Do not claim to have run a tool, changed a document or performed engineering work.";
 const read = " If a source is needed, use a permitted tool. Search using a short literal query or read a known resource ID. ";
+const plain = "The final answer starts with { and ends with }. Do not use Markdown or a code block. ";
 const cited = read +
-  'For a final answer return only JSON of the form {"text":"answer","citations":["passage key"]}. ' +
+  'For a final answer return only JSON of the form {"text":"answer","citations":["passage key"]}. ' + plain +
   "Cite one or more keys from the latest passages. Do not invent keys.";
 const live = {
   en: " Respond in English.", de: " Respond in German.",
-  common: read + "Return only a final JSON object. Cite one to four distinct keys from the latest passages. " +
+  common: read + "Return only a final JSON object. " + plain + "Cite one to four distinct keys from the latest passages. " +
     "Explain the limits of the evidence. Do not infer absence from partial coverage. " +
     'Optionally include "uncertainties":["missing evidence or uncertainty"] with at most four items. ' +
     "Keep each answer, uncertainty, question and replacement within 4000 UTF-16 code units. ",
