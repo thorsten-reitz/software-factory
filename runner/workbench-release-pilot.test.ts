@@ -25,8 +25,10 @@ test("#233 the staging walkthrough can be exercised offline against real Git obj
         { name: "read", resource: step === 0 ? "ends" : "coverage" } : { name: "search", query: "match" } } };
       const hunks = [{ start: 0, end: 16, before: "Match endpoints.", after: "Match within one metre." },
         { start: 17, end: 36, before: "Check connectivity.", after: "Count components." }];
-      return { result: { usage, text: JSON.stringify({ text: "Local matches alone are insufficient.",
-        citations: passages.map((p: { key: string }) => p.key), ...(step === 3 && { hunks }) }) } };
+      const text = JSON.stringify({ text: "Local matches alone are insufficient.",
+        citations: passages.map((p: { key: string }) => p.key), ...(step === 3 && { hunks }) });
+      // The live model wrapped its first answer like this on staging.
+      return { result: { usage, text: step % 3 ? text : "```json\n" + text + "\n```" } };
     },
   }));
   const pilot = releasePilot(adapter);

@@ -109,11 +109,17 @@ export function initialState(host: SessionHost, task: SessionTask): State {
     status: "ready", reason: "waiting", steps: [], ...(host.guard && { controlled: true }) };
 }
 
+// Models can wrap a complete reply in one Markdown code block although the
+// instructions forbid it. Remove only that wrapper. Text around it, a second
+// block or an unclosed fence still fails to parse. Receipts and provenance
+// keep the original reply.
+const unwrap = (text: string) => /^\s*```(?:json)?[ \t]*\n([\s\S]*)\n[ \t]*```\s*$/i.exec(text)?.[1] ?? text;
+
 // Validate the whole provider response before exposing even its text. The
 // editor converts these relative offsets again against the current saved pins.
 function parseAnswer(task: SessionTask, text: string): SessionAnswer {
   let answer: SessionAnswer;
-  try { answer = JSON.parse(text); } catch { throw new Stop("invalid"); }
+  try { answer = JSON.parse(unwrap(text)); } catch { throw new Stop("invalid"); }
   const { action, lang, input } = task;
   requireStep(answer && typeof answer.text === "string" && Array.isArray(answer.citations), "invalid");
   requireStep(answer.citations.length, "incomplete");

@@ -50,7 +50,7 @@ test("#230 the Messages transport follows one approved tool proposal and cites t
   const ordinary = JSON.parse(modelFixture(t, port).payload.toString());
   assert.doesNotMatch(ordinary.system, /return only JSON/);
   for (const body of posts) {
-    assert.match(JSON.parse(body.toString()).system, /return only JSON.*"citations"/);
+    assert.match(JSON.parse(body.toString()).system, /return only JSON.*"citations".*Do not use Markdown or a code block/);
     assert.ok(!body.includes(fixtureKey) && !body.includes("PRIVATE_DRAFT_SENTINEL"));
   }
   const confirmed = history().filter(r => r.kind === "observed" && r.operation !== "control");
