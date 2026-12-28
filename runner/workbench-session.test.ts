@@ -63,6 +63,40 @@ test("#230 a model discovers a file after launch, with one read and an exact cit
   assert.equal(restored.open(reference, token), undefined);
 });
 
+test("#233 a cited answer in one code block is accepted, anything around or after it is not", async t => {
+  const json = (key: string) => JSON.stringify({ text: explanation, citations: [key] });
+  const fence = (s: string, tag = "json") => "```" + tag + "\n" + s + "\n```";
+  const cases: [string, (key: string) => string, boolean][] = [
+    ["tagged block", key => fence(json(key)), true],
+    ["untagged block with outer whitespace", key => "\n" + fence(json(key), "") + "\n", true],
+    ["leading sentence", key => "Here is the answer:\n" + fence(json(key)), false],
+    ["trailing sentence", key => fence(json(key)) + "\nLet me know.", false],
+    ["two blocks", key => fence(json(key)) + "\n" + fence(json(key)), false],
+    ["unclosed block", key => "```json\n" + json(key), false],
+    ["other language", key => fence(json(key), "js"), false],
+    ["invented passage key", () => fence(json("a".repeat(64))), false],
+    ["extra field", key => fence(JSON.stringify({ text: explanation, citations: [key], tool: "shell" })), false],
+  ];
+  for (const [name, reply, accepted] of cases) await t.test(name, async t => {
+    const x = sessionFixture(t), { loop, task, sends, respond } = x;
+    const first = respond.next;
+    respond.next = async (body, ...args) => {
+      const { passages } = JSON.parse(JSON.parse(Buffer.from(body).toString()).messages.at(-1).content);
+      return passages.length ? { result: { text: reply(passages[0].key), usage: { input: 10, output: 10 } } } : first(body, ...args);
+    };
+    const { reference } = loop.register(task)!;
+    const result = await loop.run(reference);
+    assert.equal(result?.status, accepted ? "confirmed" : "held", JSON.stringify(result));
+    assert.equal(result.answer?.text, accepted ? explanation : undefined);
+    if (!accepted) assert.equal(result.reason, "invalid");
+    const restored = workbenchSession(x.host);
+    assert.deepEqual(restored.view(reference)?.answer, result.answer);
+    await restored.run(reference);
+    assert.equal(sends.length, 2);
+    verifyObservations(x);
+  });
+});
+
 test("#230 a search claims each scanned revision and forwards only the matching lines", async t => {
   const x = sessionFixture(t, { search: true });
   const { loop, task, reads, sends, example } = x;
