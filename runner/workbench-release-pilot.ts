@@ -8,7 +8,7 @@ import { fingerprint } from "./security-action-storage.ts";
 import { digest } from "./security-manifest.ts";
 import { conversationClient } from "./workbench-conversation-client.ts";
 import { conversationFixture, roadDraft } from "./workbench-conversation-fixture.ts";
-import type { modelAdapter } from "./workbench-model.ts";
+import { corrections, type modelAdapter } from "./workbench-model.ts";
 import { provisionGuides } from "./workbench-release-sources.ts";
 import type { SessionTask } from "./workbench-session.ts";
 
@@ -59,8 +59,13 @@ export function releasePilot(input: ReturnType<typeof modelAdapter> | (() => Ant
       for (const message of messages) {
         if (message.role === "assistant") continue;
         if (message.role !== "user") return false;
-        const { instruction, selection, passages } = JSON.parse(message.content);
-        if (instruction !== prompts[step] || selection !== roadDraft || !Array.isArray(passages) ||
+        // The Messages adapter returns passages as the result of the tool
+        // request. Only the question itself carries the instruction.
+        const [result, ...others] = Array.isArray(message.content) ? message.content : [];
+        if (result && (others.length || result.type !== "tool_result" || message === messages[0])) return false;
+        const { instruction, selection, correction, passages } = JSON.parse(result ? result.content : message.content);
+        if (correction !== undefined && (message === messages[0] || !Object.values(corrections).includes(correction))) return false;
+        if (!result && !correction && (instruction !== prompts[step] || selection !== roadDraft) || !Array.isArray(passages) ||
             passages.some(p => typeof p.text !== "string" || !p.text ||
               !host.example.reviewed.resources.some(pin => host.example.bodies.get(pin.id)!.includes(p.text)))) return false;
       }

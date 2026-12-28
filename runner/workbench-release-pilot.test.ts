@@ -27,6 +27,9 @@ test("#233 the staging walkthrough can be exercised offline against real Git obj
         { start: 17, end: 36, before: "Check connectivity.", after: "Count components." }];
       const text = JSON.stringify({ text: "Local matches alone are insufficient.",
         citations: passages.map((p: { key: string }) => p.key), ...(step === 3 && { hunks }) });
+      // The live model asked for the same guide again on staging.
+      if (step === 1 && !body.includes('"correction"'))
+        return { result: { usage, text: "", proposal: { name: "read", resource: "coverage" } } };
       // The live model wrapped its first answer like this on staging.
       return { result: { usage, text: step % 3 ? text : "```json\n" + text + "\n```" } };
     },
@@ -42,15 +45,15 @@ test("#233 the staging walkthrough can be exercised offline against real Git obj
   });
   assert.equal(proof.mode, "test");
   assert.equal(new Set(reviews).size, 4);
-  assert.equal(proof.calls.length, 14);
-  assert.equal(verifiedCalls(pilot.dataDir, proof).length, 14);
+  assert.equal(proof.calls.length, 15);
+  assert.equal(verifiedCalls(pilot.dataDir, proof).length, 15);
   assert.throws(() => verifiedCalls(pilot.dataDir, { ...proof, calls: proof.calls.slice(1) }));
   assert.throws(() => verifiedCalls(pilot.dataDir, { ...proof, mode: "live" }));
   assert.equal(proof.writes, 0);
   assert.ok(proof.disabled);
-  assert.equal(posts.length, 8);
+  assert.equal(posts.length, 9);
   assert.ok(posts.every(p => !p.includes("PRIVATE_")));
   assert.doesNotMatch(JSON.stringify(proof), /match|road|answer|passages|token|SECRET/i);
   await assert.rejects(pilot.exercise(async () => {}));
-  assert.equal(posts.length, 8);
+  assert.equal(posts.length, 9);
 });
