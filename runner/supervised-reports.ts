@@ -8,15 +8,19 @@ import type { Observation } from "./engineering-contract.ts";
 import { importEngineeringEvidence } from "./engineering-evidence.ts";
 import { GITHUB_LOGIN, trustedByRunner } from "./issues.ts";
 import type { Lease } from "./pickup-scope.ts";
+import type { PublicationReceiver } from "./publication-receiver.ts";
+import { publicationStore } from "./publication-store.ts";
 import { reportAuthority, type ReportPolicy } from "./report-authority.ts";
 import { reportEffects, type ReportEffect, type ReportRequest } from "./report-effects.ts";
 import { readReport, sendReport, type ReportReceiver } from "./report-receiver.ts";
 import { fingerprint } from "./security-action-storage.ts";
 import { runningPickup } from "./supervised-pickup.ts";
+import { implementationHead } from "./supervised-publication.ts";
 import { reportStatus, reportStore, type ReportRecord, type ReportRow } from "./supervised-report-store.ts";
 
 export type ReportHost = {
   checkout: CheckoutHost; receiver: ReportReceiver; policy: ReportPolicy;
+  implementation?: PublicationReceiver;
   // Read the independently reviewed projection and expected transition.
   // Never construct this plan or review an answer from the job's proposal.
   resolve(): ReportRequest | undefined;
@@ -121,6 +125,19 @@ function publish(host: ReportHost, lease: Lease, input: unknown, resume: boolean
   const binding = fingerprint([request, input]);
   const recipient = fingerprint([target.issue, target.revision, target.identities, target.audience, target.board]);
   const pull = target.pr && fingerprint(target.pr);
+  // A supervised publication pins the report recipient and supplies the
+  // actual head. Recheck it at each use, including label/board transitions.
+  const implementation = () => lease.execution.phase === "build" ?
+    publicationStore(start.cfg, lease.execution).read()?.value : undefined;
+  const matchesImplementation = () => {
+    const publication = implementation();
+    if (!publication) return true;
+    if (!host.implementation || !pull || !["built", "updated"].includes(stage) ||
+        publication.recipient !== recipient) return false;
+    const observed = implementationHead({ checkout, receiver: host.implementation }, lease);
+    return !!observed && fingerprint(observed.pr) === pull;
+  };
+  if (!matchesImplementation()) return held;
   const journal = reportStore(start.cfg, lease.execution), prior = journal.read();
   let version = prior?.version ?? 0, record: ReportRecord;
   const previous = prior?.value;
@@ -135,7 +152,8 @@ function publish(host: ReportHost, lease: Lease, input: unknown, resume: boolean
   } else {
     // A build can acquire its first PR. Once present, a changed base, head
     // or PR needs another reviewed attempt, even at a higher sequence.
-    if (resume || previous?.pull && previous.pull !== pull || !follows(previous, sequence, stage, recipient)) return rejected;
+    if (resume || previous?.pull && previous.pull !== pull && previous.pull !== implementation()?.priorPull ||
+        !follows(previous, sequence, stage, recipient)) return rejected;
     record = { binding, sequence, stage, progress, recipient, pull, state: "held", effects: effects.map(row) };
     save(record);
   }
@@ -155,7 +173,7 @@ function publish(host: ReportHost, lease: Lease, input: unknown, resume: boolean
     const live = runningPickup(checkout.pickup, lease);
     if (!live || live.cfg.dataDir !== start!.cfg.dataDir || live.worker !== start!.worker ||
         fingerprint(live.origin) !== fingerprint(plan.origin) || host.receiver !== receiver ||
-        fingerprint([host.resolve(), input]) !== binding ||
+        fingerprint([host.resolve(), input]) !== binding || !matchesImplementation() ||
         record.answer && answer(host, live.cfg, request!, question!) !== record.answer) return;
     const remote = readReport(receiver);
     return remote && observe(remote, record, effects[0].target, effects[0].from);

@@ -7,6 +7,7 @@ import type { ToolReply } from "./checkout-tools.ts";
 import { prepareTree } from "./checkout-tree.ts";
 import type { Execution } from "./engineering-contract.ts";
 import type { Lease } from "./pickup-scope.ts";
+import { previousPublication } from "./publication-store.ts";
 import { fingerprint } from "./security-action-storage.ts";
 import { digest } from "./security-manifest.ts";
 import { assessmentRevision } from "./spec-assessment.ts";
@@ -64,6 +65,28 @@ function current(host: CheckoutHost, lease: Lease, a: Authority, checked: string
     fingerprint(live.origin) === fingerprint(a.origin) && builderInput(live)?.checked === checked;
 }
 
+// The checkout always starts from the immutable reviewed specification.
+// On rework express that same full tree as a fast-forward from the last
+// confirmed implementation. Even a reverted edit must be in today's scope.
+function candidate(a: Authority, changes: Record<string, string>) {
+  const { repository, profile } = a, { commit, edits } = profile;
+  const tree = candidateTree(repository, commit, changes, edits);
+  const previous = previousPublication(a);
+  if (!previous) return { parent: commit, tree, delta: changes };
+  const parent = previous.head;
+  const source = prepareTree(repository, commit, edits);
+  try {
+    const before = prepareTree(repository, parent, edits);
+    try {
+      const files = { ...source.snapshot(), ...changes }, old = before.snapshot();
+      const delta = Object.fromEntries(edits.filter(path => files[path] !== old[path]).map(path => [path, files[path]]));
+      if (!permittedChange(delta, edits) || candidateTree(repository, parent, delta, edits) !== tree)
+        throw Error("Unreviewed rework");
+      return { parent, tree, delta };
+    } finally { before.dispose(); }
+  } finally { source.dispose(); }
+}
+
 export async function buildCandidate(host: CheckoutHost, lease: Lease, driver: (reply?: ToolReply) => unknown) {
   try {
     const a = checkoutAuthority(host, lease, false);
@@ -79,8 +102,8 @@ export async function buildCandidate(host: CheckoutHost, lease: Lease, driver: (
     if (checkout.status !== "finished" || !permittedChange(checkout.changes, a.profile.edits)) return hold("scope");
     const { execution, changes } = checkout;
     if (!current(host, lease, a, brief.checked)) return hold("eligibility");
-    const parent = a.profile.commit, tree = candidateTree(a.repository, parent, changes, a.profile.edits);
-    const files = Object.fromEntries(Object.entries(changes).map(([path, text]) => [path, digest(text)]));
+    const { parent, tree, delta } = candidate(a, changes);
+    const files = Object.fromEntries(Object.entries(delta).map(([path, text]) => [path, digest(text)]));
     const frozen: Frozen = { parent, tree, files, content: checkout.tree, checked: brief.checked,
       worker: a.worker, checkout: checkout.reference, execution, previous: a.prior.at(-1)?.execution.attempt };
     const store = journal(a, execution);
@@ -111,20 +134,22 @@ function reopen(host: CheckoutHost, lease: Lease) {
   if (!entry || !summary || !("reference" in summary)) return;
   const { frozen, verification, changes } = entry.value;
   if (!changes || !verification || summary.reference !== frozen.checkout || summary.tree !== frozen.content ||
-      frozen.checked !== builderInput(a)?.checked || frozen.worker !== a.worker || frozen.parent !== a.profile.commit ||
-      !verified(a, verification) || verification.sha !== frozen.tree ||
-      candidateTree(a.repository, frozen.parent, changes, a.profile.edits) !== frozen.tree ||
-      !current(host, lease, a, frozen.checked)) return;
-  return { a, store, entry, frozen, changes, verification };
+      frozen.checked !== builderInput(a)?.checked || frozen.worker !== a.worker ||
+      !verified(a, verification) || verification.sha !== frozen.tree) return;
+  const { parent, tree, delta } = candidate(a, changes);
+  if (frozen.parent !== parent || frozen.tree !== tree || !current(host, lease, a, frozen.checked)) return;
+  return { a, store, entry, frozen, changes, delta, verification };
 }
 
 // Scoped handoff to the local commit service. No capability to push.
-export function verifiedCandidate(host: CheckoutHost, lease: Lease) {
+export function verifiedCandidate(host: CheckoutHost, lease: Lease, expectedCommit?: string) {
   try {
     const state = reopen(host, lease);
-    if (!state || state.entry.version !== 2) return;
-    const { frozen, verification, changes } = state;
-    return { frozen, changes, reference: fingerprint([frozen, verification]) };
+    if (!state || state.entry.version !== 2 && (!expectedCommit || state.entry.value.commit !== expectedCommit ||
+        !state.entry.value.bound?.ok)) return;
+    const { frozen, verification, delta } = state;
+    return { frozen, changes: delta, reference: fingerprint([frozen, verification]),
+      checks: verification.results.map(r => r.observation) };
   } catch { return; }
 }
 
