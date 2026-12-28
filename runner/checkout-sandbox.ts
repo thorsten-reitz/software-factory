@@ -1,13 +1,15 @@
 // Host-only test adapter. Only the reviewed tree is mounted. The whole pinned
 // tool image (including what a child can run) is part of the approval.
 import { execFile, execFileSync } from "node:child_process";
+import { isUtf8 } from "node:buffer";
 import { randomUUID } from "node:crypto";
 import { realpathSync, statSync } from "node:fs";
 import { promisify } from "node:util";
 import { scan } from "./archive-files.ts";
+import { digest } from "./security-manifest.ts";
 
 export type TestCommand = { image: string; argv: string[]; timeoutMs: number };
-type TestResult = { status: "passed" | "failed" | "unavailable" | "stopped" };
+type TestResult = { status: "passed" | "failed" | "unavailable" | "stopped"; output?: string };
 
 // No inherited daemon context, credential helpers, proxies or client settings.
 // A remote daemon must never interpret a path from the controller.
@@ -34,10 +36,53 @@ export function sandboxAvailable(command: TestCommand): boolean {
   } catch { return false; }
 }
 
-export async function runIsolatedTest(root: string, command: TestCommand, current: () => boolean): Promise<TestResult> {
+// Only the host verifier consumes the bounded Node TAP stream. Neither log
+// messages nor assertion details leave this process, even on failure.
+export function testReport(stdout: Buffer, exit: number): TestResult {
+  const unavailable: TestResult = { status: "unavailable" };
+  if (!Number.isSafeInteger(exit) || exit < 0 || exit > 255 || stdout.length > options.maxBuffer || !isUtf8(stdout))
+    return unavailable;
+  const lines = stdout.toString().replace(/\r\n/g, "\n").split("\n");
+  const footer = /^1\.\.(\d+)\n# tests (\d+)\n# suites (\d+)\n# pass (\d+)\n# fail (\d+)\n# cancelled (\d+)\n# skipped (\d+)\n# todo (\d+)\n# duration_ms \d+(?:\.\d+)?\n$/.exec(lines.splice(-10).join("\n"));
+  if (!footer || lines.shift() !== "TAP version 13" || lines.some(s => /^(?:TAP version |1\.\.|Bail out!)/.test(s)))
+    return unavailable;
+  const counts = footer.slice(1).map(Number);
+  const [plan, tests, suites, pass, fail, cancelled, skipped, todo] = counts;
+  const top = lines.filter(s => /^(?:not )?ok \d+ - /.test(s));
+  if (!counts.every(Number.isSafeInteger) || !plan || !tests || top.length !== plan ||
+      tests !== pass + fail + cancelled + skipped + todo ||
+      lines.filter(s => /^ *(?:not )?ok \d+ - /.test(s)).length !== tests + suites) return unavailable;
+  const ok = exit === 0 && pass === tests && top.every((s, i) => s.startsWith("ok " + (i + 1) + " - ")) &&
+    !lines.some(s => /^ *not ok |^ *ok \d+ - .* # (SKIP|TODO)\b/.test(s));
+  return { status: ok ? "passed" : "failed", output: digest(stdout) };
+}
+
+async function verifiedTest(id: string, signal: AbortSignal, timeoutMs: number): Promise<TestResult> {
+  let stdout: Buffer, code = 0;
+  try {
+    ({ stdout } = await exec("docker", ["start", "--attach", id],
+      { ...options, encoding: "buffer", signal, timeout: timeoutMs + 1000 }));
+  } catch (error) {
+    // An attached client may return the failed test's exit code. Never
+    // treat an aborted or truncated capture as a complete observation.
+    const e = error as { code: number; killed?: boolean; signal?: string; stdout: Buffer };
+    if (!Number.isInteger(e.code) || e.killed || e.signal || !Buffer.isBuffer(e.stdout)) throw Error();
+    stdout = e.stdout;
+    code = e.code;
+  }
+  const [container] = JSON.parse(await docker(["container", "inspect", id], signal));
+  const state = container.State;
+  if (container.Id !== id || state.Status !== "exited" || state.Running || state.OOMKilled || state.Error ||
+      (code !== 0 && state.ExitCode !== code)) return { status: "unavailable" };
+  return testReport(stdout, state.ExitCode);
+}
+
+export async function runIsolatedTest(root: string, command: TestCommand, current: () => boolean,
+                                      requireReport = false): Promise<TestResult> {
   const name = "sf-checkout-" + randomUUID();
   let created = false;
   let status: TestResult["status"] = "unavailable";
+  let output: string | undefined;
   const authorised = () => {
     try { return current() === true; } catch { return false; }
   };
@@ -47,6 +92,8 @@ export async function runIsolatedTest(root: string, command: TestCommand, curren
     if (!sandboxAvailable(plan) || root === "/" || /[,\r\n"]/.test(root) ||
         root !== realpathSync(root) || !statSync(root).isDirectory()) return { status };
     const { image, argv, timeoutMs } = plan;
+    if (requireReport && (argv.length !== 4 || argv[1] !== "--test" || argv[2] !== "--test-reporter=tap" ||
+        !argv[3].split("/").every(part => /^[a-z0-9_][a-z0-9._-]*$/i.test(part)))) return { status };
     const user = (process.getuid!() || 65534) + ":" + (process.getgid!() || 65534);
     if (!authorised()) return { status: "stopped" };
     created = true; // Also clean up when the daemon loses the create acknowledgement.
@@ -65,17 +112,19 @@ export async function runIsolatedTest(root: string, command: TestCommand, curren
         mounts[0].Type !== "bind" || mounts[0].Source !== root || mounts[0].Destination !== "/work" || mounts[0].RW)
       throw Error();
 
-    // Start detached. Only docker wait's exit code crosses the boundary.
-    // No test output, Docker log or host shell is available to the worker.
+    // Ordinary worker calls remain detached and receive only the exit status.
     if (!authorised()) status = "stopped";
     else {
       const stop = new AbortController();
       const timer = setTimeout(() => stop.abort(), timeoutMs);
       const monitor = setInterval(() => { if (!authorised()) stop.abort(); }, 250);
       try {
-        await docker(["start", id], stop.signal);
-        const code = await docker(["wait", id], stop.signal, timeoutMs + 1000);
-        status = code === "0" ? "passed" : "failed";
+        if (requireReport) ({ status, output } = await verifiedTest(id, stop.signal, timeoutMs));
+        else {
+          await docker(["start", id], stop.signal);
+          const code = await docker(["wait", id], stop.signal, timeoutMs + 1000);
+          status = code === "0" ? "passed" : "failed";
+        }
       } finally {
         clearTimeout(timer);
         clearInterval(monitor);
@@ -89,5 +138,5 @@ export async function runIsolatedTest(root: string, command: TestCommand, curren
       if (await docker(["ps", "-aq", "--filter", "name=^/" + name + "$"])) return { status: "unavailable" };
     } catch { return { status: "unavailable" }; }
   }
-  return { status };
+  return output && (status === "passed" || status === "failed") ? { status, output } : { status };
 }

@@ -15,7 +15,7 @@ permissions:
 jobs:
   isolation:
     runs-on: ubuntu-latest
-    timeout-minutes: 10
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
         with:
@@ -23,6 +23,20 @@ jobs:
       - uses: actions/setup-node@v6
         with:
           node-version: 24
+      - name: Provision the factory's pinned secret scanner for local candidates
+        shell: bash
+        run: |
+          set -euo pipefail
+          version=$(sed -n 's/^ARG GITLEAKS_VERSION=//p' image/Dockerfile)
+          [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
+          cd "$(mktemp -d "$RUNNER_TEMP/scan.XXXXXXXX")"
+          url="https://github.com/gitleaks/gitleaks/releases/download/v$version"
+          archive="gitleaks_${version}_linux_x64.tar.gz"
+          curl --retry 3 -fsSLO "$url/$archive"
+          curl --retry 3 -fsSL "$url/gitleaks_${version}_checksums.txt" | grep " $archive\$" | sha256sum -c -
+          tar -xzf "$archive" gitleaks
+          echo "FACTORY_GITLEAKS=$PWD/gitleaks" >> "$GITHUB_ENV"
+          echo "FACTORY_GITLEAKS_SHA256=$(sha256sum gitleaks | cut -d' ' -f1)" >> "$GITHUB_ENV"
       - name: Check shell scripts and exercise real container boundaries
         env:
           FACTORY_DOCKER_TEST: "1"
