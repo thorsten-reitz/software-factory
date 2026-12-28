@@ -19,6 +19,7 @@ import { draining } from "./migration-host.ts";
 import { identity, selection, type Lease, type PickupHost, type Reason } from "./pickup-scope.ts";
 import { inventoryDecision } from "./recovery.ts";
 import { fingerprint } from "./security-action-storage.ts";
+import { reportStatus, reportStore } from "./supervised-report-store.ts";
 import { sessionStore } from "./workbench-session-store.ts";
 
 type Outcome = "passed" | "failed" | "rework" | "clarification" | "waiting";
@@ -192,6 +193,13 @@ export function completePickup(host: PickupHost, lease: Lease, outcome: Outcome,
     const state = owned(host, lease);
     if (!state || !state.job.started || pause(state.cfg, state.job) === "stopped" ||
         !enrolled(state.cfg, state.job)) return false;
+    // A recording with publication in progress cannot be advanced by a
+    // successful tool call or a progress comment. The phase owner still
+    // supplies the independent result reference after final publication.
+    const report = reportStore(state.cfg, state.job.execution).read()?.value;
+    if (report && (report.state !== "published" || report.progress || report.stage === "question" ||
+        outcome !== (report.stage === "waiting" ? "waiting" : report.stage === "rework" ? "rework" :
+          ["rejected", "failed", "unresolved"].includes(report.stage) ? "failed" : "passed"))) return false;
     state.job.confirmed = { outcome, reference, at: Date.now() };
     return state.q.save();
   } catch { return false; }
@@ -308,7 +316,10 @@ export function pickupView(host: PickupHost, login: string) {
       job.execution.phase === "check" && job.confirmed?.outcome === "passed" ? "builder" :
       job.execution.phase === "check" && job.confirmed?.outcome === "failed" ? "author" :
       job.confirmed ? "reviewer" : job.owner ? "worker" : "runner";
-    return { state, reason, next, route: job.origin.route, requested: job.requested,
+    const record = job.started && reportStore(cfg, job.execution).read()?.value;
+    const report = record && reportStatus(record);
+    return { state, reason, next: !reason && report ? report.next : next,
+      ...(report && { report }), route: job.origin.route, requested: job.requested,
       ...job.execution, previous: job.previous, started: job.started,
       last: last?.confirmed && { attempt: last.execution.attempt, outcome: last.confirmed.outcome, at: last.confirmed.at } };
   } catch { return; }

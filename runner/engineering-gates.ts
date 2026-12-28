@@ -5,7 +5,7 @@ import { appendReceipt } from "./action-history.ts";
 import { sessionKey } from "./agent-limits.ts";
 import { currentConfig, isPaused } from "./config.ts";
 import { readRunnerState } from "./control.ts";
-import { operations, type Decision, type EngineeringHost, type GateInput, type Operation } from "./engineering-contract.ts";
+import { operations, type Change, type Decision, type EngineeringHost, type Execution, type GateInput, type Operation } from "./engineering-contract.ts";
 import { engineeringFacts, evidenceItem } from "./engineering-evidence.ts";
 import { trustedByRunner } from "./issues.ts";
 import { fingerprint } from "./security-action-storage.ts";
@@ -65,6 +65,21 @@ function evaluate(host: EngineeringHost, operation: Operation) {
 export function engineeringDecision(host: EngineeringHost, operation: Operation) {
   try { return evaluate(host, operation)?.decision; }
   catch { return undefined; }
+}
+
+// A report rehearsal needs the same mandatory checks and expiry rules as
+// #243. This returns only a digest for a recording receipt. It cannot issue
+// a transition decision, reserve a live effect or upgrade a recording.
+export function recordingReportApproval(host: EngineeringHost, change: Change, execution: Execution, payload: string) {
+  const query = input(host, "publish"), { origin } = change;
+  if (!query || origin.route !== "recording" || origin.installation.deployment === "production" ||
+      fingerprint(query.context.change) !== fingerprint(change) ||
+      fingerprint(query.context.execution) !== fingerprint(execution) ||
+      query.context.actor !== origin.actor || query.policy !== origin.policy || query.context.effect !== payload) return;
+  const decision = structuredClone(host.decide(structuredClone(query)));
+  if (!decision || decision.coverage !== "enforced" || decision.outcome !== "allow" || !current(decision, query)) return;
+  const latest = input(host, "publish");
+  if (latest && current(decision, latest)) return { digest: fingerprint(decision), expiresAt: decision.expiresAt };
 }
 
 // Direct service boundary for the offline rehearsal. No publisher, merge
