@@ -28,6 +28,9 @@ export type QueueSources = {
   prEvidence?(repo: string, number: number): PrSource | undefined;
   // Capability metadata only. No credentials, receivers or agent controls.
   assistance?: import("../runner/workbench-routing.ts").AssistantCatalogue;
+  // Read-only #228 plan for a notebook. The runner alone can dispatch a conversation.
+  notebook?: (actor: string, project: string, revision: string) =>
+    import("../runner/workbench-source-policy.ts").SourceHost | undefined;
   conversation?: import("../runner/workbench-conversation.ts").ConversationCatalogue;
   // A read-only projection of a registered plan. Never a dispatch interface.
   workbench?: import("../runner/workbench-execution.ts").WorkbenchCatalogue;

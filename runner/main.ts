@@ -6,6 +6,7 @@ import { recheckExecutions } from "./execution-runner.ts";
 import { sweepHistory } from "./action-history.ts";
 import { processLimits } from "./agent-limits.ts";
 import { pollContextSources } from "./context-watch-access.ts";
+import { pollContextProposals } from "./context-proposal.ts";
 import { tickProjectSetup } from "./project-setup-worker.ts";
 import { appFor } from "./github-app.ts";
 // Software Factory – Runner
@@ -609,7 +610,10 @@ async function tick(cfg: Config, pickups: readonly PickupHost[] = []) {
   // A slow context-only installation must not delay container supervision.
   if (cfg.contextSources && !watching.has(cfg.dataDir) && !draining(cfg, false)) {
     watching.add(cfg.dataDir);
-    void pollContextSources(cfg).catch(() => log("context:watch-unavailable"))
+    void Promise.all([
+      pollContextSources(cfg).catch(() => log("context:watch-unavailable")),
+      pollContextProposals(cfg).catch(() => log("context:proposal-unavailable")),
+    ])
       .finally(() => watching.delete(cfg.dataDir));
   }
   ticking.add(cfg.dataDir);

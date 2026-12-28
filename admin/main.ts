@@ -34,6 +34,10 @@ import { setupRequest } from "./workspace-setup-api.ts";
 import { SETUP_JS } from "./workspace-setup-view.ts";
 import { watchRequest } from "./workspace-watch-api.ts";
 import { WATCH_JS } from "./workspace-watch-view.ts";
+import { notebookRequest } from "./workspace-notebook-api.ts";
+import { notebookAskRequest } from "./workspace-notebook-ask.ts";
+import { NOTEBOOK_ASK_JS } from "./workspace-notebook-ask-view.ts";
+import { NOTEBOOK_JS } from "./workspace-notebook-view.ts";
 import type { WatchReader } from "../runner/context-watch.ts";
 import { workspaceFacts } from "./workspace-facts.ts";
 import type { PolicyLoad } from "./workspace-security.ts";
@@ -830,6 +834,12 @@ export function createHandler(getConfig: (strict?: boolean) => Config, github = 
                               adoptionOptions?: AdoptionOptions, watches?: WatchReader, setup?: SetupServices) {
   return async (req: Request): Promise<Response> => {
     const url = new URL(req.url);
+    if (url.pathname === "/workspace/notebook" || url.pathname === "/workspace/notebook-ask") {
+      const out = url.pathname === "/workspace/notebook" ?
+        await notebookRequest(() => getConfig(true), req, adminSecret, watches) :
+        await notebookAskRequest(() => getConfig(true), req, adminSecret, watches, queue);
+      return json(out.status, out.body);
+    }
     if (url.pathname === "/workspace/setup") {
       const out = await setupRequest(() => getConfig(true), req, adminSecret, { queue, watches, ...setup });
       return json(out.status, out.body);
@@ -902,7 +912,7 @@ export function createHandler(getConfig: (strict?: boolean) => Config, github = 
         case "/workspace/preferences.js": return text(200, PREFERENCES_JS, "text/javascript");
         case "/workspace/session": return json(200, { login: member.login, operator: !!login, revision: member.revision });
         case "/workspace/session.js": return text(200, SESSION_JS, "text/javascript");
-        case "/workspace/watches.js": return text(200, WATCH_JS, "text/javascript");
+        case "/workspace/watches.js": return text(200, WATCH_JS + "\n" + NOTEBOOK_ASK_JS + "\n" + NOTEBOOK_JS, "text/javascript");
         case "/workspace/setup.js": return text(200, SETUP_JS, "text/javascript");
         case "/workspace/adoption.js": return text(200, ADOPTION_JS, "text/javascript");
         case "/workspace/security.js": return text(200, SECURITY_JS, "text/javascript");

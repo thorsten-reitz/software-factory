@@ -5,6 +5,8 @@ import { ADOPTION_CSS } from "./workspace-adoption-view.ts";
 import { SECURITY_CSS } from "./workspace-security-view.ts";
 import { DELIVERY_CSS } from "./workspace-delivery-view.ts";
 import { WATCH_CSS } from "./workspace-watch-view.ts";
+import { NOTEBOOK_CSS } from "./workspace-notebook-view.ts";
+import { NOTEBOOK_ASK_CSS } from "./workspace-notebook-ask-view.ts";
 import { SETUP_CSS } from "./workspace-setup-view.ts";
 import { workHtml, WORK_CSS } from "./workspace-work.ts";
 import { PREFERENCES_CSS, preferenceLabels } from "./workspace-preference-view.ts";
@@ -89,7 +91,7 @@ function membershipCard(lang: Language, project: MembershipView, active: boolean
     <dl>
       <div class="offerings">
         <dt>${t.offerings}</dt>
-        <dd>${offerings.length ? `<ul>${offerings.map(o => `<li data-offering="${h(o.id)}">${h(o.name)} <code>${h(o.id)}</code>${o.id === primary ? ` <strong>${t.primary}</strong>` : ""}</li>`).join("")}</ul>` : t.noOffering}</dd>
+        <dd>${offerings.length ? `<ul>${offerings.map(o => `<li data-offering="${h(o.id)}"><a class="offering-notebook" href="/workspace?view=context&amp;project=${encodeURIComponent(id)}#offering-${encodeURIComponent(o.id)}">${h(o.name)} <code>${h(o.id)}</code></a>${o.id === primary ? ` <strong>${t.primary}</strong>` : ""}</li>`).join("")}</ul>` : t.noOffering}</dd>
       </div>
       <div><dt>${t.language}</dt><dd>${t[defaults.language]} <span>${t.source} ${source(sources.language)}</span></dd></div>
       <div><dt>${t.theme}</dt><dd>${t[defaults.theme]} <span>${t.source} ${source(sources.theme)}</span></dd></div>
@@ -151,9 +153,13 @@ export function workspaceHtml(login: string, operator: boolean, params: URLSearc
     `<h1>${label}</h1>` + (section === "projects" ? projectsHtml(lang, access, reviews, setup, active) :
       (active ? `<p class="context-project"><strong class="active-project">${t.activeProject}</strong> ${h(active.name)} <code>${h(active.id)}</code></p>` : "") +
       `<div id="watches">
+        <section id="notebook" hidden></section>
+        <div id="sources">
+        <a class="notebook-link" href="#notebook">${lang === "de" ? "Notizbuch durchsuchen" : "Explore notebook"}</a>
         <p id="watch-status" role="status" tabindex="-1">${t.context[3]}</p>
         <div id="watch-panel"></div>
         <div id="watch-empty" class="empty" hidden>${icon(section)}<h2>${t.context[1]}</h2><p>${t.context[2]}</p></div>
+        </div>
       </div>`);
   return `<!doctype html>
 <html lang="${lang}" data-theme="${theme}">
@@ -266,6 +272,8 @@ ${SECURITY_CSS}
 ${ADOPTION_CSS}
 ${DELIVERY_CSS}
 ${WATCH_CSS}
+${NOTEBOOK_CSS}
+${NOTEBOOK_ASK_CSS}
 ${SETUP_CSS}
 @media (max-width:48rem) {
   .layout { grid-template-columns:minmax(0,1fr) }

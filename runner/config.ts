@@ -84,6 +84,8 @@ export type Config = {
   /** Independent read-only catalogue. Validate at the watch boundary so an invalid
    * context reader never disables unrelated jobs or makes a project grant. */
   contextSources?: Record<string, ContextSource>;
+  /** Optional, separate runner-only publication App per reviewed watch. */
+  contextProposals?: Record<string, GitHubAppConfig>;
   /** Host-owned authentication policy, indexed by GitHub owner. */
   githubApps?: Record<string, GitHubAppConfig>;
   infisical?: InfisicalConfig;
