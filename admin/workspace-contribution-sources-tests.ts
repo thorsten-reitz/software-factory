@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Config } from "../runner/config.ts";
+import { REVISION_FIELDS } from "../runner/issue-revision.ts";
 import { githubTarget } from "../runner/shell.ts";
 import { contributionSources } from "./workspace-contribution-sources.ts";
 
@@ -9,7 +10,7 @@ const cfg = { repos: [repo], label: "factory" } as Config;
 const at = "2026-12-27T09:21:10.000Z", sha = "a".repeat(40);
 const issue = (number: number) => ({
   __typename: "Issue", number, repository, id: "I_" + number, title: "Road " + number,
-  state: "OPEN", updatedAt: at, issueDependenciesSummary: { totalBlockedBy: 0 },
+  state: "OPEN", createdAt: at, lastEditedAt: null, content: { nodes: [] }, issueDependenciesSummary: { totalBlockedBy: 0 },
 });
 const pr = { __typename: "PullRequest", number: 8, repository, id: "PR_8", title: "Review", headRefOid: sha, pullState: "MERGED" };
 const result = (fields: object, errors?: object[]) => JSON.stringify({ data: { repository: { ...repository, ...fields } }, errors });
@@ -19,7 +20,7 @@ test("#204 document lookup recognises completed issues and rejects partial label
   const read = (names: string[], totalCount = names.length) => contributionSources(cfg, repo, [7], async args => {
     const query = args.find(s => s.startsWith("query="))!;
     assert.match(query, /labels\(first: 100\)/);
-    assert.doesNotMatch(query, /mutation|timeline|comments|body/);
+    assert.doesNotMatch(query.replaceAll(REVISION_FIELDS, ""), /mutation|timeline|comments|body/);
     return result({ item0: { ...issue(7), labels: { totalCount, nodes: names.map(name => ({ name })) } } });
   }, false, true);
   assert.equal((await read(["factory", "factory:done"])).sources[0].terminal, "completed");
@@ -41,7 +42,7 @@ test("#194 current and historical sources share a typed, repository-bound lookup
   const query = args.find(s => s.startsWith("query="))!;
   assert.equal(query.match(/issueOrPullRequest\(/g)?.length, 3);
   assert.match(query, /repository \{ id nameWithOwner \}/);
-  assert.doesNotMatch(query, /mutation|timeline|body|comments|assignees|reviewRequests|issues\(|pullRequests\(/i);
+  assert.doesNotMatch(query.replaceAll(REVISION_FIELDS, ""), /mutation|timeline|body|comments|assignees|reviewRequests|issues\(|pullRequests\(/i);
   assert.deepEqual(read, { incomplete: false, sources: [
     { repo, repoId: "R_1", number: 7, type: "issue", title: "Road 7", sourceId: "I_7", sourceRevision: at, terminal: "closed" },
     { repo, repoId: "R_1", number: 8, type: "pr", title: "Review", sourceId: "PR_8", sourceRevision: sha, terminal: "merged" },
@@ -85,7 +86,7 @@ test("#194 recent selection is bounded, redacted and independent from other repo
   assert.equal(queries.length, 1);
   assert.match(queries[0], /issues\(first: 25/);
   assert.match(queries[0], /pullRequests\(first: 25/);
-  assert.doesNotMatch(queries[0], /mutation|cursor|search\(|comments|body|assignees|timeline/i);
+  assert.doesNotMatch(queries[0].replaceAll(REVISION_FIELDS, ""), /mutation|cursor|search\(|comments|body|assignees|timeline/i);
   assert.equal(read.incomplete, true);
   assert.deepEqual(read.sources.map(s => s.title), [repo + "#4", repo + "#7", repo + "#8"]);
   assert.doesNotMatch(JSON.stringify(read), /other|private|blocker/i);
@@ -101,7 +102,7 @@ test("#194 unavailable, ambiguous and transferred targets cannot replace an auth
   const read = (fields: object, errors?: object[]) =>
     contributionSources(cfg, repo, [7, 8], async () => result({ item0: issue(7), item1: pr, ...fields }, errors));
   for (const invalid of [
-    { id: undefined }, { id: "bad id" }, { updatedAt: "bad date" }, { __typename: "Discussion" }, { state: "MERGED" },
+    { id: undefined }, { id: "bad id" }, { createdAt: "bad date" }, { lastEditedAt: undefined }, { content: null }, { __typename: "Discussion" }, { state: "MERGED" },
     { number: 9 }, { repository: null }, { repository: { ...repository, id: "R_2" } },
     { repository: { ...repository, nameWithOwner: "different/repo" } },
   ]) {

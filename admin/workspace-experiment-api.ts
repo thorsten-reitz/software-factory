@@ -3,6 +3,7 @@
 // invokes an assistant, dispatches a job or submits a handover.
 import { createHmac, randomUUID, timingSafeEqual } from "node:crypto";
 import type { Config } from "../runner/config.ts";
+import { sameRevision } from "../runner/issue-revision.ts";
 import { fingerprint } from "../runner/security-action-storage.ts";
 import { policyWorkItem } from "../runner/security-work-item.ts";
 import { csrfToken, postAllowed, readWorkspaceJson } from "./request-protection.ts";
@@ -125,8 +126,10 @@ export async function experimentRequest(current: Current, req: Request, params: 
   // now nor a colleague's change to the context takes the access away: the reader can try again.
   const policy = localPolicy(security, revision, item, access.repo) ?? withheld();
   const pinSet = fingerprint(pins);
-  const changed = pins.some(pin => pin.pinned && rows.get(sourceKey(pin.origin))?.sourceRevision !== pin.pinned);
-  const stale = (e: Experiment) => changed || e.sourceRevision !== root.sourceRevision ||
+  const changed = pins.some(pin => pin.pinned &&
+    !sameRevision(pin.origin.type, pin.pinned, rows.get(sourceKey(pin.origin))?.sourceRevision));
+  // A promotion continues the pin of the shared document. Both must still be the same one.
+  const stale = (e: Experiment, head: string) => changed || e.sourceRevision !== head ||
     e.policy !== policy || fingerprint(e.pins) !== pinSet;
   const recheck = (scope: BoundProject[]) => {
     if (context.version(context.read()) !== contextVersion) return withheld();
@@ -139,7 +142,7 @@ export async function experimentRequest(current: Current, req: Request, params: 
   function snapshotOfHead() {
     const { document: doc, projects } = read();
     const base = fingerprint([item, revision, login.toLowerCase(), doc, contextVersion, root.sourceRevision, policy]);
-    return { doc, projects, base, stale: changed || doc.sourceRevision !== root.sourceRevision };
+    return { doc, projects, base, stale: changed || !sameRevision(item.type, doc.sourceRevision, root.sourceRevision) };
   }
   function guard(row: Experiment) {
     recheck(row.projects);
@@ -159,7 +162,7 @@ export async function experimentRequest(current: Current, req: Request, params: 
     const detail = () => {
       if (!row) return;
       const active = row.status === "active";
-      const outdated = head.stale || stale(row);
+      const outdated = head.stale || stale(row, head.doc.sourceRevision);
       const editable = active && !root.terminal && !outdated;
       const text = active ? store.text(row) : undefined;
       return { ...metadata(row), editable, stale: outdated, canDiscard: active && !root.terminal,
@@ -204,7 +207,7 @@ export async function experimentRequest(current: Current, req: Request, params: 
     guard(row);
     if (row.status !== "active" || row.version !== input.version) return conflict();
     if (input.action === "discard") return respond(store.save({ ...common, ...input }, guard).id);
-    if (head.stale || stale(row)) return conflict();
+    if (head.stale || stale(row, head.doc.sourceRevision)) return conflict();
     if (input.action === "edit") return respond(store.save({ ...common, ...input }, guard).id);
 
     // A separate review binds the exact comparison and the explicit decision

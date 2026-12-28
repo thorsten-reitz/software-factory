@@ -30,7 +30,7 @@ function setup(t: TestContext, repo = "example/ra") {
     assignment: ["someone-else"], since: revisionAt, sourceId: "issue-id", sourceRevision: revisionAt };
   const url = `https://github.com/${repo}/issues/7#issuecomment-`;
   const question = {
-    sourceId: issue.sourceId, sourceRevision: revisionAt, comment: url + "10", text: "Which format?",
+    sourceId: issue.sourceId, sourceRevision: revisionAt, updatedAt: revisionAt, comment: url + "10", text: "Which format?",
     details: { visibility: "PRIVATE", repoId: "repository-id", fingerprint: "a".repeat(64),
       options: ["CSV", "JSON"], recommend: 2 } as NonNullable<Clarification["details"]>,
   };
@@ -524,7 +524,7 @@ test("workspace reply rechecks the ticket on confirmation and each target field 
     visibility: h => { h.question.details.visibility = "PUBLIC"; },
     comment: h => { h.question.comment = h.url + "12"; },
     issue: h => { h.question.sourceId = "replacement"; },
-    revision: h => { h.question.sourceRevision = "2026-10-02T11:00:00Z"; },
+    revision: h => { h.question.updatedAt = "2026-10-02T11:00:00Z"; },
     publisher: h => { updateRunnerState(h.cfg, { login: "another" }); },
     closed: h => { h.api.question = async () => null; h.sources.clarification = async () => null; },
   };

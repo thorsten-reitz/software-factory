@@ -107,6 +107,9 @@ async function browser(executable: string, home: string, children: ChildProcess[
   }
   async function click(selector: string) {
     await wait(selector);
+    // Repositories fill in above other projects and move the control. Measure
+    // it only once they are in place, or the pointer event hits plain text.
+    await wait(":root:not(:has(.repositories:empty)), #project-retry:not([hidden])");
     const point = await evaluate(`(() => {
       const control = document.querySelector(${JSON.stringify(selector)});
       control.scrollIntoView({ block: "center", behavior: "instant" });

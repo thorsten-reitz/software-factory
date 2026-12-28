@@ -2,6 +2,7 @@
 // repository itself and each object's current parent in the same operation.
 // A transfer or a reused repository name must not retarget a saved link.
 import { REPO_NAME, type Config } from "../runner/config.ts";
+import { REVISION_FIELDS } from "../runner/issue-revision.ts";
 import { ghWithConfig } from "../runner/shell.ts";
 import { sourceTime } from "../runner/jobs.ts";
 import { safeTitle } from "./workspace-queue.ts";
@@ -17,7 +18,7 @@ export type ContributionSource = {
 type Request = (args: string[], cfg: Config) => Promise<string>;
 const size = 25;
 const common = "__typename id number title repository { id nameWithOwner }";
-const issue = common + " state updatedAt issueDependenciesSummary { totalBlockedBy }";
+const issue = common + ` state ${REVISION_FIELDS} issueDependenciesSummary { totalBlockedBy }`;
 // The two GitHub state enums need different response names in a union.
 const pull = common + " pullState: state headRefOid";
 const recent = (key: string, fields: string) => `
@@ -25,7 +26,7 @@ const recent = (key: string, fields: string) => `
     pageInfo { hasNextPage } nodes { ${fields} }
   }`;
 
-const origin = `createdAt transfers: timelineItems(itemTypes: [TRANSFERRED_EVENT], last: 1) {
+const origin = `transfers: timelineItems(itemTypes: [TRANSFERRED_EVENT], last: 1) {
   pageCount nodes { ... on TransferredEvent { createdAt } }
 }`;
 

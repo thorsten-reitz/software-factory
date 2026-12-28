@@ -1,6 +1,7 @@
 // Manual edits remain on the host. Resolve the exact original issue or PR
 // before serving even a historical body, independently of queue membership.
 import type { Config } from "../runner/config.ts";
+import { sameRevision } from "../runner/issue-revision.ts";
 import type { ProvenanceRecord } from "../runner/security-provenance.ts";
 import { csrfToken, postAllowed, readWorkspaceJson } from "./request-protection.ts";
 import type { workspacePrincipal } from "./workspace-access.ts";
@@ -122,6 +123,10 @@ export async function documentRequest(current: Current, req: Request, params: UR
     inherited.forEach(requirePin);
   };
 
+  // Saved before revisions followed the content. Show and accept the live
+  // revision, but keep the stored pin until someone accepts a real change.
+  const known = (pin?: string) => sameRevision(type, pin, sourceRevision);
+  const shown = (doc: DocumentState["document"]) => known(doc.sourceRevision) ? { ...doc, sourceRevision } : doc;
   function respond(state?: DocumentState, conflict?: "version" | "source", replayed?: boolean) {
     const editor = check([...snapshot.projects, ...state?.projects ?? []]) && allowed && canEdit;
     const editable = editor && !source.terminal;
@@ -133,7 +138,7 @@ export async function documentRequest(current: Current, req: Request, params: UR
       ...(state && !version && sources.continuation && cfg.agentExecution?.deployment === "test" && { continuation: true }),
       anchor: historyScope(scope!, ref + "/" + (state?.document.version ?? 0)),
       ...(editable && { token: csrfToken(tokenKey, login) }),
-      document: state?.document ?? { version: 0, text: "", sourceRevision }, history: state?.history ?? [],
+      document: state ? shown(state.document) : { version: 0, text: "", sourceRevision }, history: state?.history ?? [],
       ...(conflict && { conflict }), ...(replayed && { replayed }),
     } };
   }
@@ -143,7 +148,9 @@ export async function documentRequest(current: Current, req: Request, params: UR
     return respond(state, input ? "source" : undefined);
   }
   try {
-    const { state, conflict, replayed } = store.save(login, revision, projects, input, recheck, () => {
+    const pin = input.repin ? undefined : store.read(undefined, recheck)?.document.sourceRevision;
+    const change = pin && known(pin) ? { ...input, sourceRevision: pin } : input;
+    const { state, conflict, replayed } = store.save(login, revision, projects, change, recheck, () => {
       // Capture the full authorised lineage under the same lock as the
       // document write, even if a reference was detached before autosave.
       check(projects, pins);

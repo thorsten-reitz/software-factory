@@ -4,6 +4,7 @@ import { REPO_NAME, type Config, type Comment } from "./config.ts";
 import { readRunnerState } from "./control.ts";
 import { boardComment, boardMarker, GITHUB_LOGIN, isFactoryComment, isIntakeComment, MARK, REQUEST_ID,
   speakerOf, trustedByRunner } from "./issues.ts";
+import { issueRevision, REVISION_FIELDS } from "./issue-revision.ts";
 import { redact } from "./jobfiles.ts";
 import { sourceTime } from "./jobs.ts";
 import { commentText, OPTION_LETTERS, questionOptions } from "./report.ts";
@@ -13,6 +14,8 @@ export type RequestPage = (args: string[], cfg: Config) => Promise<string>;
 const requestPage: RequestPage = (args, cfg) => ghWithConfig(cfg, args);
 export type Clarification = {
   sourceId: string; sourceRevision: string; comment: string; text: string;
+  /** Moves with every comment and label. An answer belongs to exactly this state of the conversation. */
+  updatedAt: string;
   details?: {
     options: string[]; recommend?: number; visibility: "PUBLIC" | "PRIVATE" | "INTERNAL";
     repoId: string; fingerprint: string;
@@ -23,7 +26,7 @@ const questionQuery = `query WorkspaceClarification($owner: String!, $name: Stri
   repository(owner: $owner, name: $name) {
     id nameWithOwner visibility
     issue(number: $number) {
-      id number state updatedAt
+      id number state updatedAt ${REVISION_FIELDS}
       labels(first: 100) { totalCount nodes { name } }
       timelineItems(itemTypes: [LABELED_EVENT, ISSUE_COMMENT], last: 50, before: $before) {
         pageInfo { hasPreviousPage startCursor }
@@ -181,9 +184,9 @@ export async function readClarification(cfg: Config, repo: string, number: numbe
         }
       }
       if (!question || !label) continue;
-      const prompt = questionText(question.body);
-      if (!prompt) return null;
-      const result: Clarification = { sourceId: issue.id, sourceRevision: updated, comment: question.url, text: prompt.text };
+      const prompt = questionText(question.body), sourceRevision = issueRevision(issue);
+      if (!prompt || !sourceRevision) return null;
+      const result: Clarification = { sourceId: issue.id, sourceRevision, updatedAt: updated, comment: question.url, text: prompt.text };
       if (!prompt.complete || !validId(repoId) ||
           (visibility !== "PUBLIC" && visibility !== "PRIVATE" && visibility !== "INTERNAL")) return result;
       const choices = verifiedOptions(cfg, repo, number, prompt.list, prompt.recommended);

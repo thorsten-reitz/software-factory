@@ -12,13 +12,13 @@ To try a different approach privately, save the working document and [create an 
 
 1. Type in **Document**. After one second of inactivity, the editor saves to the factory host. You can also choose **Save** or press Ctrl+S (Command+S on macOS) in the editor. Each version holds up to 256 KiB of UTF-8 text.
 2. Wait for **Saved** and check the version, author and time. **Copy link** in the Workbench copies the selected item and project as an opaque bookmark. Open it in another authorised browser. The bookmark still works if the item leaves the queue.
-3. Open **Version history** to inspect earlier text and its pinned issue update time or pull request head commit. To restore a passage, copy it into the current document and save a new version.
+3. Open **Version history** to inspect earlier text and its pinned revision. For an issue this is the time its title, body or state last changed. For a pull request it is the head commit. To restore a passage, copy it into the current document and save a new version.
 
 | What happened | What to do |
 | --- | --- |
 | A save is unconfirmed | Stay in the tab and choose **Try again**. The host checks the original request ID, so a lost response cannot create a duplicate. Text typed during the save stays in the editor. |
 | A colleague saved first | Compare the latest saved text with your draft. Merge any changes you want into the editor, choose **Keep my text**, then **Save**. **Use saved text** discards your local changes. |
-| GitHub changed | Check the original item and compare the displayed revisions. Choose **Use new source and keep my text**, then **Save**. The earlier versions keep their original pins. |
+| GitHub changed | The title, body or state of the issue changed, or the pull request has a new commit. Comments and labels do not interrupt you. Check the original item and compare the displayed revisions. Choose **Use new source and keep my text**, then **Save**. The earlier versions keep their original pins. |
 | The source closed while you were typing | If you still have access, copy any unsaved text before leaving. Closed, merged and completed items are read-only. |
 | Access changed | Sign in again and reopen the link. If the original item or permission can no longer be verified, the service withholds the document. |
 
@@ -58,6 +58,8 @@ The first suite checks direct requests, project and source changes, storage inte
 Include `dataDir/workspace-experiments` in document backups. After the first promotion, follow the [experiment rollback procedure](workbench-experiments.md#upgrade-backup-and-rollback) before reverting the admin code.
 
 Deploy the admin code and refresh open tabs. No map migration, new credentials or backfill are required. Check an initially empty item and confirm a saved version reopens under the same grant. Check an auditor account before inviting editors.
+
+Releases up to 0.6.0 pinned an issue to GitHub's update time. These pins stay valid until the title, body or state of the issue changes. After going back to 0.6.0, an issue can ask once more to accept the new source. The text is kept.
 
 Keep `dataDir/workspace-documents` private. The host stores immutable Markdown bodies and a per-document index with a fingerprint of the source identity, project lifetimes, version metadata and retry receipts. Each save adds a full body. Monitor disk usage and preserve the entire directory in a consistent backup with `dataDir/workspace-map`, `dataDir/admin/secret` and the delivery stores. Session archives alone cannot restore documents.
 
