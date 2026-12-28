@@ -449,7 +449,7 @@ export function actionService(host: ActionHost) {
               } else if (record.operation === "model" && "response" in outcome && outcome.response) response = outcome.response;
               else result = "unknown";
             } else result = outcome === "observed" || outcome === "changed" ||
-              record.operation === "model" && outcome === "stopped" ? outcome : "unknown";
+              (record.operation === "model" || record.operation === "source-read") && outcome === "stopped" ? outcome : "unknown";
           } catch { result = "unknown"; }
         }
       }

@@ -205,7 +205,7 @@ export async function assistantRequest(current: Current, req: Request, params: U
     token: csrfToken(tokenKey, login), catalogue: sources.continuation }, thread, continuation, () => beforeCommit(original));
   const { state, events, turns, currentTurn, writable, base, response } = thread;
   if (conversation && write) {
-    if (!thread.offer) return denied();
+    if (!thread.offer) return root.terminal ? response(true) : denied();
     if (!postAllowed(cfg, req, thread.liveKey(), login)) return response(true);
     verifyLive = thread.verify;
     if (control) {
@@ -234,7 +234,9 @@ export async function assistantRequest(current: Current, req: Request, params: U
     input = run.change;
   }
   if (!input) return response();
-  if (!allowed(decision) || root.terminal) return denied();
+  if (!allowed(decision)) return denied();
+  // Closed since the page was opened. A 403 would end the session and discard the prompt.
+  if (root.terminal) return response(true);
   const id = fingerprint([item, login.toLowerCase(), input.requestId]);
   const request = fingerprint(conversation ? ["conversation", input] : input);
   const previous = events.find(e => e.id === id);

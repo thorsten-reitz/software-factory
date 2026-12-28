@@ -102,7 +102,7 @@ export async function contributionSources(cfg: Config, repo: string, numbers?: n
         // names deleted numbers, retry the remaining subset once, together.
         if (!batch) throw error;
         const missing = new Set(Array.from(String(error).matchAll(
-          /Could not resolve to an Issue or PullRequest with the number of (\d+)\b/gi), m => Number(m[1])));
+          /Could not resolve to an issue or pull ?request with the number of (\d+)\b/gi), m => Number(m[1])));
         const rest = batch.filter(n => !missing.has(n));
         if (rest.length === batch.length) throw error;
         if (!rest.length) continue;

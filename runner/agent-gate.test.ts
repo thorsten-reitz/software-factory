@@ -5,7 +5,9 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { adoptionFixture, a, b, ra, rb, rc, repo } from "./security-adoption-fixture.ts";
 import { executionStatus, legacyGate, legacyEffects, manualImprovementAllowed, unattendedHold } from "./agent-gate.ts";
+import { initializeHistory } from "./action-history.ts";
 import { loadConfig, type Config } from "./config.ts";
+import { executionHeld } from "./execution-scope.ts";
 import { docker, gh, isolated } from "./shell.ts";
 import { launch } from "./jobs.ts";
 import { startTriage, syncTriage, triageContainerName, triageInputDir, triageStateDir, triageStateFile } from "./triage.ts";
@@ -238,4 +240,26 @@ test("#180 a valid production mandate still cannot authorise an unmediated conta
   assert.equal(unattendedHold(cfg, "triage", ra, "request-42", 2), "mandate");
   assert.equal(unattendedHold(cfg, "improvement", ra, "sf-improve", 2), "unsupported");
   assert.equal(unattendedHold(cfg, "improvement", ra, "sf-improve", 9000), "mandate");
+});
+
+test("a protected history that cannot be read right now starts nothing, but is no reason to end a running job", t => {
+  const { cfg, save } = host(t);
+  const dataDir = join(cfg.dataDir, "data"), session = "11111111-1111-4111-8111-111111111111";
+  mkdirSync(dataDir, { mode: 0o700 });
+  save({ dataDir });
+  const live = { ...cfg, dataDir };
+  initializeHistory(live);
+  assert.deepEqual(legacyGate(live, ra, session), { allowed: true, reason: "legacy" });
+  // What another process leaves for a moment between a receipt and its commit
+  mkdirSync(join(dataDir, "action-events"), { mode: 0o700 });
+  const partial = join(dataDir, "action-events", "000000000000001.json");
+  writeFileSync(partial, "{}", { mode: 0o600 });
+  assert.deepEqual(legacyGate(live, ra, session), { allowed: false, reason: "unavailable" });
+  assert.equal(executionHeld(live, session), true);
+  // A limit still counts, also while the history cannot be read
+  writeFileSync(join(dataDir, "agent-limits"), "");
+  assert.deepEqual(legacyGate(live, ra, session), { allowed: false, reason: "session-limit" });
+  rmSync(join(dataDir, "agent-limits"));
+  rmSync(partial);
+  assert.equal(legacyGate(live, ra, session).allowed, true);
 });

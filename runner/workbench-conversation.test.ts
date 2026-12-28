@@ -1,6 +1,9 @@
 import assert from "node:assert/strict";
+import { renameSync } from "node:fs";
 import { test, type TestContext } from "node:test";
+import { setTimeout } from "node:timers/promises";
 import { historyScope } from "../admin/workspace-links.ts";
+import { witnessPath } from "./action-history.ts";
 import { registerSession } from "./agent-limits.ts";
 import { executionHeld } from "./execution-scope.ts";
 import { decideFossSession } from "./foss-assistance.ts";
@@ -350,6 +353,24 @@ test("#232 stopping during send signals the provider and preserves unknown acros
   assert.equal(reads.length, 0);
   await save("Manually revised");
   assert.equal((await call("document")).document.text, "Manually revised");
+});
+
+test("#232 a brief gap in the readable history does not discard a call in flight, a lasting one does", async t => {
+  for (const gap of [300, 60_000]) {
+    const { page, submit, worker, respond, f } = await setup(t);
+    const witness = witnessPath(f.cfg), away = witness + "-away";
+    let aborted: boolean | undefined;
+    respond.next = async (_body, _tools, signal) => {
+      renameSync(witness, away);
+      await setTimeout(gap, undefined, { signal }).catch(() => {});
+      renameSync(away, witness);
+      aborted ??= signal.aborted;
+      return { error: "refused" };
+    };
+    await submit(await page());
+    await worker.tick();
+    assert.equal(aborted, gap > 300);
+  }
 });
 
 test("#232 settings are pinned at submission and before pickup", async t => {

@@ -282,7 +282,9 @@ export async function contributionRequest(current: Current, req: Request, params
     return response({ deliveries, count: deliveries.length, incomplete });
   }
 
-  if (!search) for (const key of paths.keys()) if (!records.has(key)) incomplete = true;
+  // An item that was unlinked before it disappeared is history, not a gap in this delivery.
+  if (!search) for (const [key, matches] of paths)
+    if (!records.has(key) && [...matches.values()].some(p => linked(p.direct) || p.via.length)) incomplete = true;
   const items = [], counted = new Set<string>();
   for (const [id, source] of records) {
     if (q !== undefined && !candidates.has(id)) continue;

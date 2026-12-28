@@ -104,6 +104,19 @@ for (const reason of ["repeated", "incomplete"]) {
   });
 }
 
+test("#230 a local search that cannot be completed is reported as incomplete, not as an unknown delivery", async t => {
+  const x = sessionFixture(t, { search: true });
+  const { reference } = x.loop.register(x.task)!;
+  x.host.source.load = () => undefined;
+  const result = await x.loop.run(reference);
+  assert.equal(result?.status, "held", JSON.stringify(result));
+  assert.equal(result.reason, "incomplete");
+  assert.equal(result.next, "owner");
+  assert.deepEqual(x.history().filter(r => r.operation === "source-read").map(r => r.kind), ["allowed", "dispatch", "stopped"]);
+  assert.deepEqual(workbenchSession(x.host).view(reference), result);
+  assert.equal(x.sends.length, 1);
+});
+
 test("#230 a second dispatcher during a pending send cannot repeat the turn or accept a partial reply", async t => {
   const { loop, task, host, respond, sends, reads, history } = sessionFixture(t);
   const pending = Promise.withResolvers<void>(), release = Promise.withResolvers<void>();

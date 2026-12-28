@@ -82,7 +82,7 @@ export function completeResponse(input: Message, output: Response) {
     const { start, end, before, after } = h;
     if (!offset(start) || !offset(end) || start < last || start >= end || end > input.selection.length ||
         input.selection.slice(start, end) !== before || !before.isWellFormed() ||
-        typeof after !== "string" || !after.isWellFormed() || after === before || after.includes("\0"))
+        typeof after !== "string" || !after.isWellFormed() || after === before || /[\0\r]/.test(after))
       throw new ScopeError("unavailable");
     last = end;
   }

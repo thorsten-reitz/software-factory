@@ -285,13 +285,22 @@ export const ASSISTANT_JS = `
       inspect?.target?.focus();
     }
 
-    async function request(change, interacted = false, notice, inspect, poll = false) {
+    async function request(change, interacted = false, notice, inspect, poll = false, saved = false) {
       if (!visible()) return;
       const serial = ++sequence;
       const active = () => serial === sequence && visible();
+      // An autosave of the document refreshes this panel while the reader may
+      // already be typing here. Keep the fields until the reply can replace them.
+      // Changed sources or access still clear the panel at once.
+      const background = poll || saved && !!data;
       let restore;
       clearTimeout(timer);
-      if (!poll) {
+      if (background && !poll) {
+        busy = true;
+        version = documentState().document.version;
+        updateControls?.();
+      }
+      if (!background) {
         if (!interacted) restore = preserveControl();
         busy = true;
         version = documentState().document.version;
@@ -371,7 +380,7 @@ export const ASSISTANT_JS = `
           watch();
           return;
         }
-        if (poll) {
+        if (background) {
           restore = preserveControl();
           busy = true;
           reset();
@@ -428,7 +437,7 @@ export const ASSISTANT_JS = `
       syncContinuation();
       syncRun();
       if (!visible()) return;
-      if (!busy && version !== documentState().document.version) return request();
+      if (!busy && version !== documentState().document.version) return request(null, false, null, null, false, true);
       updateControls?.();
     }
     for (const event of ["select", "selectionchange"]) editor.addEventListener(event, () => updateControls?.());

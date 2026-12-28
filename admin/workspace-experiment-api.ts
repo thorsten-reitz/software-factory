@@ -34,6 +34,7 @@ type Change =
 const invalid = { status: 400, body: { error: "invalid" } };
 const hidden = (): never => { throw new ScopeError("not-found"); };
 const denied = (): never => { throw new ScopeError("denied"); };
+const withheld = (): never => { throw new ScopeError("unavailable"); };
 const hash = (v: unknown) => typeof v === "string" && /^[a-f0-9]{64}$/.test(v);
 function change(value: unknown): value is Change {
   const c = value as Change;
@@ -120,13 +121,15 @@ export async function experimentRequest(current: Current, req: Request, params: 
     requirePin(pin);
     inherited.push(...(grant(pin) ?? hidden()).projects);
   }
-  const policy = localPolicy(security, revision, item, access.repo) ?? denied();
+  // A 403 ends the browser session and with it unsaved private text. Neither a policy that withholds the copies for
+  // now nor a colleague's change to the context takes the access away: the reader can try again.
+  const policy = localPolicy(security, revision, item, access.repo) ?? withheld();
   const pinSet = fingerprint(pins);
   const changed = pins.some(pin => pin.pinned && rows.get(sourceKey(pin.origin))?.sourceRevision !== pin.pinned);
   const stale = (e: Experiment) => changed || e.sourceRevision !== root.sourceRevision ||
     e.policy !== policy || fingerprint(e.pins) !== pinSet;
   const recheck = (scope: BoundProject[]) => {
-    if (context.version(context.read()) !== contextVersion) throw new ScopeError("stale");
+    if (context.version(context.read()) !== contextVersion) return withheld();
     if (!check([...scope, ...snapshot.projects], pins)) return denied();
   };
   const read = (version?: number) => document.read(version, (scope, lineage) => {
@@ -171,7 +174,7 @@ export async function experimentRequest(current: Current, req: Request, params: 
     const value = detail();
     if (row) guard(row);
     recheck(head.projects);
-    if (policy !== localPolicy(security, revision, item, access.repo)) return denied();
+    if (policy !== localPolicy(security, revision, item, access.repo)) return withheld();
     return { status: extra.conflict ? 412 : 200, body: {
       login, ref, revision, project, version: head.doc.version, base: head.base, stale: head.stale, canFork,
       ...(!root.terminal && { token: csrfToken(tokenKey, login) }),
@@ -188,7 +191,7 @@ export async function experimentRequest(current: Current, req: Request, params: 
       const prior = store.receipt(input.requestId, request);
       if (prior) return respond(prior.id, { replayed: true });
     }
-    if (root.terminal) return denied();
+    if (root.terminal) return conflict(); // read-only since the item was closed, the text stays available for copying
     const head = snapshotOfHead();
     const common = { request, revision, policy, projects: [...inherited, ...head.projects] };
     if (input.action === "fork") {

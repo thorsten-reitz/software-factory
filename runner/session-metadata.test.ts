@@ -76,6 +76,9 @@ test("#196 missing data, unknown damage, expired and busy sessions cannot imply 
   const create = (issue: number) => store.create({ ...job, issue }, "PRIVATE TASK");
   const good = create(7);
   const expired = store.update(create(8).sessionId, { status: "completed" });
+  // Retention counts from the merge (docs/sessions.md). Before it, the session is history like any other.
+  assert.deepEqual(reader.scan().sessions.map(s => s.issue).sort(), [7, 8]);
+  writeFileSync(join(store.path(expired.sessionId), "merged"), "merged\n");
   const kept = store.update(create(9).sessionId, { status: "completed", preserve: true });
   store.markQuarantined(create(10).sessionId, "PRIVATE REASON");
   mkdirSync(join(store.path(create(11).sessionId), ".writing"));

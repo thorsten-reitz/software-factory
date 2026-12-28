@@ -361,3 +361,26 @@ test("Projects clears filters, drops in-flight responses and reloads only after 
   assert.equal(restarts, 1);
   assert.equal(rows.length, 0);
 });
+
+test("Projects keeps saying that GitHub is loading or unavailable while local filters run", async () => {
+  const win = new EventTarget(), status = { textContent: "" };
+  const search = Object.assign(new EventTarget(), { disabled: true, value: "" });
+  const retry = Object.assign(new EventTarget(), { hidden: true });
+  const card = { dataset: { project: a }, hidden: false, querySelectorAll: () => [{ textContent: "Alpha" }],
+    querySelector: () => ({ replaceChildren() {} }) };
+  const document = { documentElement: { lang: "en" }, body: { dataset: { login: "alice", revision: "current" } },
+    getElementById: (id: string) => id === "project-filter" ? search : id === "project-retry" ? retry : status,
+    querySelectorAll: () => [card], createElement: () => ({ append() {} }) };
+  let respond!: (response: Response) => void;
+  new Function("document", "window", "fetch", "sessionGuard", PROJECTS_JS)(document, win,
+    () => new Promise<Response>(resolve => { respond = resolve; }), { restart: assert.fail });
+  const filter = (value: string) => { search.value = value; search.dispatchEvent(new Event("input")); return status.textContent; };
+  assert.match(filter(""), /Loading/);
+  assert.match(filter("nothing"), /match/i);
+  assert.match(filter(""), /Loading/);
+  respond(new Response(null, { status: 503 }));
+  await new Promise(resolve => setImmediate(resolve));
+  const unavailable = status.textContent;
+  assert.match(unavailable, /unavailable/);
+  assert.equal(filter("Alpha"), unavailable);
+});

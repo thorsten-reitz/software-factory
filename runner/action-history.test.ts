@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
+import { once } from "node:events";
 import { cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, renameSync, rmSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -12,7 +13,7 @@ import { ra } from "./security-adoption-fixture.ts";
 import { actionJournal, fingerprint } from "./security-action-events.ts";
 import { policyWorkItem } from "./security-work-item.ts";
 import { historyDays, loadConfig } from "./config.ts";
-import { appendReceipt, historyStatus, initializeHistory, inspectHistory, pruneHistory, sweepHistory, witnessPath } from "./action-history.ts";
+import { appendReceipt, hasReceipt, historyStatus, initializeHistory, inspectHistory, pruneHistory, sweepHistory, witnessPath } from "./action-history.ts";
 import { operatorStatus } from "../scripts/action-history.ts";
 
 const item = fingerprint(policyWorkItem(ra, "issue", 42));
@@ -182,6 +183,20 @@ test("#183 failed final write preserves unknown and prohibits replay even after 
   assert.equal(pruneHistory(cfg, f.now() + day), 2);
   assert.deepEqual((await f.dispatch()).reasons, ["claimed"]);
   assert.equal(calls, 1);
+});
+
+test("#183 another process briefly holding the history lock delays a receipt instead of failing it", async t => {
+  const f = await history(t);
+  await f.dispatch();
+  const lock = join(f.root, ".action-history-lock");
+  const holder = spawn(process.execPath, ["-e", `const fs = require("node:fs"); fs.mkdirSync(process.argv[1]);
+    process.stdout.write("held"); setTimeout(() => fs.rmdirSync(process.argv[1]), 200)`, lock], { stdio: ["ignore", "pipe", "inherit"] });
+  await once(holder.stdout, "data");
+  assert.ok(existsSync(lock));
+  const { sequence: _, ...receipt } = f.rows().rows[0];
+  assert.equal(appendReceipt(f.cfg, receipt, "a".repeat(64)), true);
+  assert.equal(hasReceipt(f.cfg, "a".repeat(64)), true);
+  assert.equal(existsSync(lock), false);
 });
 
 test("#183 a restored operational ledger cannot repeat a logical effect with a different request", async t => {

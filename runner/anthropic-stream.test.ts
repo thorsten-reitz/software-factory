@@ -60,6 +60,14 @@ test("#229 only a complete matching client tool request yields a typed proposal"
   ]) assert.deepEqual(await parse(invalid), { error: "invalid" });
 });
 
+test("#229 event types added by the API later are skipped, but never in place of a known one", async () => {
+  const later = event("content_block_note", { index: 0, note: "OFF_PRIVATE" });
+  assert.deepEqual(await parse(later + start + later + text + later + finish() + later), { text: "Réseau 🚲", usage });
+  assert.deepEqual(await parse(start + text + later), { error: "incomplete" });
+  assert.deepEqual(await parse(reply.replace("event: message_stop", "event: later")), { error: "invalid" });
+  assert.deepEqual(await parse(start + "event: later\ndata: {}\n\n" + text + finish()), { error: "invalid" });
+});
+
 test("#229 refusal, provider error and truncation discard provisional output and private details", async () => {
   assert.deepEqual(await parse(start + text + finish("refusal")), { error: "refused" });
   for (const reason of ["max_tokens", "model_context_window_exceeded"])

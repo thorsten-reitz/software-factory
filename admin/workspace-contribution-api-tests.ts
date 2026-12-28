@@ -636,6 +636,11 @@ test("#196 unknown counts stay scoped, missing parents leave no link and broken 
   const manifest = join(store.path(parent.sessionId), "session.json");
   for (const patch of [{ localDays: 0 }, { status: "invalid" }]) {
     writeFileSync(manifest, JSON.stringify({ ...parent, ...patch }));
+    // Retention alone hides nothing. Only a merge makes the session expire.
+    if (patch.localDays === 0) {
+      assert.deepEqual(item(await call("editor", url() + "&delivery=" + two), s).sessions.map(row => row.id), [previous.id, fresh.id]);
+      writeFileSync(join(store.path(parent.sessionId), "merged"), "merged\n");
+    }
     const partial = await call("editor", url() + "&delivery=" + two);
     assert.deepEqual(counts(partial), [null, null, true]);
     assert.deepEqual(partial.deliveries.map(counts), [[null, null, true], [1, 2, false]]);
@@ -658,4 +663,18 @@ test("#196 PR-only delivery has no issue lookups or session reads", async t => {
   calls.length = 0;
   assert.deepEqual(counts(await call("editor", url(two))), [0, 0, false]);
   assert.deepEqual([calls, reads], [[], []]);
+});
+
+test("an item unlinked before it disappeared leaves the delivery complete, a linked one does not", async t => {
+  const { call, path, pick, send, sources } = fixture(t);
+  const page = await pick();
+  await send("editor", page, change(page));
+  const removed = sources.splice(1, 1)[0];
+  assert.equal((await call("editor", path())).incomplete, true);
+  sources.splice(1, 0, removed);
+  const linked = await call("editor", path());
+  await send("editor", linked, change(linked, r, "unlink"));
+  sources.splice(1, 1);
+  const list = await call("editor", path());
+  assert.deepEqual([list.count, list.incomplete], [0, false]);
 });

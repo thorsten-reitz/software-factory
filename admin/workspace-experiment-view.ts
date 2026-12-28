@@ -347,13 +347,18 @@ export const EXPERIMENT_JS = `
       state("error", local.pending ? x.uncertain : x.failed);
       actions(button("retry", () => request(local.id, local.pending)));
     }
-    async function request(id, change, mode, locator) {
+    async function request(id, change, mode, locator, saved = false) {
       if (!visible() || busy) return;
       const serial = ++seq;
       const active = () => serial === seq && visible();
-      const restoreFocus = editor && document.activeElement === editor;
+      const typing = () => editor && document.activeElement === editor;
+      // An autosave of the shared document must not take the private editor
+      // away in mid-sentence. Replace it once the reply is here. Changed
+      // sources or access still clear the panel at once.
+      const background = saved && !!data;
+      let restoreFocus = typing();
       busy = true;
-      clear();
+      if (!background) clear();
       const action = change?.body.action;
       state(action === "review" ? "reviewing" : change ? "saving" : "loading");
       const interacted = mode !== "sync";
@@ -369,6 +374,7 @@ export const EXPERIMENT_JS = `
         if (response.type === "opaqueredirect" || [401,403,409].includes(response.status)) return sessionGuard.restart();
         if (response.status === 404) {
           busy = false;
+          clear();
           local.id = local.position = local.edits = local.label = local.pending = undefined;
           state("error", x.unavailable);
           actions(button("back", () => request()));
@@ -382,11 +388,12 @@ export const EXPERIMENT_JS = `
         if (!response.ok && response.status !== 412) throw new Error();
         const next = await response.json();
         if (!active()) return;
+        // An error body names no account. Only a complete reply can belong to someone else.
+        if (!Array.isArray(next.items) || (response.status === 412 && !next.conflict)) throw new Error();
         if (next.login !== login || next.revision !== revision || next.project !== project || next.ref !== ref)
           return sessionGuard.restart();
         const expected = change ? change.body.id : id;
-        if (!Array.isArray(next.items) || (response.status === 412 && !next.conflict) ||
-            expected && next.selected?.id !== expected) throw new Error();
+        if (expected && next.selected?.id !== expected) throw new Error();
         if (!await currentWorkspaceScope(active)) return;
         if (next.version !== documentState().document.version) {
           await reconcile(active);
@@ -413,8 +420,9 @@ export const EXPERIMENT_JS = `
           mode = action === "review" && !next.conflict ? "review" :
             ["review","promote"].includes(action) && next.conflict ? "compare" : "edit";
         }
+        if (background) restoreFocus = typing();
         show(next, mode, interacted && document.activeElement === status ||
-          restoreFocus && document.activeElement === document.body);
+          restoreFocus && (background || document.activeElement === document.body));
         if (mode === "invalid" || mode === "missing") state("error", mode === "missing" ? x.unavailable : x.invalid);
       } catch {
         if (active()) error();
@@ -432,7 +440,7 @@ export const EXPERIMENT_JS = `
       if (!busy && version !== documentState().document.version) {
         const locator = local.restore;
         local.restore = undefined;
-        return request(locator ? null : local.id, null, "sync", locator);
+        return request(locator ? null : local.id, null, "sync", locator, true);
       }
       update?.();
     };

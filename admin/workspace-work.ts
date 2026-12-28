@@ -351,7 +351,10 @@ export const WORK_JS = `
   for (const input of [assignment, sort, mine]) input.addEventListener("change", () => render());
   window.addEventListener("session-ended", purge);
   window.addEventListener("session-unavailable", purge);
-  window.addEventListener("session-validated", () => { if (Date.now() >= nextRefresh) load(); });
+  // The Workbench checks its own sources on every request. Rebuilding it here would interrupt typing and a save.
+  window.addEventListener("session-validated", () => {
+    if (Date.now() >= nextRefresh && !page.classList.contains("workbench")) load();
+  });
   route();
 })();
 `;
