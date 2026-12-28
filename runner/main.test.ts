@@ -4,8 +4,14 @@
 import { recoveryDecision, RecoveryError, runtimeBinding, retryRequested } from "./recovery.ts";
 import { registerSession, registration, sessionKey } from "./agent-limits.ts";
 import { initializeHistory, witnessPath } from "./action-history.ts";
-import { reserveHandover } from "./handover-store.ts";
+import { reserveHandover, settleHandover } from "./handover-store.ts";
+import { deliverReport } from "./report-publication.ts";
+import { runGitHub } from "./run-tokens.ts";
+import { legacyEffects } from "./agent-gate.ts";
+import { gh } from "./shell.ts";
 import { handoverFixture } from "./supervised-handover-fixture.ts";
+import { pickupFixture } from "./supervised-pickup-fixture.ts";
+import { completePickup, pickupOccupancy, pickupView } from "./supervised-pickup.ts";
 import { confirmHandover, previewHandover } from "./supervised-handover.ts";
 import { itemEngineering } from "./workbench-routing.ts";
 import { fingerprint } from "./security-action-events.ts";
@@ -3377,6 +3383,58 @@ const HANDOVER_SPEC = [
   "## Edge Cases", "- EC-1: …",
 ].join("\n");
 
+test("#244 a stop on the first poll survives consumption of the operator request and later label delivery", async t => {
+  const { cfg: config, pickup, issue, starts, plan } = await pickupFixture(t);
+  config.paused = Object.fromEntries(config.repos.filter(r => r !== plan.ref.repo).map(r => [r, {}]));
+  mkdirSync(stopDir(config), { recursive: true });
+  const file = join(stopDir(config), "sf-off-demo-shared-" + issue.number + ".json");
+  writeFileSync(file, JSON.stringify({ login: "operator" }));
+  await tick(config); // registration not yet restored
+  assert.ok(existsSync(file));
+  await tick(config, [pickup]);
+  assert.equal(pickupView(pickup, "owner")?.reason, "stopped");
+  await tick(config);
+  assert.ok(!existsSync(file));
+  await tick({ ...config }, [pickup]);
+  assert.equal(pickupView(pickup, "owner")?.reason, "stopped");
+  assert.equal(starts.length, 0);
+});
+
+test("#244 the scheduler shares capacity and completes an independent Legacy issue beside a protected pickup", async t => {
+  const { cfg: config, plan, issue: protectedIssue, pickup, owners, starts } = await pickupFixture(t);
+  const { repo } = plan.ref;
+  config.paused = Object.fromEntries(config.repos.filter(r => r !== repo).map(r => [r, {}]));
+  config.maxParallel = 1;
+  t.after(() => { listIssues = "[]"; delete issueViews[7]; });
+  const incoming = { ...issue([]), labels: [{ name: "factory" }] };
+  listIssues = JSON.stringify([incoming, { ...incoming, number: protectedIssue.number }]);
+  calls.length = 0;
+  await tick(config, [pickup, pickup]);
+  assert.equal(pickupView(pickup, "owner")?.state, "running");
+  assert.equal(starts.length, 1);
+  assert.equal(issueRuns().length, 0);
+  // Losing a registration or restarting cannot give the occupied slot to Legacy.
+  await tick({ ...config });
+  assert.equal(issueRuns().length, 0);
+  config.maxParallel = 2;
+  await tick(config, [pickup]);
+  assert.deepEqual(issueRuns().map(x => x.cmd.find(a => a.startsWith("sf.issue="))), ["sf.issue=7"]);
+  const { sessionId, attempt } = getState(config, repo, 7).active!;
+  const path = workOf(config.dataDir, repo);
+  writeFileSync(join(path, "status.json"), JSON.stringify({ status: "approved", attempt }));
+  writeFileSync(join(path, "claude.jsonl"), result());
+  issueViews[7] = { ...incoming, labels: [{ name: "factory:checking" }] };
+  await finish(config, { repo, issue: 7, phase: "check", mode: "new", name: "sf-off-demo-shared-7",
+    running: false, startedAt: new Date().toISOString(), finishedAt: new Date().toISOString(),
+    exitCode: 0, sessionId, attempt });
+  assert.equal(new SessionStore(config.dataDir).load(sessionId).status, "completed");
+  assert.equal(getState(config, repo, protectedIssue.number).active, undefined);
+  assert.equal(owners.length, 1);
+  assert.ok(completePickup(pickup, owners[0], "passed", fingerprint("verified")));
+  assert.equal(pickupOccupancy(config), 0);
+  assert.equal(starts.length, 1);
+});
+
 test("#242 interleave a Legacy poll and duplicate confirmation with creation, labelling, binding and acknowledgement", async t => {
   const f = handoverFixture(t), { host, producer, plan, links } = f;
   const { repo } = plan.ref;
@@ -3411,6 +3469,74 @@ test("#242 interleave a Legacy poll and duplicate confirmation with creation, la
   assert.equal(await confirmHandover(host, confirm), "confirmed");
   assert.deepEqual(links().map(r => r.issue), [f.issue]);
   assert.deepEqual(f.received, [f.publication]);
+});
+
+test("#244 recheck a late reservation before publication and pause on unreadable evidence", async t => {
+  const config = cfg(), repo = "a/b";
+  t.after(() => {
+    rmSync(witnessPath(config), { recursive: true, force: true });
+    rmSync(config.dataDir, { recursive: true, force: true });
+  });
+  initializeHistory(config);
+  calls.length = 0;
+  await legacyEffects(config, repo, undefined, async () => {
+    await Promise.resolve();
+    assert.ok(reserveHandover(config, { repo, request: "7".repeat(64), pin: "8".repeat(64),
+      path: "features/PROJ-57/spec.md", existing: [7] }));
+    await assert.rejects(gh(["issue", "comment", "8", "-R", repo], "late"), /Agent execution held: supervised/);
+  }, 8);
+  assert.deepEqual(calls, []);
+
+  // Issue 7 was running legitimately. A broken witness cannot clear it
+  // for new work, but it is not grounds to kill the existing container.
+  rmSync(join(witnessPath(config), "origin"));
+  const live = await tickGate({ extra: config, labels: ["factory", "factory:working"], running: "build" });
+  assert.equal(live.killed, false);
+  assert.ok(live.logged.some(l => l.event === "agent:undecided" && l.issue === 7));
+  assert.deepEqual([live.posted, live.labels, live.metrics], [[], [], []]);
+  await assert.rejects(launch(config, repo, issue([]), "build", "retry"),
+    e => e instanceof RecoveryError && e.decision.code === "held");
+});
+
+test("#244 a delayed Legacy container, stop, retry and old delivery cannot take over a reserved issue", async t => {
+  const config = cfg({ enforcePolicies: false }), repo = "a/b", name = "sf-a-b-7", request = "c".repeat(64);
+  t.after(() => {
+    delete containerExtra[name];
+    rmSync(witnessPath(config), { recursive: true, force: true });
+    rmSync(config.dataDir, { recursive: true, force: true });
+  });
+  initializeHistory(config);
+  assert.ok(reserveHandover(config, { repo, request, pin: "d".repeat(64), path: "features/PROJ-57/spec.md", existing: [8] }));
+  assert.ok(settleHandover(config, repo, request, { repo, repoId: "AB", type: "issue", sourceId: "AB-7", number: 7 }));
+  // No current runtime or session labels. A stop races the final container
+  // inventory, then a late GitHub label and retry arrive after a restart.
+  mkdirSync(stopDir(config));
+  writeFileSync(join(stopDir(config), name + ".json"), JSON.stringify({ login: "alex" }));
+  const live = await tickGate({ extra: config, labels: ["factory", "factory:working"], running: "build" });
+  assert.equal(live.killed, true);
+  assert.deepEqual([live.posted, live.labels, live.metrics], [[], [], []]);
+  containerExtra[name] = { state: { Running: false, ExitCode: 137, FinishedAt: new Date().toISOString() } };
+  for (const labels of [[], ["factory", "factory:paused"]]) {
+    const ended = await tickGate({ extra: { ...config }, labels, running: "build",
+      comments: [c("alex", "<!-- software-factory:paused:build -->"), c("alex", "/factory retry")] });
+    assert.deepEqual([ended.run, ended.posted, ended.labels, ended.metrics], [undefined, [], [], []]);
+    assert.ok(!ended.logged.some(l => l.event === "finish:error"));
+    assert.ok(!calls.some(({ cmd }) => cmd[1] === "rm" && cmd.includes(name)));
+  }
+
+  calls.length = 0;
+  const blocked = /Agent execution held: supervised/;
+  const now = new Date().toISOString();
+  await assert.rejects(finish(config, { name, repo, issue: 7, phase: "build", mode: "new", running: false,
+    startedAt: now, finishedAt: now, exitCode: 0 }), blocked);
+  await assert.rejects(deliver(config, repo, issue([]), { delivery: {
+    attempt: "old", stage: "failed", marker: "failed:build", text: "late failure",
+  } }), blocked);
+  await assert.rejects(deliverReport(config, repo, 7), blocked);
+  await assert.rejects(runGitHub(config, name, repo, { kind: "job", phase: "check", mode: "retry",
+    platform: false, reservation: { issue: 7, attempt: "old" } }), blocked);
+  assert.deepEqual(calls, []);
+  assert.deepEqual(getState(config, repo, 7), {});
 });
 
 test("#242 a visible label during handover cannot trigger Legacy intake, retry or duplicate board publication", async t => {

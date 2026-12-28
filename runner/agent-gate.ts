@@ -8,6 +8,7 @@ import { managedAssignments } from "./security-experiments.ts";
 import { readJournal } from "./security-history.ts";
 import { sessionLimited } from "./agent-limits.ts";
 import { supervision } from "./execution-scope.ts";
+import { handoverStatus } from "./handover-store.ts";
 import { checkedEffects } from "./shell.ts";
 import { routeStatus } from "./agent-routes.ts";
 import { resolveMandate, validExecution, type AgentJob } from "./agent-mandates.ts";
@@ -77,16 +78,26 @@ export function executionStatus(cfg: Config, repo: string) {
   return !gate.allowed ? "held" as const : gate.would ? "observed" as const : "legacy" as const;
 }
 
-export function requireLegacy(cfg: Config, repo: string, session?: string) {
-  const result = legacyGate(cfg, repo, session);
+// Container labels and session metadata can be absent after a restart.
+// The reservation still excludes this repository issue from Legacy.
+export function legacyIssueGate(cfg: Config, repo: string, issue: number, session?: string, recovery?: "resume" | "retry"): Gate {
+  if (!Number.isSafeInteger(issue) || issue < 1) return hold("reservation");
+  const gate = legacyGate(cfg, repo, session, recovery);
+  if (!gate.allowed && gate.reason !== "unavailable") return gate;
+  const status = handoverStatus(cfg, repo, issue);
+  return status === "clear" ? gate : hold(status === "held" ? "supervised" : "unavailable");
+}
+
+export function requireLegacy(cfg: Config, repo: string, session?: string, issue?: number) {
+  const result = issue === undefined ? legacyGate(cfg, repo, session) : legacyIssueGate(cfg, repo, issue, session);
   if (!result.allowed) throw new Error("Agent execution held: " + result.reason);
 }
 
 // The high-level check is repeated at the actual GitHub and Docker
 // boundaries. Also check the resolved target for cross-repository calls.
-export function legacyEffects<T>(cfg: Config, repo: string, session: string | undefined, work: () => T) {
+export function legacyEffects<T>(cfg: Config, repo: string, session: string | undefined, work: () => T, issue?: number) {
   return checkedEffects(target => {
-    requireLegacy(cfg, repo, session);
+    requireLegacy(cfg, repo, session, issue);
     if (target && target.includes("/") && target !== repo) requireLegacy(cfg, target);
   }, work);
 }

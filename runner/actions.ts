@@ -198,7 +198,7 @@ export async function boardActions(cfg: Config) {
     let o: Outcome;
     try {
       o = legacyGate(cfg, r.repo).allowed && (r.issue === undefined || !handoverHeld(cfg, r.repo, r.issue))
-        ? await legacyEffects(cfg, r.repo, undefined, () => execute(cfg, r)) : refuse("held");
+        ? await legacyEffects(cfg, r.repo, undefined, () => execute(cfg, r), r.issue) : refuse("held");
     }
     catch (e) { o = { status: "failed", reason: { code: "error", detail: cleanText(String(e), 300) } }; }
     const result: ActionResult = {

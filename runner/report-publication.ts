@@ -73,7 +73,7 @@ export function reportPull(cfg: Config, c: Container, ref: Reservation, event: R
 export async function prepareReport(cfg: Config, c: Container, ref: Reservation, event: ReportEvent, language: string,
   remote: Remote, compare = gh): Promise<Delivery> {
   const { repo, issue: n, phase } = c, r = ref.reporting!;
-  requireLegacy(cfg, repo, ref.sessionId);
+  requireLegacy(cfg, repo, ref.sessionId, n);
   const issue = openIssue(cfg, repo, n, remote);
   const from = phase === "check" ? "checking" : phase === "build" ? "working" : "accepting";
   if (reportIdentity(currentConfig(cfg), repo) !== r.identity) throw Error("No matching controller publication");
@@ -123,7 +123,7 @@ export async function deliverReport(cfg: Config, repo: string, n: number, now = 
   const identity = state.delivery?.report?.identity;
   return legacyEffects(cfg, repo, state.resume?.sessionId ?? state.lastSession, () => checkedEffects(() => {
     if (reportIdentity(currentConfig(cfg), repo) !== identity) throw Error("No matching controller publication");
-  }, () => publish(cfg, repo, n, state, now)));
+  }, () => publish(cfg, repo, n, state, now)), n);
 }
 
 async function publish(cfg: Config, repo: string, n: number, state: IssueState, now: number) {

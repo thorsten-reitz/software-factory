@@ -13,8 +13,8 @@
 import { chmodSync, chownSync, existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { currentConfig, type Config, type Mode, type Phase } from "./config.ts";
-import { legacyGate, manualImprovementAllowed, requireLegacy } from "./agent-gate.ts";
-import { stopRequests } from "./control.ts";
+import { legacyGate, legacyIssueGate, manualImprovementAllowed, requireLegacy } from "./agent-gate.ts";
+import { containerIssue, stopRequests } from "./control.ts";
 import { getState } from "./issues.ts";
 import { recoveryOperator } from "./session-actions.ts";
 import { appFor, revokeInstallationToken, type GitHubAuth, type TokenPermissions } from "./github-app.ts";
@@ -151,7 +151,7 @@ const EARLIER_GRANT: TokenPermissions = { contents: "write", pull_requests: "wri
 
 /** A container from before the upgrade: nothing records its phase, but its repository, grant and stop still count. */
 function checkEarlierGrant(live: Config, name: string, repo: string, permissions: TokenPermissions) {
-  requireLegacy(live, repo);
+  requireLegacy(live, repo, undefined, containerIssue(repo, name));
   if (stopRequests(live).has(name)) throw Error("GitHub run stopped");
   if (!live.repos.includes(repo) && live.factoryRepo !== repo) throw Error("GitHub run scope changed");
   checkMaximum(permissions, EARLIER_GRANT);
@@ -168,7 +168,8 @@ function checkGrant(cfg: Config, name: string, repo: string, run: RunKind | unde
   const live = currentConfig(cfg);
   if (renewing && !run && issuer === undefined) return checkEarlierGrant(live, name, repo, permissions);
   if (!run) throw Error("Invalid run grant");
-  requireLegacy(live, repo, run.kind === "job" ? run.session : undefined);
+  requireLegacy(live, repo, run.kind === "job" ? run.session : undefined,
+    run.kind === "job" ? run.reservation?.issue ?? containerIssue(repo, name) : undefined);
   if (run.kind === "job") {
     if (stopRequests(live).has(name)) throw Error("GitHub run stopped");
     if (run.reservation) {
@@ -278,7 +279,11 @@ export async function maintainRunTokens(cfg: Config, deps = defaultDeps) {
       continue;
     }
     // Undecided is not refused: an unreadable setting or map ends no run and revokes nothing. It only pauses the renewal.
-    if (legacyGate(cfg, meta.repo, meta.run?.kind === "job" ? meta.run.session : undefined).reason === "unavailable") continue;
+    const job = meta.run?.kind === "job" ? meta.run : undefined;
+    const issue = job?.reservation?.issue ?? (job || !meta.run ? containerIssue(meta.repo, name) : undefined);
+    const gate = issue === undefined ? legacyGate(cfg, meta.repo, job?.session)
+      : legacyIssueGate(cfg, meta.repo, issue, job?.session);
+    if (gate.reason === "unavailable") continue;
     const current = async () => {
       try { checkGrant(cfg, name, meta.repo, meta.run, meta.identity, meta.permissions, true); return true; }
       catch {

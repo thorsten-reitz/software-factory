@@ -1,5 +1,7 @@
-import { legacyEffects, legacyGate } from "./agent-gate.ts";
+import { legacyEffects, legacyGate, legacyIssueGate } from "./agent-gate.ts";
 import { handoverFilter } from "./handover-store.ts";
+import type { PickupHost } from "./pickup-scope.ts";
+import { pickupOccupancy, schedulePickups, stopPickups } from "./supervised-pickup.ts";
 import { recheckExecutions } from "./execution-runner.ts";
 import { sweepHistory } from "./action-history.ts";
 import { processLimits } from "./agent-limits.ts";
@@ -162,7 +164,7 @@ async function recoveryBlocked(cfg: Config, repo: string, issue: Issue, phase: P
 // A dropped or changed container label cannot detach a run from its host
 // reservation. Hold the one issue even if the rest of its repo is legacy.
 function containerGate(cfg: Config, c: Container) {
-  const gate = legacyGate(cfg, c.repo, c.sessionId);
+  const gate = legacyIssueGate(cfg, c.repo, c.issue, c.sessionId);
   if (!gate.allowed && gate.reason !== "unavailable") return gate;
   try {
     const ref = getState(cfg, c.repo, c.issue).active;
@@ -229,7 +231,8 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
   // An error about one issue must not stop the others of the repository. The issue itself waits for the next pass.
   const failed = new Set<number>();
   const each = async (issue: number, work: () => Promise<unknown>) => {
-    if (!failed.has(issue) && !(await isolated("issue:error", { repo, issue }, work))) failed.add(issue);
+    if (!failed.has(issue) && !(await isolated("issue:error", { repo, issue },
+      () => legacyEffects(cfg, repo, undefined, work, issue)))) failed.add(issue);
   };
 
   // Label entfernt oder Issue geschlossen → laufenden Job stoppen und als beendet erfassen
@@ -567,7 +570,7 @@ async function settled(cfg: Config): Promise<boolean> {
       try {
         const before = getState(cfg, repo, n);
         if (before.restoreHold || !(before.active || before.delivery || before.resume)) continue;
-        if (!legacyGate(cfg, repo, before.active?.sessionId ?? before.resume?.sessionId ?? before.lastSession).allowed) {
+        if (!legacyIssueGate(cfg, repo, n, before.active?.sessionId ?? before.resume?.sessionId ?? before.lastSession).allowed) {
           open.push(`${repo}#${n}`);
           continue;
         }
@@ -589,7 +592,7 @@ async function settled(cfg: Config): Promise<boolean> {
 }
 
 const ticking = new Set<string>(), activating = new Set<string>();
-async function tick(cfg: Config) {
+async function tick(cfg: Config, pickups: readonly PickupHost[] = []) {
   if (ticking.has(cfg.dataDir)) return;
   // A session is being activated, or an activation was cut off (#103): schedule nothing until its folder is gone
   const scratch = join(cfg.dataDir, ".activation");
@@ -600,10 +603,10 @@ async function tick(cfg: Config) {
   }
   activating.delete(scratch);
   ticking.add(cfg.dataDir);
-  try { await runTick(cfg); } finally { ticking.delete(cfg.dataDir); }
+  try { await runTick(cfg, pickups); } finally { ticking.delete(cfg.dataDir); }
 }
 
-async function runTick(cfg: Config) {
+async function runTick(cfg: Config, pickups: readonly PickupHost[]) {
   configureGitHub(cfg, true);
   sweepHistory(cfg, () => log("agent:history-unavailable", {}));
   try { processLimits(cfg); } catch { log("agent:limits-unavailable"); }
@@ -613,6 +616,11 @@ async function runTick(cfg: Config) {
   try { for (const f of sessions(cfg).sweepMerged()) log("retention:error", f); } catch (e) { log("retention:error", { error: String(e) }); }
   const stops = stopRequests(cfg);
   const unrecorded = new Set<string>();
+  if (stops.size) {
+    try {
+      if (!stopPickups(cfg, stops, unrecorded)) for (const name of stops.keys()) unrecorded.add(name);
+    } catch { for (const name of stops.keys()) unrecorded.add(name); }
+  }
   // Persist stop intent before killing anything, including a container that
   // vanished between the operator request and the first inventory.
   if (stops.size) {
@@ -691,7 +699,7 @@ async function runTick(cfg: Config) {
   if (draining(cfg, false)) {
     // A held, stopped container cannot be finished through the old route.
     // Let settled() carry its unresolved reservation into migration review.
-    const pending = containers.some(c => c.running || containerGate(cfg, c).allowed);
+    const pending = containers.some(c => c.running || containerGate(cfg, c).allowed) || pickupOccupancy(cfg) > 0;
     if (!pending && !improving && triage?.running === 0 && await settled(cfg)) draining(cfg, true);
     return;
   }
@@ -702,6 +710,7 @@ async function runTick(cfg: Config) {
   const held = heldUntil(cfg) > 0;
   const slots = { held: limited || held, stopped: new Set(stops.keys()),
     free: limited || held ? 0 : cfg.maxParallel - containers.filter(c => c.running).length - (improving ? 1 : 0) - (triage?.running ?? 0) };
+  schedulePickups(cfg, slots, pickups);
 
   // Aktionen vom Board der Admin-Seite (#48): vor den Issues, damit z. B. eine Antwort im selben Durchlauf weiterführt.
   // Auch bei Nutzungslimit oder Haltesignal: Sie schreiben nur Kommentare und Labels, sie starten keinen Lauf.
