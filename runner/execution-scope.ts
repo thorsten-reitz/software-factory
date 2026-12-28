@@ -233,7 +233,11 @@ export const executionItem = (repo: string, issue: number) => fingerprint(policy
 export function loadRun(cfg: Config, id: string) {
   return read(cfg, "run", id);
 }
-export function executionHeld(cfg: Config, session: string, workbench = false) {
+/**
+ * Does this session belong to the supervised runtime? "unknown": the records cannot be read right now, for example while
+ * the assistant is writing a receipt. Nothing may start or publish then, but it is no evidence against a running job.
+ */
+export function supervision(cfg: Config, session: string, workbench = false): "free" | "held" | "unknown" {
   try {
     const runs = directory(root(cfg));
     // A missing local journal or checkpoint after restore does not erase
@@ -241,18 +245,20 @@ export function executionHeld(cfg: Config, session: string, workbench = false) {
     const live = !workbench && [witnessPath(cfg), join(cfg.dataDir, "workbench-sessions"),
       join(cfg.dataDir, "action-position"), join(cfg.dataDir, "action-events")]
       .some(path => lstatSync(path, { throwIfNoEntry: false }));
-    if (!runs && !live) return false;
+    if (!runs && !live) return "free";
     let id = sessionKey(session);
     for (let i = 0; i <= 128; i++) {
-      if (runs && read(cfg, "owner", id) || live && supervisedSession(cfg, id)) return true;
+      if (runs && read(cfg, "owner", id) || live && supervisedSession(cfg, id)) return "held";
       const grant = registration(cfg, id);
-      if (!grant) return i > 0;
-      if (!grant.parent) return false;
+      if (!grant) return i > 0 ? "held" : "free";
+      if (!grant.parent) return "free";
       id = grant.parent;
     }
-  } catch {}
-  return true;
+    return "held";
+  } catch { return "unknown"; }
 }
+export const executionHeld = (cfg: Config, session: string, workbench = false) =>
+  supervision(cfg, session, workbench) !== "free";
 
 const continuation = (r: Run) => r.mode === "resume" || r.mode === "restore";
 const chainKey = (r: Run) => fingerprint([r.item, r.correlation]);

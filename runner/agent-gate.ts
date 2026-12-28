@@ -7,7 +7,7 @@ import { currentConfig, enforcedIn, enforcePolicies, REPO_NAME, securitySettings
 import { managedAssignments } from "./security-experiments.ts";
 import { readJournal } from "./security-history.ts";
 import { sessionLimited } from "./agent-limits.ts";
-import { executionHeld } from "./execution-scope.ts";
+import { supervision } from "./execution-scope.ts";
 import { checkedEffects } from "./shell.ts";
 import { routeStatus } from "./agent-routes.ts";
 import { resolveMandate, validExecution, type AgentJob } from "./agent-mandates.ts";
@@ -38,8 +38,10 @@ export function legacyGate(snapshot: Config, repo: string, session?: string, rec
       // a supervised runtime. Only the host's retry path sets this flag.
       // Unlike a map, an unreadable limit counts as a limit: it is about this session's own content.
       try {
-        if (executionHeld(cfg, session)) return hold("supervised");
+        const runtime = supervision(cfg, session);
+        if (runtime === "held") return hold("supervised");
         if (recovery !== "retry" && sessionLimited(cfg, session)) return hold("session-limit");
+        if (runtime === "unknown") return hold("unavailable");
       } catch { return hold("session-limit"); }
     }
     would ??= mappedPolicy(cfg, repo, required);
