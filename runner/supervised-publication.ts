@@ -11,6 +11,8 @@ import { canPublish, readPublication, sendPublication, type PublicationReceiver 
 import { previousPublication, publicationStore, type PublicationRecord } from "./publication-store.ts";
 import { fingerprint } from "./security-action-storage.ts";
 import { bindCandidate, boundCandidate, verifiedCandidate } from "./supervised-build.ts";
+import { supervisedDispatch } from "./supervised-pickup.ts";
+import { observationLease } from "./supervised-reconciliation.ts";
 import { reportStore } from "./supervised-report-store.ts";
 
 export type PublicationHost = {
@@ -26,7 +28,7 @@ function hold(reason: "ownership" | "candidate" | "target" | "changed" | "verifi
     reason === "candidate" || reason === "verification" ? "builder" : "operator" };
 }
 
-async function publish(host: PublicationHost, lease: Lease) {
+async function publish(host: PublicationHost, lease: Lease, reconcileOnly = false) {
   const { checkout, receiver } = host, { execution } = lease;
   const a = checkoutAuthority(checkout, lease);
   if (!a || execution.phase !== "build") return hold("ownership");
@@ -36,6 +38,7 @@ async function publish(host: PublicationHost, lease: Lease) {
   const { issue, revision, identities, audience, board } = plan.report;
   const recipient = fingerprint([issue, revision, identities, audience, board]);
   const journal = publicationStore(cfg, execution), previous = journal.read();
+  if (reconcileOnly && !previous) return hold("reconcile");
   let version = previous?.version ?? 0;
   const candidate = verifiedCandidate(checkout, lease, previous?.value.head);
   if (!candidate) return hold("candidate");
@@ -83,38 +86,53 @@ async function publish(host: PublicationHost, lease: Lease) {
   // If interrupted, a subsequent owner may observe it but never resend it.
   function apply(index: 0 | 1 | 2, effect: PublicationEffect, checks: Observation[]) {
     const { kind } = effect, row = record.rows[index];
+    const uncertain = () => {
+      if (!row.observed && !row.unknown) {
+        row.unknown = true;
+        save();
+      }
+      return hold("reconcile", kind);
+    };
     if (row.payload !== fingerprint(effect) || !live()) return hold("changed", kind);
     if (!row.intent) {
+      if (reconcileOnly || !supervisedDispatch(checkout.pickup)) return hold("reconcile", kind);
       if (!available(effect)) return hold("target", kind);
       const proof = publicationAuthority(checkout, lease, host.policy, effect, checks);
-      if (!proof || !live()) return hold("policy", kind);
+      if (!proof || !live() || !supervisedDispatch(checkout.pickup)) return hold("policy", kind);
       row.intent = { ...proof, at: Date.now() };
       save();
       function guard() {
         if (!available(effect)) return false;
         const current = publicationAuthority(checkout, lease, host.policy, effect, checks);
-        return !!current && fingerprint(proof) === fingerprint(current) && live();
+        return !!current && fingerprint(proof) === fingerprint(current) && live() && supervisedDispatch(checkout.pickup);
       }
       try {
         if (index === 0) {
           writeCommit(repository, input, guard);
           host.afterCommit?.();
         } else sendPublication(receiver, effect, guard);
-      } catch { return hold("reconcile", kind); }
+      } catch { return uncertain(); }
+    } else {
+      // Retain the original claim. A later owner needs the same valid
+      // disclosure and scope before relying on the receiver's result.
+      const current = publicationAuthority(checkout, lease, host.policy, effect, checks);
+      if (!current || fingerprint({ ...current, at: row.intent.at }) !== fingerprint(row.intent))
+        return hold("policy", kind);
     }
 
     if (!live()) return hold("ownership", kind);
     let reference: string;
     if (index === 0) {
-      if (!observedCommit(repository, input)) return hold("reconcile", kind);
+      if (!observedCommit(repository, input)) return uncertain();
       reference = head;
     } else {
       const observed = observePublication(readPublication(receiver), record, index);
-      if (!observed) return hold("reconcile", kind);
+      if (!observed) return uncertain();
       reference = observed.reference;
       if (index === 2) record.pull = observed.pull;
     }
     if (!row.observed) {
+      delete row.unknown;
       row.observed = { reference, at: Date.now() };
       save();
     }
@@ -123,6 +141,7 @@ async function publish(host: PublicationHost, lease: Lease) {
 
   const local = apply(0, commit, candidate.checks);
   if (local) return local;
+  if (!record.rows[1].intent && (reconcileOnly || !supervisedDispatch(checkout.pickup))) return hold("reconcile", "push");
   if (!record.rows[1].intent && (await bindCandidate(checkout, lease, head)).status !== "bound")
     return hold("verification", "commit");
   const bound = boundCandidate(checkout, lease, head);
@@ -141,6 +160,13 @@ async function publish(host: PublicationHost, lease: Lease) {
 
 export async function publishCandidate(host: PublicationHost, lease: Lease) {
   try { return await publish(host, structuredClone(lease)); }
+  catch { return hold("recovery"); }
+}
+
+// Observe only. In particular, recovering the push must not create a PR,
+// and observing the commit must not launch another verification job.
+export async function reconcilePublication(host: PublicationHost, lease: Lease) {
+  try { return await publish(host, observationLease(lease), true); }
   catch { return hold("recovery"); }
 }
 

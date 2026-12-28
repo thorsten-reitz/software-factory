@@ -25,6 +25,7 @@ export type PickupHost = {
   implementation?: PublicationReceiver;
   inspect(): PickupPlan | undefined;
   worker?: {
+    registration: string;
     kind: "recording"; revision: string; deployment: "staging" | "test"; target: string;
     // Notifications are local instrumentation. The durable worker record
     // is the start, even if its notification is lost.

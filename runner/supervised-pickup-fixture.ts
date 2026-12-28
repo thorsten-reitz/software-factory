@@ -13,7 +13,7 @@ export async function pickupFixture(t: TestContext, head?: string, grantRevision
       await confirmHandover(f.host, preview.confirmation) !== "confirmed") throw Error("Fixture handover unavailable");
   const starts: Execution[] = [], owners: Lease[] = [];
   const worker: NonNullable<PickupHost["worker"]> = {
-    kind: "recording", revision: "worker-1", target: f.producer.target, deployment: f.producer.deployment,
+    kind: "recording", registration: "worker-1", revision: "worker-1", target: f.producer.target, deployment: f.producer.deployment,
     started: execution => { starts.push(execution); }, owned: lease => { owners.push(lease); },
   };
   const dependencies = fingerprint(["roads", "network-import"]);

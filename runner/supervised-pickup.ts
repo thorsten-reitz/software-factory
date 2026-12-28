@@ -23,35 +23,25 @@ import { pullRevision } from "./publication-effects.ts";
 import { publicationStore } from "./publication-store.ts";
 import { fingerprint } from "./security-action-storage.ts";
 import { reportStatus, reportStore } from "./supervised-report-store.ts";
+import { queue, queueKey, type Job, type Outcome } from "./supervised-queue.ts";
+import { executionEffects, observing } from "./supervised-reconciliation.ts";
+import { supervisionMode } from "./supervised-activation.ts";
 import { sessionStore } from "./workbench-session-store.ts";
 
-type Outcome = "passed" | "failed" | "rework" | "clarification" | "waiting";
-type Job = {
-  origin: EngineeringOrigin; execution: Execution; decision: string; previous?: string;
-  requested: number; capacityWait?: true; owner?: { key: string; until: number; reattached: boolean }; started?: number;
-  stopped?: number; confirmed?: { outcome: Outcome; reference: string; at: number };
-};
 type Signal = "poll" | "webhook" | "retry" | "restart";
 type Selected = NonNullable<ReturnType<typeof selection>>;
-const queueKey = fingerprint("factory-supervised-pickup/v1");
 const leaseMs = 60000;
 const active = (j: Job) => !!j.owner && !j.stopped && !j.confirmed && (!!j.started || j.owner.until > Date.now());
 const name = (j: Job) => containerName(j.origin.issue.repo, j.origin.issue.number);
 
-function queue(cfg: Config) {
-  const store = sessionStore<Job[]>(cfg, queueKey), before = store.read();
-  const jobs = before?.value ?? [], version = before?.version ?? 0;
-  const latest = (handover: string) => jobs.findLast(j => j.origin.handover === handover);
-  function save() {
-    // Keep enough space for outstanding starts and outcomes. A running
-    // attempt keeps its capacity slot even if its owner is lost.
-    const reserved = jobs.reduce((n, j) => n + (j.stopped || j.confirmed ? 0 :
-      j.started ? 1 : j.owner ? 2 : 3), 0);
-    return version + 1 + reserved <= store.slots &&
-      Buffer.byteLength(JSON.stringify(jobs)) + reserved * 512 + 256 <= store.limit &&
-      store.append(version, jobs, Date.now());
-  }
-  return { jobs, latest, save };
+export function supervisedDispatch(host: PickupHost) {
+  try {
+    const item = identity(host);
+    if (!item || !host.worker) return false;
+    const q = queue(item.cfg), job = q.latest(item.request);
+    return !!job?.started && !job.confirmed && !pause(item.cfg, job) &&
+      supervisionMode(item.cfg, host.handover, item.plan, q, host.worker) === "enabled";
+  } catch { return false; }
 }
 
 function same(job: Job, s: Selected) {
@@ -124,10 +114,19 @@ export function publishedBuild(host: PickupHost) {
   } catch { return; }
 }
 
-function pause(cfg: Config, job: Job): Reason | undefined {
-  if (job.stopped || stopRequests(cfg).has(name(job))) return "stopped";
-  if (heldUntil(cfg) || limitUntil(cfg) > Date.now() || draining(cfg, false) ||
-      lstatSync(join(cfg.dataDir, ".activation"), { throwIfNoEntry: false })) return "paused";
+const restoring = (cfg: Config) => !!lstatSync(join(cfg.dataDir, ".activation"), { throwIfNoEntry: false });
+function pause(cfg: Config, job: Job, observeOnly = false): Reason | undefined {
+  if (job.stopped || !observeOnly && stopRequests(cfg).has(name(job))) return "stopped";
+  if (heldUntil(cfg) || limitUntil(cfg) > Date.now() || draining(cfg, false) || restoring(cfg)) return "paused";
+}
+
+function admission(host: PickupHost, s: Selected, q: ReturnType<typeof queue>, running = false): Reason | undefined {
+  if (restoring(s.cfg)) return "paused";
+  const plan = host.handover.resolve();
+  if (!plan || plan.ref.repo !== s.origin.issue.repo || plan.ref.repoId !== s.origin.issue.repoId) return "stale";
+  const mode = supervisionMode(s.cfg, host.handover, plan, q, host.worker);
+  if (mode === "unavailable") return "runtime";
+  if (mode !== "enabled" && !(running && mode === "draining")) return "paused";
 }
 
 // No transport-specific identity and no caller-selected phase or token.
@@ -143,13 +142,17 @@ function intake(host: PickupHost, signal: Signal, stopped?: ReadonlySet<string>)
     if (!s) return "unbound";
     const { cfg, origin, decision } = s;
     const q = queue(cfg), prior = q.latest(origin.handover);
+    if (restoring(cfg)) return "paused";
     const target = containerName(origin.issue.repo, origin.issue.number);
     const cancelled = s.reason === "stopped" || stopped?.has(target) || stopRequests(cfg).has(target);
     if (prior && !prior.confirmed && !prior.stopped && cancelled) {
+      if (executionEffects(cfg, prior.execution).uncertain) return "recovery";
       prior.stopped = Date.now();
       return q.save() ? "stopped" : "unavailable";
     }
     if (prior?.stopped) return "stopped";
+    const hold = admission(host, s, q);
+    if (hold && !cancelled) return hold;
     if (prior && same(prior, s)) return s.reason ?? "existing";
     if (!follows(prior, s)) return "stale";
     if (!cancelled && s.reason && !["dependency", "clarification", "validation", "review", "runtime"].includes(s.reason))
@@ -174,7 +177,9 @@ export function claimPickup(host: PickupHost, capacity: number): Lease | undefin
     const s = selection(host);
     if (!s || s.reason || !Number.isSafeInteger(capacity)) return;
     const { cfg, origin } = s, q = queue(cfg), job = q.latest(origin.handover);
-    if (!job || job.confirmed || !same(job, s) || pause(cfg, job) || !reworkCurrent(host, cfg, q.jobs, job)) return;
+    const reconcile = !!job?.started && stopRequests(cfg).has(name(job)) && executionEffects(cfg, job.execution).uncertain;
+    if (!job || job.confirmed || !same(job, s) || pause(cfg, job, reconcile) || admission(host, s, q, !!job.started) ||
+        !reworkCurrent(host, cfg, q.jobs, job)) return;
     const now = Date.now();
     if (job.owner) {
       if (job.owner.until > now) return;
@@ -205,7 +210,8 @@ function owned(host: PickupHost, lease: Lease) {
   const s = selection(host);
   if (!s || s.reason) return;
   const q = queue(s.cfg), job = q.latest(s.origin.handover);
-  if (!job || !active(job) || !same(job, s) || !job.owner || job.owner.until <= Date.now() ||
+  if (!job || !active(job) || !same(job, s) || admission(host, s, q, !!job.started) ||
+      !job.owner || job.owner.until <= Date.now() ||
       job.owner.key !== fingerprint(lease.token) || fingerprint(job.execution) !== fingerprint(lease.execution)) return;
   return { cfg: s.cfg, q, job, worker: s.decision.worker, dependencies: s.decision.dependencies };
 }
@@ -216,7 +222,7 @@ export function runningPickup(host: PickupHost, lease: Lease) {
   const state = owned(host, lease);
   if (!state) return;
   const { cfg, job, worker } = state;
-  if (!job.started || pause(cfg, job) || !enrolled(cfg, job)) return;
+  if (!job.started || pause(cfg, job, observing(lease)) || !enrolled(cfg, job)) return;
   const prior = state.q.jobs.filter(j => j.origin.handover === job.origin.handover && j.confirmed)
     .map(j => ({ execution: j.execution, ...j.confirmed! }));
   return { cfg, origin: job.origin, worker, until: job.owner!.until, prior, dependencies: state.dependencies };
@@ -301,6 +307,10 @@ export function stopPickups(cfg: Config, stops: ReadonlyMap<string, unknown>, pe
   let changed = false;
   for (const job of q.jobs) {
     if (!job.confirmed && !job.stopped && stops.has(name(job))) {
+      if (executionEffects(cfg, job.execution).uncertain) {
+        pending.add(name(job));
+        continue;
+      }
       job.stopped = Date.now();
       changed = true;
     }
@@ -375,11 +385,14 @@ export function pickupView(host: PickupHost, login: string) {
     let reason: Reason | undefined;
     if (job.stopped) reason = "stopped";
     else if (!job.confirmed) {
-      reason = !selected ? "unavailable" : !same(job, selected) ? "stale" : selected.reason ?? pause(cfg, job);
+      reason = !selected ? "unavailable" : !same(job, selected) ? "stale" :
+        selected.reason ?? pause(cfg, job) ?? admission(host, selected, q);
       if (!reason && job.capacityWait) reason = "capacity";
       if (!reason && job.owner && job.owner.until <= Date.now()) reason = "recovery";
       if (!reason && !job.owner && q.jobs.filter(active).length >= cfg.maxParallel) reason = "capacity";
     }
+    const effects = executionEffects(cfg, job.execution);
+    if (effects.uncertain) reason = "recovery";
     const state = reason ? "held" : job.confirmed ? "confirmed" : job.started ? "running" :
       job.owner ? "claimed" : "requested";
     const next = reason === "clarification" || reason === "review" ? "owner" :
@@ -400,7 +413,9 @@ export function pickupView(host: PickupHost, login: string) {
         holds: [!acceptance.stage ? "interrupted" : !decision ? "revalidate" : "report"] });
     const stale = summary && summary.stage === "held" && !decision;
     return { state: stale ? "held" : state, reason: stale ? reason ?? "stale" : reason,
-      next: stale ? "operator" : !reason && report ? report.next : next,
+      next: stale || effects.uncertain ? "operator" : !reason && report ? report.next : next,
+      ...(effects.publication || effects.report ? { effects: {
+        publication: effects.publication, report: effects.report, uncertain: effects.uncertain } } : {}),
       ...(summary && { acceptance: summary }),
       ...(report && { report }), route: job.origin.route, requested: job.requested,
       ...job.execution, previous: job.previous, started: job.started,

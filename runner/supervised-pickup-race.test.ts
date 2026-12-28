@@ -16,7 +16,8 @@ test("#244 a poll and a duplicate webhook race in separate processes after intak
   const { project, generation, repo } = plan.ref;
   const { lookup } = host.sources.provenance({ login: host.actor, project, generation, repo, projects: [a, b] });
   const sources = [plan.ref.source, plan.outgoing, sourceRef(f.example)].map(ref => lookup(ref));
-  const data = JSON.stringify({ cfg, actor: host.actor, plan, producer, events, sources, worker, planPickup });
+  const data = JSON.stringify({ cfg, actor: host.actor, plan, producer, events, sources, worker, planPickup,
+    registration: host.registry!(repo) });
 
   // Each process opens its own host and receiver, sharing only the on-disk
   // reservation and queue. Count worker callbacks, not successful signals.
@@ -25,9 +26,9 @@ test("#244 a poll and a duplicate webhook race in separate processes after intak
     console.log("ready");
     let input = "";
     for await (const chunk of process.stdin.setEncoding("utf8")) input += chunk;
-    const { cfg, actor, plan, producer, events, sources, worker, planPickup } = JSON.parse(input);
+    const { cfg, actor, plan, producer, events, sources, worker, planPickup, registration } = JSON.parse(input);
     const handover = {
-      load: () => cfg, actor, resolve: () => plan,
+      load: () => cfg, actor, resolve: () => plan, registry: () => registration,
       producer: { ...producer, observe: () => events, create() { throw Error("Unexpected publication"); } },
       sources: { list: () => [plan.ref], provenance: () => ({
         lookup: ref => sources.find(r => r.id === ref.id), current: r => ({ ...r, access: true }),

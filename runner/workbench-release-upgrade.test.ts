@@ -7,14 +7,19 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { adminSecret, createHandler, reconcileAction, startAction } from "../admin/main.ts";
+import { initializeHistory, witnessPath } from "./action-history.ts";
 import { type Config, type Issue, loadConfig } from "./config.ts";
 import { heldUntil } from "./control.ts";
+import { handoverStatus, reservation, reserveHandover, settleHandover } from "./handover-store.ts";
 import { getState } from "./issues.ts";
 import { CONTAINER_UID, setContainerUid } from "./jobfiles.ts";
 import { finish, launch, listContainers, markReady } from "./jobs.ts";
 import { checkBinding, RecoveryError, runtimeBinding } from "./recovery.ts";
+import { fingerprint } from "./security-action-storage.ts";
 import { containerWork } from "./session-work.ts";
 import { SessionStore } from "./sessions.ts";
+import { legacyDowngrade, supervisedImages } from "./supervised-compatibility.ts";
+import { imageFixture } from "./supervised-compatibility-fixture.ts";
 import { assistanceStatus, engineeringStatus } from "./workbench-routing.ts";
 
 const engine = "off-demo/engine", profiles = "off-demo/profiles", strict = "restricted-demo/service";
@@ -44,6 +49,7 @@ function installation(t: TestContext) {
   });
 
   const commands: string[][] = [], launches: string[] = [];
+  let images = imageFixture("v0.6.0");
   const empty = { totalCount: 0, nodes: [] };
   let container: { name: string; labels: Record<string, string>; startedAt: string } | undefined;
   (globalThis as any).Bun = {
@@ -57,13 +63,14 @@ function installation(t: TestContext) {
         out = JSON.stringify({ data: { repository: { ref: null, pullRequests: empty, latest: empty,
           issue: { comments: empty } } } });
       }
-      if (tool === "docker" && action === "image" && target === "inspect") out = "sha256:" + "a".repeat(64);
+      if (tool === "docker" && action === "image" && target === "inspect") out = images.installed.job.digest;
       if (tool === "docker" && action === "ps" && cmd.includes("label=software-factory=1")) out = container?.name ?? "";
       if (tool === "docker" && action === "inspect" && container?.name === target)
         out = JSON.stringify([{ Config: { Labels: container.labels },
           State: { Running: true, StartedAt: container.startedAt, FinishedAt: "", ExitCode: 0 } }]);
       if (tool === "docker" && action === "run") {
         assert.equal(container, undefined);
+        assert.ok(cmd.includes(images.reviewed.job.digest));
         assert.ok(cmd.includes("GH_TOKEN") && opts.env.GH_TOKEN === token);
         assert.ok(cmd.includes("ANTHROPIC_API_KEY") && opts.env.ANTHROPIC_API_KEY === modelToken);
         assert.ok(!cmd.join(" ").includes(token) && !cmd.join(" ").includes(modelToken));
@@ -75,8 +82,11 @@ function installation(t: TestContext) {
       return { stdout: new Blob([out]).stream(), stderr: new Blob([]).stream(), exited: Promise.resolve(0) };
     },
   };
-  const release = (version: string, previous?: string) =>
-    writeFileSync(join(dataDir, "release.json"), JSON.stringify({ mode: "release", version, previous }));
+  const release = (version: string, previous?: string) => {
+    images = imageFixture(version);
+    const { commit } = images.installed.runner;
+    writeFileSync(join(dataDir, "release.json"), JSON.stringify({ mode: "release", version, previous, commit }));
+  };
   // These are fixture version labels. A real image or binary change requires staging.
   release("v0.6.0");
   async function install(kind: "rollout" | "back", from: string, to: string, number: number) {
@@ -99,7 +109,7 @@ function installation(t: TestContext) {
     assert.equal(heldUntil(cfg), 0);
   }
   const binding = (cfg: Config, repo: string) => runtimeBinding(cfg, repo, { env: { GH_TOKEN: token }, app: false, args: [] });
-  return { configure, load, dataDir, commands, launches, binding, install };
+  return { configure, load, dataDir, commands, launches, binding, install, images: () => images };
 }
 
 async function consoleAccess(load: () => Config) {
@@ -132,8 +142,10 @@ async function pickUp(cfg: Config, number: number, readyAt: string) {
 }
 
 test("#233 drain, upgrade and compatible rollback preserve Legacy work without enrolling a project", async t => {
-  const { dataDir, configure, load, commands, launches, binding, install } = installation(t);
+  const { dataDir, configure, load, commands, launches, binding, install, images } = installation(t);
   const cfg = load(), secret = adminSecret(cfg);
+  const before = images();
+  assert.equal(supervisedImages(before), undefined);
   await consoleAccess(load);
   // Keep an already completed result, a running check and the next queued issue.
   await launch(cfg, engine, issue(engine, 6), "check", "new");
@@ -191,6 +203,8 @@ test("#233 drain, upgrade and compatible rollback preserve Legacy work without e
     assert.deepEqual(getState(fresh, strict, 99), {});
   }
   await install("rollout", "v0.6.0", "v0.7.0", 8);
+  assert.ok(supervisedImages(images()));
+  assert.notEqual(images().installed.job.digest, before.installed.job.digest);
   await verify("off", 8, queued);
   configure({ workbenchAssistant: { enabled: true, deployment: "staging", target: "off-east",
     provider: "unavailable", projects: [{ id: "synthetic", generation: randomUUID(), members: [operator] }] } });
@@ -202,11 +216,28 @@ test("#233 drain, upgrade and compatible rollback preserve Legacy work without e
   const waiting = getState(load(), profiles, 9);
   configure({ workbenchAssistant: { enabled: false } });
   await verify("off", 9, waiting);
-  configure();
+  // #251 Keep a post-upgrade protected reservation and its current witness.
+  // The old runner cannot rely on this new record for its own admission check.
+  initializeHistory(cfg);
+  t.after(() => rmSync(witnessPath(cfg), { force: true, recursive: true }));
+  const pin = fingerprint("OFF-spec"), request = fingerprint("OFF-handover");
+  assert.ok(reserveHandover(cfg, { repo: strict, pin, request, existing: [], path: "features/OFF-99/spec.md" }));
+  assert.ok(settleHandover(cfg, strict, request,
+    { repo: strict, repoId: "restricted", type: "issue", sourceId: "source-99", number: 99 }));
+  const latest = reservation(cfg, strict, pin);
+  assert.ok(latest?.issue);
+  assert.equal(legacyDowngrade(load(), strict, before), false);
+  configure({ paused: { [strict]: { by: operator } } });
+  assert.ok(legacyDowngrade(load(), strict, before));
   await install("back", "v0.7.0", "v0.6.0", 9);
+  assert.deepEqual(images(), before);
+  assert.equal(supervisedImages(images()), undefined);
+  assert.ok(legacyDowngrade(load(), strict, images()));
   await verify("off", 9, waiting);
   assert.deepEqual(getState(load(), profiles, 8), upgraded);
   await pickUp(load(), 9, waiting.ready!.at);
   assert.equal(new Set(launches).size, 5);
   assert.deepEqual(history(), records);
+  assert.deepEqual(reservation(load(), strict, pin), latest);
+  assert.equal(handoverStatus(load(), strict, 99), "held");
 });
