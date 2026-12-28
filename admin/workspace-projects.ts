@@ -37,7 +37,8 @@ export const PROJECTS_JS = `
   const offering = document.getElementById("offering-filter");
   const retry = document.getElementById("project-retry");
   const status = document.getElementById("project-status");
-  let generation = 0, nextRefresh = 0;
+  let generation = 0, nextRefresh = 0, notice = status.textContent;
+  const announce = text => { status.textContent = notice = text; };
   function filter() {
     const query = search.value.trim().toLowerCase();
     for (const card of cards) {
@@ -47,7 +48,9 @@ export const PROJECTS_JS = `
       const names = card.querySelectorAll("h2, .repositories li strong, .deliveries a, .offerings li");
       card.hidden = !matches || ![...names].some(node => node.textContent.toLowerCase().includes(query));
     }
-    status.textContent = cards.every(card => card.hidden) ? t.noMatch : "";
+    // Local deliveries also filter while GitHub is still loading or unavailable. Keep that message.
+    if (cards.every(card => card.hidden)) status.textContent = t.noMatch;
+    else if (status.textContent === t.noMatch) status.textContent = notice;
   }
   function purge() {
     ++generation;
@@ -101,7 +104,7 @@ export const PROJECTS_JS = `
     // Avoid a new GitHub query per repository on every focus or 30-second tick.
     nextRefresh = Date.now() + 5 * 60_000;
     const current = ++generation;
-    if (search.disabled) status.textContent = t.loading;
+    if (search.disabled) announce(t.loading);
     try {
       const res = await fetch("/workspace/projects?revision=" + encodeURIComponent(revision), {
         cache: "no-store", redirect: "manual", signal: AbortSignal.timeout(20000)
@@ -120,14 +123,15 @@ export const PROJECTS_JS = `
       const incomplete = body.projects.some(p => p.incomplete);
       if (document.activeElement === retry && !incomplete) search.focus();
       retry.hidden = !incomplete;
+      announce("");
       filter();
     } catch {
       if (current !== generation) return;
       // Repository counts and local plans have independent availability.
       for (const card of cards) card.querySelector(".repositories").replaceChildren();
       search.disabled = false;
+      announce(t.unavailable);
       filter();
-      status.textContent = t.unavailable;
       retry.hidden = false;
     }
   }

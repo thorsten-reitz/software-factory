@@ -117,7 +117,7 @@ test("#194 unavailable, ambiguous and transferred targets cannot replace an auth
   assert.equal(missing.incomplete, false);
   let attempts = 0;
   const retried = await contributionSources(cfg, repo, [7, 8, 4], async args => {
-    if (++attempts === 1) throw new Error("gh: Could not resolve to an Issue or PullRequest with the number of 7.");
+    if (++attempts === 1) throw new Error("gh: Could not resolve to an issue or pull request with the number of 7."); // as GitHub words it
     assert.deepEqual(args.filter(s => /^n\d+=/.test(s)), ["n0=8", "n1=4"]);
     return result({ item0: pr, item1: issue(4) });
   });

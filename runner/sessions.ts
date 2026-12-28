@@ -117,8 +117,9 @@ export function sessionMetadata(dataDir: string, observe?: (kind: "pass" | "meta
     return [st.dev, st.ino, st.size, st.mtimeNs, st.ctimeNs].join("/");
   }
   function current(s: Session, version: string | undefined) {
-    check(version && !canExpire(s));
     const dir = directory(join(directory(root), s.sessionId));
+    // Retention starts with the merge. Until then the history stays, however old it is.
+    check(version && !(canExpire(s) && lstatSync(join(dir, "merged"), { throwIfNoEntry: false })));
     check(!lstatSync(join(dir, ".writing"), { throwIfNoEntry: false }) &&
       !lstatSync(join(dir, "quarantined"), { throwIfNoEntry: false }) && revision(dir) === version);
     return dir;
