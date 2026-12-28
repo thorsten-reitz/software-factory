@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
+import { acceptanceFeedback, acceptanceStore } from "./acceptance-store.ts";
 import { checkoutTestImage } from "./checkout-sandbox-fixture.ts";
 import { checkoutAuthority } from "./checkout-scope.ts";
 import { publicationPolicyFixture } from "./publication-authority-fixture.ts";
@@ -9,20 +10,22 @@ import { publicationStore } from "./publication-store.ts";
 import { reportPolicyFixture } from "./report-authority-fixture.ts";
 import { recordingReports } from "./report-receiver.ts";
 import { fingerprint } from "./security-action-storage.ts";
+import { verifyImplementation } from "./supervised-acceptance.ts";
 import { buildCandidate, boundCandidate } from "./supervised-build.ts";
 import { buildFixture, review, solution } from "./supervised-build-fixture.ts";
 import { code, edit, spec } from "./supervised-checkout-fixture.ts";
-import { completePickup } from "./supervised-pickup.ts";
+import { completePickup, currentAcceptance, pickupView, signalPickup } from "./supervised-pickup.ts";
 import { implementationHead, publishCandidate, type PublicationHost } from "./supervised-publication.ts";
 import { reportFixtureEvent } from "./supervised-report-event-fixture.ts";
-import { publishReport, type ReportHost } from "./supervised-reports.ts";
-import { checkSpecification } from "./supervised-specification.ts";
+import { continueReport, publishReport, type ReportHost } from "./supervised-reports.ts";
+import { acceptanceScenarios, builderInput, checkSpecification } from "./supervised-specification.ts";
 import { pilotGit } from "./workbench-release-sources.ts";
 
 async function fixture(t: TestContext, image?: string) {
   const now = Date.now();
   t.mock.method(Date, "now", () => now);
   const f = await buildFixture(t, image);
+  f.cfg.maxReworks = 1;
   const approved = await checkSpecification(f.checkout, f.lease, review);
   assert.equal(approved.status, "approved");
   const { handling } = f.profile.files.find(p => p.path === code)!.source;
@@ -40,12 +43,34 @@ async function fixture(t: TestContext, image?: string) {
     at: Math.floor(now / 1000),
   };
   const { receiver, state } = recordingPublication(publicationTarget(origin, plan)!);
+  f.pickup.implementation = receiver;
   const { controls, policy } = publicationPolicyFixture(f.checkout, build);
   const host: PublicationHost = { checkout: f.checkout, receiver, policy, resolve: () => plan };
   const store = publicationStore(f.cfg, execution);
   const git = (...args: string[]) => pilotGit(f.repository, args).toString().trim();
-  return { ...f, host, controls, state, build, plan, store, git };
+  function accept(previous: typeof build, publication: string) {
+    return f.advance(previous, "accept", false, { identity: "assessor", publication,
+      checked: approved.reference, image: image!, timeoutMs: 15000 });
+  }
+  function reporter(lease: typeof build, pr: NonNullable<typeof plan.report.pr>) {
+    const target = { ...plan.report, pr };
+    const remote = recordingReports(target, lease.execution.phase === "build" ? "working" : "accepting");
+    const journal = acceptanceStore(f.cfg, lease.execution);
+    const record = journal.read()?.value;
+    const report = { origin, execution: lease.execution, pr, language: "en" as const,
+      stage: record?.stage ?? "built", sequence: 1, summary: "Road changes are ready for acceptance.",
+      ...(record && acceptanceFeedback(record, "en")) };
+    const event = reportFixtureEvent(report);
+    const service: ReportHost = { checkout: f.checkout, receiver: remote.receiver, implementation: receiver,
+      policy: reportPolicyFixture(f.checkout, lease, pr).policy, resolve: () => ({ target, plan: report }) };
+    return { ...remote, report, event, service, send: () => publishReport(service, lease, event) };
+  }
+  return { ...f, host, controls, state, build, plan, store, git, accept, reporter };
 }
+
+// This implementation passes both developer examples on acyclic roads.
+// Endpoints alone cannot establish connectivity when roads form cycles.
+const incomplete = "module.exports = edges => Math.max(1, new Set(edges.flat()).size - edges.length);";
 
 test("#248 no builder claim, stale lease or invented checkout can produce a local or remote publication", async t => {
   const f = await fixture(t);
@@ -60,10 +85,10 @@ test("#248 no builder claim, stale lease or invented checkout can produce a loca
 });
 
 const docker = { skip: process.env.FACTORY_DOCKER_TEST !== "1" && "pending Linux verification" };
-test("#248 reconcile commit, push, PR creation and rework after lost replies on one implementation branch", docker, async t => {
+test("#248 reconcile commit, push, PR creation and #249 independent rework after lost replies on one PR", docker, async t => {
   const f = await fixture(t, checkoutTestImage());
   const { host, state, build, checkout, plan, git, controls, store } = f;
-  const edits = [{ ...edit, content: solution }];
+  const edits = [{ ...edit, content: incomplete }];
   const candidate = await buildCandidate(checkout, build, () => edits.shift());
   assert.equal(candidate.status, "verified", JSON.stringify(candidate));
   const replay = () => publishCandidate({ ...host }, build);
@@ -86,7 +111,7 @@ test("#248 reconcile commit, push, PR creation and rework after lost replies on 
   assert.equal(commits, 1);
   const pending = store.read()!.value;
   assert.ok(pending.rows[0].intent && !pending.rows[0].observed);
-  assert.equal(git("show", pending.head + ":" + code), solution);
+  assert.equal(git("show", pending.head + ":" + code), incomplete);
   assert.equal(git("rev-parse", pending.head + "^"), f.profile.commit);
   assert.equal(git("rev-parse", pending.head + "^{tree}"), candidate.frozen.tree);
   assert.deepEqual(git("diff-tree", "--no-commit-id", "--name-only", "-r", pending.head), code);
@@ -165,11 +190,40 @@ test("#248 reconcile commit, push, PR creation and rework after lost replies on 
   assert.equal(recording.state.label, "accepting");
   assert.ok(recording.state.writes[0].effect.body.includes("https://github.com/off-demo/shared/pull/" + first.pr.number));
   assert.ok(completePickup(f.pickup, build, "passed", first.reference));
-  const acceptance = f.advance(build, "accept");
+  const acceptance = f.accept(build, first.reference);
   assert.deepEqual(implementationHead(host, acceptance), first);
-  assert.ok(completePickup(f.pickup, acceptance, "rework", fingerprint("reviewed rework")));
+  assert.notEqual(acceptance.execution.session, build.execution.session);
+  assert.ok(!completePickup(f.pickup, acceptance, "passed", fingerprint("builder claimed success")));
+  assert.equal((await verifyImplementation(checkout, build)).status, "held");
+  state.head = "f".repeat(40);
+  assert.equal((await verifyImplementation(checkout, acceptance)).status, "held");
+  state.head = first.pr.head;
+  const rejected = await verifyImplementation(checkout, acceptance);
+  assert.equal(rejected.status, "rework", JSON.stringify(rejected));
+  assert.equal(rejected.remaining, 0);
+  assert.equal(rejected.observations[0].check.producer, "assessor");
+  assert.equal(rejected.observations[0].raw, "mismatch");
+  const feedback = f.reporter(acceptance, first.pr);
+  const forged = { ...feedback.report, stage: "accepted", summary: "Builder claims success." };
+  assert.equal(publishReport({ ...feedback.service, resolve: () => ({ target: feedback.state.target, plan: forged }) },
+    acceptance, reportFixtureEvent(forged)).status, "held");
+  assert.equal(feedback.state.writes.length, 0);
+  feedback.state.loseReply = true;
+  assert.equal(feedback.send().status, "uncertain");
+  assert.ok(!completePickup(f.pickup, acceptance, "rework", rejected.reference));
+  feedback.state.loseReply = false;
+  assert.deepEqual(await verifyImplementation(checkout, acceptance), rejected);
+  assert.equal(feedback.send().status, "published");
+  assert.deepEqual(feedback.state.writes.map(w => w.effect.kind), ["comment", "label"]);
+  assert.match(feedback.state.writes[0].effect.body, /AC-1 requires rework/);
+  assert.ok(completePickup(f.pickup, acceptance, "rework", rejected.reference));
+  assert.equal(currentAcceptance(f.pickup)?.stage, "rework");
 
   const second = f.advance(acceptance, "build", true);
+  assert.equal(currentAcceptance(f.pickup), undefined);
+  assert.equal(acceptanceScenarios(checkout, second), undefined);
+  const followUp = builderInput(checkoutAuthority(checkout, second, false)!)!.content;
+  assert.doesNotMatch(JSON.stringify([followUp, feedback.state, rejected]), /PRIVATE_|Count two loops|Two components|\[3,1\]/);
   const replacement = solution + "\n// Count each connected component once.";
   const changes = [{ ...edit, content: replacement }];
   const rework = await buildCandidate(checkout, second, () => changes.shift());
@@ -207,6 +261,74 @@ test("#248 reconcile commit, push, PR creation and rework after lost replies on 
   assert.equal(state.pulls[0].open, true);
   assert.equal(state.head, updated.pr.head);
   assert.equal(state.target.base, f.profile.commit);
+  assert.equal(f.reporter(second, updated.pr).send().status, "published");
+  assert.ok(completePickup(f.pickup, second, "passed", updated.reference));
+  const independent = f.accept(second, updated.reference);
+  const accepted = await verifyImplementation(checkout, independent);
+  assert.equal(accepted.status, "accepted", JSON.stringify(accepted));
+  assert.equal(accepted.tested, false);
+  assert.equal(accepted.observations[0].check.revision, updated.pr.head);
+  assert.notEqual(accepted.reference, rejected.reference);
+  assert.equal(f.reporter(independent, updated.pr).send().status, "published");
+  state.head = first.pr.head;
+  assert.ok(!completePickup(f.pickup, independent, "passed", accepted.reference));
+  state.head = updated.pr.head;
+  assert.ok(completePickup(f.pickup, independent, "passed", accepted.reference));
+  assert.equal(currentAcceptance(f.pickup)?.reference, accepted.reference);
+  assert.equal(pickupView(f.pickup, "owner")?.acceptance?.stage, "accepted");
+  state.head = first.pr.head;
+  assert.equal(currentAcceptance(f.pickup), undefined);
+  assert.equal(pickupView(f.pickup, "owner")?.acceptance?.stage, "held");
+  state.head = updated.pr.head;
+  f.pickup.handover.resolve()!.head = "f".repeat(40);
+  assert.equal(currentAcceptance(f.pickup), undefined);
+  f.pickup.handover.resolve()!.head = f.profile.commit;
+  f.review("off-portal", "failed");
+  assert.equal(currentAcceptance(f.pickup), undefined);
   assert.equal(git("remote"), "");
   assert.doesNotMatch(JSON.stringify([state, first, updated, store.read()]), /PRIVATE_|Count two loops|Two components/);
+});
+
+test("#249 pause for a human answer and stop at unresolved when rework is exhausted", docker, async t => {
+  const f = await fixture(t, checkoutTestImage());
+  const { checkout, pickup, build, host } = f;
+  f.cfg.maxReworks = 0;
+  const edits = [{ ...edit, content: incomplete }];
+  assert.equal((await buildCandidate(checkout, build, () => edits.shift())).status, "verified");
+  const first = await publishCandidate(host, build);
+  assert.equal(first.status, "pending", JSON.stringify(first));
+  assert.equal(f.reporter(build, first.pr).send().status, "published");
+  assert.ok(completePickup(pickup, build, "passed", first.reference));
+  const owner = f.accept(build, first.reference);
+  const { state, service, report } = f.reporter(owner, first.pr);
+  const question = { ...report, stage: "question", summary: "Confirm the required connectivity.",
+    question: "Should disconnected roads count separately?" };
+  const request = { target: state.target, plan: question };
+  const event = reportFixtureEvent(question);
+  service.resolve = () => request;
+  assert.equal(publishReport(service, owner, event).status, "published");
+  assert.equal(pickupView(pickup, "owner")?.next, "owner");
+  assert.deepEqual(await verifyImplementation(checkout, owner), { status: "held", reason: "question", next: "owner" });
+  assert.equal(acceptanceStore(f.cfg, owner.execution).read(), undefined);
+  const answer = { question: state.writes[0].reference, reference: "answer-1", login: "owner", body: "Yes" };
+  state.answers.push(answer);
+  service.reviewedAnswer = () => fingerprint([request, answer]);
+  assert.equal(continueReport(service, owner, event).status, "answered");
+  const outcome = await verifyImplementation(checkout, owner);
+  assert.equal(outcome.status, "unresolved", JSON.stringify(outcome));
+  assert.equal(outcome.next, "reviewer");
+  assert.equal(outcome.remaining, 0);
+  const feedback = acceptanceFeedback(acceptanceStore(f.cfg, owner.execution).read()!.value, "en")!;
+  const final = { ...report, sequence: 2, stage: "unresolved", ...feedback };
+  service.resolve = () => ({ target: state.target, plan: final });
+  assert.equal(publishReport(service, owner, reportFixtureEvent(final)).status, "published");
+  assert.ok(!completePickup(pickup, owner, "passed", outcome.reference));
+  assert.ok(completePickup(pickup, owner, "failed", outcome.reference));
+  assert.equal(currentAcceptance(pickup)?.stage, "unresolved");
+  assert.equal(pickupView(pickup, "owner")?.acceptance?.remaining, 0);
+  assert.equal(pickupView(pickup, "partial"), undefined);
+  Object.assign(f.planPickup.decision, { previous: owner.execution.attempt, rework: true, phase: "build" });
+  assert.equal(signalPickup(pickup, "retry"), "stale");
+  assert.equal(f.state.pulls.length, 1);
+  assert.doesNotMatch(JSON.stringify(state.writes), /PRIVATE_|Count two loops|Two components/);
 });

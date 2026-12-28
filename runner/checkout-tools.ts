@@ -1,5 +1,6 @@
 // The driver passes data only. There is no generic command, URL, network,
 // GitHub, credential or publication adapter on the engineering tool surface.
+import { acceptanceCommand, runAcceptanceProbe, type AcceptanceProbe } from "./acceptance-sandbox.ts";
 import { scan } from "./archive-files.ts";
 import { runIsolatedTest } from "./checkout-sandbox.ts";
 import type { TestCommand } from "./checkout-sandbox.ts";
@@ -44,10 +45,13 @@ export function verificationCommand(profile: CheckoutProfile, name: string): Tes
 
 type Tree = ReturnType<typeof prepareTree>;
 export async function dispatchTool(authority: Authority, execution: Execution, tree: Tree, call: Call,
-    index: number, current: () => boolean, verification?: { name: string; revision: string }) {
+    index: number, current: () => boolean, verification?: { name: string; revision: string; probe?: AcceptanceProbe }) {
   const { cfg, actor, origin, revision, profile, until, handling, lineage, worker } = authority;
   const { issue, projects, project } = origin, { repo, commit, grantRevision, model } = profile;
-  const test = verification ? verificationCommand(profile, verification.name) : profile.test;
+  const probe = structuredClone(verification?.probe);
+  const test = probe ? acceptanceCommand(probe) : verification ? verificationCommand(profile, verification.name) : profile.test;
+  if (probe && (execution.phase !== "accept" || !profile.acceptance || !profile.files.some(f => f.path === probe.path) ||
+      profile.acceptance.image !== probe.image || profile.acceptance.timeoutMs !== probe.timeoutMs)) return;
   if (verification && (call.tool !== "test" || !test)) return;
   const { phase, session, attempt } = execution;
   const before = tree.snapshot(), input = fingerprint(before);
@@ -57,21 +61,24 @@ export async function dispatchTool(authority: Authority, execution: Execution, t
   const target = call.tool === "model" ? model!.registration : undefined;
   // Request exact, pre-reviewed source bytes only. Edits, tool logs and
   // repository instructions cannot add attachments or enter this envelope.
-  const body = target ? before[model!.path] : canonicalJSON(call.tool === "test" ? { input, test, revision: verification?.revision } :
+  const command = probe ? { test, probe: fingerprint(probe) } : test;
+  const body = target ? before[model!.path] : canonicalJSON(call.tool === "test" ? { input, test: command, revision: verification?.revision } :
     call.tool === "edit" ? call : { path, content: before[path!] });
-  const args = call.tool === "test" ? canonicalJSON(test) : undefined;
+  const args = call.tool === "test" ? canonicalJSON(command) : undefined;
+  const sourceRevision = probe ? verification!.revision : commit;
   const request = fingerprint([worker, attempt, index, operation, input, digest(body)]);
   const record: ActionRecord = {
-    request, session, attempt, correlation: origin.handover, service: verification ? "engineering-verifier" : "engineering-worker",
-    initiator: { user: actor }, project, repo, issue: issue.number, binding: revision, sourceRevision: commit,
+    request, session, attempt, correlation: origin.handover,
+    service: probe ? "engineering-acceptance" : verification ? "engineering-verifier" : "engineering-worker",
+    initiator: { user: actor }, project, repo, issue: issue.number, binding: revision, sourceRevision,
     operation, payload: Buffer.from(body),
     ...(target && { provider: target.provider, model: target.model, destination: target.destination, audience: target.audience }),
     ...(args && { tool: "isolated-test", args: Buffer.from(args) }),
   };
   const derivatives = new Map<string, ProvenanceRecord>();
   function derive(content: string, id: string) {
-    const row = derivativeRecord({ id: fingerprint([request, id]), content, revision: commit,
-      scope: { repo, projects, issue: issue.number }, authority: "engineering-worker",
+    const row = derivativeRecord({ id: fingerprint([request, id]), content, revision: sourceRevision,
+      scope: { repo, projects, issue: issue.number }, authority: probe ? "engineering-acceptance" : "engineering-worker",
       kind: target ? "prompt" : "copy", handling, inputs: files.map(f => sourceRef(f.source)) });
     derivatives.set(row.id, row);
     return sourceRef(row);
@@ -85,7 +92,8 @@ export async function dispatchTool(authority: Authority, execution: Execution, t
     evidence: [...authority.access, ...(target ? model!.disclosure : [])],
     ...(target && { target: { audience: target.audience, visibility: "private", routine: true, publication: false } }),
   };
-  const bytes = record.payload.byteLength + (record.args?.byteLength ?? 0);
+  const bytes = record.payload.byteLength + (record.args?.byteLength ?? 0) +
+    (probe ? Buffer.byteLength(JSON.stringify(["0".repeat(36), probe.path, probe.edges])) + 1 : 0);
   const usage = () => fossUsage(cfg, session, request, bytes, profile);
   const valid = () => current() && fingerprint(tree.snapshot()) === input && usage().available;
   let reply: ToolReply | undefined;
@@ -122,7 +130,8 @@ export async function dispatchTool(authority: Authority, execution: Execution, t
           return { resultRef: receipt };
         }
         case "test": {
-          const { status, output } = await runIsolatedTest(tree.root, test!, valid, !!verification);
+          const { status, output } = probe ? await runAcceptanceProbe(tree.root, probe, valid) :
+            await runIsolatedTest(tree.root, test!, valid, !!verification);
           if (verification && !output) return "stopped";
           report = output;
           if (status !== "passed" && status !== "failed") return "stopped";

@@ -9,7 +9,8 @@ export type BuilderBrief = { criteria: Criterion[] };
 type Review = {
   findings: { rule: number; outcome: "question" | "rejected"; detail: string }[];
   dependencies: { issue: number; state: "open" | "merged" | "missing" }[];
-  scenarios: { id: string; criterion: string; given: string; when: string; then: string }[];
+  scenarios: { id: string; criterion: string; given: string; when: string; then: string;
+    probe?: { path: string; edges: number[][]; expected: number } }[];
 };
 export type SpecEvaluator = (input: {
   spec: string; rules: string; playbook: string; criteria: Criterion[]; revision: string;
@@ -94,7 +95,11 @@ export function assessSpecification(spec: string, evaluate: SpecEvaluator): Spec
           d.issue > 0 && ["open", "merged", "missing"].includes(d.state)) ||
         !unique(dependencies.map(d => d.issue))) return;
     const ids = new Set(brief.criteria.map(c => c.id));
-    if (![...scenarios].every(s => exact(s, ["id", "criterion", "given", "when", "then"]) &&
+    if (![...scenarios].every(s => exact(s, ["id", "criterion", "given", "when", "then", ...(s.probe ? ["probe"] : [])]) &&
+        (!s.probe || exact(s.probe, ["path", "edges", "expected"]) && text(s.probe.path) &&
+          Number.isSafeInteger(s.probe.expected) && s.probe.expected >= 0 && bounded(s.probe.edges) &&
+          s.probe.edges.length > 0 && s.probe.edges.length <= 128 &&
+          [...s.probe.edges].every(e => Array.isArray(e) && e.length === 2 && [...e].every(Number.isSafeInteger))) &&
         text(s.id) && /^S-[1-9]\d*$/.test(s.id) && ids.has(s.criterion) && [s.given, s.when, s.then].every(text)) ||
         !unique(scenarios.map(s => s.id))) return;
     const bytes = Buffer.from(JSON.stringify(review));

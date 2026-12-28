@@ -15,7 +15,8 @@ const criterion = "- [ ] AC-1: Given disconnected road segments, return the numb
 export const brief = canonicalJSON({ criteria: [{ id: "AC-1", text: criterion }] });
 const specification = "# Road connectivity\n\n## Acceptance Criteria\n" + criterion + "\n\n## Background\nPRIVATE_BACKGROUND";
 export const review: SpecEvaluator = () => ({ findings: [], dependencies: [],
-  scenarios: [{ id: "S-1", criterion: "AC-1", given: "PRIVATE_SCENARIO", when: "Count two loops", then: "Two components" }] });
+  scenarios: [{ id: "S-1", criterion: "AC-1", given: "PRIVATE_SCENARIO", when: "Count two loops", then: "Two components",
+    probe: { path: code, edges: [[1, 2], [2, 3], [3, 1], [4, 5], [5, 6], [6, 4]], expected: 2 } }] });
 export const solution = `module.exports = edges => {
   const groups = new Map();
   for (const [a, b] of edges) {
@@ -40,8 +41,17 @@ export async function buildFixture(t: TestContext, image = "sha256:" + "a".repea
   const setup = JSON.stringify({ checks: { roads: "node --test " + check } });
   const f = await checkoutFixture(t, "check", undefined, files, setup);
   const { profile, worker, planPickup: { decision } } = f;
-  function advance(previous: Lease, phase: "check" | "build" | "accept", rework = false) {
+  const model = profile.model!;
+  function advance(previous: Lease, phase: "check" | "build" | "accept", rework = false,
+      acceptance?: typeof profile.acceptance) {
     profile.phase = phase;
+    if (acceptance) {
+      profile.acceptance = acceptance;
+      delete profile.model;
+    } else {
+      delete profile.acceptance;
+      profile.model = model;
+    }
     profile.edits = phase === "build" ? [code] : [];
     if (phase === "build") {
       profile.build = { brief: digest(brief), image, setup: digest(setup), timeoutMs: 15000,
