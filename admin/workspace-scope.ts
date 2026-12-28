@@ -204,7 +204,7 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
       : await collectWork(cfg, member, sources, inspection ? selectedRepo : undefined);
     const fresh = refresh(member.revision, cfg.label);
     const queue = projectWork(fresh.member, scope =>
-      answerReason(fresh.cfg, fresh.runnerLogin, fresh.member.login, scope, true) === "allowed", inputs, links.linksFor, !!target);
+      answerReason(fresh.cfg, fresh.runnerLogin, fresh.member.login, scope, true) === "allowed", inputs, links.linksFor, !!target, target?.project);
     if (!lookup || !target || ref === undefined) return queue;
     const scope = repository(fresh.member, lookup);
     const selection = selectionFor(queue.items, inputs.facts, target, ref);

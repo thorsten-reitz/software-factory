@@ -1,12 +1,14 @@
 import { REVIEW_CSS, REVIEW_JS } from "./workspace-review-view.ts";
 import { CONTRIBUTION_JS } from "./workspace-contribution-view.ts";
 import { WORKBENCH_CSS, WORKBENCH_JS } from "./workspace-workbench-view.ts";
+import { PR_EVIDENCE_CSS, PR_EVIDENCE_JS } from "./workspace-pr-evidence-view.ts";
 
 // Inserted into WORK_JS. All labels, contexts and relations come from the
 // current scoped overview. Only the canonical item URL goes on the clipboard.
 export const DETAIL_CSS = `
 ${REVIEW_CSS}
 ${WORKBENCH_CSS}
+${PR_EVIDENCE_CSS}
 body:has(#work-detail[open]) { overflow:hidden }
 .item-choices { display:grid; gap:.65rem; margin-top:1rem }
 .item-choices button { padding:.85rem 1rem; font:inherit; text-align:left; color:var(--accent); background:var(--soft); border:1px solid var(--line); border-radius:.6rem; cursor:pointer; overflow-wrap:anywhere }
@@ -71,6 +73,7 @@ export const DETAIL_JS = `
   ${REVIEW_JS}
   ${CONTRIBUTION_JS}
   ${WORKBENCH_JS}
+  ${PR_EVIDENCE_JS}
   function appendSource(card, item, verifiedDraft = false) {
     const draft = item.type === "draft";
     const kind = draft ? t.reason.draft : item.type === "pr" ? "GitHub Pull Request" : "GitHub Issue";
@@ -91,6 +94,7 @@ export const DETAIL_JS = `
   function renderDetail(root, selection, controls, offers) {
     const { item, project } = selection;
     const historical = item.group === "history";
+    const proof = selection.source === "github" && prProof(item, project);
     const available = selection.source === "github" && ["issue","pr"].includes(item.type) && !!item.sourceRevision;
     const editing = available && inWorkbench();
     root.classList.toggle("workbench", editing);
@@ -194,7 +198,7 @@ export const DETAIL_JS = `
     field(facts, d.status, historical ? d.outcome[item.reason] : t[item.group]);
     if (item.stage) field(facts, t.stage, el("code", "factory:" + item.stage));
     if (!historical) field(facts, d.reason, t.reason[item.reason]);
-    field(facts, t.next, historical ? d.none : t.actor[item.actor]);
+    field(facts, t.next, historical ? d.none : proof?.next ?? t.actor[item.actor]);
     field(facts, t.assignment, t[item.assignment]);
     if (!historical || (item.reason !== "open" && item.since)) field(facts, historical ? d.ended : d.age, age(item.since));
     card.append(context, title);
@@ -204,6 +208,7 @@ export const DETAIL_JS = `
     if (!decision) card.append(facts);
 
     appendSource(card, item);
+    if (proof) showPrEvidence(card, item, proof, root.querySelector(".pr-evidence")?.querySelector("details"));
     if (historical) card.append(el("p", item.reason === "open" ? d.reference : d.readOnly, "item-note"));
     else if (item.reason === "question") card.append(el("p", item.actions.includes("answer") ? t.answer : t.cannotAnswer, "item-note"));
     if (item.delegatedByMe) card.append(el("p", t.myJob, "item-note"));

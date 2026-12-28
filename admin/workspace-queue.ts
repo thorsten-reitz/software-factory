@@ -1,6 +1,8 @@
 // Per-request projection. No queue snapshots, actor lists or eligibility decisions
 // survive the request. Only repository-level inputs are read, never item details.
 import type { Config } from "../runner/config.ts";
+import { readPrEvidence, type PrEvidence, type PrLocator } from "../runner/pr-evidence.ts";
+import type { PrSource } from "../runner/pr-source.ts";
 import type { ReviewProvider, ReviewListing } from "../runner/action-reviews.ts";
 import { reviewRow } from "./workspace-review.ts";
 import { redact } from "../runner/jobfiles.ts";
@@ -21,6 +23,9 @@ type Draft = {
   id: string; login: string; repo: string; issue?: number; title: string; updatedAt: string | null; editable: boolean;
 };
 export type QueueSources = {
+  // Registered, read-only engineering evidence. Never infer a supervised
+  // handover from a branch name, label or GitHub's aggregate CI colour.
+  prEvidence?(repo: string, number: number): PrSource | undefined;
   // Capability metadata only. No credentials, receivers or agent controls.
   assistance?: import("../runner/workbench-routing.ts").AssistantCatalogue;
   conversation?: import("../runner/workbench-conversation.ts").ConversationCatalogue;
@@ -54,6 +59,7 @@ type Actor = "you" | "team" | "reviewer" | "factory" | "ci" | "other" | "operato
 type Group = "decisions" | "waiting" | "delegated" | "drafts";
 type Assignment = "mine" | "others" | "team" | "unassigned" | "unknown";
 export type WorkItem = {
+  evidence?: PrEvidence;
   contexts: Context[]; sourceRevision: string | null; approval?: ReviewListing["kind"];
   key: string; projects: string[]; repo: string; type: "issue" | "pr" | "draft"; number: number | null;
   title: string; group: Group; reason: Reason; stage: string | null; actor: Actor;
@@ -87,7 +93,12 @@ export async function collectWork(cfg: Config, member: Member, sources: QueueSou
     catch { incomplete = true; }
   }
   const draftTarget = reachable(sources.destinations ?? {}, "draft", "draft");
+  const evidence = (login: string, target: PrLocator) => {
+    const source = sources.prEvidence?.(target.repo, target.pr);
+    if (source && source.load().dataDir === cfg.dataDir) return readPrEvidence(source, login, target);
+  };
   return { facts, incomplete: incomplete || !!read.incomplete, drafts, draftsAvailable: !!sources.drafts, draftTarget,
+    ...(sources.prEvidence && { evidence }),
     reviews: sources.reviews };
 }
 
@@ -156,7 +167,8 @@ function compare(a: WorkItem, b: WorkItem) {
 }
 
 export function projectWork(member: Member, canAnswer: (repo: Repository) => boolean,
-                            inputs: Awaited<ReturnType<typeof collectWork>>, linksFor: LinkBuilder, detail = false) {
+                            inputs: Awaited<ReturnType<typeof collectWork>>, linksFor: LinkBuilder, detail = false,
+                            project?: string) {
   const { login, revision } = member;
   const permitted = new Map(member.repositories.map(r => [r.repo, r]));
   const rows = new Map<string, WorkItem>();
@@ -176,10 +188,24 @@ export function projectWork(member: Member, canAnswer: (repo: Repository) => boo
     // A review label can persist while a factory branch is being updated.
     // Keep that job (or a hold) instead of offering a premature PR review.
     const reviews = new Set<number>();
+    const evidence = new Map<number, PrEvidence>();
     for (const pr of facts) {
-      if (!pr.factoryIssue) continue;
+      if (!pr.factoryIssue || pr.type !== "pr") continue;
       const issue = issues.get(pr.factoryIssue);
+      if (pr.sourceId && pr.sourceRevision && !pr.terminal && inputs.evidence) {
+        try {
+          const view = inputs.evidence(login, { repo, revision, project, issue: pr.factoryIssue, issueId: issue?.sourceId,
+            pr: pr.number, sourceId: pr.sourceId, head: pr.sourceRevision });
+          if (view && scope.projects.includes(view.project)) evidence.set(pr.number, view);
+        } catch { incomplete = true; }
+      }
       if (issue?.hold) continue;
+      const view = evidence.get(pr.number);
+      if (view && view.route !== "legacy") {
+        if (!pr.draft && !pr.run && !issue?.run && !issue?.blockers &&
+            (!issue || issue.stage === "review" || issue.stage === "accepting")) reviews.add(pr.factoryIssue);
+        continue;
+      }
       if (pr.requested && !pr.draft && scope.answer ||
           issue?.stage === "review" && !issue.run && !issue.blockers && !issue.ci) reviews.add(pr.factoryIssue);
     }
@@ -189,13 +215,17 @@ export function projectWork(member: Member, canAnswer: (repo: Repository) => boo
       // An in-progress factory branch by itself is not a new review request.
       // Details retain both objects so a bookmark still names the issue
       // when the list starts representing its review by the PR.
-      if (!detail && f.type === "issue" && f.stage === "review" && reviews.has(f.number)) continue;
+      if (!detail && f.type === "issue" && (f.stage === "review" || f.stage === "accepting" &&
+          [...evidence.values()].some(e => e.issue === f.number && e.route !== "legacy")) && reviews.has(f.number)) continue;
       const pending = f.factoryIssue && issues.has(f.factoryIssue) && !reviews.has(f.factoryIssue);
       if (pending && !detail) continue;
       const assignment = assignmentFor(f, login);
-      const signal: Signal | null = pending
-        ? { group: "waiting", reason: "review", actor: "unknown", since: null }
-        : classify(f, assignment, scope.answer, trusted);
+      const view = f.type === "pr" ? evidence.get(f.number) : undefined;
+      const waiting = view && view.route !== "legacy" && !view.review;
+      let signal = classify(view?.review ? { ...f, ci: false } : f, assignment, scope.answer, trusted);
+      if (pending || waiting) signal = waiting && view.next === "ci"
+        ? { group: "waiting", reason: "ci", actor: "ci", since: null }
+        : { group: "waiting", reason: "review", actor: "unknown", since: null };
       if (!signal) continue;
       if (f.factoryIssue && !f.requested && signal.reason === "review" && !f.draft) {
         const issue = issues.get(f.factoryIssue);
@@ -209,9 +239,10 @@ export function projectWork(member: Member, canAnswer: (repo: Repository) => boo
       const hidden = f.blockers && (!f.blockers.length || blockers?.length !== f.blockers.length);
       const blocker = signal.reason === "dependency" ? blockers?.[0] : undefined;
       const stage = f.stage && (ATTENTION.includes(f.stage) || PROGRESS.includes(f.stage)) ? f.stage : null;
+      const projects = view ? [view.project] : scope.projects;
       rows.set(key, {
-        key, projects: scope.projects, repo, type: f.type, number: f.number, stage,
-        contexts: linksFor(scope.projects, repo, f.type, f.number, f.sourceId), sourceRevision: f.sourceRevision ?? null,
+        key, projects, repo, type: f.type, number: f.number, stage, ...(view && { evidence: view }),
+        contexts: linksFor(projects, repo, f.type, f.number, f.sourceId), sourceRevision: f.sourceRevision ?? null,
         title: hidden ? fallback : safeTitle(f.title, fallback), ...signal, assignment,
         assignmentSource: assignment === "unknown" ? "unknown" : f.type === "pr" ? "reviewRequests" : "assignees",
         delegatedByMe: signal.group === "delegated" && same(f.run?.by, login),

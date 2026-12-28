@@ -7,7 +7,7 @@ import type { ToolReply } from "./checkout-tools.ts";
 import { prepareTree } from "./checkout-tree.ts";
 import type { Execution } from "./engineering-contract.ts";
 import type { Lease } from "./pickup-scope.ts";
-import { previousPublication } from "./publication-store.ts";
+import { previousPublication, type PublicationRecord } from "./publication-store.ts";
 import { fingerprint } from "./security-action-storage.ts";
 import { digest } from "./security-manifest.ts";
 import { assessmentRevision } from "./spec-assessment.ts";
@@ -23,7 +23,7 @@ type Candidate = {
   frozen: Frozen; verification?: Verification; changes?: Record<string, string>;
   commit?: string; bound?: Verification;
 };
-const journal = (a: Authority, execution: Execution) => sessionStore<Candidate>(a.cfg,
+const journal = (a: Pick<Authority, "cfg" | "origin">, execution: Execution) => sessionStore<Candidate>(a.cfg,
   fingerprint(["engineering-candidate/v1", a.origin, execution]));
 const hold = (reason: "eligibility" | "specification" | "setup" | "scope" | "test" | "secret-scan" |
     "evidence" | "changed" | "recovery") => ({
@@ -212,4 +212,14 @@ export function candidateHistory(host: CheckoutHost, lease: Lease) {
       return [{ frozen, verification, bound }];
     });
   } catch { return []; }
+}
+
+// Resolve only the commit-specific originals behind the exact #248
+// publication reference. Never return edits or the private checkout.
+export function publishedChecks(a: Pick<Authority, "cfg" | "origin">, p: PublicationRecord) {
+  const value = journal(a, p.execution).read()?.value;
+  if (!value?.bound?.ok || value.commit !== p.head || value.bound.sha !== p.head ||
+      value.frozen.checked !== p.checked || value.frozen.parent !== p.parent || value.frozen.tree !== p.tree ||
+      p.reference !== fingerprint([p.binding, fingerprint(value), p.rows, p.pull])) return;
+  return value.bound.results.map(r => r.observation);
 }

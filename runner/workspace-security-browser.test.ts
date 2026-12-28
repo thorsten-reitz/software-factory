@@ -209,6 +209,59 @@ test("#166 OFF workspace security by mouse and keyboard at 200% text size", opti
   }
 });
 
+test("#250 inspect a revision and pending human decisions at 200% by keyboard and pointer", options, async t => {
+  const { url, navigate, evaluate, wait, click, enter, key } = await walkthrough(t, "workspace-security-demo.ts");
+  const row = 'li[data-key$="/pr/42"] .work-row';
+  for (const language of ["en", "de"]) for (const theme of ["light", "navy"]) {
+    const en = language === "en", select = theme === "light" ? enter : click;
+    await navigate(url + "?view=work&project=off-engine&lang=" + language + "&theme=" + theme);
+    await wait(row);
+    // The demo has no engineering host. Inject only the scoped presentation
+    // fixture into this browser. No real PR, CLI or transition is involved.
+    await evaluate(`(() => {
+      document.documentElement.style.fontSize = "200%";
+      const read = window.fetch.bind(window);
+      window.fetch = async (url, options) => {
+        const response = await read(url, options);
+        if (!String(url).startsWith("/workspace/work?") || !response.ok) return response;
+        const body = await response.json();
+        const pr = body.selection?.item || body.items.find(i => i.type === "pr");
+        const repo = "https://github.com/" + pr.repo + "/", base = "b".repeat(40);
+        pr.evidence = { project:"off-engine", route:"supervised", tested:true, review:true, next:"reviewer",
+          issue:41, pr:42, head:pr.sourceRevision, base, issueUrl:repo + "issues/41", prUrl:pr.url,
+          specificationUrl:repo + "blob/" + base + "/features/PROJ-55-roads/spec.md",
+          gates:{merge:false,release:false}, restricted:true, checks:[
+            {kind:"acceptance",control:"roads",result:"success",required:true},
+            {kind:"review",control:"release",result:"missing",required:true}
+          ] };
+        return Response.json(body);
+      };
+    })()`);
+    await select("#work-refresh");
+    await wait(row + ' .pr-proof[data-status="tested"]');
+    await select(row);
+    await wait("#work-detail[open] .pr-evidence");
+    if (await evaluate('document.querySelector("#work-detail").lang') !== language)
+      await select('#work-detail button[data-action="temporary-language"]');
+    if (await evaluate('document.querySelector("#work-detail").dataset.theme') !== theme)
+      await select('#work-detail button[data-action="temporary-theme"]');
+    await wait('#work-detail[lang="' + language + '"][data-theme="' + theme + '"] .pr-evidence');
+    await select(".pr-evidence summary");
+    await wait(".pr-evidence details[open]");
+    if (select === enter) await wait(".pr-evidence summary:focus-visible");
+    const text = await evaluate('document.querySelector(".pr-evidence").innerText');
+    assert.ok(text.includes("fc1ef17324".repeat(4)) && text.includes("b".repeat(40)));
+    assert.match(text, en ? /Tested commit/ : /Getesteter Commit/);
+    assert.match(text, en ? /Independent acceptance/ : /Unabhängige Abnahme/);
+    assert.match(text, en ? /Missing/ : /Fehlt/);
+    assert.match(text, en ? /Release blocked/ : /Release blockiert/);
+    assert.ok(await evaluate('Array.from(document.querySelectorAll(".pr-evidence, .pr-evidence li")).every(p => p.scrollWidth <= p.clientWidth + 1)'));
+    assert.equal(await evaluate('document.querySelectorAll(".pr-evidence :is(button, form, input)").length'), 0);
+    await key("Escape");
+    await wait(row + ":focus");
+  }
+});
+
 test("#167 owner compares, confirms and checks a lost reply at 200% text size", options, async t => {
   const { url, navigate, evaluate, wait, click, enter, key } = await walkthrough(
     t, "workspace-adoption-demo.ts", "0", "owner", "lost-response");

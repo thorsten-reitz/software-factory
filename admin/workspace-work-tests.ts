@@ -1,5 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import type { PrEvidence } from "../runner/pr-evidence.ts";
 import { WORK_JS } from "./workspace-work.ts";
 import { PREFERENCES_JS } from "./workspace-preference-view.ts";
 import { resolvePreferences } from "./workspace-preferences.ts";
@@ -378,6 +379,93 @@ const first = {
 };
 const second = { ...first, key:"org/rb/issue/8", repo:"org/rb", projects:["b"], contexts:[other], title:"Other item" };
 const selection = { project:"b", ref:b.ref, item:first, related:[{...second,relation:"blocks"}] };
+
+test("#250 PR evidence follows only the current authorised head, preserves focus and leaves no links on expiry", async t => {
+  let now = Date.now();
+  t.mock.method(Date, "now", () => now);
+  const head = "a".repeat(40), base = "b".repeat(40), merge = "c".repeat(40), repo = "https://github.com/org/shared/";
+  const evidence: PrEvidence = {
+    project:"b", route:"supervised", tested:true, review:true, next:"reviewer", issue:8, pr:9, head, base, merge,
+    issueUrl:repo + "issues/8", prUrl:repo + "pull/9", specificationUrl:repo + "blob/" + base + "/features/PROJ-55-roads/spec.md",
+    delivery:{id:"delivery-1",revision:2}, gates:{merge:false, release:false}, restricted:false,
+    checks:[
+      {control:"roads",kind:"check",result:"success",producer:"ci-app",raw:"completed",required:true,
+        revision:merge, run:"19", attempt:"2", startedAt:10, observedAt:20, url:repo + "actions/runs/19/job/21"},
+      {control:"packaging",kind:"check",result:"skipped",raw:"skipped",required:false,excluded:"outside-change"},
+      {control:"approval",kind:"review",result:"stale",required:false,excluded:"outside-transition"},
+    ],
+  };
+  const item = {...first, evidence, url:evidence.prUrl, number:9, key:"org/shared/pr/9", type:"pr",
+    contexts:[b], reason:"review", group:"decisions", sourceRevision:head};
+  const w = tab(), panel = w.get("detail");
+  const show = (change = {}) => w.show([], {selection:{...selection, source:"github", item:{...item, ...change}}});
+  await w.show([item]);
+  const row = () => w.rows()[0].querySelector("button");
+  assert.equal(row().querySelector(".pr-proof").textContent, "Tested");
+  row().focus();
+  row().fire("click");
+  await show();
+  const section = panel.querySelector(".pr-evidence");
+  assert.deepEqual(section.querySelectorAll("a").map(a => a.href),
+    [evidence.issueUrl, evidence.specificationUrl, evidence.checks[0].url]);
+  assert.deepEqual(section.querySelectorAll("code").map(n => n.textContent), [head, base, merge, "delivery-1 · 2", merge]);
+  assert.equal(section.querySelector("li").querySelector("code").textContent, merge);
+  assert.deepEqual(section.querySelectorAll(".pr-check").map(n => n.textContent), ["Passed", "Skipped", "Out of date"]);
+  const notes = section.querySelectorAll(".pr-note").map(n => n.textContent);
+  assert.match(notes[0], /ci-app.*completed.*Run 19.*Attempt 2.*Started.*Observed/);
+  assert.match(notes[1], /Excluded from tested status.*Outside this change.*skipped/);
+  assert.match(notes[2], /Excluded from tested status.*Outside this step/);
+  assert.ok(section.querySelectorAll("p").some(n => /Merge blocked.*Release blocked/.test(n.textContent)));
+  assert.equal(section.querySelectorAll("button").length, 0);
+  assert.equal(w.decisions.length, 0);
+  assert.ok(!JSON.stringify(w.history.state).includes(head));
+  section.querySelector("details").open = true;
+  section.querySelector("summary").focus();
+  now += 300_000;
+  w.event("validated");
+  await show();
+  assert.ok(panel.querySelector(".pr-evidence").querySelector("details").open);
+  assert.equal(w.state().active, panel.querySelector(".pr-evidence").querySelector("summary"));
+  now += 300_000;
+  w.event("validated");
+  await show({evidence:{...evidence, project:"a"}});
+  assert.equal(panel.querySelector(".pr-evidence"), undefined);
+  panel.fire("cancel");
+  await w.show([{...item, sourceRevision:"f".repeat(40)}]);
+  assert.equal(w.state().active, row());
+  assert.equal(row().querySelector(".pr-proof"), undefined);
+  row().fire("click");
+  await show({sourceRevision:"f".repeat(40)});
+  assert.equal(panel.querySelector(".pr-evidence"), undefined);
+  panel.fire("cancel");
+  await w.show([item]);
+  row().fire("click");
+  await w.fail(404);
+  assert.equal(panel.querySelectorAll("a").length, 0);
+  assert.equal(w.decisions.length, 0);
+});
+
+test("#250 recordings and Legacy never display supervised success or unverified evidence links", async () => {
+  for (const [route,badge] of [["recording","Simulation"],["legacy","Legacy"],["supervised","Prüfung unvollständig"]]) {
+    const head = "a".repeat(40), url = "https://github.com/org/shared/pull/9";
+    const evidence = { project:"b", route, tested:route !== "supervised", review:false, next:"ci", pr:9, head, base:"b".repeat(40),
+      prUrl:url, issue:8, issueUrl:"https://github.com/other/org/issues/8", specificationUrl:"javascript:alert(1)",
+      checks:[{control:"ci", kind:"check", required:true, result:"stale", url:url + "?token=private"},
+        {control:"build", kind:"test", required:true, result:"pending"},
+        {control:"accept", kind:"acceptance", required:true, result:"missing"}],
+      restricted:true, gates:{merge:false,release:false} };
+    const item = {...first, evidence, url, number:9, type:"pr", reason:"review", sourceRevision:head};
+    const w = tab("https://factory.example.org/workspace?item=" + b.ref, null, "de");
+    await w.show([], {selection:{...selection, source:"github", item}});
+    const detail = w.get("detail").querySelector(".pr-evidence");
+    assert.equal(detail.querySelector(".pr-proof").textContent, badge);
+    assert.deepEqual(detail.querySelectorAll(".pr-check").map(n => n.textContent), ["Veraltet", "Ausstehend", "Fehlt"]);
+    assert.equal(detail.querySelectorAll("a").length, 0);
+    assert.ok(detail.querySelectorAll("p").some(n => n.textContent.includes("zugriffsbeschränkt")));
+    w.event("unavailable");
+    assert.equal(w.get("detail").children.length, 0);
+  }
+});
 
 test("related drilldown keeps return state private, restores in German and never falls back to another identity", async () => {
   const w = tab();
