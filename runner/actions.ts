@@ -23,6 +23,7 @@ import { log, gh } from "./shell.ts";
 import { redact } from "./jobfiles.ts";
 import { texts, projectLanguage } from "./language.ts";
 import { legacyEffects, legacyGate } from "./agent-gate.ts";
+import { handoverHeld, handoverSpecHeld } from "./handover-store.ts";
 import { GITHUB_LOGIN, REQUEST_ID, boardComment, boardMarker, findPr, getState, isTrusted, lastFactoryComment, setState, stageOf } from "./issues.ts";
 import { OPTION_LETTERS, questionOptions } from "./report.ts";
 import { parseIndex, specPath, titleHasId, type IndexRow } from "./feature-index.ts";
@@ -196,7 +197,7 @@ export async function boardActions(cfg: Config) {
     }
     let o: Outcome;
     try {
-      o = legacyGate(cfg, r.repo).allowed
+      o = legacyGate(cfg, r.repo).allowed && (r.issue === undefined || !handoverHeld(cfg, r.repo, r.issue))
         ? await legacyEffects(cfg, r.repo, undefined, () => execute(cfg, r)) : refuse("held");
     }
     catch (e) { o = { status: "failed", reason: { code: "error", detail: cleanText(String(e), 300) } }; }
@@ -338,6 +339,7 @@ async function handover(cfg: Config, r: ActionRequest, language: string): Promis
   const spec = await rawFile(r.repo, folder);
   if (spec === null) return refuse("no-spec", folder);
   const { title, body } = handoverIssue(r.spec!, { name: row.name, folder }, spec, language, r.login);
+  if (handoverSpecHeld(cfg, r.repo, folder)) return refuse("held");
   const url = (await gh(["issue", "create", "-R", r.repo, "--title", title, "--label", cfg.label, "--body-file", "-"], body)).trim();
   return done(url);
 }

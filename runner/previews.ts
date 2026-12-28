@@ -165,7 +165,7 @@ export async function pruneDetachedPreviews(cfg: Config) {
 }
 
 /** Startet/aktualisiert Vorschauen für offene Factory-PRs und räumt alte weg. */
-export async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
+export async function syncPreviews(cfg: Config, repo: string, issues: Issue[], held: number[] = []) {
   if (!legacyGate(cfg, repo).allowed) return;
   if (!cfg.preview) return;
   const max = cfg.preview.max ?? 1;
@@ -173,7 +173,9 @@ export async function syncPreviews(cfg: Config, repo: string, issues: Issue[]) {
   const wanted = new Map<number, { url: string; number: number; sha: string }>();
   // An error about one preview must not stop the others. While its PR cannot be read, a running preview stays.
   const each = (issue: number, work: () => Promise<unknown>) => isolated("preview:error", { repo, issue }, work);
-  const unknown = new Set<number>();
+  // A held issue is missing from the Legacy poll by design. It has not
+  // necessarily closed, even if the reservation store is unreadable.
+  const unknown = new Set(held);
   for (const issue of issues.filter((i) => stageOf(i) === "review")) {
     const read = await each(issue.number, async () => {
       const [pr] = await ownPrs<{ number: number; url: string; headRefOid: string }>(repo, `factory/${issue.number}`, "open", "number,url,headRefOid");

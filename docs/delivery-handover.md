@@ -18,6 +18,8 @@ node scripts/workspace-delivery-demo.ts 0 contributor handover
 
 ## Contract for #134 and #137
 
+For the producer side, see [Reserve a supervised handover](supervised-handover.md). The #242 recorder exercises the reservation, publication race and confirmed link together.
+
 The host supplies the optional, read-only [HandoverProvider](../admin/workspace-handover.ts) through `QueueSources.handovers`. Use the [recording fixture](../admin/workspace-handover-fixture.ts) as the compatibility example. No browser request can register a provider, assert a result or supply a receipt.
 
 | Input | What the consumer verifies |

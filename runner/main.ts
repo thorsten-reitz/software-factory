@@ -1,4 +1,5 @@
 import { legacyEffects, legacyGate } from "./agent-gate.ts";
+import { handoverFilter } from "./handover-store.ts";
 import { recheckExecutions } from "./execution-runner.ts";
 import { sweepHistory } from "./action-history.ts";
 import { processLimits } from "./agent-limits.ts";
@@ -210,10 +211,19 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
     }
   }
   // Auch Issues mit "incident" oder "deploy-failed": Setzt der Mensch das Label "factory", übernimmt die Factory sie
-  const issues: Issue[] = JSON.parse(await gh(["issue", "list", "-R", repo, "--label", cfg.label, "--state", "open",
+  const listed: Issue[] = JSON.parse(await gh(["issue", "list", "-R", repo, "--label", cfg.label, "--state", "open",
     "--json", "number,title,body,url,labels,comments", "--limit", "100"]));
+  // A protected handover may already be visible while its producer still
+  // lacks the issue number. Never normalise its labels or schedule it here.
+  // Keep it in the open inventory so a hold cannot mean "issue closed".
+  function legacyIssues(list: Issue[]) {
+    if (!list.length) return list;
+    const held = handoverFilter(cfg, repo);
+    return list.filter(i => !held(i.number));
+  }
+  const openNumbers = new Set(listed.map((i) => i.number));
+  const issues = legacyIssues(listed);
   issues.sort((a, b) => a.number - b.number); // älteste zuerst
-  const openNumbers = new Set(issues.map((i) => i.number));
   try { await ensureStatusLabels(cfg, repo); } catch (e) { log("label:error", { repo, error: String(e) }); }
 
   // An error about one issue must not stop the others of the repository. The issue itself waits for the next pass.
@@ -240,7 +250,7 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
   }
 
   // PR gemergt → Fertig. Beim geschlossenen Issue zählt der Merge in jedem Status, auch vor dem Ende der Abnahme
-  const closed = (await closedUnfinished(repo)).filter((i) => !openNumbers.has(i.number) && !kept.has(i.number));
+  const closed = legacyIssues(await closedUnfinished(repo)).filter((i) => !openNumbers.has(i.number) && !kept.has(i.number));
   const merged: Issue[] = [];
   for (const issue of [...closed, ...issues.filter((i) => stageOf(i) === "review")]) await each(issue.number, async () => {
     if (await findPr(repo, issue.number, "merged")) {
@@ -527,7 +537,9 @@ async function tickRepo(cfg: Config, repo: string, containers: Container[], slot
   const pending = issues.filter((issue) => !merged.includes(issue));
   for (const issue of pending) await each(issue.number, () => advance(issue));
 
-  await syncPreviews(cfg, repo, issues).catch((e) => log("preview:error", { repo, error: String(e) }));
+  const admitted = new Set(issues.map(i => i.number));
+  const held = listed.filter(i => !admitted.has(i.number)).map(i => i.number);
+  await syncPreviews(cfg, repo, issues, held).catch((e) => log("preview:error", { repo, error: String(e) }));
   // Not about one issue any more, e.g. GitHub refuses every write: the repository counts as failed (githubHealth, triage)
   if (pending.length && pending.every((issue) => failed.has(issue.number))) throw new Error("No issue could be processed, see issue:error");
 }

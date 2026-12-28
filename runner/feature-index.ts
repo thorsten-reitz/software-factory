@@ -2,6 +2,7 @@
 
 import type { Config } from "./config.ts";
 import { legacyGate } from "./agent-gate.ts";
+import { handoverFilter } from "./handover-store.ts";
 import { ownPrs } from "./issues.ts";
 import { appGitIdentity, log, gh } from "./shell.ts";
 import { texts, projectLanguage } from "./language.ts";
@@ -187,8 +188,12 @@ export async function syncIndex(cfg: Config, repo: string, merged: { number: num
   indexSync.set(repo, { ...state, at: Date.now() });
   const done: { number: number; body: string }[] = JSON.parse(await gh(["issue", "list", "-R", repo, "--label", "factory:done", "--state", "all",
     "--json", "number,body", "--limit", "500"]) || "[]");
-  const issueOf = new Map<string, number>();
-  for (const i of [...merged, ...done]) { const id = featureIdOf(i); if (id && !issueOf.has(id)) issueOf.set(id, i.number); }
+  if (!merged.length && !done.length) return;
+  const issueOf = new Map<string, number>(), held = handoverFilter(cfg, repo);
+  for (const i of [...merged, ...done]) {
+    const id = featureIdOf(i);
+    if (id && !issueOf.has(id) && !held(i.number)) issueOf.set(id, i.number);
+  }
   if (!issueOf.size) return;
   const base = (await gh(["api", `repos/${repo}`, "--jq", ".default_branch"])).trim();
   const file = await readRepoFile(repo, INDEX_PATH, base);

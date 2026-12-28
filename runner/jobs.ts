@@ -12,6 +12,7 @@ import { attemptDir, containerWork, evidence, legacyDir, mounts, quarantine, rev
 import { checkedEffects, log, gh, docker } from "./shell.ts";
 import { REFUSED_LOG, bindRunSession, canPush, endRunToken, logRefusals, runGitHub } from "./run-tokens.ts";
 import { legacyEffects, legacyGate, requireLegacy } from "./agent-gate.ts";
+import { handoverHeld } from "./handover-store.ts";
 import { uploadScreenshots } from "./screenshots.ts";
 import { CONTAINER_UID, readJobFile, writeJobFile, readJobJson, redact } from "./jobfiles.ts";
 import { baseline, checkRemote, deliver, published, readRemote, terminal, type Intent, type Remote } from "./reconciliation.ts";
@@ -186,6 +187,8 @@ export async function launch(...params: Parameters<typeof start>) {
   const check = () => {
     const gate = legacyGate(cfg, repo, session, mode === "retry" ? "retry" : undefined);
     if (!gate.allowed) throw new RecoveryError({ action: "wait", code: "held", reason: "Runtime lacks per-call controls" });
+    if (handoverHeld(cfg, repo, issue.number))
+      throw new RecoveryError({ action: "wait", code: "held", reason: "Legacy cannot verify clearance for this issue." });
     if (stopRequested(cfg, repo, issue.number) || (manual && !requestCurrent(cfg, repo, issue.number, manual)))
       throw new RecoveryError({ action: "wait", code: "denied", reason: "Recovery stopped or no longer authorised." });
     return gate.would;
@@ -206,6 +209,7 @@ export async function launch(...params: Parameters<typeof start>) {
 export const runningStage = (phase: Phase) => phase === "check" ? "checking" : phase === "build" ? "working" : "accepting";
 
 export async function reconcile(cfg: Config, repo: string, issue: Issue, inventory: Container[]) {
+  if (handoverHeld(cfg, repo, issue.number)) return true;
   const state = getState(cfg, repo, issue.number);
   const session = state.active?.sessionId ?? state.resume?.sessionId ?? (state.delivery ? state.lastSession : undefined);
   if (session && (state.active || state.delivery || stageOf(issue) !== "paused") && !legacyGate(cfg, repo, session).allowed) return true;

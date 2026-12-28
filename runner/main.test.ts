@@ -3,6 +3,11 @@
 
 import { recoveryDecision, RecoveryError, runtimeBinding, retryRequested } from "./recovery.ts";
 import { registerSession, registration, sessionKey } from "./agent-limits.ts";
+import { initializeHistory, witnessPath } from "./action-history.ts";
+import { reserveHandover } from "./handover-store.ts";
+import { handoverFixture } from "./supervised-handover-fixture.ts";
+import { confirmHandover, previewHandover } from "./supervised-handover.ts";
+import { itemEngineering } from "./workbench-routing.ts";
 import { fingerprint } from "./security-action-events.ts";
 import { executionItem, runKey, saveRun } from "./execution-scope.ts";
 import { baseline, deliver, published, receipt, checkRemote, type Remote } from "./reconciliation.ts";
@@ -3371,6 +3376,81 @@ const HANDOVER_SPEC = [
   "## Akzeptanzkriterien", "- [ ] AK-1: Ein Merge auf main deployt nach staging <!-- Hinweis -->", "- [x] AK-2: Der Deploy meldet sich im PR", "",
   "## Edge Cases", "- EC-1: …",
 ].join("\n");
+
+test("#242 interleave a Legacy poll and duplicate confirmation with creation, labelling, binding and acknowledgement", async t => {
+  const f = handoverFixture(t), { host, producer, plan, links } = f;
+  const { repo } = plan.ref;
+  const confirm = previewHandover(host).confirmation!;
+  const poll = async (labelled: boolean) => {
+    const config = { ...f.cfg, repos: [repo] };
+    listIssues = labelled ? JSON.stringify([{ ...issue([]), number: f.issue.number, ...f.publication,
+      labels: [{ name: config.label }] }]) : "[]";
+    calls.length = 0;
+    await tick(config);
+    assert.equal(issueRuns().length, 0);
+    assert.ok(!events(config).some(e => e.issue === f.issue.number));
+    assert.equal(getState(config, repo, f.issue.number).active, undefined);
+  };
+  t.after(() => { listIssues = "[]"; });
+  const { create, observe } = producer;
+  producer.create = async (...args) => {
+    producer.observe = () => [];
+    await create(...args);
+    for (const labelled of [false, true]) {
+      await poll(labelled);
+      assert.equal(await confirmHandover({ ...host }, confirm), "pending");
+      assert.equal(links()[0].issue, undefined);
+    }
+    producer.observe = observe;
+    assert.equal(await confirmHandover({ ...host }, confirm), "confirmed");
+    await poll(true);
+    assert.deepEqual(links()[0].issue, f.issue);
+  };
+  assert.equal(await confirmHandover(host, confirm), "confirmed");
+  await poll(true);
+  assert.equal(await confirmHandover(host, confirm), "confirmed");
+  assert.deepEqual(links().map(r => r.issue), [f.issue]);
+  assert.deepEqual(f.received, [f.publication]);
+});
+
+test("#242 a visible label during handover cannot trigger Legacy intake, retry or duplicate board publication", async t => {
+  const config = cfg({ maxParallel: 2 }), repo = "a/b", path = "features/PROJ-4-deploy-staging/spec.md";
+  t.after(() => {
+    listIssues = "[]";
+    delete rawFiles["features/INDEX.md"];
+    delete rawFiles[path];
+    rmSync(witnessPath(config), { recursive: true, force: true });
+    rmSync(config.dataDir, { recursive: true, force: true });
+  });
+  initializeHistory(config);
+  assert.ok(reserveHandover(config, { repo, request: "a".repeat(64), pin: "b".repeat(64), path, existing: [8] }));
+  // The publication reply is lost. Both issues look identical to the poller.
+  const incoming = { ...issue([]), labels: [{ name: "factory" }] };
+  listIssues = JSON.stringify([incoming, { ...incoming, number: 8 }]);
+  calls.length = 0;
+  await tick(config);
+  assert.deepEqual(issueRuns().map(x => x.cmd.find(a => a.startsWith("sf.issue="))), ["sf.issue=8"]);
+  assert.ok(!events(config).some(e => e.issue === 7));
+  assert.ok(!calls.some(({ cmd }) => cmd[1] === "issue" && cmd[3] === "7"));
+  assert.equal(getState(config, repo, 7).active, undefined);
+  const item = { type: "issue" as const, number: 7, project: "proj", generation: "1", repo, repoId: "1", sourceId: "7" };
+  assert.equal(itemEngineering(config, repo, item, ["proj"]).mode, "held");
+  assert.equal(itemEngineering(config, repo, { ...item, number: 8, sourceId: "8" }, ["proj"]).mode, "legacy");
+  // Bypass the poller and try a fresh and a recovery launch after reopening.
+  calls.length = 0;
+  for (const mode of ["new", "retry"] as const)
+    await assert.rejects(launch({ ...config }, repo, incoming, "check", mode),
+      e => e instanceof RecoveryError && e.decision.code === "held");
+  assert.deepEqual(calls, []);
+
+  listIssues = "[]";
+  const answer = await boardAct(answerReq(), viewed("question", [qComment()]), { dataDir: config.dataDir });
+  assert.deepEqual([answer.comments.length, answer.result?.reason?.code], [0, "held"]);
+  rawFiles["features/INDEX.md"] = HANDOVER_INDEX;
+  rawFiles[path] = HANDOVER_SPEC;
+  const duplicate = await boardAct({ repo, action: "handover", spec: "PROJ-4" }, null, { dataDir: config.dataDir });
+  assert.deepEqual([duplicate.created.length, duplicate.result?.reason?.code], [0, "held"]);
+});
 
 test("Spec übergeben: Issue wie /to-factory (Titel, Spec-Zeile, Kriterien, Label); die Prüfung der Factory findet die Spec; kein zweites Issue", async () => {
   rawFiles["features/INDEX.md"] = HANDOVER_INDEX;
