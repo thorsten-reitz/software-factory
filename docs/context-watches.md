@@ -56,7 +56,7 @@ Enable `admin.workspace.enabled` and run `sudo factory-admin install` after chan
 | --- | --- |
 | `maintainers` | GitHub must confirm at least read access. List a maintainer in `readers` separately to allow document reads. |
 | `readers` | The signed-in user needs current GitHub read access, even on a public repository. An offering link or service token is insufficient. |
-| `proposers` | Include the person in `readers` and require effective GitHub write or admin permission. This identifies eligibility for a future [reviewed proposal](https://github.com/thorsten-reitz/software-factory/issues/135). The watch cannot edit files. |
+| `proposers` | Include the person in `readers` and require effective GitHub write or admin permission. This allows private corrections in the [notebook](context-notebook.md). A [reviewed proposal](context-proposals.md) needs a separate publication App. The watch cannot edit files. |
 
 For an enrolled build repository, the active map must link the repository to a project. The person also needs permission in **every** linked project. An auditor in any of them cannot propose changes. After linking a project, verify both source and target permissions again before reusing a passage. The ordinary [Workbench source checks](../runner/workbench-source-policy.ts) and policy gates still apply.
 

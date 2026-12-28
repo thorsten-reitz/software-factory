@@ -21,6 +21,14 @@ export function watchFileId(binding: string, path: string) {
   return fingerprint(["context-file/v1", binding, path]);
 }
 
+// Shared by exact reads and the bounded notebook scan. Seal only the
+// canonical fields of an inspected file, never additional caller input.
+export function passageReference(secret: string, pin: WatchPin, digest: string): PassageRef {
+  const { id, binding, commit, path, start, end } = pin;
+  const fields = { id, binding, commit, path, start, end, digest };
+  return { ...fields, seal: watchSignature(secret, "passage", fields) };
+}
+
 // A cached #228 search or citation still needs a live binding at every
 // policy check, in addition to the provider's own current ACL and evidence.
 export function currentWatchFile(cfg: Config, actor: string, pin: SourcePin) {
@@ -49,10 +57,8 @@ export async function watchedPassage(cfg: Config, reader: WatchReader, secret: s
       !["current", "updated"].includes(state.health)) return;
   const full = state.target.root ? state.target.root + "/" + path : path;
   if (!underRoot(full, state.target.root)) return;
-  const fields = { id, binding, commit, path, start, end };
-  const seal = (digest: string) => watchSignature(secret, "passage", { ...fields, digest });
   if (isRef) {
-    if (!matchesSignature(pin.seal, seal(pin.digest))) return;
+    if (!matchesSignature(pin.seal, passageReference(secret, pin, pin.digest).seal)) return;
   } else if (commit !== state.commit && !state.history.includes(commit)) return;
 
   function current() {
@@ -76,7 +82,7 @@ export async function watchedPassage(cfg: Config, reader: WatchReader, secret: s
   const { digest } = doc;
   if (isRef && digest !== pin.digest) return;
   const text = start === undefined && end === undefined ? doc.text : doc.read(start, end);
-  const reference: PassageRef = { ...fields, digest, seal: seal(digest) };
+  const reference = passageReference(secret, pin, digest);
   return { text, path, commit, reference,
     // The reviewed #228 host must resolve the exact tree entry, principal
     // and service grants, handling, uses and #133 evidence independently.

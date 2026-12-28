@@ -5,8 +5,9 @@ import { isDeepStrictEqual } from "node:util";
 import { blobOf } from "./archive-files.ts";
 import { currentConfig, type Config } from "./config.ts";
 import {
-  checkContextSources, listed, validWatchTarget, watchPath, type ContextSource, type WatchReader,
+  checkContextSources, listed, validWatchTarget, watchPath, type ContextSource,
 } from "./context-watch.ts";
+import type { NotebookReader } from "./context-notebook.ts";
 import { AppAccessError, appTokenIssuer, revokeInstallationToken } from "./github-app.ts";
 import { GITHUB_LOGIN } from "./issues.ts";
 import { sourceContent, underRoot } from "./workbench-source-content.ts";
@@ -97,10 +98,11 @@ async function access<T>(cfg: Config, source: ContextSource, fetcher: typeof fet
 
 // Contents may dereference symlinks. Follow immutable tree IDs, visiting
 // only the path's ancestors and never recursing into unrelated subtrees.
-async function entry(get: Get, commit: string, path: string) {
+export async function entry(get: Get, commit: string, path: string) {
   const revision = await get("/git/commits/" + commit);
   requireRead(revision?.sha === commit && sha(revision.tree?.sha));
   let id = revision.tree.sha;
+  if (!path) return { sha: id, type: "tree", mode: "040000" };
   const parts = path.split("/");
   for (const [index, part] of parts.entries()) {
     const tree = await get("/git/trees/" + id);
@@ -117,7 +119,19 @@ async function entry(get: Get, commit: string, path: string) {
   throw new Missing();
 }
 
-export function githubWatchReader(cfg: Config, fetcher = fetch): WatchReader {
+function markdownFile(file: any) {
+  return file.type === "blob" && ["100644", "100755"].includes(file.mode) && sha(file.sha) &&
+    Number.isSafeInteger(file.size) && file.size > 0 && file.size <= 256 * 1024;
+}
+
+async function readBlob(get: Get, file: any, path: string) {
+  requireRead(markdownFile(file));
+  const bytes = await get("/git/blobs/" + file.sha, true);
+  requireRead(bytes.length === file.size && blobOf(bytes) === file.sha);
+  return sourceContent({ kind: "file", path, mode: file.mode, bytes }).text;
+}
+
+export function githubWatchReader(cfg: Config, fetcher = fetch): NotebookReader {
   return {
     async permission(source, login) {
       try {
@@ -165,15 +179,67 @@ export function githubWatchReader(cfg: Config, fetcher = fetch): WatchReader {
         const key = target.root ? target.root + "/" + path : path;
         requireRead(validWatchTarget(source, target) && sha(commit) && watchPath(path) &&
           underRoot(key, target.root) && /\.(md|markdown)$/i.test(path));
-        return await access(cfg, source, fetcher, async get => {
-          const file = await entry(get, commit, key);
-          requireRead(file.type === "blob" && ["100644", "100755"].includes(file.mode) &&
-            Number.isSafeInteger(file.size) && file.size > 0 && file.size <= 256 * 1024);
-          const bytes = await get("/git/blobs/" + file.sha, true);
-          requireRead(bytes.length === file.size && blobOf(bytes) === file.sha);
-          return sourceContent({ kind: "file", path: key, mode: file.mode, bytes }).text;
-        });
+        return await access(cfg, source, fetcher, async get => readBlob(get, await entry(get, commit, key), key));
       } catch { return; }
+    },
+    // Inspect only the already authorised subtree at this immutable head.
+    // A single short-lived read token covers this bounded batch. Neither
+    // blob bytes nor the GitHub response survive the notebook request.
+    async list(source, target, commit, limit = 16) {
+      requireRead(validWatchTarget(source, target) && sha(commit) && Number.isInteger(limit) && limit > 0 && limit <= 16);
+      return access(cfg, source, fetcher, async get => {
+        const root = await entry(get, commit, target.root);
+        requireRead(root.type === "tree" && root.mode === "040000");
+        const tree = await get("/git/trees/" + root.sha + "?recursive=1");
+        requireRead(tree?.sha === root.sha && tree.truncated === false && Array.isArray(tree.tree));
+        const entries = new Map<string, any>();
+        for (const row of tree.tree) {
+          requireRead(typeof row?.path === "string" && !entries.has(row.path));
+          entries.set(row.path, row);
+        }
+        const full = (path: string) => target.root ? target.root + "/" + path : path;
+        const paths: string[] = [];
+        let partial = false;
+        for (const [path, file] of entries) {
+          if (!/\.(md|markdown)$/i.test(path) || file.type === "tree") continue;
+          if (!underRoot(full(path), target.root) || !markdownFile(file)) {
+            partial = true;
+            continue;
+          }
+          // A symlink or submodule is never an ancestor, even if a
+          // malformed response also claims there are files below it.
+          for (let i = path.indexOf("/"); i >= 0; i = path.indexOf("/", i + 1)) {
+            const parent = entries.get(path.slice(0, i));
+            requireRead(parent?.type === "tree" && parent.mode === "040000" && sha(parent.sha));
+          }
+          paths.push(path);
+        }
+        paths.sort((a, b) => Number(b === "README.md") - Number(a === "README.md") || (a < b ? -1 : a > b ? 1 : 0));
+        if (paths.length > limit) partial = true;
+        const selected = paths.slice(0, limit);
+        const contents = new Map<string, string>(), changes = new Map<string, string>();
+        for (let i = 0; i < selected.length; i += 4) {
+          await Promise.all(selected.slice(i, i + 4).map(async path => {
+            try {
+              contents.set(path, await readBlob(get, entries.get(path), full(path)));
+            } catch (e) {
+              if (e instanceof Revoked) throw e;
+              partial = true;
+              return;
+            }
+            try {
+              const history = await get("/commits?sha=" + commit + "&path=" + encodeURIComponent(full(path)) + "&per_page=1");
+              const date = history?.[0]?.commit?.committer?.date;
+              if (typeof date === "string" && Number.isFinite(Date.parse(date)))
+                changes.set(path, new Date(date).toISOString());
+            } catch (e) {
+              if (e instanceof Revoked) throw e;
+              // The commit pin still identifies the inspected revision.
+            }
+          }));
+        }
+        return { paths: selected, contents, changes, partial };
+      });
     },
   };
 }

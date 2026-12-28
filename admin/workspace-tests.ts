@@ -271,7 +271,9 @@ test("workspace navigation keeps one authorised project across views, language a
       assert.ok(html.includes(selected));
       assert.match(html, /Other scope <code>sample-b<\/code>/);
       assert.doesNotMatch(html, /private-item|private-query/);
-      const urls = [...html.matchAll(/href="(\/workspace\?[^"]+)"/g)].map(match =>
+      // Offering links are scoped to their own card. Global navigation
+      // and language/theme switches preserve the selected project.
+      const urls = [...html.matchAll(/href="(\/workspace\?[^"#]+)"/g)].map(match =>
         new URL(match[1].replaceAll("&amp;", "&"), "https://factory.example.org"));
       assert.equal(urls.length, 5);
       assert.equal((html.match(/data-work-preference/g) ?? []).length, 2);
@@ -292,7 +294,11 @@ test("workspace navigation keeps one authorised project across views, language a
     for (const view of ["projects", "context", "work"]) {
       const html = await open(view, query);
       assert.notEqual(scope(html), before);
-      assert.doesNotMatch(html, /sample-b|Other scope|bad&quot;key|amp;project=|Selected project/);
+      assert.doesNotMatch(html, /sample-b|Other scope|bad&quot;key|Selected project/);
+      for (const match of html.matchAll(/href="([^"]*amp;project=[^"]*)"/g)) {
+        assert.equal(view, "projects");
+        assert.match(match[1], /^\/workspace\?view=context&amp;project=sample-a#offering-[\w.-]+$/);
+      }
     }
   }
 });

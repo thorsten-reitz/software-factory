@@ -1,0 +1,67 @@
+import assert from "node:assert/strict";
+import { test } from "node:test";
+import { browserState, options, reviewControl, walkthrough } from "./workspace-browser-fixture.ts";
+
+const control = (key: string) => '#notebook [data-book="' + key + '"]';
+for (const [lang,theme] of [["en","light"],["de","navy"]]) {
+  test("#135 find, question, compare and propose at 200% (" + lang + ")", options, async t => {
+    const page = await walkthrough(t,"workspace-notebook-demo.ts","0","owner");
+    const { wait, evaluate, navigate, url, insertText, tabTo, click } = page;
+    const use = reviewControl(page,lang === "de"), field = lang === "de" ? tabTo : click;
+    const press = (key: string) => use(control(key));
+    const text = () => evaluate('document.getElementById("notebook").innerText');
+    const fits = async () => assert.ok(await evaluate('Array.from(document.querySelectorAll("#notebook,.book-grid,#notebook .watch-card"))' +
+      '.every(n => n.scrollWidth <= n.clientWidth + 1)'));
+    await navigate(url + "?view=context&lang=" + lang + "&theme=" + theme + "#notebook");
+    await wait(control("find"));
+    assert.deepEqual(await evaluate('[document.documentElement.lang,document.documentElement.dataset.theme]'),[lang,theme]);
+    assert.equal(await evaluate('document.documentElement.style.fontSize = "200%", getComputedStyle(document.documentElement).fontSize'),"32px");
+    assert.ok(await evaluate('matchMedia("(prefers-reduced-motion: reduce)").matches'));
+    await fits();
+    await field('#notebook input[name=search]');
+    await insertText("endpoints");
+    await press("find");
+    await wait(control("open"));
+    assert.equal(await evaluate('document.querySelectorAll(".book-option").length'),1);
+    await press("open");
+    await wait(".notebook-ask summary");
+    await use(".notebook-ask summary");
+    await field('.notebook-ask .ask-fields:not([hidden]) > label [name=question]');
+    await insertText("Which road connectivity checks already exist?");
+    await use('[data-ask=ask]:enabled');
+    await use('[data-ask=inspect]');
+    await wait(".notebook-ask pre:focus");
+    assert.match(await text(),/Check endpoints/);
+    await use('[data-ask=back]');
+    await press("compare");
+    await wait(control("flag"));
+    const compared = await text();
+    assert.match(compared,/Link–node geometry/);
+    assert.match(compared,/Count components/);
+    assert.match(compared,lang === "en" ? /Approved/ : /Genehmigt/);
+    assert.match(compared,lang === "en" ? /Draft/ : /Entwurf/);
+    await fits();
+    await press("flag");
+    await wait(control("task"));
+    await press("task");
+    await press("edit");
+    await field("#notebook textarea[name=text]");
+    await insertText("Road components\n");
+    await field("#notebook textarea[name=reason]");
+    await insertText("Separate topology from connectivity");
+    await press("save");
+    await wait(control("review") + ":enabled");
+    await page.reload();
+    await wait(control("review") + ":enabled");
+    assert.match(await evaluate('document.querySelector("#notebook textarea[name=text]").value'),/Road components/);
+    await press("review");
+    await wait(control("confirm"));
+    assert.match(await text(),/Separate topology/);
+    await fits();
+    await press("confirm");
+    await wait("#notebook [data-proposal]");
+    assert.match(await evaluate('document.querySelector("#notebook [data-proposal]").dataset.proposal'),/requested|created/);
+    assert.doesNotMatch(await evaluate(browserState),/components|approved\.md|off-demo|connectivity/);
+    assert.equal(await evaluate('window.dispatchEvent(new Event("session-unavailable")), document.getElementById("notebook").textContent'),"");
+  });
+}

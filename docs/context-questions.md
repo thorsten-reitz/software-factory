@@ -1,0 +1,22 @@
+# Compare a requirement with project evidence
+
+Open a [watched Markdown document](context-watches.md) in **Common Context**. Choose **Ask about these passages**. A comparison searches both documents. Try the question “Which road connectivity checks already exist?”
+
+**Find evidence** runs a local search on the factory host. It quotes matching lines and labels requirements and implementation material separately. The result cannot establish the absence of a check. Choose **Inspect passage** to reopen the source in place at its exact revision and UTF-8 byte range. The range includes the start and excludes the end. Use **Return to citation** to keep your place. If access changes, reopen the document and check the available evidence again.
+
+For example, one rule might require each road link to end at a node within a metre. Two disjoint loops can meet that requirement. Look for a separate check that traverses the graph or counts components before deciding what the network test covers.
+
+## Work before an issue exists
+
+1. Without a project, leave **These passages only** selected. The question stays on the factory host. A permitted lead can [start a project](project-setup.md) with the source reference. This step grants no assistant access. A local wording suggestion uses only your new decision and example. You can inspect the Markdown before inserting it into a correction. Saving, reviewing and requesting a correction are separate actions.
+2. Select a linked project to recheck the source and target. Ask again to include permitted implementation evidence. Where a separately registered [Workbench conversation](workbench-conversation.md) is available, open it to review its scope and ask the live or test assistant there. The link does not send your question or copy any text. Live dispatch still requires an existing saved Workbench issue. Comparing evidence and keeping a private decision require no issue.
+3. Record the decision and expected result. For example, report the number of connected components. With two loops expect two components. After adding a bridge expect one. Choose **Save private draft**. Return through the same pinned source revisions and project to recover the saved version. A changed or revoked contributor can withhold the draft. If a save response is lost, reopen the saved version before retrying.
+4. Choose **Check specification transfer**. This checks eligibility for [#137](https://github.com/thorsten-reitz/software-factory/issues/137). A refused or missing release leaves the draft private and the source unchanged. A successful check does not create a specification, issue or PR. The specification service will have to recheck the exact version and destination. Keep any correction of the original context separate.
+
+## Host integration and verification
+
+Optionally register `QueueSources.notebook(actor, project, revision)` with a read-only [#228 source host](workbench-sources.md). Resolve the current project generation, user, service grants, policy evidence, watch IDs, approved resources, audience and target on every request. Without a host the local reader can still search watched text and save private decisions. Implementation search tries up to two literal keywords in the reviewed plan and returns at most four file passages. Only current, citable material may appear. The reviewed watch must match the exact observed source identity and revision for live use. Register `QueueSources.conversation` independently.
+
+`notebookDecision` in [the scoped endpoint](../admin/workspace-notebook-ask.ts) resolves the latest version for an authenticated actor, project generation and ordered passage references. It rechecks original and retained contributors, including the watched files, for handover. The trusted host must supply an unexpired release for the exact `context-to-specification/v1` binding over the reviewed plan and saved version, with matching handling and audience. Keep this permission separate from model and repository grants. No service should infer permission from a successful browser check.
+
+Deploy the admin and runner together. Rehearse with `node --test runner/notebook-ask.test.ts` on Node 24. The synthetic test uses a separate watch, two pinned implementation files, private versions, restricted transfers and a registered #231 test conversation. It makes no external calls. Keep the [protected history](action-history.md), witness and private Workbench checkpoints together. Disable the optional host registrations before a rollback and retain all three stores.

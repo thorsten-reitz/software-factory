@@ -203,3 +203,52 @@ test("#173 read only an in-root regular Markdown blob at the exact observed comm
     assert.equal(await document(), undefined);
   }
 });
+
+test("#135 batch discovery stays below the pinned directory and uses a single read grant", async t => {
+  const { source, reader, calls, routes, state } = fixture(t);
+  const rootId = state.tree.tree[1].sha;
+  const nested = "decisions/" + file;
+  const item = blob(Buffer.from(text));
+  const subtree = {
+    sha: rootId, truncated: false, tree: [
+      { path: "decisions", mode: "040000", type: "tree", sha: "4".repeat(40) },
+      { ...item, path: nested },
+      { ...item, path: "link.md", mode: "120000" },
+      { ...item, path: "../outside.md" },
+      { ...item, path: "keys.pem.md" },
+      { ...item, path: "README.txt" },
+    ],
+  };
+  routes.set("/git/trees/" + rootId + "?recursive=1", () => Response.json(subtree));
+  const changed = "2026-02-02T12:00:00.000Z";
+  routes.set("/commits?sha=" + commit + "&path=" + encodeURIComponent(root + "/" + nested) + "&per_page=1",
+    () => Response.json([{ commit: { committer: { date: changed } } }]));
+  const batch = await reader.list!(source, target, commit);
+  assert.deepEqual(batch.paths, [nested]);
+  assert.equal(batch.contents?.get(nested), text);
+  assert.equal(batch.changes?.get(nested), changed);
+  assert.equal(batch.partial, true);
+  assert.equal(calls.filter(c => c.includes("/git/blobs/")).length, 1);
+  assert.equal(calls.filter(c => c === "DELETE /installation/token").length, 1);
+  assert.ok(calls.every(c => !c.includes("ref/heads") && !c.includes("outside.md")));
+  subtree.tree.push({ ...item, path: "README.md" });
+  assert.deepEqual((await reader.list!(source, target, commit, 1)).paths, ["README.md"]);
+  subtree.truncated = true;
+  await assert.rejects(reader.list!(source, target, commit));
+  subtree.truncated = false;
+  subtree.tree[0].mode = "120000";
+  await assert.rejects(reader.list!(source, target, commit));
+  await assert.rejects(reader.list!(source, { ...target, root: "" }, commit));
+  await assert.rejects(reader.list!(source, target, "HEAD"));
+});
+
+test("#135 file discovery at a repository root rejects replaced blob contents", async t => {
+  const { source, reader, routes, state } = fixture(t);
+  routes.set("/git/trees/" + tree + "?recursive=1", () =>
+    Response.json({ sha: tree, truncated: false, tree: [blob(Buffer.from(text))] }));
+  state.bytes = Buffer.alloc(Buffer.byteLength(text), 65);
+  delete source.root;
+  const batch = await reader.list!(source, { branch, root: "" }, commit);
+  assert.equal(batch.contents?.size, 0);
+  assert.equal(batch.partial, true);
+});
