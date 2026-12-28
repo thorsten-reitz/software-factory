@@ -66,14 +66,18 @@ function archived(cfg: Host, id: string): Activation {
 // an uninterrupted run of the same organisation and project identifies the
 // same plans. One walk per active revision, regardless of the number of plans.
 // Cache identity only, never roles or other authorisation facts.
-let generations: { dir: string; revision: string; ids: ReadonlyMap<string, string> } | undefined;
-export function projectGenerations(cfg: Host, revision: string): ReadonlyMap<string, string> {
+type Generations = { dir: string; revision: string; ids: ReadonlyMap<string, string> };
+const cache = new Map<"project" | "context", Generations>();
+function namedGenerations(cfg: Host, revision: string, kind: "project" | "context"): ReadonlyMap<string, string> {
   const dir = directory(cfg);
+  const generations = cache.get(kind);
   if (generations?.revision === revision && generations.dir === dir) return generations.ids;
   let record = readRecord(activePath(cfg), cfg.repos);
   if (record.revision !== revision) throw new Error("Workspace changed");
   const org = record.map.organisation.id;
-  const pending = new Set(record.map.projects.map(p => p.id));
+  const names = (map: WorkspaceMap) => new Set((kind === "project" ? map.projects :
+    [map.organisation, ...map.offerings]).map(p => p.id));
+  const pending = names(record.map);
   const ids = new Map<string, string>();
   const seen = new Set([revision]);
   while (record.previous && pending.size) {
@@ -81,9 +85,9 @@ export function projectGenerations(cfg: Host, revision: string): ReadonlyMap<str
     seen.add(record.previous);
     const before = archived(cfg, record.previous);
     if (before.map.organisation.id !== org) break;
-    const projects = new Set(before.map.projects.map(p => p.id));
+    const previous = names(before.map);
     for (const id of pending) {
-      if (!projects.has(id)) {
+      if (!previous.has(id)) {
         ids.set(id, record.revision);
         pending.delete(id);
       }
@@ -91,9 +95,12 @@ export function projectGenerations(cfg: Host, revision: string): ReadonlyMap<str
     record = before;
   }
   for (const id of pending) ids.set(id, record.revision);
-  generations = { dir, revision, ids };
+  cache.set(kind, { dir, revision, ids });
   return ids;
 }
+
+export const projectGenerations = (cfg: Host, revision: string) => namedGenerations(cfg, revision, "project");
+export const contextGenerations = (cfg: Host, revision: string) => namedGenerations(cfg, revision, "context");
 
 function writeRecord(path: string, record: Activation) {
   const tmp = path + "." + randomUUID() + ".tmp";

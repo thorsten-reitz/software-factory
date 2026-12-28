@@ -1,10 +1,10 @@
 // Account defaults only. The selected project explains inheritance and never
 // determines which account is updated. No runner or console action is issued.
 import type { Config } from "../runner/config.ts";
-import { workspaceAccess } from "./workspace-access.ts";
+import { workspaceShellAccess } from "./workspace-access.ts";
 import { readPreferences, writePreference, type PreferenceKey } from "./workspace-preferences.ts";
 
-type Member = NonNullable<ReturnType<typeof workspaceAccess>>;
+type Member = NonNullable<ReturnType<typeof workspaceShellAccess>>;
 type Protection = {
   secret: (cfg: Config) => string;
   token: (secret: string, login: string) => string;
@@ -51,7 +51,7 @@ export async function preferenceRequest(current: () => Config, req: Request, par
     // synchronously. A delayed upload cannot extend a superseded membership.
     const change = write ? await readChange(req).catch(() => undefined) : undefined;
     const cfg = current();
-    const member = workspaceAccess(cfg, req);
+    const member = workspaceShellAccess(cfg, req);
     if (!member) return denied;
     const { login, revision } = member;
     if (params.get("revision") !== revision) return fail(409, "scope-changed");

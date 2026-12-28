@@ -2,6 +2,7 @@ import { validExecution, type AgentMandate } from "./agent-mandates.ts";
 import type { PolicySource } from "./security-manifest.ts";
 import { createPublicKey } from "node:crypto";
 import type { GitHubAppConfig } from "./github-app.ts";
+import type { ContextSource } from "./context-watch.ts";
 import type { InfisicalConfig } from "./credentials.ts";
 // Software Factory – Runner: Konfiguration (config.json), gemeinsame Typen und Pfade
 
@@ -70,6 +71,8 @@ export function historyDays(value: unknown): number {
 }
 
 export type Config = {
+  /** Optional, limited project registration authority. Checked at the setup boundary. */
+  projectSetup?: import("./project-setup-types.ts").ProjectSetup;
   /** Private protected action receipts only. Zero means keep indefinitely. */
   actionHistoryDays?: number;
   agentExecution?: { deployment: "test" | "staging" | "production"; target: string; mandates: AgentMandate[] };
@@ -78,6 +81,13 @@ export type Config = {
   securityProfiles?: SecurityProfiles;
   enforcePolicies?: EnforcePolicies;
   policySources?: Record<string, PolicySource>;
+  /** Independent read-only catalogue. Validate at the watch boundary so an invalid
+   * context reader never disables unrelated jobs or makes a project grant. */
+  contextSources?: Record<string, ContextSource>;
+  /** Optional, separate runner-only publication App per reviewed watch. */
+  contextProposals?: Record<string, GitHubAppConfig>;
+  /** Independent, opt-in specification review. No issue creation or job permissions. */
+  featureRepositories?: Record<string, { repoId: string; proposers: string[]; app: GitHubAppConfig }>;
   /** Host-owned authentication policy, indexed by GitHub owner. */
   githubApps?: Record<string, GitHubAppConfig>;
   infisical?: InfisicalConfig;

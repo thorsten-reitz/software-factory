@@ -77,9 +77,18 @@ function fixture() {
     const { iss } = JSON.parse(Buffer.from(payload, "base64url").toString());
     const [owner, app] = owners.find(([, candidate]) => candidate.appId === Number(iss))!;
     assert.ok(verify("RSA-SHA256", Buffer.from(`${header}.${payload}`), activeKeys.get(owner)!.publicKey, Buffer.from(signature, "base64url")));
+    const personal = owner === "thorsten-reitz";
+    if (p === "/app/installations/" + app.installationId) return Response.json({
+      id: app.installationId, app_id: app.appId, app_slug: app.slug, account: { login: owner, type: personal ? "User" : "Organization" },
+    });
     if (p.endsWith("/access_tokens")) {
       assert.equal(p, `/app/installations/${app.installationId}/access_tokens`);
       const body = JSON.parse(String(init.body));
+      if (!body.repositories) {
+        assert.deepEqual(body, { permissions: personal ? { contents: "read" } : { contents: "read", members: "read" } });
+        return Response.json({ token: `preview-${owner}-${++mints}`, expires_at: new Date(now + 60 * 60_000).toISOString(),
+          permissions: { metadata: "read", ...body.permissions, ...widened }, repository_selection: "all" });
+      }
       assert.deepEqual(body.repositories, ["sample"]);
       assert.deepEqual(Object.keys(body).filter((k) => k !== "permissions"), ["repositories"]);
       const granted = body.permissions ? { metadata: "read", ...body.permissions, ...widened } : undefined;
@@ -102,6 +111,23 @@ function fixture() {
     advance: (minutes: number) => { now += minutes * 60_000; },
     rotate: (owner: string) => activeKeys.set(owner, rotatedKey) };
 }
+
+test("a project owner preview can only mint fresh read tokens, with Members read for organisations", async () => {
+  const { issuer, widened, deleted } = fixture();
+  const cfg = { githubApps, infisical };
+  for (const owner of ["thorsten-reitz", "wetransform"]) {
+    const auth = await issuer(cfg, owner, false, "project-owner-read");
+    assert.ok(auth?.token.startsWith("preview-" + owner));
+    assert.notEqual((await issuer(cfg, owner, false, "project-owner-read"))?.token, auth.token);
+    await assert.rejects(issuer(cfg, owner + "/sample", true, "project-owner-read"), /expected a project owner/);
+  }
+  for (const key of ["administration", "metadata", "members"]) {
+    widened[key] = "write";
+    await assert.rejects(issuer(cfg, "wetransform", true, "project-owner-read"), /permissions/);
+    delete widened[key];
+  }
+  assert.equal(deleted.length, 3);
+});
 
 test("same repository name across three owners uses only the matching key and installation", async () => {
   const { issuer, paths } = fixture();

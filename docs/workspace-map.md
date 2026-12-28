@@ -1,12 +1,14 @@
 # Review and activate a workspace map
 
-The factory host holds the authoritative copy of project memberships. The authoring repository can be offline. Only a host maintainer can inspect the complete map or activate a change. The browser has no grant editor or activation endpoint.
+The factory host holds the authoritative copy of project memberships. The authoring repository can be offline. Only a host maintainer can inspect the complete map. A configured lead can [request project setup](project-setup.md) within a reviewed scope. The host checks and activates each request. The browser has no general grant editor or activation endpoint.
 
 For experiments, include [reviewed project facts](experiment-baselines.md) in the host map. These facts do not grant access.
 
 Run `sudo factory-admin workspace routes` before and after a map change to compare [Workbench assistance and engineering](workbench-routing.md), even before the first activation. The private report lists each repository's current route and identifies those running under observation that enforcing policy would hold.
 
 Use [delivery plans](project-deliveries.md) to describe a release or outcome in an existing project. Editing a plan leaves the reviewed map and policy adoption unchanged.
+
+Use [Common Context watches](context-watches.md) to connect a reviewed Markdown source to the organisation or an offering. Explicitly authorised readers and maintainers can open Common Context before a project exists. The watch does not enrol repositories or grant project access.
 
 ## Try the synthetic example
 
@@ -102,7 +104,7 @@ Before rolling back to a version that predates these optional map fields, activa
 
 ## Use My Work
 
-Open `/workspace` as a project member. Operators still land in the console at `/` and need their own project grant to switch to the workspace.
+Open `/workspace` as a project member. Operators still land in the console at `/` and need their own project grant to see project work.
 
 **Decisions** combines eligible work across every permitted project. The default order is incidents and critical failures, clarifications, failed or interrupted work, reviews, then routine dependency updates. Older decisions come first within each priority. A confirmed clarification answer can resume work. My Work cannot change assignments.
 

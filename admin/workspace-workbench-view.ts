@@ -237,6 +237,12 @@ export const WORKBENCH_JS = `
     stay.hidden = true;
     const clean = () => !busy && !error && !draft.review && !unsavedDocument() && !draft.dirtyContext?.();
     const experiments = experimentPanel({selection,live,draft,connections,clean,reconcile,documentState:() => data});
+    const projectSetup = window.workspaceSetup?.start(() => ({document:id, version:data.document.version}));
+    if (projectSetup) {
+      projectSetup.className = "workbench-button";
+      projectSetup.disabled = true;
+      context.append(projectSetup);
+    }
     center.append(bar, stale, conflict, editor, meta, hint, experiments, versions);
     grid.append(context, center, assistant);
     body.append(heading, title, stay, grid);
@@ -424,6 +430,7 @@ export const WORKBENCH_JS = `
       retry.hidden = busy || !error || (data && !draft.pending);
       save.hidden = data && !data.editable;
       save.disabled = large || (mode !== "dirty" && error !== x.rejected);
+      if (projectSetup) projectSetup.disabled = !data?.document.version || !clean() || item.sourceRevision !== data.sourceRevision;
       syncAssistant();
       experiments.sync();
     }

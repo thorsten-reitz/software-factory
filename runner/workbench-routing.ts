@@ -4,11 +4,11 @@ import { workspacePrincipal } from "../admin/workspace-access.ts";
 import { uuid, validRevision, validSource } from "../admin/workspace-contribution-store.ts";
 import type { DocumentIdentity } from "../admin/workspace-document-store.ts";
 import { projectGenerations } from "../admin/workspace-store.ts";
-import { legacyGate } from "./agent-gate.ts";
+import { engineeringRoute } from "./agent-gate.ts";
 import { handoverHeld } from "./handover-store.ts";
 import { validExecution } from "./agent-mandates.ts";
 import { agentRoutes } from "./agent-routes.ts";
-import { currentConfig, isPaused, type Config } from "./config.ts";
+import { currentConfig, type Config } from "./config.ts";
 import { sessionReadable } from "./execution-scope.ts";
 import { getState, GITHUB_LOGIN } from "./issues.ts";
 import { fingerprint } from "./security-action-storage.ts";
@@ -96,14 +96,7 @@ export function assistanceStatus(snapshot: Config, catalogue?: AssistantCatalogu
 // Project views describe independent submissions. The Workbench can also
 // account for a currently reserved or interrupted attempt on this issue.
 export function engineeringStatus(snapshot: Config, repo: string, session?: string) {
-  try {
-    const cfg = currentConfig(snapshot);
-    if (!cfg.repos.includes(repo)) return { mode: "held", reason: "detached" } as const;
-    const gate = legacyGate(cfg, repo, session);
-    if (!gate.allowed) return { mode: gate.reason === "unavailable" ? "unavailable" : "held", reason: gate.reason } as const;
-    if (isPaused(cfg, repo)) return { mode: "held", reason: "paused" } as const;
-    return { mode: "legacy", reason: gate.reason } as const;
-  } catch { return { mode: "unavailable", reason: "unavailable" } as const; }
+  return engineeringRoute(snapshot, repo, session);
 }
 
 export function itemEngineering(cfg: Config, repo: string, item: DocumentIdentity, memberships: string[]) {
