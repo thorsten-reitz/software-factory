@@ -12,7 +12,7 @@ import { derivativeRecord, sourceRecord, sourceRef } from "./security-provenance
 import { policyWorkItem } from "./security-work-item.ts";
 import { handoverRecords, type HandoverHost } from "./supervised-handover.ts";
 
-export function handoverFixture(t: TestContext) {
+export function handoverFixture(t: TestContext, head = "a".repeat(40), grantRevision = "access-1") {
   const f = adoptionFixture(t);
   const cfg = { ...f.cfg, allowedUsers: ["owner"], policySources: {}, securityProfiles: { mode: "foss" as const },
     agentExecution: { deployment: "staging" as const, target: "off-east", mandates: [] } };
@@ -23,7 +23,7 @@ export function handoverFixture(t: TestContext) {
     owner: scope.login, name: "PRIVATE_DELIVERY", criteria: [{ id: randomUUID(), text: "Check roads", human: true }],
   }, () => {}).delivery;
   const content = "Report disconnected road components.";
-  const head = "a".repeat(40), audience = "public", grantRevision = "access-1";
+  const audience = "public";
   const base = { authority: "off-source", scope: { repo, issue: work, projects }, revision: head,
     handling: { categories: ["synthetic" as const], obligations: [], audiences: ["workspace", audience],
       destinations: ["delivery", "github-issues"] } };

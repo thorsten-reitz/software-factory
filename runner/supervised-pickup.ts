@@ -145,7 +145,17 @@ function owned(host: PickupHost, lease: Lease) {
   const q = queue(s.cfg), job = q.latest(s.origin.handover);
   if (!job || !active(job) || !same(job, s) || !job.owner || job.owner.until <= Date.now() ||
       job.owner.key !== fingerprint(lease.token) || fingerprint(job.execution) !== fingerprint(lease.execution)) return;
-  return { cfg: s.cfg, q, job };
+  return { cfg: s.cfg, q, job, worker: s.decision.worker };
+}
+
+// Host-only capability check. A view, session id or expired lease cannot
+// authorise a checkout, even if the recording is still using a slot.
+export function runningPickup(host: PickupHost, lease: Lease) {
+  const state = owned(host, lease);
+  if (!state) return;
+  const { cfg, job, worker } = state;
+  if (!job.started || pause(cfg, job) || !enrolled(cfg, job)) return;
+  return { cfg, origin: job.origin, worker, until: job.owner!.until };
 }
 
 // Enrol through the same witnessed session boundary as #182. Even a fresh
