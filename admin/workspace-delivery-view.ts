@@ -286,6 +286,9 @@ export const DELIVERY_JS = `
     if (d.kind === "release" && d.state === "planned") parts.push(el("p", x.evidence, "delivery-evidence-hint"));
     const actions = row();
     if (permissions.includes("edit")) actions.append(button(x.edit, () => edit(d), "delivery-edit"));
+    if (d.state === "planned" && window.workspaceFeatures?.available(selected.project))
+      actions.append(button(lang === "de" ? "Spezifikation schreiben" : "Write specification",
+        () => window.workspaceFeatures.start(selected.project, d.id), "delivery-specification"));
     if (d.state === "completed" && permissions.includes("reopen")) {
       parts.push(el("p", x.again));
       actions.append(button(x.reopen, () => save(d, fields(d), true), "delivery-reopen"));

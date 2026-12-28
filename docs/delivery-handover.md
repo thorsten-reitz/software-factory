@@ -1,6 +1,6 @@
 # Follow a specification to its issue
 
-[PROJ-31 / #195](https://github.com/thorsten-reitz/software-factory/issues/195) implements the receiving side of handover. The OFF demo supplies a synthetic specification source and a recording service. The installed workspace continues to show [direct contributions](delivery-contributions.md) until a trusted producer is available. No live submission, editor or second specification catalogue is enabled.
+[PROJ-31 / #195](https://github.com/thorsten-reitz/software-factory/issues/195) implements the receiving side of handover. The OFF demo supplies a synthetic specification source and a recording service. The installed workspace continues to show [direct contributions](delivery-contributions.md) until a trusted producer is available. To start from a planned delivery, use **Write specification** in a [workspace enabled for feature review](feature-specifications.md).
 
 ## Try it locally
 
@@ -18,7 +18,7 @@ node scripts/workspace-delivery-demo.ts 0 contributor handover
 
 ## Contract for #134 and #137
 
-For the producer side, see [Reserve a supervised handover](supervised-handover.md). The #242 recorder exercises the reservation, publication race and confirmed link together.
+For the producer side, see [Hand a reviewed feature to the runner](feature-handover.md). The runner links the specification to its delivery once and [reserves the route](supervised-handover.md) before submission. A pending contribution has no verified issue yet.
 
 The host supplies the optional, read-only [HandoverProvider](../admin/workspace-handover.ts) through `QueueSources.handovers`. Use the [recording fixture](../admin/workspace-handover-fixture.ts) as the compatibility example. No browser request can register a provider, assert a result or supply a receipt.
 
@@ -30,7 +30,7 @@ The host supplies the optional, read-only [HandoverProvider](../admin/workspace-
 | `history(scope, item)` | Independently authorise the decision. Use [protected history](action-history.md) and the exact fields from `handoverBinding`. Only a retained observed result or verified reconciliation for this request and destination qualifies. Pending requests, approval alone, missing proof, damaged history or an expired receipt leave the specification unconfirmed. |
 | Destination | Recheck the permitted GitHub repository and typed issue using #194. Group exact lookups by repository. Never substitute a matching title, label, issue body or reused number. |
 
-The future producer owns validation, submission, request reconciliation and external disclosure. It must supply exact pinned versions on demand, including superseded ones. Reuse the contract tests against that adapter before connecting it. The delivery consumer has no submission method. Its only writes are local attribution changes. Editing, approval and execution stay with the original work item.
+The producer owns validation, submission, request reconciliation and external disclosure. It must supply exact pinned versions on demand, including superseded ones. Reuse the contract tests against that adapter before connecting it. The delivery consumer has no submission method. Its only writes are local attribution changes. Editing, approval and execution stay with the original work item.
 
 The [contribution API](delivery-contributions.md#interface-for-other-workspace-views) adds `specifications` for a provider-backed delivery. Use the existing POST with the selected opaque reference, source revision, plan revision, version and a fresh request ID. Direct and specification links have independent versions. A retry uses the same request ID. Changing the target on a retry is rejected. A specification reference can also select its linked deliveries with `GET /workspace/contributions?revision=<map>&project=<project>&ref=<ref>`.
 
@@ -43,7 +43,7 @@ node --test admin/main.test.ts
 node --test --test-name-pattern="#195" runner/workspace-security-browser.test.ts
 ```
 
-The service tests include two versions of the same work item, a delayed observation of R#4, duplicate and conflicting requests, independent loss of source and decision access, and replacement of the destination. The history test uses a temporary #183 witness and exercises expiry and damage. Linux Chrome tests exercise English and German, light and navy, keyboard and pointer at 200% text size. The demo uses no external writes. Live authorisation and execution tests in #130 D4 belong to #137 because this receiver performs neither action. The [operator boundary](decisions/admin-page-only-writes-requests.md) is unchanged.
+The service tests include two versions of the same work item, a delayed observation of R#4, duplicate and conflicting requests, independent loss of source and decision access, and replacement of the destination. The history test uses a temporary #183 witness and exercises expiry and damage. Linux Chrome tests exercise English and German, light and navy, keyboard and pointer at 200% text size. The demo uses no external writes. [The feature pilot](feature-specifications.md) exercises handover authority and recovery with a recording receiver. Live engineering remains part of [#225](https://github.com/thorsten-reitz/software-factory/issues/225). The [operator boundary](decisions/admin-page-only-writes-requests.md) is unchanged.
 
 Deploy normally with no new credentials, migration, backfill or history initialisation. Verify an existing direct issue link in both directions. With a recording provider, preserve `dataDir/workspace-specification-links` alongside the [existing delivery backups](delivery-contributions.md#rollout-and-recovery). This directory contains only attribution and retry metadata. Protect the producer's original sources and verified history separately under their own retention rules.
 

@@ -89,7 +89,15 @@ window.notebookAsk = (reference, offering, other, suggest) => {
     version = data.version; status.textContent = t.saved + " · " + version;
     prepare.hidden = false;
   }));
-  const prepare = button("prepare", () => request("prepare", () => { status.textContent = t.ready; }));
+  let binding;
+  const write = button("write", () => window.workspaceFeatures?.start(project.value,undefined,{version,references,binding}));
+  write.textContent = document.documentElement.lang === "de" ? "Spezifikation schreiben" : "Write specification";
+  write.hidden = true;
+  const prepare = button("prepare", () => request("prepare", data => {
+    status.textContent = t.ready;
+    binding = data.binding;
+    write.hidden = !binding || !window.workspaceFeatures?.available(project.value);
+  }));
   const reload = button("reload", () => refresh(true));
   const ask = button("ask", () => {
     clearAnswer();
@@ -121,7 +129,7 @@ window.notebookAsk = (reference, offering, other, suggest) => {
   panel.append(reload);
   reload.hidden = true;
   const privateNote = el("p", t.private), wording = fields();
-  notes.append(privateNote, save, prepare);
+  notes.append(privateNote, save, prepare, write);
   // An independent correction starts from local wording. Never import
   // restricted project evidence, a saved project decision or model output.
   const propose = button("suggest", () => {
@@ -136,7 +144,8 @@ window.notebookAsk = (reference, offering, other, suggest) => {
     propose.hidden = !!project.value;
     save.disabled = !proof || !decision.value.trim() || !example.value.trim();
     wording.replaceChildren();
-    prepare.hidden = true;
+    binding = undefined;
+    prepare.hidden = write.hidden = true;
   }
   function clearAnswer() {
     answer.replaceChildren(); notes.hidden = true; proof = undefined;

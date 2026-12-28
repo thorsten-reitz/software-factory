@@ -86,6 +86,8 @@ export type Config = {
   contextSources?: Record<string, ContextSource>;
   /** Optional, separate runner-only publication App per reviewed watch. */
   contextProposals?: Record<string, GitHubAppConfig>;
+  /** Independent, opt-in specification review. No issue creation or job permissions. */
+  featureRepositories?: Record<string, { repoId: string; proposers: string[]; app: GitHubAppConfig }>;
   /** Host-owned authentication policy, indexed by GitHub owner. */
   githubApps?: Record<string, GitHubAppConfig>;
   infisical?: InfisicalConfig;

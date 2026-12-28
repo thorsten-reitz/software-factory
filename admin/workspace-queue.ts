@@ -23,6 +23,7 @@ type Draft = {
   id: string; login: string; repo: string; issue?: number; title: string; updatedAt: string | null; editable: boolean;
 };
 export type QueueSources = {
+  features?: import("./workspace-feature-scope.ts").FeatureServices;
   // Registered, read-only engineering evidence. Never infer a supervised
   // handover from a branch name, label or GitHub's aggregate CI colour.
   prEvidence?(repo: string, number: number): PrSource | undefined;

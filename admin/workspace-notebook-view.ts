@@ -150,7 +150,10 @@ export const NOTEBOOK_JS = String.raw`
   function remember(ref, other, edit = false) {
     // Only opaque identifiers survive a reload. Resolve against the new
     // audience and projection, never against browser-cached document text.
-    try { history.replaceState({scope, book:ref?.seal, other:other?.seal, edit}, ""); } catch {}
+    try {
+      const feature = history.state?.scope === scope ? history.state.feature : undefined;
+      history.replaceState({scope, book:ref?.seal, other:other?.seal, edit, feature}, "");
+    } catch {}
   }
   async function request(body, paint, mutation = false) {
     if (!active() || sessionGuard.closed || document.hidden) return;
