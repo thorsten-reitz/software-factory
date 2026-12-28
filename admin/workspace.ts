@@ -8,6 +8,7 @@ import { WATCH_CSS } from "./workspace-watch-view.ts";
 import { NOTEBOOK_CSS } from "./workspace-notebook-view.ts";
 import { NOTEBOOK_ASK_CSS } from "./workspace-notebook-ask-view.ts";
 import { FEATURE_CSS } from "./workspace-feature-view.ts";
+import { REHEARSAL_CSS } from "./workspace-rehearsal-view.ts";
 import { SETUP_CSS } from "./workspace-setup-view.ts";
 import { workHtml, WORK_CSS } from "./workspace-work.ts";
 import { PREFERENCES_CSS, preferenceLabels } from "./workspace-preference-view.ts";
@@ -130,7 +131,7 @@ function projectsHtml(lang: Language, access: Access, reviews: Set<string>, setu
 
 export function workspaceHtml(login: string, operator: boolean, params: URLSearchParams, access: Access,
                               settings: (project?: string) => ReturnType<typeof preferenceState>, managed: string[] = [],
-                              setup = false, createProject = false, features: string[] = []): string {
+                              setup = false, createProject = false, features: string[] = [], rehearsals = false): string {
   const requested = params.getAll("project");
   const active = requested.length === 1 ? access.memberships.find(p => p.id === requested[0]) : undefined;
   const { preferences: prefs, preferencesUnavailable } = settings(active?.id);
@@ -173,6 +174,7 @@ export function workspaceHtml(login: string, operator: boolean, params: URLSearc
 <link rel="stylesheet" href="/workspace/style.css">
 <script src="/workspace/session.js" defer></script>
 <script src="/workspace/preferences.js" defer></script>
+${rehearsals && (hasWork || section === "projects") ? '<script src="/workspace/rehearsals.js" defer></script>' : ""}
 ${features.length && ["context","projects"].includes(section) ? `<script src="/workspace/features.js" data-projects="${h(JSON.stringify(features))}" defer></script>` : ""}
 ${setup && (section === "projects" || createProject) ? '<script src="/workspace/setup.js" defer></script>' : ""}
 ${hasWork || section === "projects" ? '<script src="/workspace/security.js" defer></script>' : ""}
@@ -278,6 +280,7 @@ ${WATCH_CSS}
 ${NOTEBOOK_CSS}
 ${NOTEBOOK_ASK_CSS}
 ${FEATURE_CSS}
+${REHEARSAL_CSS}
 ${SETUP_CSS}
 @media (max-width:48rem) {
   .layout { grid-template-columns:minmax(0,1fr) }

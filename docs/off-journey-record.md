@@ -1,5 +1,7 @@
 # Private OFF rehearsal record for 0.7-C
 
+The [shared release check](rehearsal-record.md) reads the private engineering attachment and keeps the human domain decision separate. Keep this template for checks without a registered reader.
+
 Copy this template into access-controlled operator storage outside the checkout and factory data directory. Use one record per candidate and target. For each row add UTC time, responsible person, exact candidate, observation and immutable private references. Leave missing, skipped or unverifiable observations **pending**. Mark superseded results **stale**. Preserve earlier assessments. Never copy customer data, credentials, prompts or raw logs into this record.
 
 | Check | Status | Observation and private references |

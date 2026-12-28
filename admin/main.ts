@@ -36,6 +36,9 @@ import { watchRequest } from "./workspace-watch-api.ts";
 import { WATCH_JS } from "./workspace-watch-view.ts";
 import { notebookRequest } from "./workspace-notebook-api.ts";
 import { featureRequest } from "./workspace-feature-api.ts";
+import { rehearsalRequest } from "./workspace-rehearsal-api.ts";
+import { REHEARSAL_JS } from "./workspace-rehearsal-view.ts";
+import { rehearsalEnabled } from "../runner/rehearsal-record.ts";
 import { targets } from "./workspace-feature-scope.ts";
 import { FEATURE_JS } from "./workspace-feature-view.ts";
 import { notebookAskRequest } from "./workspace-notebook-ask.ts";
@@ -837,6 +840,10 @@ export function createHandler(getConfig: (strict?: boolean) => Config, github = 
                               adoptionOptions?: AdoptionOptions, watches?: WatchReader, setup?: SetupServices) {
   return async (req: Request): Promise<Response> => {
     const url = new URL(req.url);
+    if (url.pathname === "/workspace/rehearsals") {
+      const out = await rehearsalRequest(() => getConfig(true), req, adminSecret);
+      return json(out.status, out.body);
+    }
     if (url.pathname === "/workspace/features") {
       const out = await featureRequest(() => getConfig(true), req, adminSecret, { queue, watches });
       return json(out.status, out.body);
@@ -878,7 +885,7 @@ export function createHandler(getConfig: (strict?: boolean) => Config, github = 
     }
     const home = req.method === "GET" && url.pathname === "/";
     const workspace = req.method === "GET" && ["/workspace", "/workspace/session", "/workspace/session.js", "/workspace/watches.js", "/workspace/setup.js",
-      "/workspace/features.js",
+      "/workspace/features.js", "/workspace/rehearsals.js",
       "/workspace/projects.js", "/workspace/adoption.js", "/workspace/security.js", "/workspace/work.js", "/workspace/preferences.js", "/workspace/style.css"].includes(url.pathname);
     const asked = url.searchParams.get("lang");
     let cfg: Config;
@@ -915,13 +922,14 @@ export function createHandler(getConfig: (strict?: boolean) => Config, github = 
           const access = setupAccess(cfg, active.login);
           const html = workspaceHtml(active.login, !!login, url.searchParams, active, id => preferenceState(cfg, active, id), managed,
             !!access, access?.scopes.some(s => !access.map.projects.some(p => p.id === s.id)) ?? false,
-            [...new Set(targets(cfg,active.login).map(t => t.project))]);
+            [...new Set(targets(cfg,active.login).map(t => t.project))], rehearsalEnabled(cfg));
           return text(200, html, "text/html");
         }
         case "/workspace/preferences.js": return text(200, PREFERENCES_JS, "text/javascript");
         case "/workspace/session": return json(200, { login: member.login, operator: !!login, revision: member.revision });
         case "/workspace/session.js": return text(200, SESSION_JS, "text/javascript");
         case "/workspace/features.js": return text(200, FEATURE_JS, "text/javascript");
+        case "/workspace/rehearsals.js": return text(200, REHEARSAL_JS, "text/javascript");
         case "/workspace/watches.js": return text(200, WATCH_JS + "\n" + NOTEBOOK_ASK_JS + "\n" + NOTEBOOK_JS, "text/javascript");
         case "/workspace/setup.js": return text(200, SETUP_JS, "text/javascript");
         case "/workspace/adoption.js": return text(200, ADOPTION_JS, "text/javascript");
@@ -952,7 +960,8 @@ export function createHandler(getConfig: (strict?: boolean) => Config, github = 
     };
     if (req.method === "GET") {
       switch (url.pathname) {
-        case "/": return text(200, pageHtml(t, login, csrfToken(secret, login), lang, !!member), "text/html");
+        case "/": return text(200, pageHtml(t, login, csrfToken(secret, login), lang, !!member,
+          !!member?.memberships.length && rehearsalEnabled(cfg)), "text/html");
         case "/app.js": return text(200, PAGE_JS, "text/javascript");
         case "/app.css": return text(200, PAGE_CSS, "text/css");
         case "/api/status": return json(200, await status(cfg, login));
