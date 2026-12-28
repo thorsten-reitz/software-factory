@@ -31,7 +31,7 @@ async function fixture(t: TestContext, phase: Phase, mode: "new" | "update" = "n
   t.after(() => rmSync(dataDir, { recursive: true, force: true }));
   const cfg = { dataDir, maxReworks: 1, repos: [repo], language: "en", label: "factory", githubApps: { one: app },
     project: { number: 1, owner: "one" } } as Config;
-  const task = { number: 7, state: "OPEN", updatedAt: when, title: "Task", body: "Work", url: "https://github.com/one/tool/issues/7",
+  const task = { number: 7, state: "OPEN", updatedAt: when, createdAt: when, lastEditedAt: null, content: { nodes: [] }, title: "Task", body: "Work", url: "https://github.com/one/tool/issues/7",
     labels: [{ name: "factory" }, { name: "factory:" + runningStage(phase) }], comments: [] as Comment[] };
   const evidence: Comment[] = [], labels: string[] = [], board: string[] = [];
   // The issue's timeline as GitHub keeps it, written only by the publication code itself.

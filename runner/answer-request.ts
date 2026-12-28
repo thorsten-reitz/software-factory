@@ -23,10 +23,10 @@ export function answerTarget(cfg: Config, actor: { login: string; revision: stri
                              issue: number, question: Clarification) {
   const details = question.details;
   if (!details) return null;
-  const { sourceId, sourceRevision, text, comment } = question;
+  const { sourceId, updatedAt, text, comment } = question;
   const { repoId, visibility, options, recommend, fingerprint } = details;
   const publisher = factoryLoginFor(cfg, repo, readRunnerState(cfg).login ?? "");
-  const snapshot = digest(JSON.stringify([cfg.label, publisher, textLang(cfg.language), sourceRevision,
+  const snapshot = digest(JSON.stringify([cfg.label, publisher, textLang(cfg.language), updatedAt,
     fingerprint, text, options, recommend]));
   return {
     surface: "workspace" as const, action: "answer" as const, login: actor.login, revision: actor.revision,

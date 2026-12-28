@@ -1,6 +1,7 @@
 // Nothing supplied by the browser is a hunk, a provider or an authority.
 // Rebuild the current document, source set and decision on each request.
 import type { Config } from "../runner/config.ts";
+import { sameRevision } from "../runner/issue-revision.ts";
 import { fingerprint } from "../runner/security-action-storage.ts";
 import type { ProvenanceRecord } from "../runner/security-provenance.ts";
 import { policyWorkItem } from "../runner/security-work-item.ts";
@@ -95,7 +96,8 @@ export async function assistantRequest(current: Current, req: Request, params: U
   }
   const original = [...new Map(bindings.map(p => [p.id, p])).values()];
   const pinSet = fingerprint(pins);
-  const changed = pins.some(pin => pin.pinned && rows.get(sourceKey(pin.origin))?.sourceRevision !== pin.pinned);
+  const changed = pins.some(pin => pin.pinned &&
+    !sameRevision(pin.origin.type, pin.pinned, rows.get(sourceKey(pin.origin))?.sourceRevision));
   const offline = () => security.resolve({ revision, project, repo: access.repo,
     workItem: policyWorkItem(access.repo, type, number), action: "edit-offline" });
   const allowed = (p: ReturnType<typeof offline>) => p.ready || (p.mode === "off" && !p.reasons.length);
@@ -117,7 +119,8 @@ export async function assistantRequest(current: Current, req: Request, params: U
     const state = store.conversation(recheck);
     const events = state.events as AssistantEvent[];
     const { version, sourceRevision } = state.document;
-    const stale = changed || root.sourceRevision !== sourceRevision;
+    const known = sameRevision(type, sourceRevision, root.sourceRevision);
+    const stale = changed || !known;
     const editable = !root.terminal && !stale && allowed(decision) && check([...snapshot.projects, ...state.projects], pins);
     // Check the union once, even if many turns cite the same pins.
     const inputs = events.flatMap(e => "message" in e ? e.message.provenance.parent.inputs : []);
@@ -125,7 +128,7 @@ export async function assistantRequest(current: Current, req: Request, params: U
     const scopes = events.flatMap(e => "message" in e ? e.projects : []);
     const inherited = [...new Map(scopes.map(p => [p.id + "/" + p.generation, p])).values()];
     const writable = check(inherited, pins) && editable;
-    const base = conversationBase(state.snapshot, contextVersion, policy, root.sourceRevision);
+    const base = conversationBase(state.snapshot, contextVersion, policy, known ? sourceRevision : root.sourceRevision);
     const turns = reviews(events);
     const subject = { actor: login.toLowerCase(), binding: revision, item: { ...item, sourceRevision, revision: base } };
     function capability() {
@@ -177,7 +180,8 @@ export async function assistantRequest(current: Current, req: Request, params: U
       const routes = { local: writable, assistance: offer?.mode === "test" ?
         { mode: "recording", reason: "recording" } : assistance, engineering };
       return { status: conflict ? 412 : 200, body: {
-        login, revision, project, ref, version, sourceRevision, base, stale, editable: writable, routes,
+        login, revision, project, ref, version, sourceRevision: known ? root.sourceRevision : sourceRevision,
+        base, stale, editable: writable, routes,
         full: conversationFull(turns.size, state.bytes),
         live: projection(assistance.reason),
         ...(writable && { token: csrfToken(key + "/workspace/assistant" + binding, login) }),

@@ -1081,6 +1081,46 @@ test("#209 source revision or policy changes between review and promotion cannot
   assert.equal((await inspect(edited.selected.id)).selected.status, "active");
 });
 
+test("#254 pins saved with GitHub's update time survive the upgrade until the content really changes", async t => {
+  const f = await experiments(t);
+  const { read, post, find, document, manual, get, send, change, list, submit, fork, update, inspect, call, ref, single, shared } = f;
+  const candidate = await read(find);
+  await post(candidate.token, action(candidate));
+  const page = await list(), copy = await submit(page, fork(page));
+  // Everything above was saved with the update time. The content is older than that.
+  const content = "2026-09-01T08:00:00.000Z", later = "2026-11-12T13:00:00.000Z";
+  single.sourceRevision = shared.sourceRevision = content;
+  const opened = await document();
+  assert.equal(opened.sourceRevision, content);
+  assert.equal(opened.document.sourceRevision, content);
+  assert.equal(opened.history[0].sourceRevision, at);
+  const [pin] = (await read()).sources;
+  assert.deepEqual([pin.pinned, pin.sourceRevision], [content, content]);
+  const edited = await submit(copy, update(copy));
+  assert.deepEqual([edited.stale, edited.selected.editable, edited.selected.canPromote], [false, true, true]);
+  const panel = await get();
+  assert.deepEqual([panel.stale, panel.editable, panel.sourceRevision], [false, true, content]);
+  const asked = await send(panel, change(panel, "ask"));
+  assert.equal(asked.turns[0].stale, false);
+  const body = { ...edit(1, "Saved after the upgrade"), sourceRevision: content };
+  const saved = await call("editor", 200, { ref, token: opened.token, body });
+  assert.deepEqual([saved.document.version, saved.document.sourceRevision, saved.conflict], [2, content, undefined]);
+  assert.equal((await call("editor", 200, { ref, token: opened.token, body })).replayed, true);
+
+  single.sourceRevision = later;
+  const conflict = await call("editor", 412, { ref, token: opened.token, body: { ...edit(2, "Too late"), sourceRevision: content } });
+  assert.equal(conflict.conflict, "source");
+  assert.equal(conflict.document.sourceRevision, at);
+  assert.equal((await get()).stale, true);
+  assert.equal((await inspect(copy.selected.id)).selected.editable, false);
+  const accepted = await call("editor", 200, { ref, token: opened.token,
+    body: { ...edit(2, "Reviewed"), sourceRevision: later, repin: true } });
+  assert.equal(accepted.document.sourceRevision, later);
+  assert.equal((await inspect(copy.selected.id)).selected.editable, false); // still bound to the former pin
+  shared.sourceRevision = later;
+  assert.equal((await read()).sources[0].pinned, at);
+});
+
 test("#209 changed map during inspection and loss of a shared grant hide the experiment and its connections", async t => {
   const f = await experiments(t);
   const candidate = await f.read(f.find);

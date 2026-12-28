@@ -10,7 +10,7 @@ import { boardMarker, FACTORY_LOGIN, MARK } from "../runner/issues.ts";
 import { texts } from "../runner/language.ts";
 import { findAnswer, readClarification } from "./workspace-clarification.ts";
 
-const repo = "example/core", revision = "2026-04-01T15:00:00.000Z";
+const repo = "example/core", revision = "2026-04-01T15:00:00.000Z", created = "2026-03-01T15:00:00.000Z";
 const url = "https://github.com/example/core/issues/7#issuecomment-84";
 const marker = MARK + "question:build -->\n";
 const label = { __typename: "LabeledEvent", createdAt: revision, label: { name: "factory:question" } };
@@ -22,12 +22,13 @@ const labels = (...names: string[]) => ({ totalCount: names.length, nodes: names
 const page = (nodes: unknown[], issue = {}, cursor = "", metadata = {}) => JSON.stringify({ data: { repository: {
   nameWithOwner: repo, ...metadata,
   issue: {
-    id: "issue-seven", state: "OPEN", number: 7, updatedAt: revision, labels: labels("pilot", "factory:question"),
+    id: "issue-seven", state: "OPEN", number: 7, updatedAt: revision, createdAt: created, lastEditedAt: null,
+    content: { nodes: [] }, labels: labels("pilot", "factory:question"),
     timelineItems: { nodes, pageInfo: { hasPreviousPage: !!cursor, startCursor: cursor } }, ...issue,
   },
 } } });
 const read = (cfg: Config, nodes: unknown[], fields = {}) => readClarification(cfg, repo, 7, async () => page(nodes, fields));
-const expected = { sourceId: "issue-seven", sourceRevision: revision, comment: url, text: "Which format?" };
+const expected = { sourceId: "issue-seven", sourceRevision: created, updatedAt: revision, comment: url, text: "Which format?" };
 
 function host(t: TestContext) {
   const dataDir = mkdtempSync(join(tmpdir(), "sf-clarification-"));
@@ -105,7 +106,7 @@ test("a current label, trusted marker and no later authorised answer are require
   const redacted = await read(cfg, [label, status("Rotate GH_TOKEN=private now?")]);
   assert.ok(redacted?.text && !redacted.text.includes("private"));
   for (const extra of [
-    { state: "CLOSED" }, { number: 8 }, { id: null }, { updatedAt: null },
+    { state: "CLOSED" }, { number: 8 }, { id: null }, { updatedAt: null }, { createdAt: null }, { content: null },
     { labels: labels("factory:question") }, { labels: labels("pilot", "factory:review") },
     { labels: labels("pilot", "factory:question", "factory:review") },
   ]) assert.equal(await read(cfg, [label, status()], extra), null);

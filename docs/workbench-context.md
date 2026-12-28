@@ -6,7 +6,7 @@ Open a [working document](workbench-documents.md). Under **Context**, expand **S
 
 1. Choose **Add a source**, select a repository in this project and enter the GitHub issue or pull request number. Choose **Check source**. Follow the title to inspect the original item in its Workbench. Use Back to return.
 2. Verify the repository, item type, number and revision, then choose **Pin source**. Checking alone leaves the shared context unchanged.
-3. Use **Refresh** to check for updates. An issue uses the GitHub update time. A pull request uses the head commit. When the revisions differ, compare the pinned and current values and check the source. Select **Review change** and then **Use current revision** to accept it.
+3. Use **Refresh** to check for updates. An issue uses the time its title, body or state last changed. Comments, labels and assignees do not count as a change. A pull request uses the head commit. When the revisions differ, compare the pinned and current values and check the source. Select **Review change** and then **Use current revision** to accept it.
 4. **Remove** hides the reference from the active list. Previous revisions and their restrictions stay attached to work derived from them.
 
 **Pinned and current** means the service verified both GitHub identities and the revision. The Workbench omits references it cannot verify. An empty list gives no information about other members' access.

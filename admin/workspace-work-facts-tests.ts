@@ -28,6 +28,7 @@ const response = (fields = {}, nameWithOwner = repo) => JSON.stringify({ data: {
 const label = (name: string, createdAt = at, actor?: unknown) => ({ label: { name }, createdAt, actor });
 const issue = (number: number, stage: string, labels: string[] = []) => ({
   number, title: "Example " + number, assignees: list([]), labels: list(["pilot", "factory:" + stage, ...labels].map(name => ({ name }))),
+  createdAt: intake, lastEditedAt: null, content: { nodes: [] },
   timelineItems: { nodes: [label("factory:" + stage)] }, issueDependenciesSummary: { blockedBy: 0 }, blockedBy: { nodes: [] },
 });
 const user = { __typename: "User", id: "u", login: "alice" };
@@ -41,7 +42,7 @@ const pull = (number: number, ...reviewers: unknown[]) => ({
 test("History reads one typed terminal target with its original identity and no queue assignments", async t => {
   const cfg = host(t), head = "b".repeat(40);
   const closed = { ...issue(1, "done"), id: "I_1", __typename: "Issue", state: "CLOSED",
-    closedAt: at, updatedAt: start, issueDependenciesSummary: { totalBlockedBy: 0 } };
+    closedAt: at, updatedAt: at, content: { nodes: [{ createdAt: start }] }, issueDependenciesSummary: { totalBlockedBy: 0 } };
   const result = await historicalFact(cfg, repo, "issue", 1, async (args, config) => {
     assert.equal(config, cfg);
     assert.ok(args.includes("owner=example") && args.includes("name=repo") && args.includes("number=1"));
@@ -67,12 +68,12 @@ test("History reads one typed terminal target with its original identity and no 
 
 test("History requires unambiguous factory completion for open issues and suppresses potentially restricted titles", async t => {
   const cfg = host(t), done = { ...issue(1, "done"), id: "I_1", __typename: "Issue", state: "OPEN",
-    updatedAt: start, issueDependenciesSummary: { totalBlockedBy: 0 } };
+    updatedAt: at, lastEditedAt: start, issueDependenciesSummary: { totalBlockedBy: 0 } };
   const read = (changes = {}) => historicalFact(cfg, repo, "issue", 1, async () =>
     response({ issueOrPullRequest: { ...done, ...changes } }));
   assert.deepEqual(await read(), { type: "issue", number: 1, title: "Example 1", sourceId: "I_1", sourceRevision: start,
     terminal: "completed", stage: "done", since: at, assignment: null });
-  assert.equal((await read({ timelineItems: { nodes: [] } }))?.since, start);
+  assert.equal((await read({ timelineItems: { nodes: [] } }))?.since, at);
   assert.equal((await read({ issueDependenciesSummary: { totalBlockedBy: 2 } }))?.title, "");
   assert.equal((await read({ state: "CLOSED", issueDependenciesSummary: null }))?.title, "");
   for (const changes of [issue(1, "review"), issue(1, "done", ["factory:waiting"]),
@@ -125,7 +126,8 @@ test("My Work pages each overview connection independently and inventories live 
   assert.ok(calls[0].includes("label=pilot") && calls[0].includes("owner=example") && calls[0].includes("name=repo"));
   assert.ok(calls[1].includes("factory=next") && calls[1].includes("prs=more"));
   const query = calls[0].find(s => s.startsWith("query="))!;
-  assert.match(query, /id number title updatedAt/);
+  assert.match(query, /id number title createdAt lastEditedAt/);
+  assert.doesNotMatch(query, /updatedAt/);
   assert.match(query, /id number title createdAt .*headRefOid/);
   assert.match(query, /assignees\(/);
   assert.match(query, /reviewRequests\(/);
@@ -136,11 +138,11 @@ test("My Work pages each overview connection independently and inventories live 
 
 test("GitHub identities survive renames, reordered results and new revisions, never reuse a retired identity", async t => {
   const cfg = host(t);
-  const task = { ...issue(1, "review"), id: "I_original", updatedAt: at };
+  const task = { ...issue(1, "review"), id: "I_original", lastEditedAt: at };
   const review = { ...pull(3, user), id: "PR_original", headRefName: "factory/1", headRefOid: "a".repeat(40) };
   const replies = [
     response({ factory: page([task]), prs: page([review]) }),
-    response({ factory: page([issue(2, "checking"), { ...task, title: "Renamed", updatedAt: start }]),
+    response({ factory: page([{ ...issue(2, "checking"), content: undefined }, { ...task, title: "Renamed", lastEditedAt: null, content: { nodes: [{ createdAt: start }] } }]),
       prs: page([{ ...review, headRefOid: "b".repeat(40) }]) }),
     response({ factory: page([{ ...task, id: "I_replacement" }]) }),
   ];

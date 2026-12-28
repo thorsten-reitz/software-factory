@@ -5,6 +5,7 @@ import { REPO_NAME, type Config, type Container } from "../runner/config.ts";
 import { readRunnerState } from "../runner/control.ts";
 import { INDEX_BRANCH } from "../runner/feature-index.ts";
 import { GITHUB_LOGIN, getState, LEGACY, stageOf } from "../runner/issues.ts";
+import { issueRevision, REVISION_FIELDS } from "../runner/issue-revision.ts";
 import { redact } from "../runner/jobfiles.ts";
 import { listContainers, shaOf, sourceTime } from "../runner/jobs.ts";
 import { isBumpBranch } from "../runner/pipelines.ts";
@@ -26,7 +27,7 @@ export type WorkFact = {
 export type WorkFacts = ((cfg: Config, repo: string) => Promise<WorkFact[]>) & { incomplete?: boolean };
 
 const issueFields = `
-  id number title updatedAt
+  id number title ${REVISION_FIELDS}
   labels(first: 100) { totalCount nodes { name } }
   assignees(first: 100) { totalCount nodes { login } }
   timelineItems(itemTypes: [LABELED_EVENT], last: 20) {
@@ -90,7 +91,7 @@ export function workSnapshot(node: any): WorkFact | null {
   const type = node?.__typename === "Issue" ? "issue" : node?.__typename === "PullRequest" ? "pr" : null;
   if (!type || !positive(node.number) || node.number > 2147483647 || !sourceId(node.id)) return null;
   const fact: WorkFact = { type, number: node.number, title: title(node), sourceId: node.id,
-    sourceRevision: (type === "issue" ? sourceTime(node.updatedAt) : shaOf(node.headRefOid)) ?? undefined,
+    sourceRevision: type === "issue" ? issueRevision(node) : shaOf(node.headRefOid) ?? undefined,
     assignment: null, since: sourceTime(node.closedAt) };
   if (type === "issue" && node.issueDependenciesSummary?.totalBlockedBy !== 0) fact.title = "";
   if (node.state === "CLOSED") return { ...fact, terminal: "closed" };
@@ -116,7 +117,7 @@ export async function historicalFact(cfg: Config, repo: string, type: "issue" | 
   const [owner, name] = repo.split("/");
   const kind = type === "issue" ? "Issue" : "PullRequest";
   const fields = type === "issue" ? `
-    updatedAt labels(first: 100) { totalCount nodes { name } }
+    updatedAt ${REVISION_FIELDS} labels(first: 100) { totalCount nodes { name } }
     issueDependenciesSummary { totalBlockedBy }
     timelineItems(itemTypes: [LABELED_EVENT], last: 20) {
       nodes { ... on LabeledEvent { createdAt label { name } } }
@@ -153,7 +154,7 @@ export async function historicalFact(cfg: Config, repo: string, type: "issue" | 
   if (!fact || fact.terminal) return fact;
   if (type !== "issue" || !factoryCompletion(cfg, node.labels)) return null;
   const done = node.timelineItems?.nodes?.findLast((e: any) => e?.label?.name === "factory:done");
-  return { ...fact, terminal: "completed", stage: "done", since: sourceTime(done?.createdAt) ?? fact.sourceRevision ?? null };
+  return { ...fact, terminal: "completed", stage: "done", since: sourceTime(done?.createdAt) ?? sourceTime(node.updatedAt) };
 }
 
 async function overview(cfg: Config, repo: string, request: RequestPage) {
@@ -245,7 +246,7 @@ function issueFact(cfg: Config, repo: string, node: any, job: Job | undefined,
   const completeAssignment = complete(assignees) && known.length === assignees.nodes.length;
   const assignment = completeAssignment || known.length ? known.map((u: any) => u.login) : null;
   const fact: WorkFact = { type: "issue", number, title: title(node), stage, since, assignment,
-    sourceId: sourceId(node.id), sourceRevision: sourceTime(node.updatedAt) ?? undefined };
+    sourceId: sourceId(node.id), sourceRevision: issueRevision(node) };
   if (!completeAssignment) fact.incomplete = true;
   if (incident) Object.assign(fact, { incident, handed });
   if (names.some(name => /^(?:(?:priority|severity):\s*)?critical$/i.test(name))) fact.critical = true;

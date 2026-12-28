@@ -1,6 +1,7 @@
 // Scope the item first. A valid locator for a different project, or even
 // a previously accepted pin, is never by itself permission to show a link.
 import type { Config } from "../runner/config.ts";
+import { sameRevision } from "../runner/issue-revision.ts";
 import { contextSources } from "./workspace-context-sources.ts";
 import { csrfToken, postAllowed, readWorkspaceJson } from "./request-protection.ts";
 import { contextConnections } from "./workspace-context-connections.ts";
@@ -116,8 +117,9 @@ export async function contextRequest(current: Current, req: Request, params: URL
     const { repo, number, type, sourceId, repoId, sourceRevision } = s;
     const [link] = links.linksFor([project!], repo, type, number, sourceId, { generation, repoId });
     const access = pin ? grant(pin) : lookup(repo);
+    const pinned = sameRevision(type, pin?.pinned ?? undefined, sourceRevision) ? sourceRevision : pin?.pinned;
     return { repo, number, type, ref: link.ref, sourceRevision, editable: editable && !!access?.editable,
-      title: safeTitle(s.title, repo + "#" + number), ...(pin?.pinned && { pinned: pin.pinned }) };
+      title: safeTitle(s.title, repo + "#" + number), ...(pinned && { pinned }) };
   }
   const attached = index.pins.flatMap(pin => {
     const s = rows.get(sourceKey(pin.origin));
