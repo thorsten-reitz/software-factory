@@ -7,6 +7,7 @@ import { sweepHistory } from "./action-history.ts";
 import { processLimits } from "./agent-limits.ts";
 import { pollContextSources } from "./context-watch-access.ts";
 import { pollContextProposals } from "./context-proposal.ts";
+import { pollFeatureReviews } from "./feature-repository.ts";
 import { tickProjectSetup } from "./project-setup-worker.ts";
 import { appFor } from "./github-app.ts";
 // Software Factory – Runner
@@ -594,7 +595,7 @@ async function settled(cfg: Config): Promise<boolean> {
   return true;
 }
 
-const ticking = new Set<string>(), activating = new Set<string>(), watching = new Set<string>();
+const ticking = new Set<string>(), activating = new Set<string>(), watching = new Set<string>(), reviewing = new Set<string>();
 async function tick(cfg: Config, pickups: readonly PickupHost[] = []) {
   if (ticking.has(cfg.dataDir)) return;
   // A session is being activated, or an activation was cut off (#103): schedule nothing until its folder is gone
@@ -607,7 +608,13 @@ async function tick(cfg: Config, pickups: readonly PickupHost[] = []) {
   activating.delete(scratch);
   if (cfg.projectSetup && !draining(cfg, false))
     void tickProjectSetup(cfg).catch(() => log("workspace:setup-unavailable"));
-  // A slow context-only installation must not delay container supervision.
+  // Slow GitHub reviews and watch polls must not delay each other or
+  // container supervision.
+  if (cfg.featureRepositories && !reviewing.has(cfg.dataDir) && !draining(cfg, false)) {
+    reviewing.add(cfg.dataDir);
+    void pollFeatureReviews(cfg).catch(() => log("workspace:feature-review-unavailable"))
+      .finally(() => reviewing.delete(cfg.dataDir));
+  }
   if (cfg.contextSources && !watching.has(cfg.dataDir) && !draining(cfg, false)) {
     watching.add(cfg.dataDir);
     void Promise.all([
@@ -714,7 +721,8 @@ async function runTick(cfg: Config, pickups: readonly PickupHost[]) {
     // A held, stopped container cannot be finished through the old route.
     // Let settled() carry its unresolved reservation into migration review.
     const pending = containers.some(c => c.running || containerGate(cfg, c).allowed) || pickupOccupancy(cfg) > 0;
-    if (!pending && !watching.has(cfg.dataDir) && !improving && triage?.running === 0 && await settled(cfg)) draining(cfg, true);
+    if (!pending && !watching.has(cfg.dataDir) && !reviewing.has(cfg.dataDir) &&
+        !improving && triage?.running === 0 && await settled(cfg)) draining(cfg, true);
     return;
   }
   settling.delete(cfg.dataDir);

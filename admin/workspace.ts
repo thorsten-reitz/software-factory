@@ -7,6 +7,7 @@ import { DELIVERY_CSS } from "./workspace-delivery-view.ts";
 import { WATCH_CSS } from "./workspace-watch-view.ts";
 import { NOTEBOOK_CSS } from "./workspace-notebook-view.ts";
 import { NOTEBOOK_ASK_CSS } from "./workspace-notebook-ask-view.ts";
+import { FEATURE_CSS } from "./workspace-feature-view.ts";
 import { SETUP_CSS } from "./workspace-setup-view.ts";
 import { workHtml, WORK_CSS } from "./workspace-work.ts";
 import { PREFERENCES_CSS, preferenceLabels } from "./workspace-preference-view.ts";
@@ -73,7 +74,7 @@ const icon = (section: Section) => `<svg aria-hidden="true" viewBox="0 0 24 24">
 type Access = { revision: string; memberships: MembershipView[] };
 
 // Only project grants already scoped to the signed-in account reach this view.
-function membershipCard(lang: Language, project: MembershipView, active: boolean, review: boolean): string {
+function membershipCard(lang: Language, project: MembershipView, active: boolean, review: boolean, features: boolean): string {
   const t = copy[lang];
   const { id, name, role, offerings, primary, defaults, sources } = project;
   const source = (key: string) => {
@@ -97,6 +98,7 @@ function membershipCard(lang: Language, project: MembershipView, active: boolean
       <div><dt>${t.theme}</dt><dd>${t[defaults.theme]} <span>${t.source} ${source(sources.theme)}</span></dd></div>
     </dl>
     ${review ? `<button class="adoption-open" type="button" aria-haspopup="dialog" aria-label="${t.review} · ${h(id)}">${t.review}</button>` : ""}
+    ${features ? `<button type="button" aria-haspopup="dialog" data-feature-project="${h(id)}">${lang === "de" ? "Spezifikationen" : "Specifications"}</button>` : ""}
     <section class="deliveries">
       <h3>${t.deliveries}</h3>
       <div class="delivery-list"><p role="status">${t.plans}</p></div>
@@ -105,7 +107,7 @@ function membershipCard(lang: Language, project: MembershipView, active: boolean
   </article>`;
 }
 
-function projectsHtml(lang: Language, access: Access, reviews: Set<string>, setup: boolean, active?: MembershipView): string {
+function projectsHtml(lang: Language, access: Access, reviews: Set<string>, setup: boolean, features: string[], active?: MembershipView): string {
   const t = copy[lang];
   const ordered = active ? [active, ...access.memberships.filter(p => p !== active)] : access.memberships;
   const offerings = new Map(ordered.flatMap(p => p.offerings.map(o => [o.id, o.name] as const)));
@@ -123,12 +125,12 @@ function projectsHtml(lang: Language, access: Access, reviews: Set<string>, setu
     </div>
     <p id="project-status" role="status">${t.loading}</p>
     <button id="project-retry" type="button" hidden>${t.retry}</button>
-    ${ordered.map(p => membershipCard(lang, p, p === active, reviews.has(p.id))).join("\n")}` : `<p>${t.noGrants}</p>`}`;
+    ${ordered.map(p => membershipCard(lang, p, p === active, reviews.has(p.id), features.includes(p.id))).join("\n")}` : `<p>${t.noGrants}</p>`}`;
 }
 
 export function workspaceHtml(login: string, operator: boolean, params: URLSearchParams, access: Access,
                               settings: (project?: string) => ReturnType<typeof preferenceState>, managed: string[] = [],
-                              setup = false, createProject = false): string {
+                              setup = false, createProject = false, features: string[] = []): string {
   const requested = params.getAll("project");
   const active = requested.length === 1 ? access.memberships.find(p => p.id === requested[0]) : undefined;
   const { preferences: prefs, preferencesUnavailable } = settings(active?.id);
@@ -150,7 +152,7 @@ export function workspaceHtml(login: string, operator: boolean, params: URLSearc
     .filter(p => section === "projects" && p.role === "owner" && managed.includes(p.id)).map(p => p.id));
   const hasWork = section === "work" && access.memberships.length > 0;
   const content = section === "work" ? (hasWork ? workHtml(lang, label, prefs.order) : `<h1>${label}</h1><p>${t.noGrants}</p>`) :
-    `<h1>${label}</h1>` + (section === "projects" ? projectsHtml(lang, access, reviews, setup, active) :
+    `<h1>${label}</h1>` + (section === "projects" ? projectsHtml(lang, access, reviews, setup, features, active) :
       (active ? `<p class="context-project"><strong class="active-project">${t.activeProject}</strong> ${h(active.name)} <code>${h(active.id)}</code></p>` : "") +
       `<div id="watches">
         <section id="notebook" hidden></section>
@@ -171,6 +173,7 @@ export function workspaceHtml(login: string, operator: boolean, params: URLSearc
 <link rel="stylesheet" href="/workspace/style.css">
 <script src="/workspace/session.js" defer></script>
 <script src="/workspace/preferences.js" defer></script>
+${features.length && ["context","projects"].includes(section) ? `<script src="/workspace/features.js" data-projects="${h(JSON.stringify(features))}" defer></script>` : ""}
 ${setup && (section === "projects" || createProject) ? '<script src="/workspace/setup.js" defer></script>' : ""}
 ${hasWork || section === "projects" ? '<script src="/workspace/security.js" defer></script>' : ""}
 ${reviews.size ? '<script src="/workspace/adoption.js" defer></script>' : ""}
@@ -274,6 +277,7 @@ ${DELIVERY_CSS}
 ${WATCH_CSS}
 ${NOTEBOOK_CSS}
 ${NOTEBOOK_ASK_CSS}
+${FEATURE_CSS}
 ${SETUP_CSS}
 @media (max-width:48rem) {
   .layout { grid-template-columns:minmax(0,1fr) }
