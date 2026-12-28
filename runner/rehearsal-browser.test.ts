@@ -43,7 +43,14 @@ for (const [lang,theme,who,scenario] of [["en","light","owner","normal"],["de","
     if (who === "author") {
       await use("[data-run=review]");
       await wait("[data-report=reviewed]");
-    } else assert.equal(await evaluate('document.querySelectorAll("[data-run=review]").length'),0);
+    } else {
+      assert.equal(await evaluate('document.querySelectorAll("[data-run=review]").length'),0);
+      await use("[data-effort] > summary");
+      await use("[data-run=start-review]");
+      await wait("[data-effort=review][open]");
+      await use("[data-run=stop]");
+      await wait("[data-effort=idle][open]");
+    }
     await page.reload();
     await wait("#rehearsal[open] [data-step=assistant][open]");
     assert.equal(await evaluate('window.dispatchEvent(new Event("session-unavailable")),document.querySelector("#rehearsal").textContent'),"");

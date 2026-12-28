@@ -9,13 +9,11 @@ import { prFixture } from "./pr-evidence-fixture.ts";
 import { importPrCI } from "./pr-source.ts";
 import { readRehearsal, rehearsalReceipt, type RehearsalFacts, type RehearsalSource } from "./rehearsal-evidence.ts";
 import { rehearsalFixture } from "./rehearsal-evidence-fixture.ts";
-import { engineeringEvidence, recordedAssistant, recoveryEvidence } from "./rehearsal-evidence-sources.ts";
+import { engineeringEvidence, recoveryEvidence } from "./rehearsal-evidence-sources.ts";
 import { fingerprint } from "./security-action-storage.ts";
 import { captureSupervisedBackup, restoreSupervisedBackup } from "./supervised-backup.ts";
 import { supervisedImages } from "./supervised-compatibility.ts";
 import { handoverFixture } from "./supervised-handover-fixture.ts";
-import { modelAdapter } from "./workbench-model.ts";
-import { prompts, releasePilot, type PilotReview } from "./workbench-release-pilot.ts";
 
 function directory(t: TestContext) {
   const path = mkdtempSync(join(realpathSync.native(tmpdir()),"sf-observation-"));
@@ -23,61 +21,13 @@ function directory(t: TestContext) {
   return path;
 }
 
-function observed<K extends "assistant" | "engineering" | "recovery" | "grants" | "handover">(
+function observed<K extends "engineering" | "recovery" | "grants" | "handover">(
     s: RehearsalSource, id: K, facts: RehearsalFacts[K]) {
   const { receipt,pin } = rehearsalReceipt(s,id,Date.now(),Date.now()+60000,"observed",facts);
   s.pins[id] = pin;
   Object.assign(s.observations,{[id]:receipt});
   return readRehearsal(s).steps.find(row => row.id === id)!;
 }
-
-test("#286 reopens the #233 four-turn journal and review details without another send", async t => {
-  // Advance the synthetic pilot by reviewed turns. Filesystem latency on
-  // slow hosts must not consume the simulated session or lease lifetime.
-  t.mock.timers.enable({apis:["Date"],now:Date.now()});
-  let sent = 0;
-  const pilot = releasePilot(modelAdapter(() => ({
-    registration:{ version:1, deployment:"staging", target:"isolated", provider:"synthetic", model:"recording",
-      revision:"rehearsal-v1", routes:{ model:{destination:"recording",audience:"engine-team"},
-        source:{destination:"host",audience:"engine-team"} } },
-    tools:["read","search"],
-    limits:{maxRequestBytes:8192,maxResponseBytes:65536,maxOutputTokens:512,timeoutMs:30000},
-    encode: messages => JSON.stringify({messages}),
-    async send(payload) {
-      sent++;
-      const { instruction,passages } = JSON.parse(JSON.parse(Buffer.from(payload).toString()).messages.at(-1).content);
-      const i = prompts.indexOf(instruction), usage = {input:20,output:15};
-      if (!passages.length) return {result:{usage,text:"",proposal:i < 2 ?
-        {name:"read",resource:i ? "coverage" : "ends"} : {name:"search",query:"match"}}};
-      const hunks = [{start:0,end:16,before:"Match endpoints.",after:"Match within one metre."},
-        {start:17,end:36,before:"Check connectivity.",after:"Count components."}];
-      return {result:{usage,text:JSON.stringify({text:"Local matches alone are insufficient.",
-        citations:passages.map((p:{key:string}) => p.key), ...(i === 3 && {hunks})})}};
-    },
-  })));
-  t.after(pilot.cleanup);
-  const s = rehearsalFixture(), reviews: PilotReview[] = [], pins: string[] = [];
-  const proof = await pilot.exercise(async (_,turn) => {
-    reviews.push(turn);
-    pins.push(fingerprint(turn));
-    t.mock.timers.tick(1500);
-  });
-  const count = sent;
-  const read = () => recordedAssistant(pilot.dataDir,proof,reviews,pins);
-  const first = read();
-  assert.equal(first.live,false);
-  assert.deepEqual(read(),first);
-  const step = observed(s,"assistant",first);
-  assert.equal(step.reason,"recording");
-  assert.deepEqual(step.details?.reviews,reviews.map(({receipt,answer,citations,edits}) =>
-    ({reference:receipt,answer,citations,edits})));
-  assert.doesNotMatch(JSON.stringify(step),/instruction|operations|payload/);
-  assert.throws(() => recordedAssistant(pilot.dataDir,{...proof,mode:"live"},reviews,pins));
-  assert.throws(() => recordedAssistant(pilot.dataDir,{...proof,calls:proof.calls.slice(1)},reviews,pins));
-  reviews[1].answer = "changed";
-  assert.throws(read);
-  assert.equal(sent,count);
-});
 
 test("#286 imports a #251 fenced recovery without exposing the archive or escrow data", t => {
   const { cfg } = handoverFixture(t);

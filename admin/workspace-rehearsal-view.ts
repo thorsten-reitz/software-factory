@@ -241,7 +241,7 @@ export const REHEARSAL_JS = String.raw`
       if (effort.running) effortBox.append(button(join(l("Stop","Stoppen"),names[effort.running]),"stop",() => send("stop")));
       else {
         if (!effort.finished) for (const timer of timed)
-          effortBox.append(button(join(l("Start","Starten"),names[timer]),timer,() => send("start",{timer})));
+          effortBox.append(button(join(l("Start","Starten"),names[timer]),"start-"+timer,() => send("start",{timer})));
         const fields = {};
         for (const [key,value] of Object.entries(effort.own)) {
           const label = el("label",names[key]+(timed.includes(key) ? " (s)" : ""));

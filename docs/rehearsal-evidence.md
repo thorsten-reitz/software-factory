@@ -32,4 +32,4 @@ The separately reviewed summary includes the recording flag, milestone states an
 
 ## Verification
 
-Run `node --test runner/rehearsal-evidence.test.ts runner/rehearsal-evidence-sources.test.ts` with Node 24 and a writable temporary directory where Git can initialise isolated bare repositories. The tests use a synthetic model, real Git objects, disposable encryption keys and synthetic PR sources. They replay all four turns, a fenced restore and both #252 routes, remove evidence, change inputs and revoke grants. Live provider, production rollout and publication tests are inapplicable to the read-only collector.
+Run `node --test runner/workbench-release-pilot.test.ts runner/rehearsal-evidence.test.ts runner/rehearsal-evidence-sources.test.ts` with Node 24 and a writable temporary directory where Git can initialise isolated bare repositories. The tests use a synthetic model, real Git objects, disposable encryption keys and synthetic PR sources. They replay all four turns, a fenced restore and both #252 routes, remove evidence, change inputs and revoke grants. Live provider, production rollout and publication tests are inapplicable to the read-only collector.

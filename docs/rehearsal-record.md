@@ -47,7 +47,7 @@ A trusted host integration supplies the recording. The browser can neither regis
 ## Verify, upgrade and recover
 
 ```sh
-node --test runner/rehearsal-*.test.ts
+node --test runner/workbench-release-pilot.test.ts runner/rehearsal-*.test.ts
 ```
 
 The browser tests use Linux Chrome or Chromium, keyboard and pointer, 200% text, English and German, light and navy. Source tests use isolated originals and recording doubles. Live credentials, provisioning, provider sends and deployment tests are outside this read-only evidence flow.
