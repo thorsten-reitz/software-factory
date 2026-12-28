@@ -139,7 +139,9 @@ test("#230 untrusted model actions cannot grant a tool, broaden a read or manufa
     assert.equal(blocked.answer, undefined);
     assert.equal(blocked.last?.operation, "model");
     assert.deepEqual(reads, []);
-    assert.equal(sends.length, 1);
+    // A forbidden request ends the session at once. An invented citation can be
+    // corrected twice, without a read, an answer or a trace of it in the view.
+    assert.equal(sends.length, proposal ? 1 : 3);
     assert.doesNotMatch(JSON.stringify(blocked), /private|made-up|other-project/);
   }
 });
