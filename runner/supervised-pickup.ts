@@ -18,6 +18,8 @@ import { limitUntil } from "./limit.ts";
 import { draining } from "./migration-host.ts";
 import { identity, selection, type Lease, type PickupHost, type Reason } from "./pickup-scope.ts";
 import { inventoryDecision } from "./recovery.ts";
+import { pullRevision } from "./publication-effects.ts";
+import { publicationStore } from "./publication-store.ts";
 import { fingerprint } from "./security-action-storage.ts";
 import { reportStatus, reportStore } from "./supervised-report-store.ts";
 import { sessionStore } from "./workbench-session-store.ts";
@@ -197,6 +199,12 @@ export function completePickup(host: PickupHost, lease: Lease, outcome: Outcome,
     // successful tool call or a progress comment. The phase owner still
     // supplies the independent result reference after final publication.
     const report = reportStore(state.cfg, state.job.execution).read()?.value;
+    if (lease.execution.phase === "build") {
+      const publication = publicationStore(state.cfg, lease.execution).read()?.value;
+      if (publication && (publication.reference !== reference || outcome !== "passed" || !publication.pull ||
+          !report || !["built", "updated"].includes(report.stage) || report.recipient !== publication.recipient ||
+          report.pull !== fingerprint(pullRevision(publication.pull)))) return false;
+    }
     if (report && (report.state !== "published" || report.progress || report.stage === "question" ||
         outcome !== (report.stage === "waiting" ? "waiting" : report.stage === "rework" ? "rework" :
           ["rejected", "failed", "unresolved"].includes(report.stage) ? "failed" : "passed"))) return false;
