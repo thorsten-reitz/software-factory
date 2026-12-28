@@ -38,7 +38,12 @@ const reviewer = `
 
 if (import.meta.main) {
   const { port, mode } = demoOptions(["normal","lost"]);
-  const { cfg, f, handler, recorded, tick, h } = await featureFixture();
+  const { cfg, f, handler, recorded, tick, h, queue } = await featureFixture();
+  // Once the simulated reviewer has merged the specification, the recorded
+  // implementation adds an unexpected file beyond the documentation brief.
+  if (mode === "normal") queue.features!.changeDiff = (_,snapshot,path) =>
+    snapshot.specs[path] ? { base:snapshot.head, head:"d".repeat(40), complete:true,
+      paths:["docs/guide.md","src/auth/login.ts"] } : undefined;
   process.once("exit", f.cleanup);
   let lose = mode === "lost";
   h.controls.lost = lose;

@@ -1,6 +1,9 @@
 // The browser edits a private version, requests a two-file review, then
 // separately confirms a verified default-branch handover. No remote writes.
 import type { Config } from "../runner/config.ts";
+import {
+  changeAssets, changeRequirements, type ChangeAsset, type ChangeDiff,
+} from "../runner/change-requirements.ts";
 import type { FeatureInput, FeatureJob } from "../runner/feature-handover.ts";
 import {
   featureReview, featureSnapshot, reviewFeature, type FeatureReviewInput, type FeatureTarget,
@@ -45,7 +48,23 @@ function reviewFor(c: Context, secret: string, row: Row) {
   const review = featureReview(c.cfg, secret, c.target, row.value.path);
   return review?.draft === row.value.id && review.version === row.version ? review : undefined;
 }
-function describe(c: Context, secret: string, options: FeatureOptions, row: Row, snapshot: FeatureSnapshot, note: Note) {
+type AssetDecision = { asset: ChangeAsset; priorRef: string };
+function requirements(c: Context, secret: string, row: Row, snapshot: FeatureSnapshot, options: FeatureOptions,
+                      decision?: AssetDecision) {
+  const services = options.queue?.features;
+  let diff: ChangeDiff | undefined;
+  if (services?.changeDiff) {
+    try {
+      diff = services.changeDiff({ ...c.target }, structuredClone(snapshot), row.value.path);
+    } catch {
+      // A failed implementation lookup cannot fall back to a provisional brief.
+      diff = { base:snapshot.head, head:"", paths:[], complete:false };
+    }
+  }
+  return changeRequirements(c,row,snapshot,{secret,diff,decision});
+}
+function describe(c: Context, secret: string, options: FeatureOptions, row: Row, snapshot: FeatureSnapshot, note: Note,
+                  decision?: AssetDecision) {
   const { origin, ...draft } = row.value;
   const review = reviewFor(c,secret,row);
   const status = options.queue?.features?.handover?.status(job(c,row));
@@ -54,7 +73,9 @@ function describe(c: Context, secret: string, options: FeatureOptions, row: Row,
     issue.sourceId,{repoId:issue.repoId,generation:c.generation})[0].ref;
   const merged = review?.status === "merged" && !!review.commit &&
     digest(snapshot.specs[draft.path] ?? "") === review.specDigest;
-  return { draft, version:row.version, note, review, merged, status, ref,
+  const inventory = requirements(c,secret,row,snapshot,options,decision);
+  if (!inventory) return;
+  return { draft, version:row.version, note, review, merged, status, ref, inventory,
     catalogue:featureCatalogue(snapshot), deliveries:c.deliveries.list().filter(d => d.state === "planned") };
 }
 
@@ -102,13 +123,15 @@ function validate(c: Context, secret: string, options: FeatureOptions, row: Row,
   const evaluator = options.queue?.features?.evaluator?.(c.target,structuredClone(snapshot));
   const { report, issue } = checkFeature(snapshot,path,evaluator);
   const privateMatch = privateMaterial(note, [spec,issue.title,issue.body].join("\n"));
-  const input: FeatureInput | undefined = eligible(report.state) && !privateMatch && !report.disclosure.length ? {
+  const inventory = requirements(c,secret,row,snapshot,options);
+  if (!inventory) return;
+  const input: FeatureInput | undefined = inventory.complete && eligible(report.state) && !privateMatch && !report.disclosure.length ? {
     ...job(c,row), repoId:snapshot.repoId, commit:snapshot.head, defaultBranch:snapshot.branch,
     delivery, deliveryRevision:plan?.revision, work:workId(row.value), path, spec, origin:origin?.binding,
     title:issue.title, body:issue.body,
-    validation:fingerprint(["feature-check/v1", c.revision, c.scope, report, review, c.cfg.label, c.cfg.enforcePolicies]),
+    validation:fingerprint(["feature-check/v2", c.revision, c.scope, report, review, inventory.ref, c.cfg.label, c.cfg.enforcePolicies]),
   } : undefined;
-  return { input, report, issue, privateMatch, plan };
+  return { input, report, issue, privateMatch, plan, inventory };
 }
 
 // The registered receiver calls this again at pickup. A different result
@@ -141,7 +164,7 @@ export async function featureRequest(load: () => Config, req: Request, secret: (
     if (!post) return { status:200, body:{login,revision,token:csrfToken(csrf,login),targets:available} };
     if (!postAllowed(cfg,req,csrf,login)) return denied;
     if (!fields(body,["slot","revision","action","id","version","head","form","origin","delivery",
-        "approvedAt","confirmation","approveDisclosure"]) || typeof body.action !== "string") return invalid;
+        "approvedAt","confirmation","approveDisclosure","asset","priorRef"]) || typeof body.action !== "string") return invalid;
     const { action, id, version, confirmation } = body;
     const valid = (...specific: string[]) => fields(body,["slot","revision","action",...specific]);
     if (body.revision !== revision) return stale;
@@ -158,7 +181,7 @@ export async function featureRequest(load: () => Config, req: Request, secret: (
       const fresh = load();
       return !req.signal.aborted && c!.current(fresh) && secret(fresh) === key;
     }
-    const result = (data: object, status = 200) => current() ? { status, body:{
+    const result = (data: object | undefined, status = 200) => data && current() ? { status, body:{
       login,revision,head,branch,language,repo,project,route:c.route,recording:!!adapter?.recording,...data,
     } } : stale;
     if (!current()) return stale;
@@ -211,6 +234,15 @@ export async function featureRequest(load: () => Config, req: Request, secret: (
       return result(describe(c,key,options,saved,snapshot,note));
     }
     if (!row || row.version !== version) return stale;
+    if (action === "classify") {
+      const { asset, priorRef } = body;
+      if (!valid(...common,"asset","priorRef") || !changeAssets.some(a => a === asset) ||
+          typeof priorRef !== "string" || !/^[a-f0-9]{64}$/.test(priorRef)) return invalid;
+      if (handover && !["none","stale"].includes(handover.status(job(c,row)).state)) return stale;
+      // A private clarification is bound to the last inventory shown. It
+      // neither rewrites the reviewed files nor approves an external effect.
+      return result(describe(c,key,options,row,snapshot,note,{asset:asset as ChangeAsset,priorRef}));
+    }
     if (action === "preview" || action === "publish") {
       const publish = action === "publish";
       if (!valid(...common,...publish ? ["approvedAt","confirmation","approveDisclosure"] : []) ||
@@ -222,21 +254,24 @@ export async function featureRequest(load: () => Config, req: Request, secret: (
       const response = change.canSubmit && guard() ? await reviewFeature(cfg,key,target,change.input,
         publish ? String(confirmation) : undefined,adapter,guard) : undefined;
       if (publish) return response && "status" in response ? result({ review:response },202) : stale;
-      return result({ ...change.preview, before:snapshot.index, approvedAt, privateMatch:change.privateMatch,
+      if (!guard()) return stale;
+      const inventory = requirements(c,key,row,snapshot,options);
+      if (!inventory) return stale;
+      return result({ ...change.preview, before:snapshot.index, approvedAt, privateMatch:change.privateMatch, inventory,
         policy:change.policy, confirmation:response && "confirmation" in response ? response.confirmation : undefined });
     }
     if (action !== "validate" && action !== "confirm") return invalid;
     if (!valid(...common,...action === "confirm" ? ["confirmation"] : [])) return invalid;
     const checked = validate(c,key,options,row,snapshot,note);
     if (!checked || !current() || !unchanged(c,row)) return stale;
-    const { input, report, issue, plan, privateMatch } = checked;
+    const { input, report, issue, plan, privateMatch, inventory } = checked;
     if (action === "confirm") {
       if (typeof confirmation !== "string" || !confirmation) return invalid;
       if (!input || !handover || !handover.request(input,confirmation)) return stale;
       return result({ status:handover.status(job(c,row)) },202);
     }
     const route = input && handover ? handover.preview(input) : undefined;
-    return result({ report, issue, privateMatch, path:row.value.path, label:cfg.label, handover:route,
+    return result({ report, issue, privateMatch, inventory, path:row.value.path, label:cfg.label, handover:route,
       delivery:plan && { id:plan.id, revision:plan.revision, name:plan.name } });
   } catch { return unavailable; }
 }
