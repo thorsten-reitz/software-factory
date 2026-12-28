@@ -88,6 +88,21 @@ function readIndex(run: Run) {
   return index;
 }
 
+type Modified = { path: string; indexed: string; id: string; size: number };
+/**
+ * Modified files whose bytes are exactly what a checkout of the index gives: Git only converted them (line endings,
+ * encoding). Restoring runs the same command on the same index, so the archive does not need them, and their stored
+ * content is on GitHub or among the scanned objects. Uses the private copy: attributes come from the index, no filters run.
+ */
+function converted(run: Run, home: string, modified: Modified[]) {
+  // A conversion at checkout normally adds bytes. A larger stored file counts as changed, which also bounds the disk use here.
+  const sizes = modified.length ? lines(run(["cat-file", "--batch-check=%(objectsize)"], modified.map(m => m.indexed).join("\n") + "\n")) : [];
+  const same = modified.filter((m, i) => Number(sizes[i]) <= m.size);
+  if (!same.length) return new Set<string>();
+  run(["checkout-index", "-z", "--stdin", "--prefix=../checkout/"], same.map(m => m.path).join("\0") + "\0");
+  return new Set(same.filter(m => blobOfFile(join(home, "checkout", m.path), maxWorkingFile).id === m.id).map(m => m.path));
+}
+
 export function captureGit(session: string, files: Files) {
   const root = directory(join(session, "workspace"));
   const control = directory(join(root, ".git"));
@@ -125,7 +140,7 @@ export function captureGit(session: string, files: Files) {
       const parts = path.split("/");
       for (let i = 1; i < parts.length; i++) dirs.add(parts.slice(0, i).join("/"));
     }
-    const seen = new Set<string>(), changed: string[] = [], candidates = new Map<string, number>();
+    const seen = new Set<string>(), changed: string[] = [], modified: Modified[] = [], candidates = new Map<string, number>();
     const ignores: [string, Buffer][] = [];
     const visit = (prefix: string) => {
       for (const name of readdirSync(directory(join(root, prefix))).sort()) {
@@ -150,10 +165,13 @@ export function captureGit(session: string, files: Files) {
         if (!entry) { candidates.set(path, st.mode & 0o777); continue; }
         const now = blobOfFile(join(root, path), maxWorkingFile);
         const modeChanged = process.platform !== "win32" && now.executable !== (entry.mode === "100755");
-        if (now.id !== entry.id || modeChanged || entry.mode === "120000") changed.push(path);
+        if (modeChanged || entry.mode === "120000") changed.push(path);
+        else if (now.id !== entry.id) modified.push({ path, indexed: entry.id, id: now.id, size: st.size });
       }
     };
     visit("");
+    const unchanged = converted(run, home, modified);
+    for (const { path } of modified) if (!unchanged.has(path)) changed.push(path);
     const deleted = [...index].filter(([p, e]) => e.mode !== "160000" && !seen.has(p)).map(([p]) => p).sort();
 
     for (const [path, data] of ignores) writeBelow(work, path, data, false);
