@@ -19,6 +19,7 @@ export type CheckoutProfile = {
   repo: string; repoId: string; commit: string; phase: Execution["phase"]; grantRevision: string;
   files: { path: string; source: ProvenanceRecord }[];
   edits: string[]; test?: TestCommand;
+  acceptance?: { identity: string; publication: string; checked: string; image: string; timeoutMs: number };
   build?: {
     brief: string; setup: string; scanner: string; image: string; timeoutMs: number;
     checks: { name: string; path: string }[];
@@ -70,6 +71,7 @@ export function checkoutAuthority(host: CheckoutHost, lease: Lease, registered =
       new Set(files.map(f => f.path)).size !== files.length ||
       edits.some(path => phase !== "build" || path === specification.path || !files.some(f => f.path === path))) return;
   if (files.find(f => f.path === specification.path)?.source.fingerprint !== spec.contentDigest) return;
+  if (profile.acceptance && (phase !== "accept" || profile.build || model || test || edits.length)) return;
   // The engineering tool accepts one reviewed, immutable test entry point.
   // No shell, eval, flags, package scripts or command arguments from a job.
   if (test && (test.argv.length !== 3 || test.argv[0] !== "/usr/local/bin/node" || test.argv[1] !== "--test" ||

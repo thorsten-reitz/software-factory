@@ -47,7 +47,7 @@ async function publish(host: PublicationHost, lease: Lease) {
   const binding = fingerprint([origin, execution, a.worker, candidate.reference, plan, commit, push, pull]);
   const record: PublicationRecord = previous?.value ?? {
     origin: fingerprint(origin), binding, execution, target, parent, tree, head, recipient,
-    priorPull: prior && fingerprint(pullRevision(prior)),
+    assessor: identities.accept, checked: candidate.frozen.checked, priorPull: prior && fingerprint(pullRevision(prior)),
     rows: [commit, push, pull].map(e => ({ kind: e.kind, key: e.key, payload: fingerprint(e) })),
   };
   if (record.binding !== binding) return hold("changed");

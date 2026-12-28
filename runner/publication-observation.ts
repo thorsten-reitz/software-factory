@@ -41,7 +41,8 @@ export function observePublication(remote: RemotePublication | undefined, record
   return write;
 }
 
-function observation(a: Authority, record: PublicationRecord, row: PublicationRow) {
+type Reader = Pick<Authority, "cfg" | "actor" | "origin">;
+function observation(a: Reader, record: PublicationRecord, row: PublicationRow) {
   const { target, execution, tree, head, pull } = record;
   const { intent, observed, kind, payload, key } = row;
   if (!intent || !observed || intent.actor !== a.origin.actor || record.origin !== fingerprint(a.origin)) return;
@@ -67,7 +68,7 @@ export function archivePublication(a: Authority, record: PublicationRecord, row:
 
 // A scoped input to #249 and #250. Consume the observed publication, not
 // a URL supplied by a job. No CI, acceptance or merge claim is implied.
-export function pendingImplementation(a: Authority, record: PublicationRecord, remote?: RemotePublication) {
+export function pendingImplementation(a: Reader, record: PublicationRecord, remote?: RemotePublication) {
   if (!record.reference || !record.pull || !observePublication(remote, record, 2)) return;
   const result = observation(a, record, record.rows[2]);
   if (!result) return;

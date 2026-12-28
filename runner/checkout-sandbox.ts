@@ -10,6 +10,7 @@ import { digest } from "./security-manifest.ts";
 
 export type TestCommand = { image: string; argv: string[]; timeoutMs: number };
 type TestResult = { status: "passed" | "failed" | "unavailable" | "stopped"; output?: string };
+type Capture = { input: Buffer; inspect(stdout: Buffer, exit: number): TestResult };
 
 // No inherited daemon context, credential helpers, proxies or client settings.
 // A remote daemon must never interpret a path from the controller.
@@ -57,11 +58,17 @@ export function testReport(stdout: Buffer, exit: number): TestResult {
   return { status: ok ? "passed" : "failed", output: digest(stdout) };
 }
 
-async function verifiedTest(id: string, signal: AbortSignal, timeoutMs: number): Promise<TestResult> {
+async function verifiedTest(id: string, signal: AbortSignal, timeoutMs: number, capture?: Capture): Promise<TestResult> {
   let stdout: Buffer, code = 0;
   try {
-    ({ stdout } = await exec("docker", ["start", "--attach", id],
-      { ...options, encoding: "buffer", signal, timeout: timeoutMs + 1000 }));
+    const start = exec("docker", ["start", "--attach", ...(capture ? ["--interactive"] : []), id],
+      { ...options, encoding: "buffer", signal, timeout: timeoutMs + 1000 });
+    // The independent verifier sends private input directly to the process.
+    // Its one-use response must match even if the container exits early.
+    let interrupted = false;
+    if (capture) start.child.stdin!.on("error", () => { interrupted = true; }).end(capture.input);
+    ({ stdout } = await start);
+    if (interrupted) return { status: "unavailable" };
   } catch (error) {
     // An attached client may return the failed test's exit code. Never
     // treat an aborted or truncated capture as a complete observation.
@@ -74,11 +81,11 @@ async function verifiedTest(id: string, signal: AbortSignal, timeoutMs: number):
   const state = container.State;
   if (container.Id !== id || state.Status !== "exited" || state.Running || state.OOMKilled || state.Error ||
       (code !== 0 && state.ExitCode !== code)) return { status: "unavailable" };
-  return testReport(stdout, state.ExitCode);
+  return capture ? capture.inspect(stdout, state.ExitCode) : testReport(stdout, state.ExitCode);
 }
 
 export async function runIsolatedTest(root: string, command: TestCommand, current: () => boolean,
-                                      requireReport = false): Promise<TestResult> {
+                                      requireReport: boolean | Capture = false): Promise<TestResult> {
   const name = "sf-checkout-" + randomUUID();
   let created = false;
   let status: TestResult["status"] = "unavailable";
@@ -92,12 +99,14 @@ export async function runIsolatedTest(root: string, command: TestCommand, curren
     if (!sandboxAvailable(plan) || root === "/" || /[,\r\n"]/.test(root) ||
         root !== realpathSync(root) || !statSync(root).isDirectory()) return { status };
     const { image, argv, timeoutMs } = plan;
-    if (requireReport && (argv.length !== 4 || argv[1] !== "--test" || argv[2] !== "--test-reporter=tap" ||
+    const capture = typeof requireReport === "object" ? requireReport : undefined;
+    if (capture && (!Buffer.isBuffer(capture.input) || capture.input.length > options.maxBuffer)) return { status };
+    if (requireReport === true && (argv.length !== 4 || argv[1] !== "--test" || argv[2] !== "--test-reporter=tap" ||
         !argv[3].split("/").every(part => /^[a-z0-9_][a-z0-9._-]*$/i.test(part)))) return { status };
     const user = (process.getuid!() || 65534) + ":" + (process.getgid!() || 65534);
     if (!authorised()) return { status: "stopped" };
     created = true; // Also clean up when the daemon loses the create acknowledgement.
-    const id = await docker(["create", "--pull=never", "--name", name, "--user", user,
+    const id = await docker(["create", "--pull=never", "--name", name, "--user", user, ...(capture ? ["--interactive"] : []),
       "--network=none", "--ipc=none", "--read-only", "--cap-drop=ALL", "--security-opt=no-new-privileges",
       "--log-driver=none", "--no-healthcheck", "--cpus=1", "--pids-limit=64", "--memory=384m",
       "--memory-swap=384m", "--ulimit", "core=0:0", "--ulimit", "nofile=256:256",
@@ -119,7 +128,7 @@ export async function runIsolatedTest(root: string, command: TestCommand, curren
       const timer = setTimeout(() => stop.abort(), timeoutMs);
       const monitor = setInterval(() => { if (!authorised()) stop.abort(); }, 250);
       try {
-        if (requireReport) ({ status, output } = await verifiedTest(id, stop.signal, timeoutMs));
+        if (requireReport) ({ status, output } = await verifiedTest(id, stop.signal, timeoutMs, capture));
         else {
           await docker(["start", id], stop.signal);
           const code = await docker(["wait", id], stop.signal, timeoutMs + 1000);

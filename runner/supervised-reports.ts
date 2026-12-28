@@ -1,6 +1,7 @@
 // The owned runner proposes one v1 event at a time. Only a registered
 // recording can observe a write. Never attempt an uncertain operation twice.
 import { workspacePrincipal } from "../admin/workspace-access.ts";
+import { acceptanceFeedback, acceptanceStore, currentDecision } from "./acceptance-store.ts";
 import { checkoutAuthority, type CheckoutHost } from "./checkout-scope.ts";
 import type { Config } from "./config.ts";
 import { readRunnerState } from "./control.ts";
@@ -130,6 +131,26 @@ function publish(host: ReportHost, lease: Lease, input: unknown, resume: boolean
   const implementation = () => lease.execution.phase === "build" ?
     publicationStore(start.cfg, lease.execution).read()?.value : undefined;
   const matchesImplementation = () => {
+    if (lease.execution.phase === "accept") {
+      const build = start.prior.at(-1);
+      if (build?.execution.phase !== "build") return false;
+      const source = publicationStore(start.cfg, build.execution).read()?.value;
+      if (!source) return true;
+      if (!host.implementation || host.implementation !== checkout.pickup.implementation ||
+          source.reference !== build.reference || recipient !== source.recipient ||
+          source.assessor !== target.identities.accept || !pull) return false;
+      const record = acceptanceStore(start.cfg, lease.execution).read()?.value;
+      if (!record) {
+        const head = implementationHead({ checkout, receiver: host.implementation }, lease);
+        return !!head && fingerprint(head.pr) === pull && (progress || stage === "question");
+      }
+      const expected = acceptanceFeedback(record, plan.language);
+      if (!expected || record.stage !== stage || plan.summary !== expected.summary || plan.body !== expected.body ||
+          request.attachment || plan.options || plan.needs?.length) return false;
+      const decision = currentDecision(start.cfg, checkout.pickup.handover.actor, start.origin,
+        record, source, host.implementation);
+      return !!decision && fingerprint(decision.pr) === pull;
+    }
     const publication = implementation();
     if (!publication) return true;
     if (!host.implementation || !pull || !["built", "updated"].includes(stage) ||

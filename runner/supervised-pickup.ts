@@ -6,6 +6,7 @@ import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import { workspacePrincipal } from "../admin/workspace-access.ts";
 import { projectGenerations } from "../admin/workspace-store.ts";
+import { acceptanceStore, acceptanceSummary, currentDecision } from "./acceptance-store.ts";
 import { witnessPath } from "./action-history.ts";
 import { registration, sessionKey } from "./agent-limits.ts";
 import { currentConfig, type Config } from "./config.ts";
@@ -60,10 +61,50 @@ function follows(prior: Job | undefined, { decision: d }: Selected) {
   if (!prior) return d.phase === "check" && !d.previous && !d.rework;
   if (!prior.confirmed || prior.execution.attempt !== d.previous) return false;
   const { phase } = prior.execution;
-  if (d.rework) return prior.confirmed.outcome !== "passed" &&
-    (d.phase === phase || phase === "accept" && d.phase === "build");
+  if (phase === "accept") return prior.confirmed.outcome === "rework" && !!d.rework && d.phase === "build";
+  if (d.rework) return prior.confirmed.outcome !== "passed" && d.phase === phase;
   return prior.confirmed.outcome === "passed" &&
     (phase === "check" && d.phase === "build" || phase === "build" && d.phase === "accept");
+}
+
+function publicationFor(cfg: Config, jobs: Job[], job: Job) {
+  if (job.execution.phase !== "accept") return;
+  const previous = jobs.find(j => j.execution.attempt === job.previous);
+  if (previous?.execution.phase !== "build") return;
+  const source = publicationStore(cfg, previous.execution).read()?.value;
+  if (source && (!source.reference || source.reference !== previous.confirmed?.reference)) throw Error("Unconfirmed PR");
+  return source;
+}
+
+function decisionFor(host: PickupHost, cfg: Config, jobs: Job[], job: Job) {
+  const source = publicationFor(cfg, jobs, job);
+  const record = acceptanceStore(cfg, job.execution).read()?.value;
+  if (!record || !source || !host.implementation) return;
+  return currentDecision(cfg, host.handover.actor, job.origin, record, source, host.implementation);
+}
+
+// A queued rework can go stale between intake, claim and start. Once
+// started, its own #248 push will intentionally replace the previous head.
+function reworkCurrent(host: PickupHost, cfg: Config, jobs: Job[], job: Job) {
+  if (job.execution.phase !== "build" || job.started) return true;
+  const prior = jobs.find(j => j.execution.attempt === job.previous);
+  if (!prior || !publicationFor(cfg, jobs, prior)) return true;
+  const result = decisionFor(host, cfg, jobs, prior);
+  return result?.stage === "rework" && prior.confirmed?.reference === result.reference;
+}
+
+// Host evidence for #250. Only the latest, reported acceptance on the
+// observed revision may contribute, including after the lease is closed.
+export function currentAcceptance(host: PickupHost) {
+  try {
+    const s = selection(host);
+    if (!s || s.reason) return;
+    const q = queue(s.cfg), job = q.latest(s.origin.handover);
+    if (!job?.confirmed || job.execution.phase !== "accept" || !same(job, s) ||
+        pause(s.cfg, job) || !enrolled(s.cfg, job)) return;
+    const decision = decisionFor(host, s.cfg, q.jobs, job);
+    if (decision?.reference === job.confirmed.reference) return decision;
+  } catch { return; }
 }
 
 function pause(cfg: Config, job: Job): Reason | undefined {
@@ -100,6 +141,7 @@ function intake(host: PickupHost, signal: Signal, stopped?: ReadonlySet<string>)
     const attempt = fingerprint([queueKey, origin.handover, origin.issue, decision.phase, previous]);
     const job: Job = { origin, decision: fingerprint(decision), requested: Date.now(), previous,
       execution: { phase: decision.phase, session: randomUUID(), attempt } };
+    if (!reworkCurrent(host, cfg, q.jobs, job)) return "stale";
     if (cancelled) job.stopped = Date.now();
     q.jobs.push(job);
     if (!q.save()) return "unavailable";
@@ -115,7 +157,7 @@ export function claimPickup(host: PickupHost, capacity: number): Lease | undefin
     const s = selection(host);
     if (!s || s.reason || !Number.isSafeInteger(capacity)) return;
     const { cfg, origin } = s, q = queue(cfg), job = q.latest(origin.handover);
-    if (!job || job.confirmed || !same(job, s) || pause(cfg, job)) return;
+    if (!job || job.confirmed || !same(job, s) || pause(cfg, job) || !reworkCurrent(host, cfg, q.jobs, job)) return;
     const now = Date.now();
     if (job.owner) {
       if (job.owner.until > now) return;
@@ -180,7 +222,8 @@ export function startPickup(host: PickupHost, lease: Lease): boolean {
     // Recheck after enrolment. The start itself is the recording worker's
     // atomic write. No intent-to-external-process gap exists in this adapter.
     const ready = owned(host, lease);
-    if (!ready || ready.job.started || pause(ready.cfg, ready.job)) return false;
+    if (!ready || ready.job.started || pause(ready.cfg, ready.job) ||
+        !reworkCurrent(host, ready.cfg, ready.q.jobs, ready.job)) return false;
     ready.job.started = Date.now();
     if (!ready.q.save()) return false;
     host.worker?.started?.(structuredClone(lease.execution));
@@ -199,6 +242,12 @@ export function completePickup(host: PickupHost, lease: Lease, outcome: Outcome,
     // successful tool call or a progress comment. The phase owner still
     // supplies the independent result reference after final publication.
     const report = reportStore(state.cfg, state.job.execution).read()?.value;
+    const published = publicationFor(state.cfg, state.q.jobs, state.job);
+    if (published) {
+      const decision = decisionFor(host, state.cfg, state.q.jobs, state.job);
+      if (!decision || decision.reference !== reference || !report || report.stage !== decision.stage ||
+          report.recipient !== published.recipient || report.pull !== fingerprint(decision.pr)) return false;
+    }
     if (lease.execution.phase === "build") {
       const publication = publicationStore(state.cfg, lease.execution).read()?.value;
       if (publication && (publication.reference !== reference || outcome !== "passed" || !publication.pull ||
@@ -326,7 +375,16 @@ export function pickupView(host: PickupHost, login: string) {
       job.confirmed ? "reviewer" : job.owner ? "worker" : "runner";
     const record = job.started && reportStore(cfg, job.execution).read()?.value;
     const report = record && reportStatus(record);
-    return { state, reason, next: !reason && report ? report.next : next,
+    const acceptance = job.execution.phase === "accept" && acceptanceStore(cfg, job.execution).read()?.value;
+    const decision = acceptance && !reason && selected && same(job, selected) && !selected.reason &&
+      decisionFor(host, cfg, q.jobs, job);
+    const summary = acceptance && (decision && decision.reference === job.confirmed?.reference ?
+      acceptanceSummary(acceptance) : { stage: "held", next: !acceptance.stage || !decision ? "operator" : "worker",
+        holds: [!acceptance.stage ? "interrupted" : !decision ? "revalidate" : "report"] });
+    const stale = summary && summary.stage === "held" && !decision;
+    return { state: stale ? "held" : state, reason: stale ? reason ?? "stale" : reason,
+      next: stale ? "operator" : !reason && report ? report.next : next,
+      ...(summary && { acceptance: summary }),
       ...(report && { report }), route: job.origin.route, requested: job.requested,
       ...job.execution, previous: job.previous, started: job.started,
       last: last?.confirmed && { attempt: last.execution.attempt, outcome: last.confirmed.outcome, at: last.confirmed.at } };

@@ -5,6 +5,7 @@ import { currentConfig, type Config, type Phase } from "./config.ts";
 import type { Execution } from "./engineering-contract.ts";
 import { engineeringOrigin, type EngineeringOrigin } from "./engineering-origin.ts";
 import { reservation } from "./handover-store.ts";
+import type { PublicationReceiver } from "./publication-receiver.ts";
 import { fingerprint } from "./security-action-storage.ts";
 import { previewHandover, type HandoverHost } from "./supervised-handover.ts";
 
@@ -21,6 +22,7 @@ export type PickupPlan = {
 export type Lease = { execution: Execution; token: string };
 export type PickupHost = {
   handover: HandoverHost;
+  implementation?: PublicationReceiver;
   inspect(): PickupPlan | undefined;
   worker?: {
     kind: "recording"; revision: string; deployment: "staging" | "test"; target: string;

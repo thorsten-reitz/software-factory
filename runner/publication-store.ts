@@ -15,7 +15,7 @@ export type PublicationRow = {
 export type PublicationRecord = {
   origin: string; binding: string; target: PublicationTarget; head: string; tree: string;
   parent: string; execution: Execution; rows: PublicationRow[];
-  recipient: string; priorPull?: string; pull?: PublishedPull; reference?: string;
+  recipient: string; assessor: string; checked: string; priorPull?: string; pull?: PublishedPull; reference?: string;
 };
 
 export const publicationStore = (cfg: Config, execution: Execution) =>

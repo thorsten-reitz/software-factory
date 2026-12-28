@@ -75,6 +75,7 @@ export function acceptanceScenarios(host: CheckoutHost, lease: Lease) {
     const a = checkoutAuthority(host, lease, false);
     const row = a && approved(a);
     if (!row || row.execution.session === lease.execution.session) return;
-    return { checked: fingerprint(row), scenarios: structuredClone(row.assessment.scenarios) };
+    return { checked: fingerprint(row), revision: row.assessment.revision,
+      scenarios: structuredClone(row.assessment.scenarios) };
   } catch { return; }
 }
