@@ -7,6 +7,7 @@ import { test, type TestContext } from "node:test";
 import { loadConfig } from "../runner/config.ts";
 import { adminSecret, createHandler } from "./main.ts";
 import { completeResponse, conversationFull, recordingResponse } from "./workspace-assistant.ts";
+import { contextStore } from "./workspace-context-store.ts";
 import type { ContributionSource } from "./workspace-contribution-sources.ts";
 import { historyScope, workLinks } from "./workspace-links.ts";
 import { sessionFixture } from "./workspace-session-fixture.ts";
@@ -790,7 +791,7 @@ test("#206 incomplete and invalid responses cannot become a proposal or a questi
   assert.equal(completeResponse(message, valid)[0].start, 7);
   assert.throws(() => completeResponse({ ...message, action: "ask" }, valid), /unavailable/);
   assert.throws(() => completeResponse(message, { ...valid, complete: false }), /unavailable/);
-  for (const hunks of [[], [two, one], [one, one], [{ ...one, before: "Wrong" }], [{ ...one, end: 100 }]])
+  for (const hunks of [[], [two, one], [one, one], [{ ...one, before: "Wrong" }], [{ ...one, end: 100 }], [{ ...one, after: "Two\r\nlines" }]])
     assert.throws(() => completeResponse(message, { ...valid, hunks }), /unavailable/);
 });
 
@@ -1059,13 +1060,15 @@ test("#209 source revision or policy changes between review and promotion cannot
   assert.equal((await submit(ready, command, 412)).selected.canPromote, false);
   single.sourceRevision = at;
   single.terminal = true;
-  await submit(ready, command, 403);
+  // Closed or withheld is no lost access: a 403 would end the browser session and discard unsaved private text.
+  const closed = await submit(ready, command, 412);
+  assert.deepEqual([closed.conflict, closed.selected.editable, closed.selected.text, closed.token], [true, false, ready.selected.text, undefined]);
   single.terminal = false;
   const original = cfg.securityProfiles;
   const required = { mode: "off" as const, requiredSources: { off: "mandatory" } };
   cfg.securityProfiles = required;
-  await inspect(edited.selected.id, "editor", 403);
-  await submit(ready, command, 403);
+  await inspect(edited.selected.id, "editor", 503);
+  await submit(ready, command, 503);
   assert.equal((await read()).connections.length, 0);
   cfg.securityProfiles = original;
   state.refresh = () => {
@@ -1136,4 +1139,43 @@ test("#209 read-only inherited context hides private links as well as the experi
   await f.list("editor", 403);
   assert.deepEqual((await f.read()).connections, []);
   assert.equal((await f.document()).experiments, undefined);
+});
+
+test("a colleague's context change during an experiment request asks for a retry instead of ending the session", async t => {
+  const f = await experiments(t);
+  const candidate = await f.read(f.find);
+  await f.post(candidate.token, action(candidate));
+  const page = await f.list(), branch = await f.submit(page, f.fork(page)), before = await f.read();
+  const store = contextStore(f.cfg.dataDir, { project: "roads", generation: f.generation, repo: r.toLowerCase(), repoId: "repo-R",
+    type: "issue", number: 7, sourceId: "issue-R7" });
+  assert.equal(store.version(store.read()), before.version);
+  const { decisions, question } = notes(before);
+  const change = f.update(branch);
+  f.state.after = () => {
+    if (f.calls.at(-1)![0] !== s) return; // the experiment has read the context by the time it looks up the pin
+    f.state.after = () => {};
+    store.save("owner", before.revision, [], { base: before.version, requestId: randomUUID(), action: "notes", decisions, question },
+      undefined, index => index.pins);
+  };
+  assert.deepEqual(await f.submit(branch, change, 503), { error: "unavailable" });
+  assert.equal((await f.submit(branch, change)).selected.text, "Alternative text");
+});
+
+test("a source GitHub cannot answer for right now asks for a retry instead of locking the document", async t => {
+  const f = await experiments(t);
+  const candidate = await f.read(f.find);
+  await f.post(candidate.token, action(candidate));
+  assert.equal((await f.document()).editable, true);
+  f.state.after = () => { if (f.calls.at(-1)![0] === s) throw new Error("GitHub is unavailable"); };
+  await f.call("editor", 503, { ref: f.ref });
+  f.state.after = () => {};
+  assert.equal((await f.document()).editable, true);
+});
+
+test("a prompt sent just after the item was closed returns the current state, not a lost session", async t => {
+  const { get, send, change, single } = await assistant(t);
+  const start = await get(), body = change(start);
+  single.terminal = true;
+  const closed = await send(start, body, 412);
+  assert.deepEqual([closed.conflict, closed.editable, closed.token, closed.turns.length], [true, false, undefined, 0]);
 });

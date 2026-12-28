@@ -54,7 +54,7 @@ function fixture(lang = "de") {
   const draft = {} as { dirtyAssistant(): boolean };
   const editor = Object.assign(new Element("textarea"), { value: "roads, roads", selectionStart: 7, selectionEnd: 12 });
   const doc = { assistant: true, editable: true, document: { version: 1 }, sourceRevision: "pinned" };
-  const state = { current: true, clean: true, restarted: false, reconciled: 0 };
+  const state = { current: true, clean: true, restarted: false, reconciled: 0, bump: () => { doc.document.version++; } };
   const requests: { url: string; options: RequestInit; send: (res: Response) => void }[] = [];
   const fetch = (url: string, options: RequestInit) => new Promise<Response>(send => requests.push({url, options, send}));
   const args = {
@@ -596,4 +596,26 @@ test("#232 Escape cancels a handover and changed access withholds the preview",a
   assert.equal(f.panel.find("retrySetup"),undefined);
   assert.equal(f.panel.find("step"),undefined);
   assert.equal(f.get("prompt").disabled,false);
+});
+
+test("a document autosave leaves the prompt in place until the new conversation has arrived", async () => {
+  const { panel, state, sync, prompt, get, show, requests, draft } = fixture();
+  await show();
+  prompt("Is this");
+  sync(); // same version: nothing to load
+  assert.equal(requests.length, 0);
+  state.bump();
+  sync();
+  assert.equal(requests.length, 1);
+  assert.equal(get("ask").disabled, true);
+  prompt("Is this right?");
+  await show({ version: 2 });
+  assert.equal(get("prompt").value, "Is this right?");
+  assert.equal(get("ask").disabled, false);
+  assert.ok(draft.dirtyAssistant());
+  state.bump();
+  sync();
+  await show({}, 503);
+  assert.equal(panel.find("prompt"), undefined);
+  assert.ok(draft.dirtyAssistant());
 });

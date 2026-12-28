@@ -189,3 +189,28 @@ test("#205 connections require a fresh inspection and a fresh projection on retu
   assert.equal(panel.find("session"), undefined);
   assert.equal(panel.find("summary"), undefined);
 });
+
+test("typed notes survive a closed item or an unreachable source until they are discarded or access is lost", async () => {
+  const { get, toggle, input, show, panel, draft } = fixture();
+  toggle();
+  await show();
+  input("decisions", "My unsaved decision");
+  get("refresh").fire("click");
+  await show({ notesEditable: false });
+  assert.equal(get("decisions").value, "My unsaved decision");
+  assert.equal(get("decisions").readOnly, true);
+  assert.equal(get("status").dataset.state, "conflict");
+  assert.match(get("status").textContent, /Copy them/);
+  assert.ok(draft.dirtyContext());
+  assert.equal(panel.find("save"), undefined);
+  get("refresh").fire("click");
+  await show();
+  assert.equal(get("decisions").readOnly, false);
+  assert.equal(get("save").disabled, false);
+  get("refresh").fire("click");
+  await show({ notesEditable: false });
+  get("discard").fire("click");
+  await show({ notesEditable: false });
+  assert.equal(get("decisions").value, "Initial");
+  assert.equal(draft.dirtyContext(), false);
+});

@@ -15,6 +15,7 @@ const labels = {
     accept: "Use current revision", cancel: "Cancel", question: "Open question", decisions: "Decisions",
     notes: "Decisions and question", save: "Save notes", discard: "Discard edits", readOnly: "Read only",
     compare: "Your edits are below. Compare them with the saved notes before continuing.",
+    kept: "Your notes are not saved and cannot be saved right now. Copy them before leaving this page.",
     latest: "Saved notes", keep: "Keep my edits", dirty: "Unsaved notes.", pending: "Save or discard your notes before changing sources.",
     connections: "Connections", session: "Session", result: "Factory result", experiment: "Experiment",
     back: "Back to connections", replayed: "Already saved. Showing current context.",
@@ -36,6 +37,7 @@ const labels = {
     accept: "Aktuelle Version übernehmen", cancel: "Abbrechen", question: "Offene Frage", decisions: "Entscheidungen",
     notes: "Entscheidungen und Frage", save: "Notizen speichern", discard: "Änderungen verwerfen", readOnly: "Schreibgeschützt",
     compare: "Deine Änderungen stehen unten. Vergleiche sie zuerst mit den gespeicherten Notizen.",
+    kept: "Deine Notizen sind nicht gespeichert und lassen sich zurzeit nicht speichern. Kopiere sie, bevor du die Seite verlässt.",
     latest: "Gespeicherte Notizen", keep: "Meine Änderungen behalten", dirty: "Ungespeicherte Notizen.",
     pending: "Speichere oder verwirf deine Notizen, bevor du die Quellen änderst.",
     connections: "Verbindungen", session: "Sitzung", result: "Factory-Ergebnis", experiment: "Experiment",
@@ -206,7 +208,7 @@ export const CONTEXT_JS = `
       if (!data.sources.length) content.append(el("p", x.empty));
       content.append(el("p", x.handling, "context-handling"));
       const blocked = el("p", x.pending, "context-alert");
-      blocked.hidden = !local.edits;
+      blocked.hidden = !local.edits || !notesEditable(data);
       content.append(blocked);
       let focus;
       if (editable && token && data.repositories.length) {
@@ -255,8 +257,13 @@ export const CONTEXT_JS = `
         decisions.value = (local.edits || data).decisions;
         question.value = (local.edits || data).question;
         decisions.readOnly = question.readOnly = !notesEditable(data);
-        if (decisions.readOnly) notes.append(el("p", x.readOnly));
-        else {
+        if (decisions.readOnly) {
+          notes.append(el("p", x.readOnly));
+          if (local.edits) notes.append(el("p", x.kept, "context-alert"), row(button(x.discard, "discard", () => {
+            local.edits = null;
+            request();
+          })));
+        } else {
           const commit = button(x.save, "save", () => save({
             action:"notes", decisions:decisions.value, question:question.value,
           }));
@@ -365,7 +372,9 @@ export const CONTEXT_JS = `
         if (data.login !== login || data.revision !== revision || data.ref !== ref || data.project !== project)
           return sessionGuard.restart();
         if (!await currentWorkspaceScope(active)) return;
-        if (!notesEditable(data)) local.edits = null;
+        // Drop typed notes only with the access to them. A closed item or a
+        // source that cannot be checked right now leaves them for copying.
+        if (data.notesAvailable === false) local.edits = null;
         if (change) {
           local.pending = null;
           // A successful replay can return another editor's more recent
@@ -384,7 +393,8 @@ export const CONTEXT_JS = `
         }
         if (local.repo && !data.repositories.includes(local.repo)) local.repo = local.number = "";
         const focus = query.connection && data.detail?.id === query.connection ? detail(data.detail) : display(data, restored);
-        if (local.edits && local.edits.base !== data.version) state("conflict", x.stale);
+        if (local.edits && !notesEditable(data)) state("conflict", x.kept);
+        else if (local.edits && local.edits.base !== data.version) state("conflict", x.stale);
         else if (change) state("saved", data.replayed ? x.replayed : x.saved);
         else if (notice === "stale" || notice === "invalid") state("conflict", x[notice]);
         else if (notice === "missing" || (query.connection && !focus)) state("error", x.missing);

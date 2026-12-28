@@ -110,7 +110,9 @@ export async function documentRequest(current: Current, req: Request, params: UR
   const verify = () => check([...snapshot.projects, ...store.projects()]);
   verify();
   const pins = snapshot.pins.filter(pin => grant(pin));
-  const { rows, requirePin } = await contextSources(cfg, sources, pins, grant, verify);
+  const { rows, failed, requirePin } = await contextSources(cfg, sources, pins, grant, verify);
+  // A source GitHub could not answer for right now is not a missing one. Retry instead of locking the editor.
+  if (pins.some(pin => !rows.has(sourceKey(pin.origin)) && failed.has(pin.origin.repo))) throw new ScopeError("unavailable");
   const canEdit = pins.every(pin => grant(pin)?.editable && rows.has(sourceKey(pin.origin)));
   let allowed = true;
   const recheck = (original: BoundProject[], lineage?: ProvenanceRecord) => {

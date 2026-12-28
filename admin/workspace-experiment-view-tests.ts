@@ -271,3 +271,37 @@ test("#209 a delayed response never restores a closed or newly unauthorised alte
   assert.equal(state.restarted,true);
   assert.equal(find("editor"),undefined);
 });
+
+test("an autosave of the shared document leaves the private editor in place until the reply has arrived", async () => {
+  const { panel, get, open, show, input, doc, document } = fixture();
+  await open();
+  document.activeElement = get("editor");
+  input("editor", "Half a");
+  doc.document.version++;
+  panel.sync();
+  input("editor", "Half a sentence");
+  await show({ selected });
+  assert.equal(get("editor").value, "Half a sentence");
+  assert.equal(document.activeElement, get("editor"));
+});
+
+test("a closed item or a brief conflict keeps the session and the unsaved private text", async () => {
+  const { get, open, show, input, state, draft, find } = fixture();
+  await open();
+  input("editor", "My text");
+  get("save").fire();
+  await show({ conflict: true, token: undefined, canFork: false, selected: { ...selected, editable: false, canPromote: false } }, 412);
+  assert.equal(state.restarted, false);
+  assert.equal(get("editor").value, "My text");
+  assert.equal((get("editor") as any).readOnly, true);
+  assert.equal(find("save"), undefined);
+  assert.ok(draft.dirtyExperiment());
+  const other = fixture();
+  await other.open();
+  other.input("editor", "My text");
+  other.get("save").fire();
+  await other.show({ login: undefined, items: undefined, error: "stale" }, 412);
+  assert.equal(other.state.restarted, false);
+  assert.ok(other.draft.dirtyExperiment());
+  other.get("retry");
+});
