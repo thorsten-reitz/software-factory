@@ -8,7 +8,7 @@ In **Projects**, open an experiment. **Applied automatically** shows when the ho
 
 Use **Security** for the actual repository or work item. A shared repository can be on hold even when the experiment has an active baseline. Every linked project keeps its own obligations. New items inherit the organisation and all linked offering restrictions. Named item restrictions also apply. An explicit peer still requires an item binding. A policy decision grants no repository permissions, evidence, disclosure approval, release approval or deployment rights.
 
-The browser uses the scoped project status returned by `GET /workspace/projects`. The [project creation flow](https://github.com/thorsten-reitz/software-factory/issues/136) can reuse that result. There is no project creation wizard in this change. My Work receives no baseline sign-off task.
+The browser uses the scoped project status returned by `GET /workspace/projects`. The [project setup flow](project-setup.md) previews the signed rule using the same host evaluation before confirmation. My Work receives no baseline sign-off task.
 
 ## Declare project facts
 

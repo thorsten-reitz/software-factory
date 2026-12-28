@@ -41,6 +41,10 @@ const pending = (journal: Journal) => {
     .map(e => e.correlation));
   return approved(journal).filter(e => !resolved.has(e.correlation));
 };
+export function ownerRebindRequired(journal: Journal, binding: string) {
+  return [...activeDecisions(journal, binding).values()].some(e => e.outcome === "active") ||
+    pending(journal).some(e => e.binding === binding);
+}
 type Cache = ReturnType<typeof readCache>;
 type Caches = Map<string, Cache>;
 
@@ -147,6 +151,58 @@ function allowedReplacement(project: string, row: Verified, cache: Cache, at: nu
   return true;
 }
 
+// Host-only read. A proposed binding can inspect the same signed organisation
+// rule as a project view, without creating or copying a decision.
+export function experimentPreview(cfg: Config, bindings: Bindings, projectIds: string[], now: number,
+                                  journal = readJournal(cfg)) {
+  const revisions: NonNullable<PolicyInputs["revisions"]> = [];
+  const notices: NonNullable<PolicyInputs["notices"]> = [];
+  const result = new Map<string, BaselineStatus>();
+  const active = activeDecisions(journal, bindings.revision);
+  const past = previouslyAutomatic(journal);
+  const managed = managedAssignments(cfg, bindings, past);
+  const caches: Caches = new Map();
+  for (const project of projectIds) {
+    const previous = past.has(project);
+    const facts = bindings.map.projects.find(p => p.id === project)?.policyFacts;
+    if (sourceFor(cfg, project) || (!facts && !previous) || !managed.includes(project)) continue;
+    if (!eligibleExperiment(bindings, project)) {
+      result.set(project, { status: "owner-required" });
+      continue;
+    }
+    const source = sourceFor(cfg, project, bindings);
+    result.set(project, { status: "automatic-blocked" });
+    if (!source) continue;
+    try {
+      const [name] = source;
+      const cache = caches.get(name) ?? readCache(cfg, name, now);
+      caches.set(name, cache);
+      const row = cache.experiment(now) ?? cache.experiment();
+      if (!row) continue;
+      const { coverage, effectiveAt } = row.statement.bundle!;
+      if (!eligibleExperiment(bindings, project, coverage.experimentRule)) {
+        result.set(project, { status: "owner-required" });
+        continue;
+      }
+      const expiresAt = ends(row);
+      const event = active.get(project);
+      const applied = event?.outcome === "automatic" && event.candidate.digest === row.digest;
+      const candidate = verifiedRevision(cache, row, bindings, project, !applied);
+      const scoped = cache.chain.flatMap(r => scopedNotices(r, [project])).filter(n => n.project === project);
+      const general = scoped.filter(n => !n.repo && !n.action && n.effectiveAt <= now);
+      const deadline = Math.max(-1, ...general.filter(n => n.type === "require").map(n => n.effectiveAt));
+      const held = general.some(n => n.type === "withdraw" ? n.revision === row.header.commit :
+        n.effectiveAt === deadline && n.revision !== row.header.commit) ||
+        (!applied && !allowedReplacement(project, row, cache, now, bindings));
+      const status = held || expiresAt <= now ? "automatic-blocked" : applied ? "automatic" : "automatic-pending";
+      revisions.push(candidate);
+      notices.push(...scoped);
+      result.set(project, { status, effectiveAt, expiresAt, ...(applied && { at: event.at }) });
+    } catch { /* Keep the unavailable state. Never report a successful application on an unreadable cache. */ }
+  }
+  return { result, revisions, notices, managedProjects: managed };
+}
+
 export function adoption(load: () => Config, options: AdoptionOptions = {}) {
   const clock = options.now ?? Date.now;
   const samples = options.samples ?? (() => []);
@@ -230,49 +286,7 @@ export function adoption(load: () => Config, options: AdoptionOptions = {}) {
     const cfg = load();
     const bindings = activeWorkspace(cfg);
     ensure(bindings.revision === binding);
-    const result = new Map<string, BaselineStatus>();
-    const now = clock();
-    const journal = readJournal(cfg);
-    const active = activeDecisions(journal, binding);
-    const past = previouslyAutomatic(journal);
-    const managed = managedAssignments(cfg, bindings, past);
-    const caches: Caches = new Map();
-    for (const project of projectIds) {
-      const previous = past.has(project);
-      const facts = bindings.map.projects.find(p => p.id === project)?.policyFacts;
-      if (sourceFor(cfg, project) || (!facts && !previous) || !managed.includes(project)) continue;
-      if (!eligibleExperiment(bindings, project)) {
-        result.set(project, { status: "owner-required" });
-        continue;
-      }
-      const source = sourceFor(cfg, project, bindings);
-      result.set(project, { status: "automatic-blocked" });
-      if (!source) continue;
-      try {
-        const [name] = source;
-        const cache = caches.get(name) ?? readCache(cfg, name, now);
-        caches.set(name, cache);
-        const row = cache.experiment(now) ?? cache.experiment();
-        if (!row) continue;
-        const { coverage, effectiveAt } = row.statement.bundle!;
-        if (!eligibleExperiment(bindings, project, coverage.experimentRule)) {
-          result.set(project, { status: "owner-required" });
-          continue;
-        }
-        const expiresAt = ends(row);
-        cache.payload(row, bindings, project);
-        const event = active.get(project);
-        const applied = event?.outcome === "automatic" && event.candidate.digest === row.digest;
-        const general = cache.chain.flatMap(r => scopedNotices(r, [project]))
-          .filter(n => n.project === project && !n.repo && !n.action && n.effectiveAt <= now);
-        const deadline = Math.max(-1, ...general.filter(n => n.type === "require").map(n => n.effectiveAt));
-        const held = general.some(n => n.type === "withdraw" ? n.revision === row.header.commit :
-          n.effectiveAt === deadline && n.revision !== row.header.commit) ||
-          (!applied && !allowedReplacement(project, row, cache, now, bindings));
-        const status = held || expiresAt <= now ? "automatic-blocked" : applied ? "automatic" : "automatic-pending";
-        result.set(project, { status, effectiveAt, expiresAt, ...(applied && { at: event.at }) });
-      } catch { /* Keep the unavailable state. Never report a successful application on an unreadable cache. */ }
-    }
+    const { result } = experimentPreview(cfg, bindings, projectIds, clock());
     ensure(activeWorkspace(load()).revision === binding);
     return result;
   }

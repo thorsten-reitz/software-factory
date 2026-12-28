@@ -3,7 +3,8 @@
 import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import { activeWorkspace, recordedWorkspace } from "../admin/workspace-store.ts";
-import { currentConfig, enforcedIn, enforcePolicies, REPO_NAME, securitySettings, type Config } from "./config.ts";
+import { currentConfig, enforcedIn, enforcePolicies, isPaused, REPO_NAME, securitySettings, type Config } from "./config.ts";
+import type { Bindings } from "./security-payload.ts";
 import { managedAssignments } from "./security-experiments.ts";
 import { readJournal } from "./security-history.ts";
 import { sessionLimited } from "./agent-limits.ts";
@@ -24,6 +25,12 @@ const present = (cfg: Config, name: string) =>
  * nothing starts or publishes, but callers let running work go on, so that one unreadable file does not end everything.
  */
 export function legacyGate(snapshot: Config, repo: string, session?: string, recovery?: "resume" | "retry"): Gate {
+  return evaluate(snapshot, repo, session, recovery);
+}
+
+// Only a read-only projection can substitute a proposed map. Every execution
+// path above and below keeps reading the recorded map at the time of use.
+function evaluate(snapshot: Config, repo: string, session?: string, recovery?: "resume" | "retry", proposed?: Bindings): Gate {
   try {
     const cfg = currentConfig(snapshot);
     if (!REPO_NAME.test(repo) || !cfg.dataDir) return hold("unavailable");
@@ -45,22 +52,22 @@ export function legacyGate(snapshot: Config, repo: string, session?: string, rec
         if (runtime === "unknown") return hold("unavailable");
       } catch { return hold("session-limit"); }
     }
-    would ??= mappedPolicy(cfg, repo, required);
+    would ??= mappedPolicy(cfg, repo, required, proposed);
     if (!would) return { allowed: true, reason: "legacy" };
     return enforced ? hold(would) : { allowed: true, reason: "observed", would };
   } catch { return hold("unavailable"); }
 }
 
 /** Does the workspace map put this repository under a policy? "unavailable": it may, but the records cannot tell. */
-function mappedPolicy(cfg: Config, repo: string, required: (repo: string) => boolean): Gate["would"] {
+function mappedPolicy(cfg: Config, repo: string, required: (repo: string) => boolean, proposed?: Bindings): Gate["would"] {
   try {
-    if (!present(cfg, "workspace-map")) {
+    if (!proposed && !present(cfg, "workspace-map")) {
       // Old hosts have no map, and the workspace can be switched on before the first one is activated.
       // A lost managed installation is different: it left a source, an adoption or a cached release behind.
       return Object.keys(cfg.policySources ?? {}).length || present(cfg, "policy-adoption") || present(cfg, "policy-cache")
         ? "unavailable" : undefined;
     }
-    const bindings = recordedWorkspace(cfg);
+    const bindings = proposed ?? recordedWorkspace(cfg);
     const linked = bindings.map.projects.filter(p =>
       p.repositories.some(r => r.toLowerCase() === repo.toLowerCase()));
     if (linked.some(p => p.repositories.some(required))) return "policy";
@@ -71,6 +78,17 @@ function mappedPolicy(cfg: Config, repo: string, required: (repo: string) => boo
     const managed = managedAssignments(cfg, bindings, history);
     return linked.some(p => managed.includes(p.id)) ? "policy" : undefined;
   } catch { return "unavailable"; }
+}
+
+export function engineeringRoute(snapshot: Config, repo: string, session?: string, proposed?: Bindings) {
+  try {
+    const cfg = currentConfig(snapshot);
+    if (!cfg.repos.includes(repo)) return { mode: "held", reason: "detached" } as const;
+    const gate = evaluate(cfg, repo, session, undefined, proposed);
+    if (!gate.allowed) return { mode: gate.reason === "unavailable" ? "unavailable" : "held", reason: gate.reason } as const;
+    if (isPaused(cfg, repo)) return { mode: "held", reason: "paused" } as const;
+    return { mode: "legacy", reason: gate.reason } as const;
+  } catch { return { mode: "unavailable", reason: "unavailable" } as const; }
 }
 
 export function executionStatus(cfg: Config, repo: string) {

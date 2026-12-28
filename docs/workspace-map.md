@@ -1,6 +1,6 @@
 # Review and activate a workspace map
 
-The factory host holds the authoritative copy of project memberships. The authoring repository can be offline. Only a host maintainer can inspect the complete map or activate a change. The browser has no grant editor or activation endpoint.
+The factory host holds the authoritative copy of project memberships. The authoring repository can be offline. Only a host maintainer can inspect the complete map. A configured lead can [request project setup](project-setup.md) within a reviewed scope. The host checks and activates each request. The browser has no general grant editor or activation endpoint.
 
 For experiments, include [reviewed project facts](experiment-baselines.md) in the host map. These facts do not grant access.
 

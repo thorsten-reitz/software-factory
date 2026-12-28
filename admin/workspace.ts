@@ -5,6 +5,7 @@ import { ADOPTION_CSS } from "./workspace-adoption-view.ts";
 import { SECURITY_CSS } from "./workspace-security-view.ts";
 import { DELIVERY_CSS } from "./workspace-delivery-view.ts";
 import { WATCH_CSS } from "./workspace-watch-view.ts";
+import { SETUP_CSS } from "./workspace-setup-view.ts";
 import { workHtml, WORK_CSS } from "./workspace-work.ts";
 import { PREFERENCES_CSS, preferenceLabels } from "./workspace-preference-view.ts";
 import type { preferenceState } from "./workspace-preference-api.ts";
@@ -102,11 +103,12 @@ function membershipCard(lang: Language, project: MembershipView, active: boolean
   </article>`;
 }
 
-function projectsHtml(lang: Language, access: Access, reviews: Set<string>, active?: MembershipView): string {
+function projectsHtml(lang: Language, access: Access, reviews: Set<string>, setup: boolean, active?: MembershipView): string {
   const t = copy[lang];
   const ordered = active ? [active, ...access.memberships.filter(p => p !== active)] : access.memberships;
   const offerings = new Map(ordered.flatMap(p => p.offerings.map(o => [o.id, o.name] as const)));
   return `<p class="revision">${t.revision} <code>${h(access.revision)}</code></p>
+    ${setup ? '<section id="setup-panel" class="setup"></section>' : ""}
     ${access.memberships.length ? `<div class="project-search">
       <label for="project-filter">${t.search}</label>
       <input id="project-filter" type="search" autocomplete="off" spellcheck="false">
@@ -123,7 +125,8 @@ function projectsHtml(lang: Language, access: Access, reviews: Set<string>, acti
 }
 
 export function workspaceHtml(login: string, operator: boolean, params: URLSearchParams, access: Access,
-                              settings: (project?: string) => ReturnType<typeof preferenceState>, managed: string[] = []): string {
+                              settings: (project?: string) => ReturnType<typeof preferenceState>, managed: string[] = [],
+                              setup = false, createProject = false): string {
   const requested = params.getAll("project");
   const active = requested.length === 1 ? access.memberships.find(p => p.id === requested[0]) : undefined;
   const { preferences: prefs, preferencesUnavailable } = settings(active?.id);
@@ -135,7 +138,7 @@ export function workspaceHtml(login: string, operator: boolean, params: URLSearc
   const t = copy[lang], labels = preferenceLabels[lang];
   const ignored = Object.values(prefs).some(p => p.ignored) || !!(asked && lang !== asked || mode && theme !== mode);
   const section = sections.find(s => params.get("view") === s) ??
-    (params.has("item") ? "work" : params.has("delivery") ? "projects" : access.memberships.length ? prefs.view.value : "context");
+    (params.has("item") ? "work" : params.has("delivery") ? "projects" : access.memberships.length ? prefs.view.value : setup ? "projects" : "context");
   const otherTheme = theme === "light" ? "navy" : "light";
   const otherLang = lang === "de" ? "en" : "de";
   const projectParam = active ? "&amp;project=" + encodeURIComponent(active.id) : "";
@@ -145,7 +148,7 @@ export function workspaceHtml(login: string, operator: boolean, params: URLSearc
     .filter(p => section === "projects" && p.role === "owner" && managed.includes(p.id)).map(p => p.id));
   const hasWork = section === "work" && access.memberships.length > 0;
   const content = section === "work" ? (hasWork ? workHtml(lang, label, prefs.order) : `<h1>${label}</h1><p>${t.noGrants}</p>`) :
-    `<h1>${label}</h1>` + (section === "projects" ? projectsHtml(lang, access, reviews, active) :
+    `<h1>${label}</h1>` + (section === "projects" ? projectsHtml(lang, access, reviews, setup, active) :
       (active ? `<p class="context-project"><strong class="active-project">${t.activeProject}</strong> ${h(active.name)} <code>${h(active.id)}</code></p>` : "") +
       `<div id="watches">
         <p id="watch-status" role="status" tabindex="-1">${t.context[3]}</p>
@@ -162,6 +165,7 @@ export function workspaceHtml(login: string, operator: boolean, params: URLSearc
 <link rel="stylesheet" href="/workspace/style.css">
 <script src="/workspace/session.js" defer></script>
 <script src="/workspace/preferences.js" defer></script>
+${setup && (section === "projects" || createProject) ? '<script src="/workspace/setup.js" defer></script>' : ""}
 ${hasWork || section === "projects" ? '<script src="/workspace/security.js" defer></script>' : ""}
 ${reviews.size ? '<script src="/workspace/adoption.js" defer></script>' : ""}
 ${hasWork ? '<script src="/workspace/work.js" defer></script>' : ""}
@@ -262,6 +266,7 @@ ${SECURITY_CSS}
 ${ADOPTION_CSS}
 ${DELIVERY_CSS}
 ${WATCH_CSS}
+${SETUP_CSS}
 @media (max-width:48rem) {
   .layout { grid-template-columns:minmax(0,1fr) }
   nav { display:flex; flex-wrap:wrap; gap:.5rem }
