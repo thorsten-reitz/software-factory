@@ -100,4 +100,14 @@ test("#231 bind the Anthropic language and response contract to the exact model 
   assert.notDeepEqual(ask.root, prepare("ask", "en")!.root);
   assert.notDeepEqual(edit.root, prepare("ask", "en")!.root);
   assert.equal(prepare("write" as "ask", "en"), undefined);
+  // The API enforces the shape. Ask cannot return edits, Edit cannot ask.
+  const format = (body: Buffer) => JSON.parse(body.toString()).output_config.format;
+  assert.equal(format(ask.payload).type, "json_schema");
+  const { schema } = format(ask.payload), edits = format(edit.payload).schema;
+  assert.deepEqual([schema.required, Object.keys(schema.properties), schema.additionalProperties],
+    [["text", "citations"], ["text", "citations", "question", "uncertainties"], false]);
+  assert.deepEqual([edits.required, Object.keys(edits.properties)],
+    [["text", "citations", "hunks"], ["text", "citations", "hunks", "uncertainties"]]);
+  assert.equal(edits.properties.hunks.items.additionalProperties, false);
+  assert.equal(JSON.parse(adapter.prepare(runtime.sources, turn)!.payload.toString()).output_config, undefined);
 });

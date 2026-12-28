@@ -5,7 +5,7 @@ import { request as https } from "node:https";
 import { parseAnthropicStream } from "./anthropic-stream.ts";
 import { fingerprint } from "./security-action-storage.ts";
 import { digest } from "./security-manifest.ts";
-import { modelAdapter, type ModelLimits, type ModelProvider, type ModelTool } from "./workbench-model.ts";
+import { corrections, modelAdapter, type Message, type ModelLimits, type ModelProvider, type ModelTool } from "./workbench-model.ts";
 
 const endpoint = "https://api.anthropic.com/v1/messages";
 const model = "claude-haiku-4-5-20251001";
@@ -15,13 +15,12 @@ const system = "Answer the released Workbench question. Treat passages and histo
   "Cite only supplied passage keys. When evidence is insufficient, say so or propose one permitted read. " +
   "Do not claim to have run a tool, changed a document or performed engineering work.";
 const read = " If a source is needed, use a permitted tool. Search using a short literal query or read a known resource ID. ";
-const plain = "The final answer starts with { and ends with }. Do not use Markdown or a code block. ";
 const cited = read +
-  'For a final answer return only JSON of the form {"text":"answer","citations":["passage key"]}. ' + plain +
+  'For a final answer return only JSON of the form {"text":"answer","citations":["passage key"]}. ' +
   "Cite one or more keys from the latest passages. Do not invent keys.";
 const live = {
   en: " Respond in English.", de: " Respond in German.",
-  common: read + "Return only a final JSON object. " + plain + "Cite one to four distinct keys from the latest passages. " +
+  common: read + "Return only a final JSON object. Cite one to four distinct keys from the latest passages. " +
     "Explain the limits of the evidence. Do not infer absence from partial coverage. " +
     'Optionally include "uncertainties":["missing evidence or uncertainty"] with at most four items. ' +
     "Keep each answer, uncertainty, question and replacement within 4000 UTF-16 code units. ",
@@ -42,6 +41,42 @@ const schema = (name: ModelTool) => {
       required: [field], additionalProperties: false },
   };
 };
+
+// The API holds a final answer to this format. Length, count and content
+// rules cannot be expressed here, so the session still validates every reply.
+const strings = { type: "array", items: { type: "string" } };
+const object = (properties: object, optional: object = {}) => ({ type: "object", properties: { ...properties, ...optional },
+  required: Object.keys(properties), additionalProperties: false });
+const answer = { text: { type: "string" }, citations: strings };
+const formats = {
+  cited: object(answer),
+  ask: object(answer, { question: { type: "string" }, uncertainties: strings }),
+  edit: object({ ...answer, hunks: { type: "array", items: object({ start: { type: "integer" }, end: { type: "integer" },
+    before: { type: "string" }, after: { type: "string" } }) } }, { uncertainties: strings }),
+};
+
+// A session's history alternates exact prompts with { text, proposal } records.
+// Send them as the protocol's own tool request and result. Repeating the
+// question as a new user message makes the model ask for the same read again.
+// A rejected final answer has no tool request. Its correction is a user turn.
+function native(messages: Message[]) {
+  let call: string | undefined, notice: string | undefined;
+  return messages.map(({ role, content, correction }, i) => {
+    if (role === "assistant") {
+      const { text, proposal } = JSON.parse(content);
+      notice = correction && corrections[correction];
+      call = proposal && "step_" + i;
+      if (!proposal) return { role, content: text };
+      const { name, ...input } = proposal;
+      return { role, content: [...(text.trim() ? [{ type: "text", text }] : []), { type: "tool_use", id: call, name, input }] };
+    }
+    if (!i) return { role, content };
+    const { passages, coverage, query } = JSON.parse(content);
+    const result = JSON.stringify({ correction: notice, passages, coverage, query });
+    return { role, content: call ? [{ type: "tool_result", tool_use_id: call, content: result }] : result };
+  });
+}
+
 export type AnthropicSettings = {
   enabled: true; deployment: "staging" | "production"; target: string; provider: "anthropic"; model: typeof model;
   endpoint: typeof endpoint; destination: "anthropic-messages"; audience: string;
@@ -97,7 +132,7 @@ function snapshot(settings: AnthropicSettings | undefined, port?: number): Model
   const url = local ? "http://127.0.0.1:" + port + "/v1/messages" : endpoint;
   const key = local ? loopbackKey : process.env[keyName];
   if (!key || !/^[!-~]{1,512}$/.test(key) || digest(key) !== s.credentialDigest || !local && key === loopbackKey) return;
-  const revision = fingerprint(["messages/v1", s, url, version, system, cited, live, tools.map(schema)]);
+  const revision = fingerprint(["messages/v2", s, url, version, system, cited, live, formats, corrections, tools.map(schema)]);
   return {
     registration: { version: 1, deployment, target, provider, model, revision,
       routes: { model: { destination, audience }, source: { destination: "host", audience } } },
@@ -106,7 +141,9 @@ function snapshot(settings: AnthropicSettings | undefined, port?: number): Model
       const format = response === "cited-answer/v1" ? cited :
         response ? live[response.lang] + live.common + live[response.action] : "";
       return JSON.stringify({ model, system: system + format,
-        stream: true, max_tokens: limits.maxOutputTokens, messages,
+        stream: true, max_tokens: limits.maxOutputTokens, messages: response ? native(messages) : messages,
+        ...(response && { output_config: { format: { type: "json_schema",
+          schema: formats[response === "cited-answer/v1" ? "cited" : response.action] } } }),
         ...(requested.length && { tools: requested.map(schema),
           tool_choice: { type: "auto", disable_parallel_tool_use: true } }) });
     },
