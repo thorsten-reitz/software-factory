@@ -6,9 +6,14 @@ import { fingerprint } from "./security-action-storage.ts";
 import { confirmHandover, previewHandover } from "./supervised-handover.ts";
 import { handoverFixture } from "./supervised-handover-fixture.ts";
 
-export async function pickupFixture(t: TestContext, head?: string, grantRevision?: string, spec?: string) {
+export type BeforeHandover = (f: ReturnType<typeof handoverFixture>,
+  confirmation: NonNullable<ReturnType<typeof previewHandover>["confirmation"]>) => Promise<void>;
+
+export async function pickupFixture(t: TestContext, head?: string, grantRevision?: string, spec?: string,
+    beforeHandover?: BeforeHandover) {
   const f = handoverFixture(t, head, grantRevision, spec);
   const preview = previewHandover(f.host);
+  if (preview.confirmation) await beforeHandover?.(f, preview.confirmation);
   if (!preview.confirmation || !preview.policyRevision ||
       await confirmHandover(f.host, preview.confirmation) !== "confirmed") throw Error("Fixture handover unavailable");
   const starts: Execution[] = [], owners: Lease[] = [];

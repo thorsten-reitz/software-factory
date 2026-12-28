@@ -9,9 +9,10 @@ import { canonicalJSON } from "./security-catalogue.ts";
 import { digest } from "./security-manifest.ts";
 import type { SpecEvaluator } from "./spec-assessment.ts";
 import { check, checkoutFixture, code, spec } from "./supervised-checkout-fixture.ts";
+import type { BeforeHandover } from "./supervised-pickup-fixture.ts";
 import { pilotGit } from "./workbench-release-sources.ts";
 
-const criterion = "- [ ] AC-1: Given disconnected road segments, return the number of connected components.";
+export const criterion = "- [ ] AC-1: Given disconnected road segments, return the number of connected components.";
 export const brief = canonicalJSON({ criteria: [{ id: "AC-1", text: criterion }] });
 const specification = "# Road connectivity\n\n## Acceptance Criteria\n" + criterion + "\n\n## Background\nPRIVATE_BACKGROUND";
 export const review: SpecEvaluator = () => ({ findings: [], dependencies: [],
@@ -37,9 +38,9 @@ const files = {
       assert.equal(components([[1,2],[3,4],[2,3]]), 1);
     });`,
 };
-export async function buildFixture(t: TestContext, image = "sha256:" + "a".repeat(64)) {
+export async function buildFixture(t: TestContext, image = "sha256:" + "a".repeat(64), beforeHandover?: BeforeHandover) {
   const setup = JSON.stringify({ checks: { roads: "node --test " + check } });
-  const f = await checkoutFixture(t, "check", undefined, files, setup);
+  const f = await checkoutFixture(t, "check", undefined, files, setup, beforeHandover);
   const { profile, worker, planPickup: { decision } } = f;
   const model = profile.model!;
   function advance(previous: Lease, phase: "check" | "build" | "accept", rework = false,

@@ -1,175 +1,9 @@
-// Run with the Linux CI image's installed Chrome. Only this fresh child
-// accepts test commands, over inherited stdio. No debug port or user profile.
 import assert from "node:assert/strict";
-import { spawn, type ChildProcess } from "node:child_process";
-import { EventEmitter, once } from "node:events";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
-import type { Readable, Writable } from "node:stream";
 import { test, type TestContext } from "node:test";
-import { fileURLToPath } from "node:url";
-
-const chrome = ["/usr/bin/google-chrome", "/usr/bin/google-chrome-stable", "/usr/bin/chromium"].find(existsSync);
-
-// Chrome DevTools Protocol over pipe uses NUL-delimited JSON frames. Use
-// actual key and pointer events so focus, native details and Escape are tested.
-async function browser(executable: string, home: string, children: ChildProcess[]) {
-  const child = spawn(executable, [
-    "--headless=new", "--no-first-run", "--no-default-browser-check", "--disable-background-networking",
-    "--disable-component-update", "--disable-sync", "--disable-extensions", "--disable-gpu",
-    "--user-data-dir=" + join(home, "profile"), "--remote-debugging-pipe", "about:blank",
-  ], { stdio: ["ignore", "ignore", "ignore", "pipe", "pipe"], env: { PATH: process.env.PATH, HOME: home } });
-  children.push(child);
-  const input = child.stdio[3] as Writable, output = child.stdio[4] as Readable;
-  let seq = 0, buffer = "", sessionId: string | undefined;
-  const events = new EventEmitter();
-  const pending = new Map<number, { resolve: (data: any) => void; reject: (e: Error) => void }>();
-  function send(method: string, params: object = {}): Promise<any> {
-    const id = ++seq;
-    return new Promise((resolve, reject) => {
-      pending.set(id, { resolve, reject });
-      input.write(JSON.stringify({ id, sessionId, method, params }) + "\0");
-    });
-  }
-  output.setEncoding("utf8").on("data", chunk => {
-    const frames = (buffer + chunk).split("\0");
-    buffer = frames.pop()!;
-    for (const frame of frames) {
-      const { id, error, result, method, sessionId: from } = JSON.parse(frame);
-      if (method === "Page.loadEventFired" && from === sessionId) events.emit("load");
-      const request = pending.get(id);
-      if (!request) continue;
-      pending.delete(id);
-      if (error) request.reject(new Error(error.message));
-      else request.resolve(result);
-    }
-  });
-  output.once("close", () => {
-    for (const request of pending.values()) request.reject(new Error("Chrome closed the test pipe"));
-  });
-  const { targetId } = await send("Target.createTarget", { url: "about:blank" });
-  sessionId = (await send("Target.attachToTarget", { targetId, flatten: true })).sessionId;
-  await send("Page.enable");
-  await send("Page.bringToFront");
-  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
-  await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
-  const evaluate = async (expression: string) => {
-    const data = await send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
-    assert.ok(!data.exceptionDetails, data.exceptionDetails?.exception?.description);
-    return data.result.value;
-  };
-  async function wait(selector: string, timeout = 10000) {
-    const found = await evaluate(`new Promise(resolve => {
-      const timer = setTimeout(() => resolve(false), ${timeout});
-      function check() {
-        if (document.querySelector(${JSON.stringify(selector)})) { clearTimeout(timer); resolve(true); }
-        else requestAnimationFrame(check);
-      }
-      check();
-    })`);
-    assert.ok(found, "Expected " + selector);
-  }
-  async function key(key: "Enter" | "Escape" | "Tab" | "Space" | "ArrowDown" | "ArrowUp", shift = false) {
-    const windowsVirtualKeyCode = { Enter: 13, Escape: 27, Tab: 9, Space: 32, ArrowDown: 40, ArrowUp: 38 }[key];
-    const event = { key: key === "Space" ? " " : key, code: key, windowsVirtualKeyCode, modifiers: shift ? 8 : 0 };
-    const down = key === "Enter" ? { type: "keyDown", text: "\r" } : { type: "rawKeyDown" };
-    await send("Input.dispatchKeyEvent", { ...event, ...down });
-    await send("Input.dispatchKeyEvent", { ...event, type: "keyUp" });
-  }
-  async function tabTo(selector: string, reverse = false) {
-    await wait(selector);
-    for (let i = 0; i < 35; i++) {
-      if (await evaluate("document.activeElement.matches(" + JSON.stringify(selector) + ")")) return;
-      await key("Tab", reverse);
-    }
-    assert.fail("Tab did not reach " + selector);
-  }
-  async function enter(selector: string) {
-    await tabTo(selector);
-    await key("Enter");
-  }
-  async function choose(selector: string, value: string) {
-    await tabTo(selector);
-    const offset = await evaluate(`(() => {
-      const field = document.activeElement;
-      const option = [...field.options].find(o => o.value === ${JSON.stringify(value)});
-      return option.index - field.selectedIndex;
-    })()`);
-    for (let i = 0; i < Math.abs(offset); i++) await key(offset > 0 ? "ArrowDown" : "ArrowUp");
-    assert.equal(await evaluate("document.activeElement.value"), value);
-  }
-  const insertText = (text: string) => send("Input.insertText", { text });
-  async function saveShortcut() {
-    const event = { key: "s", code: "KeyS", windowsVirtualKeyCode: 83, modifiers: 2 };
-    await send("Input.dispatchKeyEvent", { ...event, type: "rawKeyDown" });
-    await send("Input.dispatchKeyEvent", { ...event, type: "keyUp" });
-  }
-  async function click(selector: string) {
-    await wait(selector);
-    // Repositories fill in above other projects and move the control. Measure
-    // it only once they are in place, or the pointer event hits plain text.
-    await wait(":root:not(:has(.repositories:empty)), #project-retry:not([hidden])");
-    const point = await evaluate(`(() => {
-      const control = document.querySelector(${JSON.stringify(selector)});
-      control.scrollIntoView({ block: "center", behavior: "instant" });
-      const rect = control.getBoundingClientRect();
-      return { x: rect.x + rect.width / 2, y: rect.y + rect.height / 2 };
-    })()`);
-    for (const type of ["mousePressed", "mouseReleased"])
-      await send("Input.dispatchMouseEvent", { type, ...point, button: "left", clickCount: 1 });
-  }
-  async function navigate(url: string) {
-    const loaded = once(events, "load");
-    const result = await send("Page.navigate", { url });
-    assert.ok(!result.errorText, result.errorText);
-    await loaded;
-  }
-  // Navigating to the current #workbench fragment can stay in the same
-  // document. Explicitly reload when checking persistence at the same URL.
-  async function reload() {
-    const loaded = once(events, "load");
-    await send("Page.reload");
-    await loaded;
-  }
-  async function clickAndWaitForLoad(selector: string) {
-    const loaded = once(events, "load");
-    await click(selector);
-    await loaded;
-  }
-  async function back() {
-    const { currentIndex, entries } = await send("Page.getNavigationHistory");
-    const loaded = once(events, "load");
-    await send("Page.navigateToHistoryEntry", { entryId: entries[currentIndex - 1].id });
-    await loaded;
-  }
-  return { navigate, reload, evaluate, wait, click, enter, key, tabTo, choose, insertText, saveShortcut, clickAndWaitForLoad, back };
-}
-
-async function stop(child: ChildProcess) {
-  if (child.exitCode !== null || child.signalCode !== null) return;
-  const exited = once(child, "exit");
-  child.kill();
-  await exited;
-}
-
-const options = { skip: process.platform !== "linux" || !chrome, timeout: 90_000 };
-
-async function walkthrough(t: TestContext, source: string, ...args: string[]) {
-  const home = mkdtempSync(join(tmpdir(), "sf-security-browser-"));
-  const script = fileURLToPath(new URL("../scripts/" + source, import.meta.url));
-  const demo = spawn(process.execPath, [script, ...args], { env: { PATH: process.env.PATH, TMPDIR: home } });
-  const children: ChildProcess[] = [demo];
-  t.after(async () => {
-    for (const child of children.reverse()) await stop(child);
-    rmSync(home, { force: true, recursive: true, maxRetries: 3 });
-  });
-  const [line] = await once(demo.stdout, "data");
-  const [url, otherUrl] = String(line).match(/http:\/\/127\.0\.0\.1:\d+\/workspace/g) ?? [];
-  assert.ok(url);
-  const anotherBrowser = () => browser(chrome!, mkdtempSync(join(home, "second-")), children);
-  return { url, otherUrl, anotherBrowser, ...await browser(chrome!, home, children) };
-}
+import {
+  acceptedHunk, askInWorkbench, browserState, documentState, draftValue, editor, openWorkbench, options,
+  pendingHunk, rejectedHunk, reviewControl, reviewRoadCriteria, versionCount, walkthrough, type WorkbenchPage,
+} from "./workspace-browser-fixture.ts";
 
 test("#166 OFF workspace security by mouse and keyboard at 200% text size", options, async t => {
   const { url, navigate, evaluate, wait, click, enter, key } = await walkthrough(t, "workspace-security-demo.ts");
@@ -1307,35 +1141,8 @@ test("#197 revocation during the response clears protected checks and invalidate
     /Topology check|off-demo\/s|shared-pilot|OFF_PRIVATE|off-initiator|off-preparer/);
 });
 
-const editor = "#workbench-editor";
-const documentState = (state: string) => '.workbench-state[data-state="' + state + '"]';
-const browserState = "location.href + JSON.stringify(history.state) + JSON.stringify(localStorage) + JSON.stringify(sessionStorage)";
-const draftValue = 'document.querySelector("#workbench-editor").value';
 const documentDemo = (t: TestContext, scenario = "workbench", role = "contributor") =>
   walkthrough(t, "workspace-delivery-demo.ts", "0", role, scenario);
-
-async function openWorkbench(page: Awaited<ReturnType<typeof documentDemo>>, issue = "r/issue/7",
-    language = "en", theme = "light", keyboard = false, project = "road-network") {
-  const { url, navigate, evaluate, wait, enter, click } = page;
-  const select = keyboard ? enter : click;
-  await navigate(url + "?view=work&project=" + project + "&lang=" + language + "&theme=" + theme);
-  const row = 'li[data-key="off-demo/' + issue + '"] .work-row';
-  await wait(row);
-  assert.equal(await evaluate('document.documentElement.style.fontSize = "200%", getComputedStyle(document.documentElement).fontSize'), "32px");
-  await select("#work-waiting > summary");
-  await select(row);
-  await wait("#work-detail[open] .workbench-open");
-  if (await evaluate('document.querySelector("#work-detail").lang') !== language)
-    await select('#work-detail button[data-action="temporary-language"]');
-  if (await evaluate('document.querySelector("#work-detail").dataset.theme') !== theme)
-    await select('#work-detail button[data-action="temporary-theme"]');
-  await select(".workbench-open");
-  await wait('#work-detail.workbench[open][lang="' + language + '"][data-theme="' + theme + '"] ' + editor);
-  const bookmark = new URL(await evaluate("location.href"));
-  assert.equal(bookmark.hash, "#workbench");
-  assert.match(bookmark.searchParams.get("item") ?? "", /^[A-Za-z0-9_-]{40,2048}$/);
-  return url + "?item=" + bookmark.searchParams.get("item") + "#workbench";
-}
 
 for (const language of ["en", "de"]) for (const theme of ["light", "navy"]) {
   test("#204 write, fold panes, autosave and return to the Workbench at 200% (" + language + ", " + theme + ")", options, async t => {
@@ -1552,7 +1359,6 @@ test("#204 revoke a shared grant during a save and revisit the old link", option
   assert.doesNotMatch(await evaluate("document.body.innerHTML + " + browserState), privateData);
 });
 
-type WorkbenchPage = Awaited<ReturnType<typeof documentDemo>>;
 const contextState = (state: string) => '.context-status[data-state="' + state + '"]';
 const pinnedLink = ".context-pins .context-source";
 const linkedPlan = ".workbench-context .contribution-links a";
@@ -1735,11 +1541,6 @@ const excerpt = "Check the roads";
 // Select the second occurrence. Applying by substring would change the wrong sentence.
 const lead = "Check the roads first.\n\n", tail = " before publication.";
 const assistantDraft = lead + excerpt + tail;
-const pendingHunk = '.assistant-hunk[data-state="pending"]';
-const acceptedHunk = '.assistant-hunk[data-state="accepted"]';
-const rejectedHunk = '.assistant-hunk[data-state="rejected"]';
-const versionCount = 'document.querySelectorAll(".workbench-version").length';
-
 async function selectParagraph(page: WorkbenchPage, keyboard = false) {
   await page.wait(documentState("empty"));
   await (keyboard ? page.tabTo : page.click)(editor);
@@ -1758,20 +1559,6 @@ async function proposeEmphasis(page: WorkbenchPage, keyboard = false) {
   await (keyboard ? page.enter : page.click)(".assistant-edit:enabled");
   await page.wait(pendingHunk + " .assistant-accept:enabled");
   assert.equal(await page.evaluate(draftValue), assistantDraft);
-}
-
-// Use the same focus requirements for both ways of requesting a diff.
-function reviewControl(page: WorkbenchPage, keyboard: boolean) {
-  return async (selector: string) => {
-    if (!keyboard) return page.click(selector);
-    await page.tabTo(selector);
-    assert.ok(await page.evaluate(`(() => {
-      const el = document.activeElement, rect = el.getBoundingClientRect();
-      return el.matches(":focus-visible") && getComputedStyle(el).outlineStyle !== "none" &&
-        el.contains(document.elementFromPoint(rect.x + rect.width / 2, rect.y + rect.height / 2));
-    })()`), "Visible keyboard focus on " + selector);
-    await page.key("Enter");
-  };
 }
 
 for (const language of ["en", "de"]) for (const theme of ["light", "navy"]) {
@@ -1846,65 +1633,13 @@ for (const language of ["en", "de"]) for (const theme of ["light", "navy"]) {
   });
 }
 
-async function askInWorkbench(page: WorkbenchPage, language: string, theme: string) {
-  const { wait, evaluate, insertText } = page;
-  const keyboard = language === "de";
-  const focus = keyboard ? page.tabTo : page.click;
-  const select = reviewControl(page, keyboard);
-  const link = await openWorkbench(page, "engine/issue/42", language, theme, keyboard, "off-engine");
-  const draft = "Match endpoints. Check connectivity.";
-  await wait(documentState("empty"));
-  await focus(editor);
-  await insertText(draft);
-  await page.saveShortcut();
-  await wait(documentState("saved"));
-  await wait(".assistant-mode:enabled");
-  await focus(editor);
-  await evaluate("document.activeElement.select()");
-  await page.choose(".assistant-mode", "test");
-  await (keyboard ? page.enter : page.click)(".assistant-scope summary");
-  await wait(".assistant-scope[open] .assistant-sources");
-  assert.equal(await evaluate('document.querySelector(".assistant-context").textContent'), draft);
-  assert.ok(await evaluate('document.querySelector(".assistant-excluded").textContent.trim()'));
-
-  await focus(".assistant-prompt:enabled");
-  await insertText("What is checked?");
-  await select(".assistant-ask:enabled");
-  return { keyboard, focus, select, link, draft };
-}
-
 for (const [language, theme] of [["en", "light"], ["de", "navy"]])
 test("#231 ask, inspect a citation and review across browsers at 200% (" + language + ", " + theme + ")", options, async t => {
   const page = await walkthrough(t, "workspace-conversation-demo.ts", "0", "owner");
-  const { wait, evaluate, insertText } = page;
-  const { keyboard, focus, select, link, draft } = await askInWorkbench(page, language, theme);
-  await wait(".assistant-turn .assistant-question", 30000);
-  assert.match(await evaluate('document.querySelector(".assistant-source").textContent'), /checks\/endpoints\.md/);
-  await (keyboard ? page.enter : page.click)(".assistant-source");
-  await wait(".assistant-passage:focus");
-  assert.match(await evaluate('document.querySelector(".assistant-passage").textContent'),
-    /Each road endpoint must match a neighbouring endpoint within one metre\./);
-  await select(".assistant-back");
-  await wait(editor + ":focus");
-  assert.deepEqual(await evaluate("[document.activeElement.selectionStart, document.activeElement.selectionEnd]"),
-    [0, draft.length]);
-  await focus(".assistant-decision");
-  await insertText("Measure components");
-  await select(".assistant-record:enabled");
-  await wait(".assistant-turn .assistant-recorded");
-  assert.equal(await evaluate(draftValue), draft);
-  assert.equal(await evaluate(versionCount), 1);
-
-  await focus(".assistant-prompt:enabled");
-  await insertText("Draft two criteria");
-  await select(".assistant-edit:enabled");
-  await wait(pendingHunk + " .assistant-accept:enabled", 30000);
-  assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".assistant-hunk"), h => ' +
-    '[h.querySelector("del").textContent, h.querySelector("ins").textContent])'),
-    [["Match endpoints.", "Match endpoints within one metre."], ["Check connectivity.", "Measure connected components."]]);
-  assert.equal(await evaluate(draftValue), draft);
-  await select(pendingHunk + " .assistant-accept:enabled");
-  await wait(acceptedHunk);
+  const { wait, evaluate } = page;
+  const question = await askInWorkbench(page, language, theme);
+  const { keyboard, select, link, draft } = question;
+  await reviewRoadCriteria(page, question);
   await select(pendingHunk + " .assistant-reject:enabled");
   await wait(rejectedHunk);
   assert.doesNotMatch(await evaluate(browserState), /Match endpoints|Measure components|What is checked/);
