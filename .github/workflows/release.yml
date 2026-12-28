@@ -2,6 +2,7 @@
 #   1. Tests (node --test runner/*.test.ts admin/main.test.ts scripts/pipelines-version.test.ts)
 #   2. Job-Image aus image/Dockerfile bauen und als <registry>/job:<version> veröffentlichen
 #   3. Commit taggen und GitHub-Release mit erzeugten Notizen anlegen
+# Gestartet auf main oder, für eine Korrektur ohne neuere Änderungen, auf release/X.Y (nur Versionen vX.Y.*).
 # Rote Tests oder ein fehlgeschlagener Build: kein Image-Tag in der Registry, kein Git-Tag, keine Veröffentlichung.
 #
 # Nicht umkehrbare Änderungen (z. B. ein neues Format einer Datei im Datenordner) stehen in den Notizen unter der
@@ -54,7 +55,9 @@ jobs:
           DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           [[ "$VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::Version '$VERSION' hat nicht die Form vX.Y.Z"; exit 1; }
-          [ "$GITHUB_REF_NAME" = "$DEFAULT_BRANCH" ] || { echo "::error::Veröffentlichungen nur vom Standard-Branch $DEFAULT_BRANCH (gestartet auf $GITHUB_REF_NAME)"; exit 1; }
+          SERIES="${VERSION#v}"; SERIES="${SERIES%.*}"
+          [ "$GITHUB_REF" = "refs/heads/$DEFAULT_BRANCH" ] || [ "$GITHUB_REF" = "refs/heads/release/$SERIES" ] || {
+            echo "::error::$VERSION nur vom Standard-Branch $DEFAULT_BRANCH oder von release/$SERIES (gestartet auf $GITHUB_REF_NAME)"; exit 1; }
           if git rev-parse -q --verify "refs/tags/$VERSION" >/dev/null; then echo "::error::Tag $VERSION gibt es schon"; exit 1; fi
           LAST=$(git tag -l 'v*' | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1 || true)
           if [ -n "$LAST" ] && [ "$(printf '%s\n%s\n' "$LAST" "$VERSION" | sort -V | tail -1)" != "$VERSION" ]; then

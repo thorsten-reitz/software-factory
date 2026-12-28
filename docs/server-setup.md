@@ -721,7 +721,7 @@ An agent uses run metrics, questions, acceptance findings and change requests to
 
 ## 11b. Publish, deploy and roll back releases
 
-From the Factory repository on GitHub, choose **Actions → release → Run workflow** on `main`. Enter a higher version such as `v1.3.0`. The workflow runs the Node tests, builds and publishes the job image to `ghcr.io/OWNER/REPO/job:VERSION`, and tags the tested commit with generated release notes. The workflow can use the optional `JOB_IMAGE` and `IMAGE_PLATFORMS` repository variables. The default platform is `linux/amd64`; set `linux/amd64,linux/arm64` to build both architectures.
+From the Factory repository on GitHub, choose **Actions → release → Run workflow** on `main`. Enter a higher version such as `v1.3.0`. The workflow runs the Node tests, builds and publishes the job image to `ghcr.io/OWNER/REPO/job:VERSION`, and tags the tested commit with generated release notes. To correct a release without newer changes from `main`, create `release/1.3` from its tag, merge the fix there and to `main`, then run the workflow on that branch with the next patch version, such as `v1.3.1`. The workflow can use the optional `JOB_IMAGE` and `IMAGE_PLATFORMS` repository variables. The default platform is `linux/amd64`; set `linux/amd64,linux/arm64` to build both architectures.
 
 Flag changes that an earlier release cannot read or undo under **Not reversible**. Use the `not-reversible` PR label or the release workflow's `not_reversible` field. The admin page shows this section before you confirm a rollback.
 
