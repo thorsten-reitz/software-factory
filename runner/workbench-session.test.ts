@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import { workbenchSession } from "./workbench-session.ts";
+import type { Correction, Message, ModelResult } from "./workbench-model.ts";
 import { sessionFixture } from "./workbench-session-fixture.ts";
 import { coverage, endpoint, explanation } from "./workbench-sources-fixture.ts";
 
@@ -92,9 +93,57 @@ test("#233 a cited answer in one code block is accepted, anything around or afte
     const restored = workbenchSession(x.host);
     assert.deepEqual(restored.view(reference)?.answer, result.answer);
     await restored.run(reference);
-    assert.equal(sends.length, 2);
+    // Two corrections at most, then the session ends for the same reason.
+    assert.equal(sends.length, accepted ? 2 : 4);
     verifyObservations(x);
   });
+});
+
+test("#233 one unusable turn is corrected, claimed and counted like any other call", async t => {
+  const usage = { input: 10, output: 10 };
+  const final = (key: string, fields = {}) => ({ text: JSON.stringify({ text: explanation, citations: [key], ...fields }), usage });
+  const cases: [Correction, (key: string) => ModelResult][] = [
+    ["format", key => ({ ...final(key), text: "Based on the passage:\n" + final(key).text })],
+    ["format", key => final(key, { note: "extra" })],
+    ["citations", () => final("a".repeat(64))],
+    ["citations", () => ({ text: JSON.stringify({ text: explanation, citations: [] }), usage })],
+    ["repeated", () => ({ text: "", proposal: { name: "read", resource: "coverage" }, usage })],
+    ["empty", () => ({ text: "", proposal: { name: "search", query: "no-hits" }, usage })],
+  ];
+  for (const [i, [expected, bad]] of cases.entries()) await t.test(expected + " " + i, async t => {
+    const x = sessionFixture(t), { loop, sends, reads, respond } = x, first = respond.next;
+    respond.next = async (body, ...args) => {
+      if (sends.length !== 2) return first(body, ...args);
+      return { result: bad(JSON.parse(JSON.parse(Buffer.from(body).toString()).messages.at(-1).content).passages[0].key) };
+    };
+    const { reference } = loop.register({ ...x.task, action: "ask", lang: "en" })!;
+    const result = await loop.run(reference);
+    assert.equal(result?.status, "confirmed", JSON.stringify(result));
+    assert.equal(result.answer?.text, explanation);
+    assert.equal(sends.length, 3);
+    assert.equal(x.history().filter(r => r.operation === "model" && r.kind === "dispatch").length, 3);
+    // The repeated read is not executed again.
+    assert.equal(reads.length, expected === "empty" ? 1 + x.example.reviewed.resources.length : 1);
+    const messages = sends.map(s => JSON.parse(s.toString()).messages);
+    assert.deepEqual(messages[2].map((m: Message) => m.correction), [undefined, undefined, undefined, expected, undefined]);
+    assert.ok(![...messages[0], ...messages[1]].some(m => "correction" in m));
+    assert.deepEqual(workbenchSession(x.host).view(reference), result);
+    verifyObservations(x);
+  });
+});
+
+test("#233 a correction never outlives access to the sources it repeats", async t => {
+  const x = sessionFixture(t), { loop, sends, respond, example } = x, first = respond.next;
+  respond.next = async (body, ...args) => {
+    if (sends.length !== 2) return first(body, ...args);
+    example.live.delete("coverage");
+    return { result: { text: "Not JSON", usage: { input: 10, output: 10 } } };
+  };
+  const { reference } = loop.register(x.task)!;
+  const result = await loop.run(reference);
+  assert.notEqual(result?.status, "confirmed");
+  assert.equal(result?.answer, undefined);
+  assert.equal(sends.length, 2);
 });
 
 test("#230 a search claims each scanned revision and forwards only the matching lines", async t => {
@@ -116,12 +165,13 @@ test("#230 a search claims each scanned revision and forwards only the matching 
 
 for (const reason of ["repeated", "incomplete"]) {
   const followUp = reason === "repeated" ? "a repeated read" : "an empty search";
-  test("#230 " + followUp + " after a successful read prevents another send across restart", async t => {
+  test("#230 " + followUp + " that continues after two corrections prevents another send across restart", async t => {
     const x = sessionFixture(t);
-    const { loop, task, host, respond, sends, reads } = x;
+    const { loop, host, respond, sends, reads } = x;
+    const task = { ...x.task, limits: { ...x.task.limits, turns: 8, tools: 16 } };
     respond.next = async () => {
       const proposal = sends.length === 1 || reason === "repeated" ?
-        { name: "read" as const, resource: "coverage" } : { name: "search" as const, query: "no-hits" };
+        { name: "read" as const, resource: "coverage" } : { name: "search" as const, query: "no-hits-" + sends.length };
       return { result: { text: "", proposal, usage: { input: 10, output: 10 } } };
     };
     const { reference } = loop.register(task)!;
@@ -132,8 +182,8 @@ for (const reason of ["repeated", "incomplete"]) {
     assert.equal(result.answer, undefined);
     const restored = workbenchSession(host).view(reference);
     assert.deepEqual(restored, result);
-    assert.equal(sends.length, 2);
-    assert.equal(reads.length, reason === "repeated" ? 1 : 1 + x.example.reviewed.resources.length);
+    assert.equal(sends.length, 4);
+    assert.equal(reads.length, reason === "repeated" ? 1 : 1 + 3 * x.example.reviewed.resources.length);
     verifyObservations(x);
   });
 }

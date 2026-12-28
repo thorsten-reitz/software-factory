@@ -21,7 +21,22 @@ type Terminal = Completed | { type: "cancelled" | "timeout" | "refused"; uncerta
 export type ModelEvent = Terminal | { type: "text"; text: string } | { type: "proposal"; proposal: Proposal };
 type Options = { signal?: AbortSignal; onEvent?: (event: ModelEvent) => void };
 type Sources = ReturnType<typeof workbenchSources>;
-type Message = { role: "user" | "assistant"; content: string };
+
+// Fixed host replies to a complete but unusable model turn. They contain no
+// model or source text and grant nothing. The next call is claimed, checked
+// and counted like any other.
+export const corrections = {
+  format: "Your last reply was not accepted. Return only the JSON object described in the instructions. " +
+    "Include every required field and no others. An edit must match the exact selection. Leave out empty optional fields.",
+  citations: "Your last reply was not accepted. Cite one to four different keys, copied exactly from the passages supplied here. " +
+    "If there are no passages, use a permitted tool first.",
+  repeated: "You already made this request. Its result is in the passages supplied here. " +
+    "Give the final answer now, or request something different.",
+  empty: "This request found no new passage. Answer from the passages supplied here, or request something different.",
+};
+export type Correction = keyof typeof corrections;
+// A correction on an assistant turn is the host's reply to that turn.
+export type Message = { role: "user" | "assistant"; content: string; correction?: Correction };
 export type ModelInput = {
   proposal: string; history: (Message & { ref: SourceRef })[]; tools: ModelTool[];
   response?: "cited-answer/v1" | { action: "ask" | "edit"; lang: "en" | "de" };
@@ -54,13 +69,14 @@ function compose(provider: ModelProvider, sources: Sources, input: ModelInput) {
   if (current?.version !== 1) return;
   const refs = [current.root];
   const messages: Message[] = [];
-  for (const { role, content, ref } of history) {
+  for (const { role, content, ref, correction } of history) {
     const kind = sources.lineage().lookup(ref)?.kind;
     if (typeof content !== "string" || content.length > provider.limits.maxRequestBytes ||
         !content.isWellFormed() || digest(content) !== ref.fingerprint ||
-        !(role === "assistant" && kind === "model-output" || role === "user" && kind === "prompt")) return;
+        !(role === "assistant" && kind === "model-output" || role === "user" && kind === "prompt") ||
+        correction !== undefined && (role !== "assistant" || !Object.hasOwn(corrections, correction))) return;
     refs.push(ref);
-    messages.push({ role, content });
+    messages.push({ role, content, ...(correction && { correction }) });
   }
   messages.push({ role: "user", content: current.payload.toString("utf8") });
   const content = provider.encode(messages, tools, response);

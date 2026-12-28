@@ -9,7 +9,7 @@ import type { ActionFacts, ActionHost, ActionRecord } from "./security-actions.t
 import { canonicalJSON } from "./security-catalogue.ts";
 import { digest } from "./security-manifest.ts";
 import type { SourceRef } from "./security-provenance.ts";
-import { modelResultRef, type ModelEvent, type ModelInput, type ModelTool, type modelAdapter } from "./workbench-model.ts";
+import { modelResultRef, type Correction, type ModelEvent, type ModelInput, type ModelTool, type modelAdapter } from "./workbench-model.ts";
 import { validQuery } from "./workbench-source-content.ts";
 import type { SourceHost, SourcePin } from "./workbench-source-policy.ts";
 import type { SelectionRequest } from "./workbench-source-selection.ts";
@@ -91,6 +91,9 @@ export function requireStep(ok: unknown, reason: Reason): asserts ok {
 }
 export const failure = (error: unknown): Reason => error instanceof Stop ? error.reason : "unavailable";
 const shape = (v: object, n: number) => v && Object.getPrototypeOf(v) === Object.prototype && Object.keys(v).length === n;
+// A session can correct two unusable turns in total, within its own limits.
+// Lost, refused, restricted or changed operations are never corrected.
+const maxCorrections = 2;
 const max = { turns: 8, tools: 16, bytes: 512 * 1024, durationMs: 300000, tokens: 1000000 };
 export function initialState(host: SessionHost, task: SessionTask): State {
   const session = structuredClone(host.session()), start = host.authority.now();
@@ -143,7 +146,7 @@ export function transcript(host: SessionHost, state: State) {
   requireStep(sources.matchesSession(session), "permission");
   const keys: string[] = [], history: ModelInput["history"] = [], queue: Read[] = [];
   const origins = new Map<string, SourceRef>(), seen = new Set<string>();
-  let turns = 0, tools = 0, bytes = 0, tokens = 0, index = 0;
+  let turns = 0, tools = 0, bytes = 0, tokens = 0, index = 0, corrected = 0;
   let answer: { id: string; value: SessionAnswer } | undefined;
   let prior: SourceRef | undefined, beforeRead = 0;
   const receipts = () => inspectHistory(host.authority.load(), executionItem(item.repo, item.number), host.authority.now()).rows;
@@ -203,10 +206,28 @@ export function transcript(host: SessionHost, state: State) {
       [...origins.values()].every(ref => sources.eligible(ref, "model"));
   }
 
+  // Add the exact prompt and reply to the next request. The model sees what
+  // it wrote, with the lineage of the call that produced it.
+  function remember(step: Prepared, reply: Partial<Completed["result"]>) {
+    const content = canonicalJSON(reply);
+    prior = sources.derive("model-output", content, [step.root]);
+    const prompt = sources.modelInput(step.input!.proposal);
+    requireStep(prior && prompt, "permission");
+    history.push({ role: "user", content: prompt.payload.toString(), ref: prompt.root },
+      { role: "assistant", content, ref: prior });
+  }
+  // Derived from the confirmed steps alone, so a restart repeats the same
+  // decision. Without a correction left, the session ends for this reason.
+  function correct(correction: Correction, reason: Reason) {
+    requireStep(corrected < maxCorrections && turns < limits.turns, reason);
+    corrected++;
+    history.at(-1)!.correction = correction;
+  }
+
   function follow(proposal: NonNullable<Completed["result"]["proposal"]>) {
     requireStep(shape(proposal, 2) && task.tools.includes(proposal.name), "unsupported");
     const pin = fingerprint(proposal);
-    requireStep(!seen.has(pin), "repeated");
+    if (seen.has(pin)) return correct("repeated", "repeated");
     seen.add(pin);
     beforeRead = keys.length;
     if (proposal.name === "read") {
@@ -234,7 +255,7 @@ export function transcript(host: SessionHost, state: State) {
       if (result.query) origins.set(result.id, sources.inventory(result.id, result.query)!.origin);
       for (const passage of passages) if (!keys.includes(passage.key)) keys.push(passage.key);
       requireStep(keys.length <= 16, "budget");
-      if (!queue.length) requireStep(keys.length > beforeRead, "incomplete");
+      if (!queue.length && keys.length === beforeRead) correct("empty", "incomplete");
       return;
     }
     const { text, proposal, usage } = result.result;
@@ -247,15 +268,15 @@ export function transcript(host: SessionHost, state: State) {
     bytes += Buffer.byteLength(canonicalJSON(result.result));
     requireStep(bytes <= limits.bytes && tokens <= limits.tokens, "budget");
     if (proposal) {
+      remember(step, { text, proposal });
       follow(proposal);
-      const content = canonicalJSON({ text, proposal });
-      prior = sources.derive("model-output", content, [step.root]);
-      const prompt = sources.modelInput(input.proposal);
-      requireStep(prior && prompt, "permission");
-      history.push({ role: "user", content: prompt.payload.toString(), ref: prompt.root },
-        { role: "assistant", content, ref: prior });
     } else {
-      const value = parseAnswer(task, text);
+      let value: SessionAnswer | undefined, reason: Reason = "invalid";
+      try { value = parseAnswer(task, text); } catch (error) { reason = failure(error); }
+      if (!value || !value.citations.every(key => keys.includes(key))) {
+        remember(step, { text });
+        return correct(value || reason === "incomplete" ? "citations" : "format", reason);
+      }
       // Bind the full live reply, including proposed replacements, into the
       // source lineage. Only verified citation handles leave this registry.
       const id = sources.reply(input.proposal, task.action ? text : value.text, value.citations, step.root);
