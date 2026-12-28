@@ -169,6 +169,30 @@ test("#136 two experiments use one organisation baseline, including before the f
   assert.ok(read(c).blockers.includes("automatic-blocked"));
 });
 
+test("#136 an already adopted experiment can add an isolated paused resource under the same approved rule", async t => {
+  const f = adoptionFixture(t, { experiments: true });
+  const host = adoption(f.load, { now: f.now });
+  f.draft.projects.find(p => p.id === c)!.repositories = [];
+  f.publish();
+  const release = await f.stage({ automatic: true });
+  const add = (login = "owner") => {
+    const { map } = activeWorkspace(f.cfg);
+    map.projects.find(p => p.id === c)!.repositories.push("public-demo/new");
+    map.memberships.find(m => m.project === c)!.login = login;
+    return projectSetupPolicy(f.cfg, { map, revision: "proposed" }, c, login, { now: f.now() });
+  };
+  assert.ok(add().blockers.includes("automatic-pending"));
+  host.apply();
+  const view = add();
+  assert.equal(view.revision, release.commit);
+  assert.equal(view.status, "automatic-pending"); // The new binding still needs reconciliation.
+  assert.deepEqual(view.blockers, []);
+  assert.equal(view.repositories[0].proposed.mode, "held");
+  assert.ok(add("someone").blockers.includes("automatic-pending"));
+  await f.stage({ automatic: true, baselineRevision: 2 });
+  assert.ok(add().blockers.includes("automatic-pending"));
+});
+
 test("#136 a strict project needs a real owner approval, and every map edit must preserve existing v1 decisions", async t => {
   const f = adoptionFixture(t, { experiments: true });
   const host = adoption(f.load, { now: f.now });

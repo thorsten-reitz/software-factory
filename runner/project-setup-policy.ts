@@ -144,6 +144,22 @@ export function projectSetupPolicy(snapshot: Config, bindings: Bindings, project
     const managed = experiments.managedProjects.includes(project) || settings.mode === "managed" ||
       target.repositories.some(ownerRule);
     const baseline = experiments.result.get(project);
+    // A resource addition always changes the map revision. An experiment
+    // that already adopted this exact rule may prepare a paused, unshared
+    // repository under it. Never treat the proposed binding as active.
+    let extending = false;
+    if (!same && active && baseline?.status === "automatic-pending") {
+      const before = active.map.projects.find(p => p.id === project);
+      const added = target.repositories.filter(repo => !cfg.repos.includes(repo));
+      if (before && added.length && added.every(repo => repositoryProjects(map, repo).length === 1) &&
+          isDeepStrictEqual(active.map, { ...map, projects: map.projects.map(p => p !== target ? p :
+            { ...p, repositories: p.repositories.filter(r => !added.includes(r)) }) })) {
+        const current = experimentPreview(cfg, active, [project], now, journal);
+        const applied = current.revisions.find(row => row.project === project && row.active && row.automatic);
+        extending = current.result.get(project)?.status === "automatic" && !!applied &&
+          experiments.revisions.some(row => row.project === project && row.revision === applied.revision && row.source === applied.source);
+      }
+    }
     report.status = baseline?.status ?? (managed ? "owner-required" : settings.mode === "off" ? "off" : "foss");
     report.reason = report.status.startsWith("automatic") ? "organisation-rule" :
       managed ? "owner-review" : report.status === "foss" ? "built-in" : "disabled";
@@ -171,6 +187,8 @@ export function projectSetupPolicy(snapshot: Config, bindings: Bindings, project
       const previous = grant && !same && active ? previousAccess(cfg, active, login, repo, grant, now) : undefined;
       const actions = policyActions.filter(a => a !== "edit-offline").map(action => {
         const result = resolvePolicy(scope, action, data, settings);
+        if (extending && result.projects.some(p => p.id !== project || !p.revision ||
+            p.reasons.some(r => r !== "inactive"))) extending = false;
         if (result.conflicts.length || !result.policyReady && result.mode !== "off" &&
             (result.projects.some(p => p.id !== project && p.reasons.length) ||
              result.projects.every(p => !p.reasons.length) || pin?.active)) blockers.add("policy-conflict");
@@ -213,7 +231,7 @@ export function projectSetupPolicy(snapshot: Config, bindings: Bindings, project
       });
     }
     if (approved) report.status = "active";
-    if (["owner-required", "automatic-pending", "automatic-blocked"].includes(report.status)) blockers.add(report.status);
+    if (!extending && ["owner-required", "automatic-pending", "automatic-blocked"].includes(report.status)) blockers.add(report.status);
     return { ...report, mappingBlockers: [...mapping], blockers: unique([...blockers, ...mapping]) };
   } catch {
     return { ...report, status: "unavailable", reason: "unavailable", revision: null };

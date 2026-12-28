@@ -132,6 +132,9 @@ const messages = {
     choosePrimary: "Choose the primary offering.", chooseDelivery: "Choose a delivery model.", missing: "Complete this field for review.",
     registeredOnly: "No repositories yet. An owner can complete setup later.", accessReview: "Effective access",
     branch: "Default branch", paused: "Jobs paused", verifiedAccess: "Personal and service access verified",
+    operating: "Current operating mode", configuredChecks: "Checks configured", previews: "Previews enabled",
+    startExperiment: "Create the project without new repositories first. Once its baseline applies, connect the repository.",
+    noChanges: "Existing delivery settings and credentials stay unchanged.",
     "brief-required": "A reviewed project briefing is needed.", nextWork: "Choose the next work item to draft a specification.",
     unavailableScope: "No project is available for this source.", operator: "Factory operator", host: "Trusted host",
     configure: "Connect repositories", projects: "Go to Projects", change: "Choose a change to review.",
@@ -159,6 +162,9 @@ const messages = {
     choosePrimary: "Wähle das primäre Angebot.", chooseDelivery: "Wähle die Auslieferungsart.", missing: "Ergänze die Angabe zur Prüfung.",
     registeredOnly: "Noch keine Repositorys. Die Projektleitung kann die Einrichtung später abschließen.", accessReview: "Wirksamer Zugriff",
     branch: "Standardbranch", paused: "Aufträge pausiert", verifiedAccess: "Persönliche und Dienstberechtigung geprüft",
+    operating: "Aktuelle Betriebsart", configuredChecks: "Prüfungen eingerichtet", previews: "Vorschau aktiviert",
+    startExperiment: "Lege zuerst das Projekt ohne neue Repositorys an. Sobald der Standard gilt, kannst du das Repository verknüpfen.",
+    noChanges: "Vorhandene Einstellungen für die Auslieferung und Zugangsdaten bleiben unverändert.",
     "brief-required": "Ein geprüftes Projektbriefing ist erforderlich.", nextWork: "Wähle die nächste Aufgabe für den Spezifikationsentwurf.",
     unavailableScope: "Kein Projekt für diese Quelle verfügbar.", operator: "Factory-Betrieb", host: "Vertrauenswürdiger Host",
     configure: "Repositorys verbinden", projects: "Zu den Projekten", change: "Wähle eine Änderung zur Prüfung.",
@@ -477,6 +483,7 @@ export const SETUP_JS = String.raw`
       if (p.attach.length) contents.append(el("h3",t.attach),el("p",t.preserve));
       for (const r of p.attach) contents.append(inspection(r));
       if (p.create) contents.append(plan(d.create,p.create));
+      if (p.blockers.includes("automatic-pending")) contents.append(el("p",m.startExperiment));
       if (!d.attach?.length && !d.create && !project(d.id)) contents.append(el("p",m.registeredOnly));
     } else contents.append(el("p",t.independent));
     if (p.blockers.length) contents.append(el("p",line(p.blockers.map(translate)),"setup-alert"));
@@ -486,10 +493,14 @@ export const SETUP_JS = String.raw`
 
   function inspection(r) {
     const visibility = r.visibility === "private" ? m.privateRepo : t[r.visibility];
+    const c = r.configuration;
+    const operating = {operated:t.service,delivered:t.component,none:t["non-service"]};
     return group("setup-box setup-stack",el("strong",r.repo),facts([
       ["visibility",visibility],["branch",r.defaultBranch],["registered",r.registered ? t.yes : t.no],
+      ["operating",c && operating[c.mode]],["language",c?.language],["environments",c && line(c.environments)],
+      ["configuredChecks",c && (c.checks ? t.yes : t.no)],["previews",c?.preview == null ? null : c.preview ? t.yes : t.no],
       ["paused",r.paused ? t.yes : t.no],["permissions",m.verifiedAccess],["files",line(r.files)],["current",r.revision],
-    ]));
+    ]),el("p",m.noChanges));
   }
   function plan(repo, r) {
     return group("setup-box setup-stack",el("h3",t.createRepo + " · " + repo),facts([

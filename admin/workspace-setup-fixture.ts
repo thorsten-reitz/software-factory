@@ -38,6 +38,7 @@ export function setupFixture(existing = false) {
   let marker = "";
   const observed = new Map<string, RepositoryInspection>();
   for (const [i, repo] of repos.entries()) observed.set(repo, { repo, id: 10 + i, visibility: "private", userId: 1,
+    configuration: { language: "en", checks: true, preview: false, mode: "delivered", environments: ["test"] },
     files: [".factory/setup.json", "docs/PRD.md"], revision: "d".repeat(40), defaultBranch: "main", registered: true, paused: false });
   const repositories: SetupRepositories = {
     async inspect(login, repo) {

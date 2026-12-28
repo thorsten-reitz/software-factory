@@ -1,7 +1,7 @@
 // Trusted GitHub adapter for #136. An existing repository is only inspected.
 // The only mutable refs are new branches in newly generated private repos.
 import { join } from "node:path";
-import { knownOwners, LOGIN_NAME } from "../admin/repos.ts";
+import { knownOwners, LOGIN_NAME, operatingMode, setupFileOk } from "../admin/repos.ts";
 import { blobOf } from "./archive-files.ts";
 import { CONFIG_PATH, currentConfig, FACTORY_DIR, isPaused, REPO_NAME, type Config } from "./config.ts";
 import { appFor, appTokenIssuer, revokeInstallationToken } from "./github-app.ts";
@@ -13,6 +13,7 @@ export type { RepositoryBootstrap };
 export type RepositoryInspection = {
   repo: string; id: number; defaultBranch: string; visibility: "private" | "public" | "internal";
   files: string[]; registered: boolean; paused: boolean; userId: number; revision: string;
+  configuration?: { language?: string; checks: boolean; preview?: boolean; environments: string[]; mode: string };
 };
 export type RepositoryPlan = {
   template: string; language: string; visibility: "private"; environments: string[]; credentials: string[];
@@ -45,6 +46,33 @@ function sha(s: string): string {
 }
 const refPath = (branch: string) => "/git/ref/heads/" + branch.split("/").map(encodeURIComponent).join("/");
 const description = (c: RepositoryCheckpoint) => "Software Factory setup " + c.marker;
+
+// Only return fixed categories. Neither raw configuration, commands,
+// environment values nor arbitrary strings from the repository are safe
+// to expose or store in a project receipt.
+async function configuration(api: Api, base: string, tree: { path: string; mode: string; type: string; sha: string; size: number }[]) {
+  async function read(path: string) {
+    const file = tree.find(f => f.path === path && f.mode === "100644" && f.type === "blob");
+    if (!file || !positive(file.size) || file.size > 128 * 1024) return;
+    const blob = await api(base + "/git/blobs/" + sha(file.sha));
+    check(blob?.encoding === "base64" && typeof blob.content === "string", "repository-unavailable");
+    const bytes = Buffer.from(blob.content, "base64");
+    check(bytes.length === file.size && blobOf(bytes) === file.sha);
+    return bytes.toString("utf8");
+  }
+  const [setup, delivery, operations] = await Promise.all([
+    read(".factory/setup.json"), read(".factory/delivery.json"), read("docs/operations.md"),
+  ]);
+  if (!setup && !delivery && !operations) return;
+  function parse(raw?: string) {
+    try { return raw && JSON.parse(raw); } catch { return; }
+  }
+  const settings = parse(setup), targets = parse(delivery)?.environments;
+  const environments = ["test", "staging", "production"].filter(name => targets && Object.hasOwn(targets, name));
+  return { checks: setupFileOk(setup).ok, mode: operatingMode(operations), environments,
+    ...(["en", "de"].includes(settings?.language) && { language: settings.language }),
+    ...(typeof settings?.preview === "boolean" && { preview: settings.preview }) };
+}
 
 // A creator installation must be separate from the runner, trusted policy
 // and Common Context. The runner App never acquires Administration (#75).
@@ -139,9 +167,12 @@ export function projectSetupRepositories(snapshot: Config, injected?: Dependenci
       const files = tree.tree.filter((f: any) => f.type === "blob" && f.mode === "100644" &&
         /^(?:\.factory\/(?:setup|delivery)\.json|\.github\/(?:CODEOWNERS|workflows\/(?:delivery|checks)\.yml)|docs\/(?:briefing|operations|stack|design-system|PRD)\.md|features\/INDEX\.md)$/.test(f.path))
         .map((f: any) => f.path).sort();
+      const current = await configuration(api, base, tree.tree);
       const live = await api(base);
-      check(live?.id === r.id && live.visibility === r.visibility && live.default_branch === r.default_branch);
+      check(live?.id === r.id && live.visibility === r.visibility && live.default_branch === r.default_branch &&
+        (await api(base + refPath(r.default_branch)))?.object?.sha === revision);
       return { repo, id: r.id, visibility: r.visibility, defaultBranch: r.default_branch, userId, revision, files,
+        ...(current && { configuration: current }),
         registered: !!registered, paused: !!registered && isPaused(cfg, registered) };
     });
   }

@@ -33,6 +33,7 @@ function fixture() {
   let branch: string, author = person, draft: string | undefined, pr: object | undefined;
   const state = {
     remote: undefined as ReturnType<typeof existing> | undefined, permission: "write", tree,
+    config: {} as Record<string, string>,
     fault: "", files: {} as Record<string, string>, actor: person, service: person, ready: true,
   };
   const fetcher = (async (url, init) => {
@@ -85,6 +86,14 @@ function fixture() {
     if (!local) return json(state.remote);
     if (local === "/collaborators/" + login + "/permission") return json({ user: author, permission: state.permission });
     if (local === "/git/ref/heads/main") return json(state.ready && { object: { sha: tip } });
+    if (local.startsWith("/git/blobs/")) {
+      const data = Object.values(state.config).find(text => local.endsWith(blobOf(Buffer.from(text))));
+      return json(data && { encoding: "base64", content: Buffer.from(data).toString("base64") });
+    }
+    if (local === "/git/trees/" + tip && Object.keys(state.config).length) return json({ truncated: false,
+      tree: Object.entries(state.config).map(([path, text]) => ({
+        type: "blob", path, mode: "100644", size: Buffer.byteLength(text), sha: blobOf(Buffer.from(text)),
+      })) });
     if (local === "/git/trees/" + tip) return json({ truncated: false, tree: [
       { type: "blob", path: ".factory/setup.json", mode: "100644" }, { type: "blob", path: ".env", mode: "100644" },
     ] });
@@ -111,6 +120,23 @@ function fixture() {
     changeActor: () => { author = { ...person, id: 500 }; },
     start: (guard?: () => void) => service.provision(login, plan, checkpoint, async c => { checkpoint = c; }, guard) };
 }
+
+test("#136 attach previews pinned delivery configuration without leaking commands or private fields", async () => {
+  const f = fixture();
+  f.state.remote = existing();
+  f.cfg.repos.push(repo);
+  f.state.config = {
+    ".factory/setup.json": JSON.stringify({ language: "de", preview: false, checks: { test: "private command" } }),
+    ".factory/delivery.json": JSON.stringify({ environments: { staging: {}, confidential: {} } }),
+    "docs/operations.md": "**Betriebsart:** Betrieben\nInternal infrastructure",
+    ".env": "confidential",
+  };
+  const result = await f.service.inspect(login, repo);
+  assert.deepEqual(result.configuration, { language: "de", preview: false, checks: true, mode: "operated", environments: ["staging"] });
+  assert.doesNotMatch(JSON.stringify(result), /command|confidential|infrastructure|\.env/);
+  assert.equal(f.calls.filter(path => path.includes("/git/blobs/")).length, 3);
+  assert.deepEqual(f.mutations, []);
+});
 
 test("registered jobs are read-only, including a paused second attach. Deny lost personal or service permission", async () => {
   const f = fixture();
