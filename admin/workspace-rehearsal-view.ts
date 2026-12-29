@@ -450,7 +450,7 @@ ${GUIDED_TIMING_JS}
       }
       if (data.guided && update) activePane = update.action === "guide" ? "work" :
         ["review","stage","checkpoint"].includes(update.action) ? "evidence" : "effort";
-      if (background) takeTiming();
+      if (background && !data.guided) takeTiming();
       current = data;
       inspect(data,send);
       if (sample && !update && activePane === "effort") dialog.querySelector("[data-effort] > summary")?.focus();

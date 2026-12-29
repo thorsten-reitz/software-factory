@@ -30,12 +30,23 @@ export const GUIDED_TIMING_JS = String.raw`
     if (paused) timing.display();
   }
   function beginTiming(data) {
+    if (timing?.data === data) return;
+    // A background refresh can update somebody else's notes while we
+    // read. Retain our clock only on the same assignment and own totals.
+    const previous = timing;
+    if (previous) {
+      clearInterval(previous.tick);
+      timing = undefined;
+    }
     const activity = data.guided?.activity;
-    if (timing || !activity || data.effort.running || data.effort.finished || activePane === "effort") return;
+    if (!activity || data.effort.running || data.effort.finished || activePane === "effort") return;
     const label = dialog.querySelector("[data-clock]");
     label.dataset.autoTime = activity;
     label.hidden = false;
-    const clock = taskClock(() => performance.now());
+    const carry = previous && previous.data.record.run === data.record.run &&
+      previous.data.guided.revision === data.guided.revision && previous.data.guided.activity === activity &&
+      previous.data.effort.own[activity] === data.effort.own[activity];
+    const clock = carry ? previous.clock : taskClock(() => performance.now());
     function display() {
       const state = clock.active() ? l("Timing automatically","Automatische Zeitmessung") :
         l("Paused · interact to resume","Pausiert · bei Eingabe geht es weiter");
@@ -43,7 +54,7 @@ export const GUIDED_TIMING_JS = String.raw`
       label.textContent = join(state,effortName(activity),effortTime(seconds));
     }
     timing = {data,clock,display,tick:setInterval(display,1000)};
-    resumeTiming();
+    if (!carry) resumeTiming();
     display();
   }
   function takeTiming() {
@@ -70,5 +81,7 @@ export const GUIDED_TIMING_JS = String.raw`
     timing?.clock.pause();
     timing?.display();
   });
-  window.addEventListener("pagehide",leaveTask);
+  // Save before the session guard clears this page on navigation. Sign-out
+  // and revoked access still clear the clock without submitting anything.
+  window.addEventListener("pagehide",leaveTask,{capture:true});
 `;

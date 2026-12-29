@@ -43,6 +43,8 @@ test("#288 foreground timing pauses during inactivity, blur and Time, and only s
   dialog.dispatchEvent(new Event("wheel"));
   now += 90000;
   assert.equal(api.active(),false);
+  begin({version:4});
+  assert.equal(api.active(),false);
   dialog.dispatchEvent(new Event("keydown"));
   assert.ok(api.active());
   now += 350;
@@ -53,7 +55,7 @@ test("#288 foreground timing pauses during inactivity, blur and Time, and only s
   const [run,body,token] = saved[0] as [string,Record<string,unknown>,string];
   assert.equal(run,"one");
   assert.equal(token,"token");
-  assert.deepEqual(body,{action:"measure",base:3,subject:"subject",guidedRevision:"guide",
+  assert.deepEqual(body,{action:"measure",base:4,subject:"subject",guidedRevision:"guide",
     requestId:body.requestId,milliseconds:106350});
   assert.equal(api.takeTiming(),undefined);
   now += 90000;
