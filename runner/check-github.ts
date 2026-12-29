@@ -4,11 +4,14 @@ import { isDeepStrictEqual } from "node:util";
 import { validExecution } from "./agent-mandates.ts";
 import type { CheckGet } from "./check-provider.ts";
 import { currentConfig, isPaused, REPO_NAME, type Config } from "./config.ts";
+import { validWatchBranch } from "./context-watch.ts";
 import { appFor, appTokenIssuer, revokeInstallationToken } from "./github-app.ts";
 
 const api = "https://api.github.com";
 const routes = [
   /^\/(?:pulls|issues|check-runs)\/\d+$/,
+  /^\/(?:pulls\/[1-9]\d*\/reviews|issues\/[1-9]\d*\/events)\?per_page=100&page=[1-9]\d*$/,
+  /^\/compare\/(?:[a-f0-9]{40}|[a-f0-9]{64})\.\.\.(?:[a-f0-9]{40}|[a-f0-9]{64})$/,
   /^\/git\/commits\/[a-f0-9]{40}(?:[a-f0-9]{24})?$/,
   /^\/actions\/workflows\/\d+\/runs\?event=pull_request&head_sha=[a-f0-9]{40}(?:[a-f0-9]{24})?&per_page=100&page=\d+$/,
   /^\/actions\/runs\/\d+\/attempts\/\d+\/jobs\?per_page=100&page=\d+$/,
@@ -63,7 +66,9 @@ export async function withCheckGitHub<T>(cfg: Config, repo: string, current: () 
     check(grant.total_count === 1 && Array.isArray(grant.repositories) && grant.repositories.length === 1 &&
       target.node_id === repoId && target.full_name === repo && !target.disabled);
     result = await collect(async path => {
-      check(open && path.startsWith(base) && routes.some(route => route.test(path.slice(base.length))));
+      const suffix = path.slice(base.length), heads = "/git/ref/heads/";
+      check(open && path.startsWith(base) && (routes.some(route => route.test(suffix)) ||
+        suffix.startsWith(heads) && validWatchBranch(suffix.slice(heads.length))));
       return read(path);
     });
   } finally {

@@ -25,7 +25,19 @@ const copy = {
   en: {
     title: "PR verification", supervised: "Supervised", tested: "Tested", incomplete: "Verification incomplete", recording: "Simulation", legacy: "Legacy",
     ready: "Available for review", held: "Review on hold", issue: "Issue", spec: "Reviewed specification",
-    head: "Current head", verified: "Tested commit", base: "Base", merge: "Merge commit", delivery: "Delivery",
+    head: "Current head", verified: "Tested commit", base: "Base", merge: "Synthetic merge for CI", delivery: "Delivery",
+    merged:"Merged", closed:"Closed without merge", prior:"Earlier head", recorded:"Recorded head",
+    scope:"Review scope changed", policy:"Policy changed", expired:"Evidence expired", rounds:"Build and acceptance history",
+    build:"Build", rework:"Rework", outcome:{ built:"Built", accepted:"Accepted", rework:"Rework requested", failed:"Failed", unresolved:"Unresolved" },
+    formal:"GitHub reviews", specialist:"Specialist assessments are tracked separately from GitHub approvals.",
+    renew:"Review needed", empty:"No formal decision recorded.", unavailable:"Review history unavailable",
+    approved:"Approved", changes_requested:"Changes requested", unknown:"Unknown",
+    state:{ current:"Current", ineligible:"Ineligible", stale:"Out of date", superseded:"Superseded", withdrawn:"Withdrawn", dismissed:"Dismissed", unknown:"Unconfirmed" },
+    why:{ head:"Head changed", base:"Base changed", ineligible:"Reviewer ineligible", after_merge:"After merge", missing:"No decision", unavailable:"Source unavailable" },
+    actual:"Resulting commit", linear:"Linear history", branch:"Target branch", noMerge:"Merge status unavailable",
+    retained:"Showing the verified merge recorded before the source became unavailable.",
+    noChecks:"No check results available.", prPublished:"PR publication",
+    stages:["Packaging","Publication","Deployment"],
     checks: "Checks", none: "No evidence available.", restricted: "Some evidence has restricted access.",
     required: "Required for tested status", optional: "Optional for tested status", revisions: "Revision details", decisions: "Human decisions",
     exempt: "Excluded from tested status", ciRevision: "CI commit", run: "Run", attempt: "Attempt",
@@ -41,7 +53,19 @@ const copy = {
   de: {
     title: "PR-Prüfung", supervised: "Begleitet", tested: "Getestet", incomplete: "Prüfung unvollständig", recording: "Simulation", legacy: "Legacy",
     ready: "Bereit für das Review", held: "Review zurückgestellt", issue: "Issue", spec: "Geprüfte Spezifikation",
-    head: "Aktueller Commit", verified: "Getesteter Commit", base: "Basis", merge: "Merge-Commit", delivery: "Lieferung",
+    head: "Aktueller Commit", verified: "Getesteter Commit", base: "Basis", merge: "Synthetischer Merge für CI", delivery: "Lieferung",
+    merged:"Zusammengeführt", closed:"Ohne Merge geschlossen", prior:"Früherer Stand", recorded:"Erfasster Stand",
+    scope:"Prüfumfang geändert", policy:"Richtlinie geändert", expired:"Nachweis abgelaufen", rounds:"Build- und Abnahmeverlauf",
+    build:"Build", rework:"Nacharbeit", outcome:{ built:"Erstellt", accepted:"Abgenommen", rework:"Nacharbeit angefordert", failed:"Fehlgeschlagen", unresolved:"Ungeklärt" },
+    formal:"GitHub-Reviews", specialist:"Fachliche Bewertungen werden getrennt von GitHub-Freigaben erfasst.",
+    renew:"Review erforderlich", empty:"Keine formale Entscheidung erfasst.", unavailable:"Review-Verlauf nicht verfügbar",
+    approved:"Freigegeben", changes_requested:"Änderungen angefordert", unknown:"Unbekannt",
+    state:{ current:"Aktuell", ineligible:"Nicht berechtigt", stale:"Veraltet", superseded:"Ersetzt", withdrawn:"Zurückgezogen", dismissed:"Verworfen", unknown:"Unbestätigt" },
+    why:{ head:"Commit geändert", base:"Basis geändert", ineligible:"Reviewer nicht berechtigt", after_merge:"Nach dem Merge", missing:"Keine Entscheidung", unavailable:"Quelle nicht verfügbar" },
+    actual:"Resultierender Commit", linear:"Linearer Verlauf", branch:"Zielbranch", noMerge:"Merge-Status nicht verfügbar",
+    retained:"Die Quelle ist nicht verfügbar. Angezeigt wird der zuvor bestätigte Merge.",
+    noChecks:"Keine Prüfergebnisse verfügbar.", prPublished:"PR-Veröffentlichung",
+    stages:["Paketierung","Veröffentlichung","Deployment"],
     checks: "Prüfungen", none: "Keine Nachweise verfügbar.", restricted: "Einige Nachweise sind zugriffsbeschränkt.",
     required: "Für „Getestet“ erforderlich", optional: "Für „Getestet“ optional", revisions: "Versionsdetails", decisions: "Menschliche Entscheidungen",
     exempt: "Für „Getestet“ ausgenommen", ciRevision: "CI-Commit", run: "Lauf", attempt: "Versuch",
@@ -60,24 +84,34 @@ export const PR_EVIDENCE_JS = `
   const prLabels = ${JSON.stringify(copy)};
   function prProof(item, project) {
     const e = item.evidence;
-    if (!e || item.type !== "pr" || item.group === "history" || e.pr !== item.number ||
+    if (!e || item.type !== "pr" || e.pr !== item.number ||
         !item.projects.includes(e.project) || project && e.project !== project ||
         e.head !== item.sourceRevision || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(e.head) ||
         !["legacy","recording","supervised"].includes(e.route) ||
         e.prUrl !== item.url || e.prUrl !== "https://github.com/" + item.repo + "/pull/" + item.number) return;
+    const h = e.history, last = h?.revisions?.at(-1), landed = h?.landed;
+    if (h && (e.restricted || last?.head !== e.head || last.base !== e.base ||
+        h.state === "merged" && !landed || landed && !["merged","unavailable"].includes(h.state) ||
+        ![h.attempts,h.reviews,h.renewals].every(Array.isArray) ||
+        landed && (landed.head !== e.head || !/^(?:[a-f0-9]{40}|[a-f0-9]{64})$/.test(landed.commit) ||
+          !Number.isSafeInteger(landed.mergedAt) || !landed.branch || h.conflict))) return;
+    const terminal = landed ? "merged" : h?.state === "closed" ? "closed" : undefined;
+    if (item.group === "history" && (!terminal || item.reason !== terminal)) return;
     const x = prLabels[lang];
-    const status = e.route === "supervised" ? e.tested ? "tested" : "incomplete" : e.route;
+    const status = e.route === "supervised" ? terminal ?? (e.tested ? "tested" : "incomplete") : e.route;
     const badge = el("span", x[status], "pr-proof");
     badge.dataset.status = status;
-    return { e, x, badge, next: x.next[e.next] };
+    return { e, x, badge, terminal, next: terminal ? undefined : x.next[e.next] };
   }
   function showPrEvidence(card, item, proof, previous) {
-    const { e, x, badge } = proof;
+    const { e, x, badge, terminal } = proof, h = e.history;
     const section = el("section", null, "pr-evidence");
     const heading = el("header");
     heading.append(el("h2", x.title), badge);
     const review = e.review ? x.ready : x.held;
-    section.append(heading, el("p", e.route === "supervised" ? x.supervised + " · " + review : review));
+    section.append(heading);
+    if (!terminal) section.append(el("p", e.route === "supervised" ? x.supervised + " · " + review : review));
+    else if (e.route !== "supervised") section.append(el("p",x[terminal]));
     const repo = "https://github.com/" + item.repo + "/";
     function link(label, url, action) {
       const a = el("a", label);
@@ -98,7 +132,17 @@ export const PR_EVIDENCE_JS = `
     const spec = e.specificationUrl;
     if (spec?.startsWith(repo) && /^blob\\/(?:[a-f0-9]{40}|[a-f0-9]{64})\\/features\\/[a-zA-Z0-9][a-zA-Z0-9._-]*\\/spec\\.md$/.test(spec.slice(repo.length)))
       refs.append(link(x.spec, spec, "spec"));
-    section.append(refs, revision(badge.dataset.status === "tested" ? x.verified : x.head, e.head));
+    const when = at => new Date(at).toLocaleString(lang);
+    const note = (...parts) => el("p",parts.filter(Boolean).join(" · "),"pr-note");
+    section.append(refs, revision(terminal || h?.state === "stale" ? x.recorded :
+      badge.dataset.status === "tested" ? x.verified : x.head, e.head));
+    if (h?.currentHead) section.append(revision(x.head,h.currentHead),revision(x.base,h.currentBase));
+    if (h?.state === "unavailable") section.append(el("p",h.landed ? x.retained : x.noMerge));
+    if (h?.landed) {
+      const m = h.landed;
+      section.append(note(x.branch,m.branch,m.strategy === "linear" ? x.linear : m.strategy,when(m.mergedAt)),
+        revision(x.actual,m.commit),note(...x.stages.map(stage => stage + " · " + x.unknown)));
+    }
     const revisions = el("details"), summary = el("summary", x.revisions);
     revisions.dataset.head = e.head;
     if (previous?.dataset.head === e.head) revisions.open = previous.open;
@@ -106,16 +150,54 @@ export const PR_EVIDENCE_JS = `
     revisions.append(summary, revision(x.base, e.base));
     if (e.merge) revisions.append(revision(x.merge, e.merge));
     if (e.delivery) revisions.append(revision(x.delivery, e.delivery.id + " · " + e.delivery.revision));
-    section.append(revisions, el("h3", x.checks));
+    if (h) {
+      h.revisions.slice(0,-1).forEach((r,i) => {
+        const next = h.revisions[i+1];
+        revisions.append(revision(x.prior,r.head),revision(x.base,r.base));
+        if (r.testedMerge) revisions.append(revision(x.merge,r.testedMerge));
+        if (r.policy !== next.policy || r.scope !== next.scope)
+          revisions.append(note(r.policy !== next.policy && x.policy,r.scope !== next.scope && x.scope));
+      });
+    }
+    section.append(revisions);
+    if (h) {
+      const why = reason => x.why[reason] || x.state[reason] || x[reason];
+      section.append(el("h3",x.formal),note(x.specialist));
+      if (h.status !== "current") section.append(el("p",h.status === "stale" ? x.state.stale : x.unavailable));
+      else if (!h.reviews.length) section.append(note(x.empty));
+      if (!terminal) for (const r of h.renewals)
+        section.append(el("p",[x.renew,r.login,why(r.reason)].join(" · "),"pr-renew"));
+      const reviews = el("ul",null,"pr-reviews");
+      for (const r of h.reviews) {
+        const row = el("li");
+        row.append(el("strong",[r.login,x[r.verdict],x.state[r.state]].join(" · ")),
+          note(when(r.at),r.reason !== r.state && why(r.reason),r.endedBy,r.endedAt && when(r.endedAt)),
+          revision(x.recorded,r.head));
+        if (r.base) row.append(revision(x.base,r.base));
+        reviews.append(row);
+      }
+      section.append(reviews,el("h3",x.rounds));
+      const attempts = el("ul",null,"pr-attempts");
+      for (const a of h.attempts) {
+        const row = el("li");
+        row.append(el("strong",[a.phase === "build" ? x.build : x.kind.acceptance,a.actor,x.outcome[a.result]].join(" · ")),
+          note(a.rework && x.rework + " " + a.rework,when(a.at),a.expiresAt <= Date.now() && x.expired),
+          revision(x.recorded,a.head));
+        attempts.append(row);
+      }
+      section.append(attempts);
+    }
+    section.append(el("h3", x.checks));
     if (e.restricted) section.append(el("p", x.restricted, "pr-note"));
-    if (!e.restricted && !e.checks.length) section.append(el("p", x.none));
+    if (!e.restricted && !e.checks.length) section.append(el("p", h ? x.noChecks : x.none));
     const list = el("ul");
     for (const check of e.checks) {
       const row = el("li"), label = el("div", null, "pr-check-title");
       const url = check.url;
       const permitted = url?.startsWith(repo) &&
         /^(?:runs\\/[1-9]\\d*|actions\\/runs\\/[1-9]\\d*(?:\\/(?:attempts|job)\\/[1-9]\\d*)?)$/.test(url.slice(repo.length));
-      const title = x.kind[check.kind] + " · " + (check.name || check.control);
+      const title = check.kind === "effect" && check.control === "publication" ? x.prPublished :
+        x.kind[check.kind] + " · " + (check.name || check.control);
       const result = el("span", x.result[check.result], "pr-check");
       result.dataset.result = check.result;
       label.append(permitted ? link(title, url, "check-" + check.control) : el("span", title), result);
@@ -129,7 +211,8 @@ export const PR_EVIDENCE_JS = `
       if (check.revision) row.append(revision(x.ciRevision, check.revision));
       list.append(row);
     }
-    section.append(list, el("h3", x.decisions), el("p", [e.gates.merge ? x.mergeOpen : x.mergeHeld,
+    section.append(list);
+    if (!terminal) section.append(el("h3", x.decisions), el("p", [e.gates.merge ? x.mergeOpen : x.mergeHeld,
       e.gates.release ? x.releaseOpen : x.releaseHeld].join(" · ")), el("p", x.human));
     card.append(section);
   }

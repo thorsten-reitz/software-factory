@@ -3,6 +3,8 @@ import { test } from "node:test";
 import { inspectHistory } from "../runner/action-history.ts";
 import { evidenceItem } from "../runner/engineering-evidence.ts";
 import { prFixture } from "../runner/pr-evidence-fixture.ts";
+import { historyFixture } from "../runner/pr-history-fixture.ts";
+import { loadConfig } from "../runner/config.ts";
 import { importPrCI } from "../runner/pr-source.ts";
 import { createHandler } from "./main.ts";
 import type { QueueSources } from "./workspace-queue.ts";
@@ -71,4 +73,49 @@ test("#250 My Work resolves the current shared PR on list and direct access with
   pull.sourceId = "replaced-pr";
   assert.deepEqual(await get("owner", ref, 404), { error: "not-found" });
   assert.deepEqual(log(), before);
+});
+
+test("#282 an existing PR link retains verified facts after merge only for authorised history readers", async t => {
+  const f = historyFixture(t);
+  const { repo,repoId,pr:number,sourceId,head:sourceRevision } = f.target;
+  const pull: WorkFact = { type:"pr",number,sourceId,sourceRevision,title:"Road network",
+    factoryIssue:f.watch.origin.issue.number,assignment:[],since:null };
+  const sources: QueueSources = {
+    read:async (_,r) => r === repo && !pull.terminal ? [pull] : [],
+    historical:async () => pull,
+    contributions:async () => ({ sources:[{ repo,repoId,type:"pr",number,sourceId,sourceRevision,
+      title:pull.title,terminal:pull.terminal }],incomplete:false }),
+  };
+  const serve = createHandler(() => loadConfig(f.path),undefined,undefined,sources);
+  async function work(query = "", login = "auditor", status = 200) {
+    const res = await serve(new Request("https://factory.example.org/workspace/work" + query,
+      { headers:{ "x-forwarded-user":login } }));
+    assert.equal(res.status,status);
+    assert.equal(res.headers.get("cache-control"),"no-store");
+    return res.json();
+  }
+  await f.poll();
+  const [item] = (await work()).items;
+  assert.equal(item.evidence.history.reviews[0].state,"current");
+  const query = "?ref=" + item.contexts[0].ref;
+  await f.land();
+  pull.terminal = "merged";
+  assert.deepEqual((await work()).items,[]);
+  const old = (await work(query)).selection.item;
+  assert.equal(old.group,"history");
+  assert.equal(old.evidence.history.landed.commit,f.merge.commit);
+  assert.equal(old.evidence.merge,f.watch.merge);
+  assert.deepEqual(old.actions,["github"]);
+  assert.doesNotMatch(JSON.stringify(old),/PRIVATE|REVIEWER-1|nodeId|dismissal_message/);
+  await work(query,"partial",404);
+  pull.sourceRevision = "f".repeat(40);
+  assert.equal((await work(query)).selection.item.evidence,undefined);
+  pull.sourceRevision = sourceRevision;
+  pull.terminal = "closed";
+  assert.equal((await work(query)).selection.item.evidence,undefined);
+  pull.terminal = "merged";
+  f.watch.history!.readers = ["owner"];
+  f.write();
+  assert.equal((await work(query)).selection.item.evidence,undefined);
+  assert.ok((await work(query,"owner")).selection.item.evidence.history);
 });

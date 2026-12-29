@@ -4,6 +4,7 @@ import type { Check, Context, EngineeringHost, GateInput, Operation } from "./en
 import { resolveCI, type ExpectedCI, type ObservedCI } from "./engineering-ci.ts";
 import { importEngineeringEvidence } from "./engineering-evidence.ts";
 import { engineeringDecision, recordTransition } from "./engineering-gates.ts";
+import type { PrHistory } from "./pr-history.ts";
 import { fingerprint } from "./security-action-storage.ts";
 
 export type PrSnapshot = {
@@ -15,8 +16,10 @@ export type PrSnapshot = {
   originals: Map<string, ReturnType<EngineeringHost["original"]>>;
 };
 export type PrSource = Pick<EngineeringHost, "load" | "actor" | "visible" | "decide"> & {
-  // Resolve only an open, current PR and authorised installation.
+  // Resolve the registered PR and authorised installation. A retained
+  // record alone can never authorise a transition.
   read(): PrSnapshot | undefined;
+  history?(login: string): PrHistory | undefined;
   // Check the original issue, PR, specification and optional delivery,
   // then each requested control, including missing or restricted results.
   permitted(login: string, change: Context["change"], control?: string,

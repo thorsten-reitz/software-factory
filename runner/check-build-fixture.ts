@@ -10,10 +10,11 @@ import { sessionStore } from "./workbench-session-store.ts";
 
 // Emulate the private #246 and #248 journals. The evidence and witness
 // stores are real. No worker, repository, scanner or CI provider is started.
-export function checkBuildFixture(t: TestContext, importOriginals = true, testInstallation = false) {
+export function checkBuildFixture(t: TestContext, importOriginals = true, testInstallation = false, recording = false) {
   const f = engineeringFixture(t);
   const { cfg, first, now } = f;
   const { origin, pr } = first.context.change;
+  if (recording) origin.route = "recording";
   if (testInstallation) {
     Object.assign(cfg.agentExecution, { deployment: "test" });
     origin.installation.deployment = "test";
