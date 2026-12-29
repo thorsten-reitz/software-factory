@@ -3,6 +3,14 @@ import { test } from "node:test";
 import { options, reviewControl, walkthrough } from "./workspace-browser-fixture.ts";
 
 const demo = "workspace-rehearsal-demo.ts";
+test("#286 a missing original is labelled on the affected check",options,async t => {
+  const page = await walkthrough(t,demo,"0","owner","missing");
+  await page.navigate(page.url+"?view=work&lang=en#rehearsals");
+  await page.click("#rehearsals [data-run=open]");
+  await page.wait("[data-step=assistant][data-state=unknown]");
+  assert.match(await page.evaluate('document.querySelector("[data-step=assistant] summary").textContent'),/Required evidence missing/);
+});
+
 for (const [lang,theme,who,scenario] of [["en","light","owner","normal"],["de","navy","author","uncertain"]]) {
   test("#286 browser · resume a private rehearsal at 200% · "+lang,options,async t => {
     const page = await walkthrough(t,demo,"0",who,scenario);

@@ -27,7 +27,9 @@ If you see zero after doing work, open **Time → Check your times and counts** 
 
 Return to **My Work** as operator. Choose the new **Request rehearsal** for the same candidate and repeat without changing scope. The previous run remains available while the demo runs. An older failed recording with two accepts or two rejects stays failed. After verified cleanup, start a fresh request to exercise both choices. If cleanup is uncertain, follow [recovery](#recovery-and-rollback) first.
 
-The three identities and handoff links exist only in this loopback demo. It uses synthetic repositories, local receivers and temporary storage. Stopping it removes the recordings. To practise losing the first successful browser response, start with `node scripts/workspace-guided-demo.ts 0 lost` and choose **Refresh evidence** to read the saved request. Both modes simulate the interrupted #137 response.
+The three identities and handoff links exist only in this loopback demo. It uses synthetic repositories, local receivers and temporary storage. Stopping it removes the recordings.
+
+To practise recovery, start with `node scripts/workspace-guided-demo.ts 0 lost`. Request the rehearsal once. The controller saves the request and the demo drops its reply. The browser checks the original request automatically. Expect **Request recovered** and **0/3** permissions approved. The checks have yet to start. Continue with the three owner decisions. Both modes also simulate the separate interrupted #137 handover.
 
 On an installed controller, people sign in separately and use **My Work**. The operator and project owner may be different people. Only the assigned owner sees the approvals. A recording cannot qualify the live 30-minute target, authorise release or prove live engineering.
 
@@ -53,7 +55,11 @@ Upgrade the controller workspace and its [separate worker](../scripts/rehearsal-
 
 ## Recovery and rollback
 
-After a lost browser reply, refresh or reopen the run. The browser checks progress without resending the rehearsal request. Verify your saved time separately and correct any gaps. A committed dispatch claim can only be observed by ID after interruption. A missing original is a hold. Do not repeat a paid call or publication. Restore the observer or reconcile its retained receipt. Inspect **Evidence → Staging and cleanup** for residual resources. Reconcile a failed teardown only after verifying ownership. Expiry, cancellation or revoked access stops ordinary work while the separate retirement authority still applies. A prepared final record can be acknowledged after restart without executing the exercise again.
+After a lost reply to a guided action the browser reads the current state without repeating the action. **Request recovered** confirms a match to the initiating operator’s original request. If the read also fails, choose **Check request status**. If the outcome remains unconfirmed, check the saved decisions with the operator before acting. Verify your time separately and correct any gaps.
+
+During a handover, **Current step** names the next person and explains whether you need to act. The browser checks again automatically if a background refresh times out. If the connection stays unavailable, choose **Reload status** once it returns. A restricted run requires an access check. In **Evidence**, a pending check still awaits a result. **Required evidence missing** means a required permission or original record is absent.
+
+A committed dispatch claim can only be observed by ID after interruption. A missing original is a hold. Do not repeat a paid call or publication. Restore the observer or reconcile its retained receipt. Inspect **Evidence → Staging and cleanup** for residual resources. Reconcile a failed teardown only after verifying ownership. Expiry, cancellation or revoked access stops ordinary work while the separate retirement authority still applies. A prepared final record can be acknowledged after restart without executing the exercise again.
 
 To back out, stop accepting new guided requests, cancel or drain current runs and verify removal, revocation and the final record. Preserve all controller evidence. Stop the worker and roll back the controller workspace and worker together. Never point an older worker at active guided requests. The [#233 CLI](workbench-release.md) remains available for independent diagnosis. Do not use it to replay uncertain work.
 

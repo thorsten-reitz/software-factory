@@ -54,20 +54,29 @@ ${GUIDED_EFFORT_JS}
     "edit-mix":l("This exercise required one accepted edit and one rejected edit.",
       "Diese Probe erforderte eine angenommene und eine abgelehnte Änderung."),
     recording:l("Recorded check only","Nur aufgezeichnete Prüfung"), verified:l("Original verified","Original bestätigt"),
-    incomplete:l("Await the missing checks.","Fehlende Prüfungen abwarten."),
+    incomplete:l("This check is pending. Its result will appear here.","Diese Prüfung steht noch aus. Das Ergebnis erscheint hier."),
     denied:l("Check the refusal and obtain fresh authorisation.","Ablehnung prüfen und neue Freigabe einholen."),
     failed:l("Inspect the failed check before continuing.","Fehler vor dem Fortfahren prüfen."),
-    unavailable:l("Ask the operator to restore the evidence.","Betrieb um Wiederherstellung der Nachweise bitten."),
+    unavailable:l("The result could not be verified. Ask the operator to check the source.",
+      "Das Ergebnis ließ sich nicht bestätigen. Bitte den Betrieb, die Quelle zu prüfen."),
     expired:l("Renew the expired authorisation or proof.","Abgelaufene Freigabe oder Nachweis erneuern."),
     changed:l("Inputs changed. Request a new check.","Eingaben geändert. Erneute Prüfung anfordern."),
     inventory:l("Compare installed versions with the approved manifest.","Installierte Versionen mit der Freigabe abgleichen."),
     uncertain:l("Reconcile the original outcome before any retry.","Vor jedem neuen Versuch das ursprüngliche Ergebnis klären."),
     review:l("Compare expected and actual results before deciding.","Vor der Entscheidung Soll und Ist vergleichen."),
-    missing:l("Recover the missing original receipt.","Fehlenden Originalbeleg wiederherstellen.")
+    missing:l("Required evidence is missing. Check the permissions and the original record before continuing.",
+      "Ein erforderlicher Nachweis fehlt. Prüfe die Berechtigungen und den Originalbeleg, bevor du fortfährst.")
   };
   const title = l("Release rehearsals","Release-Proben"), close = l("Close","Schließen");
   const refresh = l("Refresh evidence","Nachweise aktualisieren"), loading = l("Checking access…","Zugriff wird geprüft…");
   const empty = l("No accessible runs.","Keine zugänglichen Läufe.");
+  const restricted = l("This run is unavailable or your access is restricted. Check your access in My Work.",
+    "Diese Probe ist nicht verfügbar oder dein Zugriff ist eingeschränkt. Prüfe deinen Zugriff unter „Meine Arbeit“.");
+  const reloadRun = l("Reload status","Status neu laden");
+  const checkRequest = l("Check request status","Anfragestatus prüfen");
+  const disconnected = l("Could not load the current status. Reconnect to see who acts next.",
+    "Der aktuelle Stand konnte nicht geladen werden. Stelle die Verbindung wieder her, um den nächsten Schritt zu sehen.");
+  const interrupted = error => typeof error !== "number" || error === 0 || error === 408 || error >= 500;
   const recording = l("Recording only · no live approval","Nur Aufzeichnung · keine Live-Freigabe");
   const date = at => new Date(at).toLocaleString(de ? "de-DE" : "en-GB");
   const join = (...items) => items.filter(Boolean).join(" · ");
@@ -162,12 +171,13 @@ ${GUIDED_EFFORT_JS}
       const other = fold(l("Other runs","Weitere Läufe"));
       for (const row of runs) (choosing || row.tasks.length || location.hash === "#rehearsals" ? into : other).append(openRun(row));
       if (other.childElementCount > 1) into.append(other);
-    } catch {
+    } catch (error) {
       if (!live()) return;
       currentList = undefined;
-      if (choosing) panel(title,empty);
-      else { list.hidden = false; list.replaceChildren(el("h2",title)); }
-      into.append(button(refresh,"reload",() => directory(project,delivery)));
+      const message = [401,403,404].includes(error) ? empty : disconnected;
+      if (choosing) panel(title,message);
+      else { list.hidden = false; list.replaceChildren(el("h2",title),el("p",message)); }
+      into.append(button(reloadRun,"reload",() => directory(project,delivery)));
     }
   }
   let currentList;
@@ -295,7 +305,8 @@ ${GUIDED_TIMING_JS}
     for (const step of r.steps) {
       const {id,milestone,role,actor,details} = step;
       const reviewer = data.guided && id === "assistant";
-      const d = fold(join(milestone,names[id],names[step.state],!data.guided && actor));
+      const state = step.reason === "missing" ? l("Required evidence missing","Erforderlicher Nachweis fehlt") : names[step.state];
+      const d = fold(join(milestone,names[id],state,!data.guided && actor));
       d.dataset.step = id;
       d.dataset.state = step.state;
       d.open = id === (resume?.step || next?.id);
@@ -379,17 +390,63 @@ ${GUIDED_TIMING_JS}
     dialog.append(report,effortBox);
   }
 
-  async function load(run,update,background = false) {
+  function failureMessage(error,phase,action,recovery) {
+    if ([401,403,404].includes(error)) return restricted;
+    if (phase === "display") return l("Could not display the run. Reload its status before continuing.",
+      "Die Probe konnte nicht angezeigt werden. Lade den Stand vor dem Fortfahren neu.");
+    if (recovery) return l("Reply lost. We still cannot confirm the outcome. Check the status again without repeating the action.",
+      "Antwort ausgeblieben. Das Ergebnis ist weiterhin unklar. Prüfe den Stand erneut, ohne die Aktion zu wiederholen.");
+    if (phase === "timing") return l("Could not confirm the time entry. No further action was sent. Reload and check your time.",
+      "Die Zeitangabe ließ sich nicht bestätigen. Es wurde keine weitere Aktion gesendet. Lade den Stand neu und prüfe deinen Aufwand.");
+    if (error === 412) return l("The run changed. Reload and review the current step.",
+      "Die Probe hat sich geändert. Lade den aktuellen Schritt neu und prüfe ihn.");
+    if (phase === "read") return disconnected;
+    if (error === 400) return l("The controller rejected this request. Review the current step.",
+      "Der Controller hat die Anfrage abgelehnt. Prüfe den aktuellen Schritt.");
+    return action === "stage" ? stagingError(error) : why.uncertain;
+  }
+
+  // Read the same authorised record after an interrupted guided action. A
+  // different tab may have advanced the workflow, so a phase alone cannot
+  // confirm that this operator's request was saved.
+  function showRecovery(data,recovery) {
+    const matched = recovery.requestId && recovery.requestId === data.guided?.ownRequestId;
+    const notice = el("div");
+    notice.dataset.recovery = matched ? "confirmed" : "unconfirmed";
+    notice.setAttribute("role","status");
+    notice.tabIndex = -1;
+    notice.className = matched ? "guide-callout" : "guide-callout guide-warning";
+    if (matched) {
+      notice.append(el("strong",l("Request recovered","Anfrage wiedergefunden")),
+        el("p",l("The reply was lost. The factory saved your original request. The browser did not resend it.",
+          "Die Antwort ging verloren. Die Factory hat deine ursprüngliche Anfrage gespeichert. Der Browser hat sie nur einmal gesendet.")));
+      if (data.guided.status === "approve" && data.guided.missing.length === 3)
+        notice.append(el("p",l("Checks have not started. The project owner needs to approve all three permissions.",
+          "Der Prüflauf hat noch nicht begonnen. Die Projektleitung muss alle drei Berechtigungen freigeben.")));
+    } else {
+      notice.append(el("strong",l("Reply lost","Antwort ausgeblieben")),
+        el("p",l("We could not confirm the action. Check the current step below before continuing.",
+          "Die Aktion ließ sich nicht bestätigen. Prüfe den aktuellen Schritt, bevor du fortfährst.")));
+    }
+    (dialog.querySelector(".guide-heading") || dialog.querySelector("#run-heading")).after(notice);
+    notice.focus({preventScroll:true});
+  }
+
+  async function load(run,update,background = false,recovery) {
     if (!run || suspended || sessionGuard.closed || background && loadingRun) return;
     const seq = ++sequence;
+    clearTimeout(timer);
     loadingRun = true;
     selection = undefined;
     const sample = !background && takeTiming();
     if (!background) {
       remember(run);
-      panel(title,update?.action === "stage" ? l("Checking the staging request…","Anfrage für die Testumgebung wird geprüft…") : loading);
+      panel(title,recovery ? l("Reply lost. Checking the saved status without repeating the action…",
+        "Antwort ausgeblieben. Der gespeicherte Stand wird geprüft, ohne die Aktion zu wiederholen…") :
+        update?.action === "stage" ? l("Checking the staging request…","Anfrage für die Testumgebung wird geprüft…") : loading);
     }
     const live = () => seq === sequence && dialog.open && !sessionGuard.closed && !suspended;
+    let phase = "read";
     try {
       if (leaving) {
         await leaving;
@@ -398,6 +455,7 @@ ${GUIDED_TIMING_JS}
       }
       let data;
       if (sample && sample.run === run) {
+        phase = "timing";
         data = await fetchData(run,sample.body,sample.token);
         if (!live()) return;
         // Advance only over our own time entry. Never bind a pending
@@ -408,10 +466,21 @@ ${GUIDED_TIMING_JS}
           update.base = data.version;
         }
       }
-      if (!data || update) data = await fetchData(run,update,current?.token);
+      if (update) {
+        phase = "write";
+        data = await fetchData(run,update,current?.token);
+      } else if (!data) {
+        // A handover can change the record between the access and freshness
+        // checks. Retry only that read, once, against the new revision.
+        try { data = await fetchData(run); }
+        catch (error) {
+          if (error !== 412 || !live()) throw error;
+          data = await fetchData(run);
+        }
+      }
       if (!live()) return;
       if (data.record.run !== run) throw 404;
-      clearTimeout(timer);
+      phase = "display";
       const until = Math.min(data.accessUntil,data.effort.refreshAt ?? Infinity);
       const follow = ["running","uncertain","approve","ready","review"].includes(data.guided?.status) &&
         (!data.guided.tasks.length || data.guided.status === "running");
@@ -453,6 +522,7 @@ ${GUIDED_TIMING_JS}
       if (background && !data.guided) takeTiming();
       current = data;
       inspect(data,send);
+      if (recovery) showRecovery(data,recovery);
       if (sample && !update && activePane === "effort") dialog.querySelector("[data-effort] > summary")?.focus();
       if (update?.action === "guide") {
         const choices = data.guided?.draft;
@@ -474,13 +544,27 @@ ${GUIDED_TIMING_JS}
       }
     } catch (error) {
       if (!live()) return;
+      clearTimeout(timer);
       takeTiming();
       current = undefined;
-      const msg = update?.action === "stage" || update?.action === "guide" ? stagingError(error) :
-        [401,403,404].includes(error) ? empty : error === 412 ? why.changed :
-        update ? why.uncertain : l("Evidence unavailable. Refresh to reconnect.","Nachweise nicht verfügbar. Erneut abrufen.");
-      panel(title,msg);
-      dialog.append(button(refresh,"retry",() => load(run)));
+      // Only an attempted guided write can lose its acknowledgement. A
+      // failed time save happens earlier and prevents dispatch altogether.
+      if (phase === "write" && update.action === "guide" && interrupted(error)) {
+        return load(run,undefined,false,{requestId:update.operation === "request" ? update.requestId : undefined});
+      }
+      // A slow worker can outlast a poll. Resume passive observation with a
+      // fresh read, never a write. Keep the explicit status check for a lost
+      // acknowledgement separate so a heartbeat cannot discard its ID.
+      const resume = !recovery && !update && (phase === "display" ||
+        phase === "read" && (interrupted(error) || error === 412));
+      const reconnect = background && resume;
+      panel(title,reconnect ? l("Status update interrupted. Checking again automatically…",
+        "Aktualisierung unterbrochen. Der Stand wird automatisch erneut geprüft…") :
+        failureMessage(error,phase,update?.action,recovery));
+      const retry = button(recovery ? checkRequest : reloadRun,"retry",() => load(run,undefined,false,recovery));
+      if (!resume) retry.dataset.manual = "";
+      dialog.append(retry);
+      if (reconnect) timer = setTimeout(() => { if (live()) load(run); },3000);
       directory();
     } finally {
       if (seq === sequence) loadingRun = false;
@@ -528,7 +612,8 @@ ${GUIDED_TIMING_JS}
     if (document.hidden) return;
     suspended = false;
     directory();
-    if (saved()) load(saved(),undefined,!!current);
+    // A session heartbeat must not replace an unresolved status check.
+    if (saved() && !loadingRun && !dialog.querySelector("[data-run=retry][data-manual]")) load(saved(),undefined,!!current);
     else if (selection && !dialog.open) directory(selection.project,selection.delivery);
   });
   directory();
