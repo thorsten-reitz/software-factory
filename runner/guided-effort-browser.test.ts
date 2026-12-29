@@ -16,7 +16,12 @@ for (const [lang,theme] of [["en","light"],["de","navy"]]) {
     const pending = () => effortPending(cfg,visibleRehearsal(cfg,"owner",run)!);
     const confirmation = guidedPreview(cfg,owner)!.confirmation;
     assert.equal(requestGuided(cfg,owner,{operation:"request",rollback:true,requestId:randomUUID(),confirmation},()=>true),200);
-    const server = workspaceServer("owner",cfg.admin!.domain,["/workspace/rehearsals"],f.handler());
+    const firstSave = Promise.withResolvers<number>(), handle = f.handler();
+    const server = workspaceServer("owner",cfg.admin!.domain,["/workspace/rehearsals"],async req => {
+      const response = await handle(req);
+      if (req.method === "POST") firstSave.resolve(response.status);
+      return response;
+    });
     server.listen(0,"127.0.0.1");
     await once(server,"listening");
     t.after(() => { server.close(); });
@@ -24,16 +29,34 @@ for (const [lang,theme] of [["en","light"],["de","navy"]]) {
     assert.ok(address && typeof address !== "string");
     const page = (await localBrowser(t))!, keyboard = lang === "de", use = reviewControl(page,keyboard);
     const {navigate,evaluate,wait} = page;
-    await navigate("http://127.0.0.1:"+address.port+"/workspace?view=work&lang="+lang+"&theme="+theme+"#rehearsal-"+run);
+    const url = "http://127.0.0.1:"+address.port+"/workspace?view=work&lang="+lang+"&theme="+theme+"#rehearsal-"+run;
+    await navigate(url);
     const showTime = async () => {
       assert.equal(await evaluate('document.documentElement.style.fontSize="200%",getComputedStyle(document.documentElement).fontSize'),"32px");
       await use("[data-run=show-effort]");
       await wait("[data-effort][open]");
     };
+    await wait("[data-auto-time=approvals]");
+    // Inspect the plan and leave without a decision. Navigation must checkpoint
+    // the elapsed interval before the session guard clears private content.
+    await use("[data-guided-plan] > summary");
+    await wait("[data-guided-plan][open]");
+    assert.equal(await evaluate("document.hasFocus() && !document.hidden"),true);
+    await navigate("about:blank");
+    const deadline = setTimeout(() => firstSave.reject(Error("Missing time checkpoint on navigation")),5000);
+    try { assert.equal(await firstSave.promise,200); } finally { clearTimeout(deadline); }
+    await navigate(url);
+    await wait("[data-auto-time=approvals]");
+    assert.ok(await evaluate('document.querySelector("#guide-effort input[name=approvals]").valueAsNumber > 0'));
     await showTime();
     await page.choose("[data-effort-timer]","approvals");
     await use("[data-run=start-effort]");
     await wait("[data-effort=approvals][open]");
+    // Manual timers take precedence even if the current step is actionable.
+    await use("[data-run=show-work]");
+    await wait("[data-guide=approve]:not([hidden])");
+    assert.equal(await evaluate('document.querySelectorAll("[data-auto-time]").length'),0);
+    await showTime();
     await use("[data-run=stop]");
     await wait("[data-effort=idle][open]");
     assert.equal(pending(),false);

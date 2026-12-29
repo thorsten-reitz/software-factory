@@ -74,7 +74,8 @@ export async function rehearsalRequest(load: () => Config, req: Request, secret:
     const version = read?.version ?? 0;
     function current() {
       const host = fresh(), v = host && visibleRehearsal(host,login,run!);
-      return v && v.overview.version === overview.version && v.editor === view!.editor && v.review === view!.review;
+      return v && v.overview.version === overview.version && v.editor === view!.editor && v.review === view!.review &&
+        v.owner === view!.owner && v.staging.operator === view!.staging.operator;
     }
     function reopen() {
       const stored = store.read();
@@ -121,7 +122,8 @@ export async function rehearsalRequest(load: () => Config, req: Request, secret:
       });
       return status === 200 ? reopen() : status === 400 ? invalid : status === 403 ? denied : stale;
     }
-    const extras = { checkpoint:["step"], start:["timer"], stop:[], correct:["totals"], confirmEffort:["totals"], review:[] };
+    const extras = { checkpoint:["step"], start:["timer"], stop:[], correct:["totals"], confirmEffort:["totals"], review:[],
+      measure:["guidedRevision","milliseconds"] };
     if (typeof action !== "string" || !Object.hasOwn(extras,action) ||
         !exact(body,[...fields,...extras[action as keyof typeof extras]]) || !validRun(body.requestId)) return invalid;
     if (body.subject !== overview.version) return stale;
@@ -136,7 +138,16 @@ export async function rehearsalRequest(load: () => Config, req: Request, secret:
     } else if (action === "review") {
       if (!view.review) return denied;
       notes.summary = {digest:fingerprint([overview.version,redactedRehearsal(record)]),actor:who,at};
-    } else if (!updateEffort(notes.people,view,guidedEffortScope(cfg,run),at,body)) return invalid;
+    } else {
+      // Duration is an editable observation. The controller, never the
+      // browser, supplies the participant and the current eligible activity.
+      const guided = action === "measure" ? guidedPreview(cfg,view) : undefined;
+      if (action === "measure") {
+        if (!guided?.activity) return denied;
+        if (body.guidedRevision !== guided.revision) return stale;
+      }
+      if (!updateEffort(notes.people,view,guidedEffortScope(cfg,run),at,body,guided?.activity)) return invalid;
+    }
     if (!current() || !store.append(version,notes,at)) return stale;
     return reopen();
   } catch { return fail(503,"unavailable"); }

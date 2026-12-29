@@ -20,8 +20,10 @@ export async function guidedViews(f:Fixture,port:number,mode:string) {
   let demoPorts:Record<typeof logins[number],number> | undefined;
   const servers = logins.map(login =>
     workspaceServer(login,f.cfg.admin.domain,[path],async req => {
+      // Drop the saved request's response, never an automatic time update.
+      const drop = lose && req.method === "POST" && (await req.clone().json().catch(() => null))?.operation === "request";
       const res = await handle(req);
-      if (lose && req.method === "POST" && res.ok) {
+      if (drop && res.ok) {
         lose = false;
         return new Response(null,{status:503});
       }

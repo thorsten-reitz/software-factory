@@ -1,7 +1,7 @@
 // #288. Participant observations live in the witnessed #286 notes. The host
 // alone supplies run order, scope, elapsed time, machine wait and completion.
 import type { Config } from "./config.ts";
-import { guidedEffortScope } from "./guided-state.ts";
+import { guidedEffortScope, type guidedPreview } from "./guided-state.ts";
 import { visibleRehearsal } from "./rehearsal-record.ts";
 import { fingerprint } from "./security-action-storage.ts";
 import { sessionStore } from "./workbench-session-store.ts";
@@ -13,8 +13,11 @@ type Scope = {
 };
 type ReadScope = (cfg:Config,run:string) => Scope | undefined;
 type Totals = Record<string,number>;
+type Activity = NonNullable<ReturnType<typeof guidedPreview>>["activity"];
 export type Person = {
   actor:string; totals:Totals; clock?:{kind:string;start:number}; confirmed?:string;
+  // Fraction already counted in the final whole second, per activity.
+  roundedMs?:Record<string,number>;
 };
 
 const original = ["setup","coordination","review"];
@@ -62,12 +65,23 @@ export function effortPending(cfg:Config,v:View):boolean {
     (!own || !!own.clock || own.confirmed !== confirmation(v,scope,own.totals));
 }
 
-export function updateEffort(people:Person[], v:View, scope:Scope|undefined, at:number, body:Record<string,unknown>) {
+export function updateEffort(people:Person[], v:View, scope:Scope|undefined, at:number, body:Record<string,unknown>,
+    activity?:Activity) {
   const {action,timer,totals} = body;
   const guided = v.guided || !!scope;
   const finished = scope?.finishedAt ?? v.finishedAt;
   const p:Person = people.find(item => item.actor === v.who) ?? {actor:v.who,totals:empty(guided)};
-  if (action === "start") {
+  if (action === "measure") {
+    const ms = body.milliseconds;
+    if (!v.guided || !activity || finished || p.clock || typeof ms !== "number" ||
+        !Number.isSafeInteger(ms) || ms <= 0 || ms > 31*86400000) return false;
+    // Round once across edits, reloads and separate approval clicks.
+    const remaining = ms-(p.roundedMs?.[activity] ?? 0);
+    const seconds = Math.ceil(remaining/1000);
+    if (p.totals[activity]+seconds > 31*86400) return false;
+    p.totals[activity] += seconds;
+    (p.roundedMs ??= {})[activity] = seconds*1000-remaining;
+  } else if (action === "start") {
     if (p.clock || finished || typeof timer !== "string" || !(guided ? timers : original).includes(timer)) return false;
     p.clock = {kind:timer,start:at};
   } else if (action === "stop") {
@@ -77,6 +91,8 @@ export function updateEffort(people:Person[], v:View, scope:Scope|undefined, at:
   } else {
     if (p.clock || !correct(totals,guided) ||
         !(action === "correct" || action === "confirmEffort" && scope?.finishedAt)) return false;
+    if (p.roundedMs) for (const key of Object.keys(p.roundedMs))
+      if (p.totals[key] !== totals[key]) delete p.roundedMs[key];
     p.totals = totals;
   }
   delete p.confirmed;

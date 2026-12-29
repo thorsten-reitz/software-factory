@@ -1,4 +1,5 @@
 import { STAGING_CSS, STAGING_JS } from "./workspace-staging-view.ts";
+import { GUIDED_CLOCK_JS, GUIDED_TIMING_JS } from "./workspace-guided-clock.ts";
 import { GUIDED_EFFORT_JS, GUIDED_EFFORT_CSS } from "./workspace-guided-effort.ts";
 import { GUIDED_CSS, GUIDED_JS } from "./workspace-guided-view.ts";
 
@@ -107,7 +108,7 @@ ${GUIDED_EFFORT_JS}
   }
   async function fetchData(run,body,token) {
     const res = await fetch("/workspace/rehearsals" + (run ? "?run="+encodeURIComponent(run) : ""),{
-      cache:"no-store",redirect:"manual",signal:AbortSignal.timeout(12000),
+      cache:"no-store",redirect:"manual",signal:AbortSignal.timeout(12000),keepalive:body?.action === "measure",
       ...(body && {method:"POST",headers:{"content-type":"application/json","x-csrf-token":token},body:JSON.stringify(body)})
     });
     if (!res.ok) throw res.status;
@@ -175,6 +176,8 @@ ${GUIDED_JS}
   // Keep the task, evidence and personal time separate. All three use the
   // same authorised snapshot and the same run bookmark.
   let activePane = "work";
+${GUIDED_CLOCK_JS}
+${GUIDED_TIMING_JS}
   function guidedLayout(data,send,evidence) {
     const {record:r,guided:g,effort} = data;
     const heading = dialog.querySelector("#run-heading"), closeButton = dialog.querySelector("[data-run=close]");
@@ -184,7 +187,12 @@ ${GUIDED_JS}
     identity.append(heading,el("p",join(r.recording ? l("Local simulation","Lokale Simulation") :
       l("Private rehearsal","Private Probe"),roles,"@"+login)));
     top.append(identity,closeButton);
-    dialog.replaceChildren(top,tabs);
+    const clock = el("small");
+    clock.dataset.clock = "";
+    clock.hidden = true;
+    clock.title = l("Pauses in Time, when you leave or after one minute without input. You can correct the estimate.",
+      "Pausiert unter Aufwand, beim Verlassen und nach einer Minute ohne Eingabe. Du kannst die Zeit korrigieren.");
+    dialog.replaceChildren(top,tabs,clock);
     tabs.className = "guide-tabs";
     tabs.setAttribute("aria-label",title);
     const time = renderGuidedEffort(data,send);
@@ -216,11 +224,17 @@ ${GUIDED_JS}
       evidence:l("Evidence","Nachweise")};
     function show(key,target,focus=true) {
       activePane = key;
+      if (key === "effort" && timing) {
+        // Reopen the time form with the just-recorded seconds and revision.
+        load(r.run);
+        return;
+      }
       for (const [id,pane] of Object.entries(panes)) {
         pane.hidden = id !== key;
         tabs.querySelector("[data-run=show-"+id+"]").setAttribute("aria-pressed",String(id === key));
       }
       if (key === "effort") time.open = true;
+      else beginTiming(data);
       const point = target && panes[key].querySelector(target);
       if (point) point.open = true;
       if (focus) {
@@ -370,13 +384,31 @@ ${GUIDED_JS}
     const seq = ++sequence;
     loadingRun = true;
     selection = undefined;
+    const sample = !background && takeTiming();
     if (!background) {
       remember(run);
       panel(title,update?.action === "stage" ? l("Checking the staging request…","Anfrage für die Testumgebung wird geprüft…") : loading);
     }
     const live = () => seq === sequence && dialog.open && !sessionGuard.closed && !suspended;
     try {
-      const data = await fetchData(run,update,current?.token);
+      if (leaving) {
+        await leaving;
+        leaving = undefined;
+        if (!live()) return;
+      }
+      let data;
+      if (sample && sample.run === run) {
+        data = await fetchData(run,sample.body,sample.token);
+        if (!live()) return;
+        // Advance only over our own time entry. Never bind a pending
+        // approval to a different task, candidate or subsequent edit.
+        if (update) {
+          if (data.version !== update.base+1 || data.overview.version !== update.subject ||
+              data.guided?.revision !== sample.body.guidedRevision) throw 412;
+          update.base = data.version;
+        }
+      }
+      if (!data || update) data = await fetchData(run,update,current?.token);
       if (!live()) return;
       if (data.record.run !== run) throw 404;
       clearTimeout(timer);
@@ -418,8 +450,10 @@ ${GUIDED_JS}
       }
       if (data.guided && update) activePane = update.action === "guide" ? "work" :
         ["review","stage","checkpoint"].includes(update.action) ? "evidence" : "effort";
+      if (background && !data.guided) takeTiming();
       current = data;
       inspect(data,send);
+      if (sample && !update && activePane === "effort") dialog.querySelector("[data-effort] > summary")?.focus();
       if (update?.action === "guide") {
         const choices = data.guided?.draft;
         const incomplete = choices && (choices[0] === undefined || choices[1] === undefined);
@@ -440,6 +474,7 @@ ${GUIDED_JS}
       }
     } catch (error) {
       if (!live()) return;
+      takeTiming();
       current = undefined;
       const msg = update?.action === "stage" || update?.action === "guide" ? stagingError(error) :
         [401,403,404].includes(error) ? empty : error === 412 ? why.changed :
@@ -452,6 +487,7 @@ ${GUIDED_JS}
     }
   }
   function clearRun() {
+    takeTiming();
     ++sequence;
     clearTimeout(timer);
     current = undefined;
@@ -461,6 +497,7 @@ ${GUIDED_JS}
   }
   dialog.onclose = () => {
     if (dialog.open) return;
+    leaveTask();
     clearRun();
     if (!suspended && !sessionGuard.closed) {
       selection = undefined;
@@ -481,7 +518,12 @@ ${GUIDED_JS}
   document.getElementById("work-refresh")?.addEventListener("click",() => directory());
   window.addEventListener("session-ended",hide);
   window.addEventListener("session-unavailable",hide);
-  document.addEventListener("visibilitychange",() => { if (document.hidden) hide(); });
+  document.addEventListener("visibilitychange",() => {
+    if (document.hidden) {
+      leaveTask();
+      hide();
+    }
+  });
   window.addEventListener("session-validated",() => {
     if (document.hidden) return;
     suspended = false;

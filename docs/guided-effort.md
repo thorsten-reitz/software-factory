@@ -1,14 +1,26 @@
 # Measure release rehearsal effort
 
-Open **Time** in the [private rehearsal record](rehearsal-record.md). Measure the whole run, starting with candidate selection and ending when the worker records the result after teardown. Each participant reports their own work. The controller records elapsed time and the staging worker's wait interval independently.
+Work through **Current step** in the [private rehearsal record](rehearsal-record.md). The browser estimates your time on assigned tasks automatically. At the end, open **Time** to check your own figures. The controller measures elapsed time and the staging worker's wait interval independently.
 
-## During a run
+## What the browser times
 
-1. Start **Candidate selection** while checking the plan. Include work already done to select the candidate. You can correct your seconds later.
-2. Time each activity once. **Setup** includes recurring server and configuration work. Record approvals, coordination, recovery including failed attempts, manual corrections and evidence collection even when another person does the work.
-3. Stop your timer when leaving to do other work. It continues across closing the page, sign-out and reconnects until you stop it or the run ends. There is no activity tracking. If you left a timer running, correct the value before confirming.
-4. Time substantive review and formal GitHub review separately. Count app switches for those reviews separately too. A switch to recover a stuck job or to collect evidence counts as routine coordination.
-5. When **My Work** requests your time, return to **Time → Check your times and counts**. Include interruptions, repeated entries, failed attempts and all manual steps. Enter counts only, never the pasted content. Select **Confirm my complete effort**. If you did no work, explicitly tick the zero-time box and choose **Confirm zero effort**. Corrections require fresh confirmation. Your entry cannot approve a release.
+| Assigned task | Time category |
+| --- | --- |
+| Operator inspects the candidate and requests the run | Candidate selection |
+| Project owner checks and grants permissions | Approvals |
+| Independent reviewer checks answers and decides on edits | Review |
+| Operator reconciles a cleanup problem | Recovery and failed attempts |
+
+Timing follows the task through **Current step** and **Evidence**. It stops at handover or completion. Waiting for a build or another person adds no automatic effort. Opening **Time**, closing the dialog, switching tabs or leaving the window pauses timing. After 60 seconds without interaction, timing pauses until you interact again. If you spent longer reading, adjust your estimate before confirming.
+
+The browser sends durations when you act on a task, open **Time**, refresh or leave. It keeps individual interaction events and their contents out of the timing record. A crash or failed save can leave a gap. Reopen the run and check the saved figures. Earlier confirmations stay as recorded.
+
+## Complete your entry
+
+1. For work outside the timed tasks, choose an activity under **Time** and select **Start manual timer**, or enter seconds later. A manual timer takes precedence and continues across closing the page, signing out and reconnecting until you stop it or the run ends. Stop it before changing tasks.
+2. Under **Time → Check your times and counts**, include earlier candidate selection, recurring setup, coordination, recovery, corrections and evidence collection. Count each second once. Include interruptions, repeated entries and failed attempts. Enter counts only, never the pasted content.
+3. Record **Formal GitHub review** separately from the automatically timed **Review**. Count app switches for reviews separately too. Switching apps to recover a stuck job or collect evidence counts as routine coordination.
+4. Select **Confirm my complete effort**. If you actually did no work, tick the zero-time box and choose **Confirm zero effort**. If you worked but see zero, enter the missing seconds first. Corrections require fresh confirmation. Your entry cannot approve a release.
 
 Only the first guided run on the controller can exclude one-time onboarding. Report that time even if it took place before candidate selection. The report counts any subsequent onboarding entry as recurring setup. Include time spent resolving failures even if the retry worked. Preserve separate failed runs in the controller history.
 
@@ -30,4 +42,4 @@ The proposed target is **at most 30 minutes on each of two consecutive, comparab
 
 The controller checks only the immediately preceding guided request. It must be visible to you, finished before the next request and match the reviewed scope. An intervening failed attempt cannot be skipped to find a convenient pair. Missing confirmations, an incomplete check, a changed scope or unavailable prior evidence keep the paired result pending. A recording can exercise every timing control but can never satisfy the live target.
 
-Run `node --test runner/guided-effort.test.ts runner/rehearsal-record.test.ts` to check timing, privacy, correction, access withdrawal and comparison rules with isolated fixtures. Real operator effort and handoff quality require separate observation on an authorised installation.
+Run `node --test runner/guided-*.test.ts runner/rehearsal-record.test.ts` to check timing, privacy, correction, access withdrawal and comparison rules with isolated fixtures. Linux CI runs the browser checks. Real operator effort and handoff quality require separate observation on an authorised installation.
