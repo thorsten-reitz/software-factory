@@ -30,10 +30,16 @@ for (const [lang,theme] of [["en","light"],["de","navy"]]) {
       await use("[data-run=show-effort]");
       await wait("[data-effort][open]");
     };
+    await wait("[data-auto-time=approvals]");
     await showTime();
     await page.choose("[data-effort-timer]","approvals");
     await use("[data-run=start-effort]");
     await wait("[data-effort=approvals][open]");
+    // Manual timers take precedence even if the current step is actionable.
+    await use("[data-run=show-work]");
+    await wait("[data-guide=approve]:not([hidden])");
+    assert.equal(await evaluate('document.querySelectorAll("[data-auto-time]").length'),0);
+    await showTime();
     await use("[data-run=stop]");
     await wait("[data-effort=idle][open]");
     assert.equal(pending(),false);

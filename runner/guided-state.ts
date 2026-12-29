@@ -6,7 +6,7 @@ import { reviewDetails, type RehearsalFacts, type StepId } from "./rehearsal-evi
 import { controllerSnapshot, validRun, visibleRehearsal } from "./rehearsal-record.ts";
 import { fingerprint } from "./security-action-storage.ts";
 import { assignedProfile, held, integer, keys, type Rehearsal } from "./staging-profile.ts";
-import { stagingStores } from "./staging-requests.ts";
+import { stagingPreview, stagingStores } from "./staging-requests.ts";
 import { sessionStore } from "./workbench-session-store.ts";
 
 export const permissions = ["provider","repository","publication"] as const;
@@ -139,9 +139,15 @@ export function guidedPreview(cfg:Config,v:Rehearsal) {
   const editMix = failure?.reason === "edit-mix" && status === "failed";
   const attention = !["running","pending","complete","cancelled"].includes(status) && !editMix;
   const tasks = attention && roles.includes(role) ? [task] : [];
+  // An assignment alone does not mean the person can work. Never time
+  // passive observation, a blocked request, or the option to cancel a build.
+  const activity = operations.includes("request") ? "selection" :
+    permissions.some(k => operations.includes(k)) ? "approvals" :
+    operations.includes("choose") ? "review" :
+    status === "cleanup" && stagingPreview(cfg,v)?.operations.includes("reconcile") ? "recovery" : undefined;
   const phase = i?.decision ? "saving" : w?.claim && !w.result ? "exercise" : w?.result ? "retire" : "install";
   const revision = fingerprint([run,v.overview.version,p?.scope,request?.version,status === "running" ? null : work?.version,status,v.who]);
-  return {status,actor,task,tasks,revision,missing,operations,removed,role,roles,actors,phase,
+  return {status,actor,task,tasks,revision,missing,operations,removed,role,roles,actors,phase,activity,
     failedCheck:status === "failed" ? failure?.id : undefined,
     confirmation:operations.length ? fingerprint([revision,operations]) : undefined,
     plan:p && {...p.g,repo:p.source.repo,expiresAt:p.expiresAt,limit:p.profile.maxMinutes,

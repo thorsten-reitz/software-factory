@@ -1,5 +1,6 @@
 // Rendered inside the existing private rehearsal dialog.
 export const GUIDED_EFFORT_CSS = `
+#rehearsal [data-auto-time] {display:block; color:var(--muted); margin-bottom:.75rem; font-variant-numeric:tabular-nums}
 #rehearsal [data-guided-effort] select {
   display:block; width:100%; max-width:23rem; font:inherit; background:var(--tile); color:inherit;
   padding:.4rem; border:1px solid var(--muted); border-radius:.3rem; margin-block-start:.25rem;
@@ -94,21 +95,22 @@ export const GUIDED_EFFORT_JS = String.raw`
         option.value = key;
         select.append(option);
       }
-      // Suggest the activity associated with this person's current task.
-      // Timing only starts after an explicit click.
-      const can = op => guide?.operations?.includes(op);
-      select.value = can("choose") ? "review" : ["provider","repository","publication"].some(can) ?
-        "approvals" : can("request") ? "selection" : "coordination";
+      if (guide.activity) box.append(el("p",l(
+        "Automatic timing is paused here. Return to Current step or Evidence to resume. Use the manual timer for work elsewhere.",
+        "Die automatische Zeitmessung pausiert hier. Sie läuft unter Aktueller Schritt oder Nachweise weiter. Nutze den manuellen Timer für andere Arbeiten.")));
+      select.value = guide.activity || "coordination";
       label.append(select);
-      start = button(l("Start timer","Timer starten"),"start-effort",() => send("start",{timer:select.value}));
-      box.append(label,start,el("p",l("Stop when you switch tasks. You can also enter time manually.",
-        "Bei einem Aufgabenwechsel stoppen. Du kannst Zeiten auch manuell eintragen.")));
+      start = button(l("Start manual timer","Manuellen Timer starten"),"start-effort",() => send("start",{timer:select.value}));
+      box.append(label,start,el("p",l("Manual timing replaces automatic timing until you stop it.",
+        "Der manuelle Timer ersetzt die automatische Zeitmessung, bis du ihn stoppst.")));
     }
     if (e.confirmed) {
       box.dataset.confirmed = "true";
       box.append(el("p",l("Your effort is confirmed. Changes need a new confirmation.",
         "Dein Aufwand ist bestätigt. Änderungen erfordern eine neue Bestätigung.")));
-    }
+    } else if (e.finished) box.append(el("p",l(
+      "Check your recorded time and add any missing work before confirming. Only confirm zero if you did no work.",
+      "Prüfe die erfasste Zeit und ergänze fehlenden Aufwand. Bestätige null nur, wenn du nicht mitgearbeitet hast.")));
     const summary = el("p");
     const edit = fold(l("Check your times and counts","Eigene Zeiten und Anzahlen prüfen"));
     edit.dataset.effortEdit = "";
@@ -169,7 +171,8 @@ export const GUIDED_EFFORT_JS = String.raw`
       const none = rows.every(([,input]) => input.valueAsNumber === 0);
       const entries = nonzero.map(([key,input]) =>
         effortName(key)+" "+(e.timers.includes(key) ? effortTime(input.valueAsNumber) : input.value));
-      summary.textContent = join(l("Your effort","Dein Aufwand"),...(entries.length ? entries : ["0 s"]),
+      summary.textContent = join(l("Your effort","Dein Aufwand"),...(entries.length ? entries :
+        [e.confirmed || changed ? "0 s" : l("No time recorded","Keine Zeit erfasst")]),
         changed && l("Unsaved","Nicht gespeichert"));
       if (start) start.disabled = changed;
       correct.disabled = !changed;

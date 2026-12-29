@@ -12,16 +12,18 @@ node scripts/workspace-guided-demo.ts
 
 **Open the first link only.** Choose the rehearsal in **My Work**. **Current step** shows who acts now and who takes over. Follow **Open demo as …** to change views on the same run. If you close the page, the three printed links let you return through My Work.
 
+**Timing is automatic** for your assigned selection, approval and review tasks. Work through the steps without starting a timer. Each handover ends timing for that task.
+
 | Demo view | When to use it | What to do |
 | --- | --- | --- |
 | **Operator + project owner** (`owner`) | 1 · Request | Check **Scope, recipients and limits**, including the commit, installation and rollback version. Confirm rollback and choose **Request rehearsal**. |
 | **Same view** | 2 · Approvals | As project owner, review and approve model spend, repository access and publication separately. A changed target or ceiling needs a new plan. |
-| **Automatic** | 3 · Checks | After the final approval the worker verifies the candidate, exercises the assistant and Legacy job, recovers an interrupted #137 handover and checks teardown. Stop your timer. You can open the reviewer link now or leave and return later. |
+| **Automatic** | 3 · Checks | After the final approval the worker verifies the candidate, exercises the assistant and Legacy job, recovers an interrupted #137 handover and checks teardown. Open the reviewer link now or return later. Waiting adds no automatic effort. |
 | **Independent reviewer** (`author`) | 4 · Review | Compare the four answers with their sources. To exercise both controls, **accept one edit and reject the other**, in either order. Choices survive refresh. You can change either until you choose **Confirm both decisions**. |
-| **All three views** | 5 · Finish | Check the result and teardown. The reviewer can inspect and mark the redacted summary reviewed under **Evidence**. Each person confirms their own time once, even if they have two roles. |
+| **All three views** | 5 · Finish | Check the result and teardown. The reviewer can inspect and mark the redacted summary reviewed under **Evidence**. Under **Time**, check your estimate and confirm once, even if you have two roles. |
 | **Consultant** (`contributor`) | Time only | There is no approval or edit decision. If you did no work, select **I spent no time on this run** and **Confirm zero effort**. This affects the effort report only. |
 
-Use **Time** to start and stop each activity as you work, or enter seconds and counts under **Check your times and counts**. Include candidate selection, failed attempts, recurring setup and corrections. Stop a timer before changing views. See [how to measure effort](guided-effort.md). The summary and effort report are private. Sharing either requires a separate decision.
+If you see zero after doing work, open **Time → Check your times and counts** and enter the missing seconds. Include work outside the browser, failed attempts and recurring setup. See [how to measure effort](guided-effort.md) for pauses, manual timers and corrections. The summary and effort report are private. Sharing either requires a separate decision.
 
 Return to **My Work** as operator. Choose the new **Request rehearsal** for the same candidate and repeat without changing scope. The previous run remains available while the demo runs. An older failed recording with two accepts or two rejects stays failed. After verified cleanup, start a fresh request to exercise both choices. If cleanup is uncertain, follow [recovery](#recovery-and-rollback) first.
 
@@ -51,11 +53,13 @@ Upgrade the controller workspace and its [separate worker](../scripts/rehearsal-
 
 ## Recovery and rollback
 
-Refreshing or reopening a run reads its progress. A lost browser reply never resends a request. A committed dispatch claim can only be observed by ID after interruption. A missing original is a hold. Do not repeat a paid call or publication. Restore the observer or reconcile its retained receipt. Inspect **Isolated staging** for residual resources. Reconcile a failed teardown only after verifying ownership. Expiry, cancellation or revoked access stops ordinary work while the separate retirement authority still applies. A prepared final record can be acknowledged after restart without executing the exercise again.
+After a lost browser reply, refresh or reopen the run. The browser checks progress without resending the rehearsal request. Verify your saved time separately and correct any gaps. A committed dispatch claim can only be observed by ID after interruption. A missing original is a hold. Do not repeat a paid call or publication. Restore the observer or reconcile its retained receipt. Inspect **Evidence → Staging and cleanup** for residual resources. Reconcile a failed teardown only after verifying ownership. Expiry, cancellation or revoked access stops ordinary work while the separate retirement authority still applies. A prepared final record can be acknowledged after restart without executing the exercise again.
 
 To back out, stop accepting new guided requests, cancel or drain current runs and verify removal, revocation and the final record. Preserve all controller evidence. Stop the worker and roll back the controller workspace and worker together. Never point an older worker at active guided requests. The [#233 CLI](workbench-release.md) remains available for independent diagnosis. Do not use it to replay uncertain work.
 
 ## Verification
+
+After a recording, check **Time** in each view. The operator should see selection and approval time. The independent reviewer should see review time even without starting a timer. A consultant who did no work should see zero. Check **Team effort** for machine wait and elapsed time.
 
 Run the guided tests in an isolated checkout. Linux CI also runs the browser checks with keyboard and pointer, English and German, light and navy themes, reduced motion and 200% text size.
 
