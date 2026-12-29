@@ -23,6 +23,7 @@ import { listPreviews, previewLink } from "../runner/previews.ts";
 import { executionStatus, manualImprovementAllowed } from "../runner/agent-gate.ts";
 import { REPO_NAME, isPaused, loadConfig, type Config } from "../runner/config.ts";
 import { assistantStatus, installedQueue } from "./workspace-installed.ts";
+import { deploymentRequest } from "./model-deployments-api.ts";
 import { serveIssueChecks } from "./workspace-issue-check.ts";
 import { redact } from "../runner/jobfiles.ts";
 import { configureGitHub, run } from "../runner/shell.ts";
@@ -895,7 +896,8 @@ export function createHandler(getConfig: (strict?: boolean) => Config, github = 
     let cfg: Config;
     let current = true;
     try {
-      cfg = getConfig(home || workspace || url.pathname === "/api/session-export" || url.pathname === "/api/sessions");
+      cfg = getConfig(home || workspace || url.pathname === "/api/session-export" ||
+        url.pathname === "/api/sessions" || url.pathname === "/api/model-deployments");
     } catch {
       // Only the existing console may fall back to its last known configuration.
       if (workspace && url.pathname === "/workspace") return text(503, deniedHtml(textLang(asked ?? undefined), true), "text/html");
@@ -952,6 +954,14 @@ export function createHandler(getConfig: (strict?: boolean) => Config, github = 
       return text(403, "Forbidden");
     }
     if (req.method === "GET" && url.pathname === "/api/identity") return json(200, { login, operator: true });
+    if (url.pathname === "/api/model-deployments") {
+      const out = await deploymentRequest(req, login, () => {
+        const live = getConfig(true);
+        if (live.dataDir === cfg.dataDir && loginOf(live, req) === login &&
+            (req.method === "GET" || postAllowed(live, req, adminSecret(live), login))) return live;
+      });
+      return json(out.status, out.body);
+    }
     configureGitHub(cfg);
     const secret = adminSecret(cfg);
     const t = ADMIN_TEXT[lang];

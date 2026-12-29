@@ -2,6 +2,7 @@
 // stay out of the admin dependency graph. Progress uses the witnessed inbox.
 import { createConnection } from "node:net";
 import type { ReviewView } from "./action-reviews.ts";
+import type { DeploymentView } from "./model-deployment-contract.ts";
 import type { Offer, Subject } from "./workbench-conversation.ts";
 import type { AssistantCatalogue } from "./workbench-routing.ts";
 import type { Recovery } from "./workbench-recovery.ts";
@@ -23,12 +24,18 @@ export type OperatorStatus = {
   usage?: { model: string; input: number; output: number; unknown: number }[];
   held?: number; lastError?: string; rejected?: number;
 };
-export type Query = { kind: "status" } | { kind: "offers" | "reviews"; actor: string };
+type DeploymentQuery = { kind: "deployments"; actor: string; requestId?: string };
+type AssistantQuery = { kind: "status" } | { kind: "offers" | "reviews"; actor: string };
+export type Query = AssistantQuery | DeploymentQuery;
 
 // Only the installed service binds this private socket. A connection failure
 // cannot fall back to a cached offer or block the local editor indefinitely.
-export function readAssistant(query: Query, path = socketPath) {
+export function readAssistant(query: AssistantQuery, path = socketPath) {
   return exchange<Metadata | OperatorStatus>(query, path, 4000, 4 * 1024 * 1024);
+}
+
+export function readDeployments(query: DeploymentQuery, path = socketPath) {
+  return exchange<DeploymentView>(query, path, 4000, 4 * 1024 * 1024);
 }
 
 // No issue content, GitHub credential or access grant crosses this channel.
