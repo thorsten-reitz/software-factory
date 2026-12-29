@@ -119,9 +119,12 @@ export function measurementAdapter(file: string, expected: string, target: strin
 
 // Only the assistant may resolve a reviewed transport. Keep key material
 // within this module and its adapter, even during qualification.
-export function reviewedMessages(deployment: Deployment, credentials?: string, port?: number) {
+export function reviewedMessages(deployment: Deployment, credentials?: string, port?: number, metadata?: object) {
   const key = credential(credentials);
-  if (!valid(deployment, key)) return;
+  // The reviewed alias and location fields can also reach the operator
+  // view. Apply the private credential exclusion to the entire projection.
+  const raw = JSON.stringify(metadata ?? {});
+  if (!valid(deployment, key) || raw.includes(key) || raw.includes(digest(key))) return;
   const provider = installedAnthropic(deployment, key, port);
   if (!provider) return;
   provider.attribution = { deploymentId: deployment.deploymentId, account: deployment.account };

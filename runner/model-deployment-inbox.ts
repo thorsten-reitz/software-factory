@@ -45,6 +45,35 @@ function discard(dir: string) {
   rmdirSync(dir);
 }
 
+// An interrupted staging write or an envelope signed before key rotation
+// must never consume a queue slot indefinitely or hide a withdrawal.
+function* pending(cfg: Config) {
+  for (const id of readdirSync(root(cfg)).filter(uuid)) {
+    try {
+      const row = read(cfg, id);
+      if (row) yield row;
+    } catch { /* Never interpret a damaged request. */ }
+  }
+}
+
+// Bind the id before publishing the first request. A retry can race
+// dequeue, or arrive much later, after the envelope has been removed.
+// The digest has no authority to execute or confirm a request.
+function bindRequest(dir: string, actor: string, request: DeploymentRequest) {
+  const ids = join(dir, "bindings");
+  mkdirSync(ids, { recursive: true, mode: 0o700 });
+  if (!directory(ids)) return false;
+  const file = join(ids, request.requestId);
+  const expected = fingerprint([actor, request]);
+  try {
+    writeFileSync(file, expected, { flag: "wx", mode: 0o600, flush: true });
+    syncDirectory(ids);
+    return true;
+  } catch {
+    return regular(file, 64, true).data.toString("utf8") === expected;
+  }
+}
+
 export function enqueueDeployment(cfg: Config, actor: string, request: DeploymentRequest): boolean {
   if (!operator(cfg, actor) || !parseDeploymentRequest(request) ||
       lstatSync(join(cfg.dataDir, ".activation"), { throwIfNoEntry: false })) return false;
@@ -59,7 +88,9 @@ export function enqueueDeployment(cfg: Config, actor: string, request: Deploymen
     return prior?.actor === actor && fingerprint(prior.request) === fingerprint(request);
   };
   if (directory(join(dir, id))) return same();
-  if (readdirSync(dir).length >= 64) return false;
+  let count = 0;
+  for (const _ of pending(cfg)) if (++count >= 64) return false;
+  if (!bindRequest(dir, actor, request)) return false;
   const data = { actor, at: Date.now(), scope: scope(cfg), request };
   const json = JSON.stringify({ data, tag: signature(cfg, data) });
   // A rename cannot replace an existing nonempty request directory.
@@ -81,10 +112,10 @@ export function deploymentInbox(load: () => Config, registry: DeploymentRegistry
   function tick() {
     const cfg = load(), dir = root(cfg);
     if (!directory(dir) || lstatSync(join(cfg.dataDir, ".activation"), { throwIfNoEntry: false })) return;
-    for (const id of readdirSync(dir).filter(uuid).slice(0, 64)) {
+    let count = 0;
+    for (const row of pending(cfg)) {
+      if (++count > 64) return;
       try {
-        const row = read(cfg, id);
-        if (!row) continue;
         const { actor, at, request } = row;
         const live = load(), age = Date.now() - at;
         if (cfg.dataDir !== live.dataDir) return;
@@ -95,7 +126,7 @@ export function deploymentInbox(load: () => Config, registry: DeploymentRegistry
           // Never wait for a measurement before acting on a withdrawal.
           void registry.apply(actor, request, expired).catch(() => {});
         }
-        discard(join(dir, id));
+        discard(join(dir, request.requestId));
         syncDirectory(dir);
       } catch { /* An unreadable request never authorises any action. */ }
     }

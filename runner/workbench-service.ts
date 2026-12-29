@@ -123,7 +123,8 @@ export function assistantService(options: Options) {
       }
       const enabled = offered.size > 0;
       const status: OperatorStatus = { enabled, reason: !enabled && reason === "ready" ? "policy" : reason,
-        models: [...offered.values()].map(({ catalogue, accountLabel }) => ({ model: catalogue.model, accountLabel })),
+        models: [...offered.values()].map(({ catalogue, accountLabel, deploymentId }) =>
+          ({ model: catalogue.model, accountLabel, deploymentId, revision: catalogue.revision })),
         held: held.size, lastError, rejected };
       try { status.usage = installedUsage(cfg); } catch { status.lastError = "unavailable"; }
       return status;

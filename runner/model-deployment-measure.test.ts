@@ -35,8 +35,7 @@ function recording() {
   return { posts, provider, candidate: qualification.candidate, adapter: modelAdapter(() => provider) };
 }
 
-test("#299 preview is inert and matches the measured synthetic inputs and witnessed usage", async t => {
-  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+test("#299 preview is inert and matches the measured synthetic inputs and witnessed usage", async () => {
   const { posts, candidate, adapter } = recording();
   const preview = measurementPreview();
   assert.ok([...prompts, roadDraft, ...Object.values(guides)].every(input => preview.some(s => s.includes(input))));
@@ -53,8 +52,7 @@ test("#299 preview is inert and matches the measured synthetic inputs and witnes
   assert.ok(posts.every(p => !p.includes("PRIVATE_") && !p.includes(loopbackKey)));
 });
 
-test("#299 stale review, wrong installation, missing attribution or revoked test cannot qualify", async t => {
-  t.mock.timers.enable({ apis: ["Date"], now: Date.now() });
+test("#299 stale review, wrong installation, missing attribution or revoked test cannot qualify", async () => {
   const { provider, candidate, adapter, posts } = recording();
   await assert.rejects(measureDeployment(adapter, candidate, () => false));
   await assert.rejects(measureDeployment(adapter, "f".repeat(64), () => true));

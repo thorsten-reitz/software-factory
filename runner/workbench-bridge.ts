@@ -20,7 +20,8 @@ export type Metadata = {
   reason: string; choices: Available[]; reviews: ReviewView[];
 };
 export type OperatorStatus = {
-  enabled: boolean; reason: string; models?: { model: string; accountLabel: string }[];
+  enabled: boolean; reason: string;
+  models?: { model: string; accountLabel: string; deploymentId: string; revision: string }[];
   usage?: { model: string; input: number; output: number; unknown: number }[];
   held?: number; lastError?: string; rejected?: number;
 };

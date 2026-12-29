@@ -89,7 +89,7 @@ export function deploymentCatalogue(options: CatalogueOptions, at: number) {
   function include(d: Definition) {
     // Check the complete template first, including unknown or unsupported
     // settings. An edit must not silently discard a bad option.
-    const binding = reviewedMessages({ ...d.template, deploymentId: "preflight" }, options.credentials, port(d.id));
+    const binding = reviewedMessages({ ...d.template, deploymentId: "preflight" }, options.credentials, port(d.id), d);
     if (!binding) { rejected++; return; }
     definitions.set(d.id, d);
     presets.push(summary(d, binding.provider.registration.routes.model!.destination));

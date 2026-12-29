@@ -164,12 +164,39 @@ test("#299 concurrent edits, scope changes and credential rotation cannot reuse 
   assert.deepEqual(models(), []);
 });
 
+test("#299 a claimed test cannot restart and an earlier page cannot undo withdrawal", async t => {
+  const x = fixture(t);
+  const { command, run, registry, measurements, view } = x;
+  await x.activate("east");
+  const [active] = x.models();
+  const wait = Promise.withResolvers<void>();
+  x.pause(wait.promise);
+  await run(command("east", "save"), "saved");
+  const testRequest = command("east", "test");
+  const unfinished = registry().apply("operator", testRequest);
+  registry().drain();
+  x.restart();
+  await registry().apply("operator", testRequest);
+  assert.equal(view(testRequest.requestId).result?.status, "unavailable");
+  assert.equal(measurements.length, 2);
+  wait.resolve();
+  await unfinished;
+  assert.equal(view(testRequest.requestId).result?.status, "stale");
+  for (let i = 0; i < 9; i++) await run(command("east", "save", "west", 512 + i), "saved");
+  await run(command("east", "deactivate"), "deactivated");
+  x.restart();
+  assert.equal(active.adapter.catalogue(), undefined);
+  assert.deepEqual(x.models(), []);
+  assert.equal(view(testRequest.requestId).result?.status, "stale");
+});
+
 test("#299 malformed or ambiguous presets, unsupported settings and arbitrary destinations isolate the affected rows", async t => {
   const { east, west, presets, view, command, run, registry, measurements, models } = fixture(t);
   const wrong = (delta: object) => ({ ...east, template: { ...east.template, ...delta } });
   for (const bad of [null, wrong({ protocol: "other" }), wrong({ runtime: "shell" }), wrong({ model: "latest" }),
     wrong({ endpoint: "https://unreviewed.example" }), wrong({ settings: { ...east.template.settings, tools: ["write"] } }),
-    { ...east, locations: [] }, { ...east, credentialRef: "x" }, { ...east, providerName: "../bad" }]) {
+    { ...east, locations: [] }, { ...east, credentialRef: "x" }, { ...east, providerName: "../bad" },
+    { ...east, operator: loopbackKey }, { ...east, modelRevision: digest(loopbackKey) }]) {
     presets(bad, west);
     assert.deepEqual(view().presets.map(p => p.id), ["west"]);
     assert.equal(view().rejected, 1);

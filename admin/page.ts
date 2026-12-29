@@ -514,7 +514,8 @@ function renderAssistant(a) {
     a.rejected ? el("div", { class: "warn" }, T.assistantRejected + " · " + count(a.rejected)) : null,
     a.lastError ? el("div", { class: "warn" }, T.assistantLast + " · " + reason(a.lastError)) : null,
     a.models?.length ? el("section", {}, el("b", {}, T.assistantModels),
-      a.models.map(m => el("div", {}, el("code", {}, m.model), " · ", m.accountLabel))) : null,
+      a.models.map(m => el("div", {}, el("code", {}, m.model), " · ", m.accountLabel,
+        m.deploymentId && el("details", {}, el("summary", {}, m.deploymentId), el("code", {}, m.revision))))) : null,
     a.usage?.length ? el("section", {}, el("b", {}, T.assistantUsage),
       a.usage.map(u => el("div", {}, el("code", {}, u.model),
         u.unknown && !u.input && !u.output ? null :

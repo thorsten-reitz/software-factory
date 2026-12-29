@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -83,6 +83,22 @@ test("#299 only an operator can queue an exact request with current CSRF and ori
   queue.tick();
   assert.deepEqual(calls, [{ actor: "operator", request: cmd, expired: false }]);
   assert.equal(existsSync(file(cmd.requestId)), false);
+  assert.equal((await handler(request({ ...cmd, deploymentId: "changed-after-pickup" }))).status, 409);
+});
+
+test("#299 abandoned writes and unreadable entries cannot starve new decisions", t => {
+  const { cfg, load, registry, calls } = fixture(t);
+  adminSecret(cfg);
+  const dir = join(cfg.dataDir, "model-deployment-requests");
+  mkdirSync(dir, { mode: 0o700 });
+  for (let i = 0; i < 65; i++) {
+    const id = "00000000-0000-0000-0000-" + String(i).padStart(12, "0");
+    mkdirSync(join(dir, id), { mode: 0o700 });
+  }
+  const cmd = save();
+  assert.ok(enqueueDeployment(cfg, "operator", cmd));
+  deploymentInbox(load, registry).tick();
+  assert.deepEqual(calls.map(c => c.request), [cmd]);
 });
 
 test("#299 the service rechecks operator membership, request authenticity, scope and test freshness", t => {
@@ -181,6 +197,10 @@ test("#299 withdraw during an installed conversation before its next model call"
     return snapshot;
   };
   const service = assistantService({ load, models, registry, profiles, reader });
+  const status = service.response({ kind: "status" });
+  assert.ok(status && "enabled" in status && status.enabled);
+  assert.equal(status.models?.[0].deploymentId, deploymentId);
+  assert.equal(status.models?.[0].revision, registry.view("operator")!.deployments[0].active!.revision);
   const view = service.response({ kind: "offers", actor });
   assert.ok(view && "choices" in view && view.choices.length === 1);
   const { offer } = view.choices[0];
