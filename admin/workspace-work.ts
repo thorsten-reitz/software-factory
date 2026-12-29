@@ -281,7 +281,8 @@ export const WORK_JS = `
       const params = new URLSearchParams({revision});
       if (showingDetail) params.set("ref", itemRef);
       if (showingDetail && inWorkbench()) params.set("workbench", "1");
-      const res = await fetch("/workspace/work?" + params, {
+      const endpoint = showingDetail && inPerspectives() ? "/workspace/perspectives" : "/workspace/work";
+      const res = await fetch(endpoint + "?" + params, {
         cache:"no-store", redirect:"manual", signal:AbortSignal.timeout(30000)
       });
       if (current !== generation) return;
@@ -356,6 +357,16 @@ export const WORK_JS = `
   for (const input of [assignment, sort, mine]) input.addEventListener("change", () => render());
   window.addEventListener("session-ended", purge);
   window.addEventListener("session-unavailable", purge);
+  // A returning tab must not restore report text from before a source
+  // revocation. The session guard will check the login before refreshing.
+  window.addEventListener("visibilitychange", () => {
+    if (document.hidden && itemRef && inPerspectives()) {
+      ++generation;
+      nextRefresh = 0;
+      page.replaceChildren();
+      focusHeading = true;
+    }
+  },true);
   // The Workbench checks its own sources on every request. Rebuilding it here would interrupt typing and a save.
   window.addEventListener("session-validated", () => {
     if (Date.now() >= nextRefresh && !page.classList.contains("workbench")) load();

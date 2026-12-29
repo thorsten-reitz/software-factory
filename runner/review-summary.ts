@@ -73,7 +73,7 @@ export function reviewSummary(view:ReviewView):ReviewSummary | undefined {
 
 // Use the registered PR's identities and generation. A matching PR number,
 // branch name or report header cannot select the subject or its grants.
-export function scopedReviewSummary(source:PrSource,host:ReviewHost,login:string,target:PrLocator,evidence:PrEvidence) {
+export function scopedReview(source:PrSource,host:ReviewHost,login:string,target:PrLocator,evidence:PrEvidence) {
   const { repo,pr,sourceId,head,revision } = target;
   const change = source.read()?.context.change;
   if (!revision || !change?.pr || change.pr.repo !== repo || change.pr.number !== pr ||
@@ -94,5 +94,10 @@ export function scopedReviewSummary(source:PrSource,host:ReviewHost,login:string
     rules:t => host.rules(t), sources:(actor,t) => host.sources(actor,t),
   },login,{ project,generation,revision,subject:{ repo,repoId,pr,sourceId,head,base } });
   const latest = source.read()?.context.change;
-  if (view && latest && fingerprint(latest) === pin && source.permitted(login,latest)) return reviewSummary(view);
+  if (view && latest && fingerprint(latest) === pin && source.permitted(login,latest)) return view;
+}
+
+export function scopedReviewSummary(source:PrSource,host:ReviewHost,login:string,target:PrLocator,evidence:PrEvidence) {
+  const view = scopedReview(source,host,login,target,evidence);
+  if (view) return reviewSummary(view);
 }

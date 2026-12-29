@@ -68,6 +68,7 @@ type Actor = "you" | "team" | "reviewer" | "factory" | "ci" | "other" | "operato
 type Group = "decisions" | "waiting" | "delegated" | "drafts";
 type Assignment = "mine" | "others" | "team" | "unassigned" | "unknown";
 export type WorkItem = {
+  baseRevision?: string;
   evidence?: PrEvidence;
   contexts: Context[]; sourceRevision: string | null; approval?: ReviewListing["kind"];
   key: string; projects: string[]; repo: string; type: "issue" | "pr" | "draft"; number: number | null;
@@ -268,6 +269,7 @@ export function projectWork(member: Member, canAnswer: (repo: Repository) => boo
       rows.set(key, {
         key, projects, repo, type: f.type, number: f.number, stage, ...(view && { evidence: view }),
         contexts: linksFor(projects, repo, f.type, f.number, f.sourceId), sourceRevision: f.sourceRevision ?? null,
+        ...(f.type === "pr" && f.baseRevision && { baseRevision:f.baseRevision }),
         title: hidden ? fallback : safeTitle(f.title, fallback), ...signal, assignment,
         assignmentSource: assignment === "unknown" ? "unknown" : f.type === "pr" ? "reviewRequests" : "assignees",
         delegatedByMe: signal.group === "delegated" && same(f.run?.by, login),
@@ -311,5 +313,6 @@ export function historicalItem(scope: Repository, fact: WorkFact, linksFor: Link
     assignment: "unknown", assignmentSource: "unknown", delegatedByMe: false,
     actions: ["github"], url: "https://github.com/" + repo + (type === "pr" ? "/pull/" : "/issues/") + number,
     contexts: linksFor(projects, repo, type, number, sourceId), sourceRevision: sourceRevision ?? null,
+    ...(type === "pr" && fact.baseRevision && { baseRevision:fact.baseRevision }),
   };
 }

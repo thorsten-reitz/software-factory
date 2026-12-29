@@ -17,6 +17,7 @@ import { workspaceSecurity, type PolicyLoad, type ActionSelection } from "./work
 import { ScopeError } from "./workspace-scope-error.ts";
 import { workspacePrincipal } from "./workspace-access.ts";
 import { preferenceState } from "./workspace-preference-api.ts";
+import { perspectiveRequest } from "./workspace-perspective-api.ts";
 import { deliveryRequest } from "./workspace-delivery-api.ts";
 import { assessmentRequest } from "./workspace-assessment-api.ts";
 import { documentRequest, documentSources } from "./workspace-document-api.ts";
@@ -390,6 +391,12 @@ export async function workspaceQuery(currentConfig: () => Config, req: Request, 
         }));
     }
     const project = param("project"), repo = param("repo"), revision = param("revision");
+    if (url.pathname === "/workspace/perspectives") {
+      const ref = param("ref");
+      if (!revision || !ref || url.searchParams.size !== 2) throw new ScopeError("not-found");
+      return await perspectiveRequest(currentConfig,req,secret,queue ?? {},revision,ref,
+        () => reader.work(secret,revision,queue,ref));
+    }
     if (url.pathname === "/workspace/history") {
       const ref = param("ref"), stamp = param("stamp"), scope = param("scope");
       const receipt = param("receipt"), before = param("before");

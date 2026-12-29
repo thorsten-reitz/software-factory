@@ -17,7 +17,7 @@ import { eventsAll, needsOf } from "./timeline.ts";
 
 export type WorkFact = {
   type: "issue" | "pr"; number: number; title: string; stage?: string; since: string | null;
-  sourceId?: string; sourceRevision?: string; terminal?: "closed" | "merged" | "completed";
+  sourceId?: string; sourceRevision?: string; baseRevision?: string; terminal?: "closed" | "merged" | "completed";
   assignment: string[] | null; team?: boolean; requested?: boolean; incomplete?: boolean;
   incident?: boolean; handed?: boolean; critical?: boolean; hold?: boolean; automatic?: boolean;
   run?: { startedAt: string | null; by?: string };
@@ -37,7 +37,7 @@ const issueFields = `
   blockedBy(first: 20) { nodes { state number repository { nameWithOwner } } }
 `;
 const prFields = `
-  id number title createdAt isDraft isCrossRepository headRefName headRefOid author { login }
+  id number title createdAt isDraft isCrossRepository headRefName headRefOid baseRefOid author { login }
   reviewRequests(first: 100) { totalCount nodes {
     requestedReviewer { __typename ... on User { id login } ... on Team { id } }
   } }
@@ -92,6 +92,7 @@ export function workSnapshot(node: any): WorkFact | null {
   if (!type || !positive(node.number) || node.number > 2147483647 || !sourceId(node.id)) return null;
   const fact: WorkFact = { type, number: node.number, title: title(node), sourceId: node.id,
     sourceRevision: type === "issue" ? issueRevision(node) : shaOf(node.headRefOid) ?? undefined,
+    ...(type === "pr" && shaOf(node.baseRefOid) && { baseRevision:shaOf(node.baseRefOid)! }),
     assignment: null, since: sourceTime(node.closedAt) };
   if (type === "issue" && node.issueDependenciesSummary?.totalBlockedBy !== 0) fact.title = "";
   if (node.state === "CLOSED") return { ...fact, terminal: "closed" };
@@ -121,7 +122,7 @@ export async function historicalFact(cfg: Config, repo: string, type: "issue" | 
     issueDependenciesSummary { totalBlockedBy }
     timelineItems(itemTypes: [LABELED_EVENT], last: 20) {
       nodes { ... on LabeledEvent { createdAt label { name } } }
-    }` : "headRefOid mergedAt";
+    }` : "headRefOid baseRefOid mergedAt";
   const query = `query HistoricalWork($owner: String!, $name: String!, $number: Int!) {
     repository(owner: $owner, name: $name) {
       nameWithOwner
@@ -309,6 +310,7 @@ function pullFact(cfg: Config, repo: string, node: any, triage: Triage | undefin
   const since = requested ? (completeAssignment && times.length && times.every(Boolean) ? times.sort()[0] : null) : sourceTime(node.createdAt);
   const fact: WorkFact = { type: "pr", number, title: title(node), assignment, team: reviewers.some(team), requested,
     sourceId: sourceId(node.id), sourceRevision: shaOf(node.headRefOid) ?? undefined,
+    ...(shaOf(node.baseRefOid) && { baseRevision:shaOf(node.baseRefOid)! }),
     factoryIssue, factoryMaintenance, dependency, draft: node.isDraft === true, since };
   if (!completeAssignment) fact.incomplete = true;
   const state = checksOf(node).state;
