@@ -359,8 +359,12 @@ for (const lang of ["en","de"]) {
     assert.equal(f.get("offer").value,"");
     f.get("refresh").fire("click");
     await f.show({projectChoice:{...base,selected:east.id},live:{...installed,offers:[east]}});
-    assert.equal(f.get("offer").value,east.id);
+    assert.equal(f.panel.find("offer"),undefined);
+    assert.equal(f.get("deployment").textContent,east.deployment);
     assert.match(f.get("origin").textContent,lang === "en" ? /Only eligible/ : /Einzige zulässige/);
+    f.prompt("Explain");
+    f.get("ask").fire("click");
+    assert.equal(new Headers(f.requests[0].options.headers).get("x-workbench-offer"),east.id);
     const user = fixture(lang);
     await user.show({projectChoice:{...base,selected:personal.id},live:{...installed,offers:[personal]}});
     selectMode(user,"live");

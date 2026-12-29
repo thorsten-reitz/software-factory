@@ -396,10 +396,13 @@ export const CONVERSATION_JS = `
       // Never automatically choose a replacement after a restricted offer
       // disappears, even if the remaining deployment has no restrictions.
       if (!projectChoice && choices?.some(o => o.actions !== undefined)) requireChoice = true;
-      const choose = choices && (!!projectChoice || choices.length > 1 || requireChoice);
       const recommended = projectChoice && choices?.find(o => o.id === projectChoice.selected &&
         o.billing?.ownerType !== "personal" && (projectChoice.state === "available" ||
           projectChoice.state === "none" && choices.length === 1));
+      // A sole eligible shared offer needs disclosure, but no redundant
+      // selector. Keep the explicit step for personal or stale choices.
+      const choose = choices && (choices.length > 1 ||
+        (projectChoice ? needsChoice || !recommended : requireChoice));
       const origin = el("p", null, "assistant-origin");
       origin.setAttribute("role", "status");
       origin.id = "assistant-origin";
@@ -423,11 +426,9 @@ export const CONVERSATION_JS = `
           picker.append(option);
         }
         info.append(label, picker);
-        if (projectChoice) {
-          picker.setAttribute("aria-describedby", origin.id);
-          info.append(origin, reset);
-        }
+        if (projectChoice) picker.setAttribute("aria-describedby", origin.id);
       }
+      if (choices && projectChoice) info.append(origin, reset);
       let choice = !choices ? source : !choose ? choices[0] :
         choices.find(o => o.id === picked) ?? (!needsChoice ? recommended : undefined);
       if (choose && choice) picker.value = choice.id;
