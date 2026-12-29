@@ -14,7 +14,7 @@ export const recoveryLabels = {
     omitted: "No previous context will transfer. Select text and send a fresh question or instruction.",
     actions: {proposed:"Proposed", sent:"Sent", refused:"Refused", confirmed:"Confirmed", unknown:"Unknown outcome",
       cancelled:"Cancelled before sending", review:"Awaiting review"},
-    operator: "Give this reference to an operator to check the destination. A timeout cannot establish whether a call was received.",
+    operatorHelp: "Give this reference to an operator to check the destination. A timeout cannot establish whether a call was received.",
     receipt: "Investigation reference", last: "Last confirmed operation", noLast: "No operation confirmed yet.",
     attempt: "Attempt", checkpoint: "Checkpoint", resume: "Resume session", parent: "Previous session reference",
     same: "Resume the original task with the same settings. A new attempt skips confirmed operations.",
@@ -45,7 +45,7 @@ export const recoveryLabels = {
     omitted: "Bisheriger Kontext wird nicht übernommen. Markiere Text und sende eine neue Frage oder Anweisung.",
     actions: {proposed:"Vorgeschlagen", sent:"Gesendet", refused:"Abgelehnt", confirmed:"Bestätigt", unknown:"Ergebnis unklar",
       cancelled:"Vor dem Senden abgebrochen", review:"Freigabe ausstehend"},
-    operator: "Gib die Referenz zur Prüfung beim Ziel an den Betrieb weiter. Eine Zeitüberschreitung lässt offen, ob der Aufruf angekommen ist.",
+    operatorHelp: "Gib die Referenz zur Prüfung beim Ziel an den Betrieb weiter. Eine Zeitüberschreitung lässt offen, ob der Aufruf angekommen ist.",
     receipt: "Referenz für den Betrieb", last: "Letzter bestätigter Vorgang", noLast: "Noch kein Vorgang bestätigt.",
     attempt: "Versuch", checkpoint: "Prüfpunkt", resume: "Sitzung fortsetzen", parent: "Referenz der vorherigen Sitzung",
     same: "Die ursprüngliche Aufgabe mit denselben Einstellungen fortsetzen. Ein neuer Versuch überspringt bestätigte Vorgänge.",
@@ -71,8 +71,11 @@ export const RECOVERY_JS = `
     const summary = parts => parts.filter(Boolean).join(" · ");
     const confirmed = step => step.evidence && (!step.state || step.state === "confirmed");
     const operation = step => summary([x.operations[step.operation], step.source, step.destination]);
-    const settings = option => summary(["provider","model","destination","account","driver","effort"]
+    const locations = values => values?.map(value => value === "unspecified" ? x.unspecified : value).join(", ") || x.unspecified;
+    const settings = option => summary(["provider","model","deployment","operator","destination","account","driver","effort"]
       .filter(k => option[k] != null).map(k => x[k] + " " + option[k])
+      .concat(option.locations ? [x.locations + " " + locations(option.locations)] : [])
+      .concat(option.billing ? [x.payerType + " " + x.payerKinds[option.billing.ownerType]] : [])
       .concat((option.actions ?? []).map(action => x[action])));
     function sessionDetails(pending) {
       if (pending.attempt == null && !pending.receipt && !pending.checkpoint && !pending.restrictions?.length &&
@@ -90,7 +93,7 @@ export const RECOVERY_JS = `
       field("checkpoint", pending.checkpoint);
       field("receipt", pending.receipt);
       progress.append(fields);
-      if (pending.status === "uncertain" && pending.receipt) progress.append(el("p", x.operator, "assistant-warning"));
+      if (pending.status === "uncertain" && pending.receipt) progress.append(el("p", x.operatorHelp, "assistant-warning"));
     }
 
     // Keep focus and tentative choices across operation updates. If a
@@ -183,12 +186,19 @@ export const RECOVERY_JS = `
       const label = el("label", x.settings), select = el("select", null, "assistant-settings");
       const details = el("p", null, "assistant-settingDetails");
       select.id = label.htmlFor = "assistant-settings";
+      select.autocomplete = "off";
+      const manual = options[0].billing?.ownerType === "personal";
+      if (manual) {
+        const empty = el("option", x.chooseModel);
+        empty.value = "";
+        select.append(empty);
+      }
       for (const option of options) {
         const choice = el("option", settings(option));
         choice.value = option.id;
         select.append(choice);
       }
-      select.value = options[0].id;
+      select.value = manual ? "" : options[0].id;
       const selected = () => options.find(option => option.id === select.value);
       const preview = el("pre", null, "assistant-handover"), empty = el("p",x.emptyHandover);
       preview.tabIndex = 0;

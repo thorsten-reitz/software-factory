@@ -7,6 +7,7 @@ import { sessionLimited } from "./agent-limits.ts";
 import type { ContinuationSettings } from "./execution-scope.ts";
 import { fossSessionRevoked } from "./foss-assistance.ts";
 import { fingerprint } from "./security-action-storage.ts";
+import { offerId } from "./workbench-choice.ts";
 import {
   conversationInbox, currentObjective, followUp, savedConversation, type Offer, type Subject, type Update,
 } from "./workbench-conversation.ts";
@@ -80,15 +81,21 @@ export function conversationWorker(registration: Registration) {
       const settings = { provider, model, driver, effort };
       const id = fingerprint([settings, authority]);
       if (!owners.has(id)) {
-        routes.push({ id, settings, authority, audience, destination });
+        const peer = inspection.owner;
+        const scoped = peer !== registration ? {
+          ...(peer.pickup && { pickup: peer.pickup }), ...(peer.billing && { billing: structuredClone(peer.billing) }),
+          ...(peer.actions && { actions: [...peer.actions] }),
+        } : {};
+        routes.push({ id, settings, authority, audience, destination, ...scoped });
         owners.set(id, inspection.owner);
       }
     }
     add(row, registration.settings);
     if (!routes.length) throw Error("Registration unavailable");
-    // Changing a restricted route requires a new, explicit selection.
-    if (registration.actions) return { routes, owners };
-    for (const option of registration.alternatives?.().slice(0, 8) ?? []) {
+    // Native variants share a host. Restricted and billed changes instead
+    // require an independent, authorised registration for the fresh session.
+    const variants = registration.actions || registration.billing ? [] : registration.alternatives?.().slice(0, 8) ?? [];
+    for (const option of variants) {
       try {
         const candidate = inspect(option.source);
         if (candidate) add(candidate, option.settings);
@@ -98,8 +105,7 @@ export function conversationWorker(registration: Registration) {
     // complete registration by route, never by matching the model name.
     for (const peer of registration.peers?.() ?? []) {
       try {
-        // A funded route requires its own reviewed offer and fresh submission.
-        if (peer.actions || peer.billing || registration.billing) continue;
+        if (peer.mode !== mode) continue;
         if (fingerprint([peer.limits, peer.tools]) !== fingerprint([limits, tools])) continue;
         const candidate = inspect(peer.source, peer);
         if (candidate) add(candidate, peer.settings);
@@ -122,14 +128,20 @@ export function conversationWorker(registration: Registration) {
             "restricted" : host.guard?.(step) ?? "allow" }).canResume(record.reference!, record.checkpoint);
         } catch { return false; }
       },
-      release(change, route) {
-        if (registration.actions && !registration.actions.includes(change.action)) return false;
-        if (registration.billing?.ownerType === "personal") return false;
+      release(change, route, from) {
         const { action, lang, selection, start, end, prompt: instruction } = change;
         if (change.version !== row.saved.document.version || row.saved.document.text.slice(start, end) !== selection)
           return false;
         const task = { action, lang, input: { selection, start, end, instruction }, limits, tools };
-        return owners.get(route.id)?.release?.(structuredClone(row.subject), structuredClone(task), { ...route.settings }) === true;
+        const permits = (candidate: Route) => {
+          const owner = owners.get(candidate.id);
+          return !!owner && owner.billing?.ownerType !== "personal" &&
+            (!owner.actions || owner.actions.includes(action)) &&
+            owner.release?.(structuredClone(row.subject), structuredClone(task), { ...candidate.settings }) === true;
+        };
+        // Both ends independently release the reviewed selection. A personal
+        // account requires omission and fresh, request-specific consent.
+        return permits(route) && (from.id === route.id || permits(from));
       },
     };
     return { ...structuredClone(row.offer), recovery, ...(registration.pickup && { pickup: registration.pickup }) };
@@ -166,9 +178,10 @@ export function conversationWorker(registration: Registration) {
       if (saved.document.version !== change.version || saved.document.text.slice(start, end) !== selection)
         return { reason: "stale" };
       if (instruction.length > 4000) return { reason: "budget" };
+      if (selected.actions && !selected.actions.includes(action)) return { reason: "permission" };
       const host = reference ? selected.lookup(key) :
         selected.prepare(structuredClone(subject), key, structuredClone(task), { ...route.settings }, retry?.parent,
-          offer.billing?.ownerType === "personal" ? key : undefined);
+          selected.billing?.ownerType === "personal" ? key : undefined);
       if (!host) return { reason: "unavailable" };
       if ("reason" in host) return host;
       objective = host.session().session;
@@ -182,7 +195,14 @@ export function conversationWorker(registration: Registration) {
         const same = (settings: ContinuationSettings) => fingerprint(settings) === fingerprint(route.settings);
         if (!same(selected.settings) && !(retry && registration.alternatives?.().some(o => same(o.settings))))
           return false;
-        if (retry?.transfer && !offer.recovery.release(change, route)) return false;
+        // This predicate runs again under the dispatch claim, including
+        // after credential lookup. A preference change has no part in it.
+        if (current.enrolled && current.enrolled !== offerId(subject, { ...offer, pickup: current.pickup,
+          actions: registration.actions, billing: registration.billing }, decision)) return false;
+        if (selected !== registration &&
+            fingerprint([selected.actions, selected.billing]) !== fingerprint([route.actions, route.billing])) return false;
+        if (selected.actions && !selected.actions.includes(action)) return false;
+        if (retry?.transfer && (!current.from || !offer.recovery.release(change, route, current.from))) return false;
         const live = inspect(host.source, selected);
         return live?.offer.authority === route.authority && fingerprint(live.subject) === fingerprint(subject) &&
           fingerprint(host.session().item) === fingerprint(subject.item) && host.source.saved()?.text === saved.document.text;
@@ -288,7 +308,8 @@ export function conversationWorker(registration: Registration) {
       try { write({ status: "running", steps }); } catch { return; }
       // A previously unclaimed prompt must not start when the operator
       // brings a stopped service back. Verified checkpoints are separate.
-      if (!last && registration.pickup && (retry ? retry.pickup : current.pickup) !== registration.pickup)
+      if (!last && (registration.pickup && (retry ? retry.pickup : current.pickup) !== registration.pickup ||
+          retry && selected !== registration && retry.targetPickup !== selected.pickup))
         return write({ status: "refused", reason: "changed", steps });
       const controller = new AbortController();
       // A separate admin process can withdraw work while the provider is

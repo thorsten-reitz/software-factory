@@ -867,6 +867,7 @@ export function createHandler(getConfig: (strict?: boolean) => Config, github = 
     }
     if (url.pathname === "/workspace/context" || url.pathname === "/workspace/document" || url.pathname === "/workspace/experiment" ||
         url.pathname === "/workspace/assistant" || url.pathname === "/workspace/conversation" ||
+        url.pathname === "/workspace/model-default" ||
         url.pathname === "/workspace/run" || url.pathname === "/workspace/continuation" ||
         url.pathname === "/workspace/deliveries" || url.pathname === "/workspace/contributions" ||
         url.pathname === "/workspace/delivery-sessions" || url.pathname === "/workspace/delivery-assessment" ||

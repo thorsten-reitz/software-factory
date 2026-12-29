@@ -3,7 +3,8 @@
 import { reviewStore } from "../runner/action-review-store.ts";
 import type { Config } from "../runner/config.ts";
 import { fingerprint } from "../runner/security-action-storage.ts";
-import { readAssistant, type OperatorStatus } from "../runner/workbench-bridge.ts";
+import { readAssistant, readProjectChoices, type OperatorStatus } from "../runner/workbench-bridge.ts";
+import type { Placement, ProjectChoices } from "../runner/workbench-choice.ts";
 import type { Offer, Subject } from "../runner/workbench-conversation.ts";
 import { assistanceStatus, type AssistantCatalogue } from "../runner/workbench-routing.ts";
 import { workspaceAccess } from "./workspace-access.ts";
@@ -11,9 +12,11 @@ import { installedEvidence } from "./workspace-evidence.ts";
 import type { QueueSources } from "./workspace-queue.ts";
 
 export type Choice = {
+  activation?: string; placement?: Placement;
   offer: Offer; account: string; catalogue: NonNullable<ReturnType<AssistantCatalogue>>;
 };
 export type Installed = {
+  projectChoices?: (project: string, requestId?: string) => Promise<ProjectChoices | undefined>;
   reason: string;
   choices: (subject: Subject) => Choice[];
   refresh: () => Promise<QueueSources>;
@@ -34,7 +37,7 @@ export async function installedQueue(load: () => Config, req: Request, socket?: 
 async function assistantQueue(load: () => Config, req: Request, socket?: string): Promise<QueueSources> {
   const path = new URL(req.url).pathname;
   const reviews = ["/workspace/work", "/workspace/action", "/workspace/review"].includes(path);
-  if (!reviews && !["/workspace/assistant", "/workspace/conversation", "/workspace/projects"].includes(path)) return {};
+  if (!reviews && !["/workspace/assistant", "/workspace/conversation", "/workspace/projects", "/workspace/model-default"].includes(path)) return {};
   const refresh = () => installedQueue(load, req, socket);
   try {
     const cfg = load();
@@ -61,13 +64,15 @@ async function assistantQueue(load: () => Config, req: Request, socket?: string)
     }
     const choices = (subject: Subject) => data.choices
       .filter(row => row.subject.actor === actor && fingerprint(row.subject) === fingerprint(subject))
-      .map(({ account, catalogue, offer, resumes, releases }): Choice => ({
-        account, catalogue, offer: { ...offer, recovery: { ...offer.recovery, now: Date.now,
+      .map(({ account, catalogue, offer, resumes, releases, activation, placement }): Choice => ({
+        activation, placement, account, catalogue, offer: { ...offer, recovery: { ...offer.recovery, now: Date.now,
           verify: (...args) => resumes.includes(fingerprint(args)),
           release: (...args) => releases.includes(fingerprint(args)),
         } },
       }));
-    return { assistance: () => data.choices[0]?.catalogue, installed: { reason: data.reason, choices, refresh } };
+    const projectChoices = (project: string, requestId?: string) =>
+      readProjectChoices({ kind: "project-choice", actor, project, requestId }, socket);
+    return { assistance: () => data.choices[0]?.catalogue, installed: { reason: data.reason, choices, projectChoices, refresh } };
   } catch {
     return { installed: { reason: "service", choices: () => [], refresh } };
   }

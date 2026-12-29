@@ -252,6 +252,189 @@ const choices = [
     limits:{...offer.limits,tokens:1234}},
 ];
 const installed = {...offer, ...choices[0], mode:"live", offers:choices};
+
+const chooseValue = (f: ReturnType<typeof fixture>, field: string, value: string) => {
+  f.get(field).value = value;
+  f.get(field).fire("change");
+};
+const east = { ...choices[0], deployment:"east", operator:"Atlas", locations:["DE"], actions:["ask"] };
+const west = { ...east, id:choices[1].id, deployment:"west", operator:"Orbit", locations:["BE","NL"], account:"Lab",
+  actions:["ask","edit"], limits:{...offer.limits,tokens:1234} };
+const liveHosts = { ...installed, offers:[east,west] };
+const projectChoice = { project:"Road safety", state:"available", selected:east.id };
+const owner = { expected:"e".repeat(64), token:"project-only", selected:"x".repeat(64),
+  options:[{id:"x".repeat(64),label:"East pilot"},{id:"y".repeat(64),label:"West pilot"}] };
+
+for (const lang of ["en","de"]) {
+  test("#303 one model on two hosts, tab-local override, explicit reset and fresh session (" + lang + ")", async () => {
+    const f = fixture(lang), other = fixture(lang);
+    for (const tab of [f,other]) {
+      await tab.show({live:liveHosts,projectChoice});
+      selectMode(tab,"live");
+      assert.equal(tab.get("offer").value,east.id);
+      assert.match(tab.get("origin").textContent,lang === "en" ? /Road safety.*Project default/ : /Road safety.*Projektstandard/);
+      assert.equal(tab.get("operator").textContent,east.operator);
+      assert.equal(tab.get("deployment").textContent,east.deployment);
+      assert.equal(tab.get("locations").textContent,"DE");
+      assert.equal(tab.get("allowedActions").textContent,lang === "en" ? "Ask" : "Fragen");
+      tab.prompt("What is missing?");
+      assert.equal(tab.get("edit").disabled,true);
+      assert.equal(tab.panel.find("defaultMenu"),undefined);
+    }
+    chooseValue(f,"offer",west.id);
+    assert.equal(other.get("offer").value,east.id);
+    assert.equal(f.get("account").textContent,west.account);
+    assert.equal(f.get("operator").textContent,west.operator);
+    assert.equal(f.get("locations").textContent,"BE, NL");
+    assert.match(f.get("remaining").textContent,/1234/);
+    assert.equal(f.get("edit").disabled,false);
+    assert.match(f.get("origin").textContent,lang === "en" ? /this session only/ : /diese Sitzung/);
+    assert.equal(f.requests.length,0);
+    f.get("resetModel").fire("click");
+    assert.equal(f.get("offer").value,east.id);
+    assert.equal(f.get("resetModel").hidden,true);
+    chooseValue(f,"offer",west.id);
+    f.get("refresh").fire("click");
+    await f.show({live:liveHosts,projectChoice});
+    assert.equal(f.get("offer").value,west.id);
+    f.get("ask").fire("click");
+    const headers = new Headers(f.requests[0].options.headers);
+    assert.equal(headers.get("x-workbench-offer"),west.id);
+    assert.equal(headers.has("x-workbench-personal"),false);
+    assert.doesNotMatch(String(f.requests[0].options.body),/Road safety|Orbit|west|Lab|default/);
+    const requestId = f.command().requestId;
+    await f.show({live:{...liveHosts,...west,pending:{requestId,status:"review",steps}},projectChoice});
+    assert.equal(f.panel.find("offer"),undefined);
+    assert.equal(f.get("deployment").textContent,west.deployment);
+    f.get("refresh").fire("click");
+    await f.show({live:liveHosts,base:"base2",projectChoice});
+    assert.equal(f.get("offer").value,east.id);
+    assert.equal(f.requests.length,0);
+  });
+
+  test("#303 changed, removed or unavailable choice never redirects the saved selection (" + lang + ")", async () => {
+    const f = fixture(lang);
+    await f.show({live:liveHosts,projectChoice});
+    selectMode(f,"live");
+    chooseValue(f,"offer",west.id);
+    f.prompt("My selection");
+    f.get("refresh").fire("click");
+    await f.show({projectChoice,live:{...liveHosts,offers:[east]}});
+    assert.equal(f.get("offer").value,"");
+    assert.match(f.get("origin").textContent,lang === "en" ? /choose again/ : /wähle erneut/);
+    assert.equal(f.get("ask").disabled,true);
+    f.get("ask").fire("click");
+    assert.equal(f.requests.length,0);
+    f.get("resetModel").fire("click");
+    assert.equal(f.get("offer").value,east.id);
+    f.get("ask").fire("click");
+    await f.show({conflict:true,live:liveHosts,projectChoice:{...projectChoice,selected:west.id}},412);
+    assert.equal(f.get("offer").value,"");
+    assert.equal(f.get("prompt").value,"My selection");
+    assert.equal(f.get("ask").disabled,true);
+    assert.deepEqual([f.editor.selectionStart,f.editor.selectionEnd],[7,12]);
+    assert.equal(f.requests.length,0);
+    const other = fixture(lang);
+    await other.show({live:{...installed,offers:[east]},projectChoice:{project:"Water",state:"unavailable"}});
+    selectMode(other,"live");
+    assert.equal(other.get("offer").value,"");
+    assert.match(other.get("origin").textContent,lang === "en" ? /Water.*unavailable/ : /Water.*nicht verfügbar/);
+    chooseValue(other,"offer",east.id);
+    other.prompt("Independent");
+    assert.equal(other.get("ask").disabled,false);
+    other.get("refresh").fire("click");
+    await other.show({live:{mode:"unavailable",reason:"eligibility"},projectChoice:{project:"Water",state:"unavailable"}});
+    assert.equal(other.panel.find("offer"),undefined);
+    assert.ok(other.draft.dirtyAssistant());
+    assert.equal(other.get("prompt").value,"");
+    assert.equal(other.editor.value,"roads, roads");
+  });
+
+  test("#303 only the sole eligible shared choice can be preselected without a default (" + lang + ")", async () => {
+    const personal = {...west,billing:{ownerType:"personal",projects:["roads"]},account:"Personal"};
+    const base = {project:"Road safety",state:"none"};
+    const f = fixture(lang);
+    await f.show({projectChoice:base,live:liveHosts});
+    selectMode(f,"live");
+    assert.equal(f.get("offer").value,"");
+    f.get("refresh").fire("click");
+    await f.show({projectChoice:{...base,selected:east.id},live:{...installed,offers:[east]}});
+    assert.equal(f.get("offer").value,east.id);
+    assert.match(f.get("origin").textContent,lang === "en" ? /Only eligible/ : /Einzige zulässige/);
+    const user = fixture(lang);
+    await user.show({projectChoice:{...base,selected:personal.id},live:{...installed,offers:[personal]}});
+    selectMode(user,"live");
+    assert.equal(user.get("offer").value,"");
+    chooseValue(user,"offer",personal.id);
+    user.prompt("Explain");
+    assert.equal(user.get("ask").disabled,true);
+    user.get("ask").fire("click");
+    assert.equal(user.requests.length,0);
+    Object.assign(user.get("personal"),{checked:true});
+    user.get("personal").fire("change");
+    assert.equal(user.get("ask").disabled,false);
+    user.get("refresh").fire("click");
+    await user.show({projectChoice:base,live:{...installed,offers:[personal]}});
+    assert.equal(user.get("ask").disabled,true);
+  });
+
+  test("#303 changing a project default is independent and a lost reply is read back once (" + lang + ")", async () => {
+    const f = fixture(lang);
+    await f.show({live:liveHosts,projectChoice:{...projectChoice,owner}});
+    selectMode(f,"live");
+    f.prompt("Preserve the draft");
+    chooseValue(f,"defaultMenu",owner.options[1].id);
+    assert.equal(f.get("offer").value,east.id);
+    assert.equal(f.requests.length,0);
+    f.get("refresh").fire("click");
+    await f.show({live:liveHosts,projectChoice:{...projectChoice,owner}});
+    assert.equal(f.get("defaultMenu").value,owner.options[1].id);
+    f.get("setDefault").fire("click");
+    f.get("setDefault").fire("click");
+    assert.equal(f.requests.length,1);
+    const {requestId} = f.command();
+    assert.match(f.requests[0].url,/^\/workspace\/model-default\?revision=map&ref=item&scope=account$/);
+    assert.deepEqual(f.command(),{requestId,project:"roads",expected:owner.expected,choice:owner.options[1].id});
+    assert.equal(new Headers(f.requests[0].options.headers).get("x-csrf-token"),owner.token);
+    assert.equal(new Headers(f.requests[0].options.headers).has("x-workbench-offer"),false);
+    await f.show({},503);
+    const check = () => {
+      assert.ok(f.requests[0].url.endsWith("&requestId=" + requestId));
+      assert.equal(f.requests[0].options.body,undefined);
+    };
+    check();
+    await f.show({},503);
+    assert.equal(f.get("clearDefault").disabled,true);
+    assert.equal(f.get("checkDefault").disabled,false);
+    f.get("checkDefault").fire("click");
+    check();
+    await f.show({result:{status:"saved",requestId}});
+    assert.ok(f.requests[0].url.startsWith("/workspace/assistant?"));
+    await f.show({live:liveHosts,projectChoice:{...projectChoice,selected:west.id,owner:{...owner,selected:owner.options[1].id}}});
+    assert.match(f.get("defaultStatus").textContent,lang === "en" ? /saved/ : /gespeichert/);
+    assert.equal(f.get("offer").value,"");
+    assert.equal(f.get("ask").disabled,true);
+    f.get("resetModel").fire("click");
+    assert.equal(f.get("offer").value,west.id);
+    assert.equal(f.get("prompt").value,"Preserve the draft");
+    assert.deepEqual([f.editor.selectionStart,f.editor.selectionEnd],[7,12]);
+    f.get("clearDefault").fire("click");
+    assert.equal(f.command().choice,null);
+    await f.show({},412);
+    await f.show({live:{mode:"unavailable",reason:"eligibility"},
+      projectChoice:{project:"Road safety",state:"unavailable",owner:{...owner,selected:undefined,options:[]}}});
+    assert.match(f.get("defaultStatus").textContent,lang === "en" ? /changed/ : /geändert/);
+    assert.equal(f.get("setDefault").disabled,true);
+    assert.equal(f.get("clearDefault").disabled,false);
+    f.get("clearDefault").fire("click");
+    await f.show({},403);
+    await f.show({live:liveHosts,projectChoice});
+    assert.match(f.get("defaultStatus").textContent,lang === "en" ? /owner/ : /Projektverantwortliche/);
+    assert.equal(f.panel.find("clearDefault"),undefined);
+    assert.equal(f.requests.length,0);
+  });
+}
+
 test("#292 the operator sees aggregate reports and unknown usage, never private diagnostics", () => {
   const script = PAGE_JS.match(/function renderAssistant\(a\) \{[\s\S]+?\n\}/)![0];
   for (const lang of ["en","de"] as const) {
@@ -709,6 +892,25 @@ test("#292 a refusal on the second offer needs a fresh user choice and never ret
   t.mock.timers.tick(1000);
   await f.show({live:{...installed,pending:{requestId:second,status:"refused",reason:"scanner",steps}}});
   assert.equal(f.get("prompt").value,"Keep this follow-up");
+  assert.equal(f.requests.length,0);
+});
+
+test("#303 a linked session never preselects personal billing and discloses placement before review", async () => {
+  const f = fixture("en");
+  const pending = {...interrupted,retry:[{...interrupted.retry[0],...west,context:undefined,
+    billing:{ownerType:"personal",projects:["roads"]}}]};
+  const live = {...installed,pending};
+  await f.show({live,projectChoice});
+  selectMode(f,"live");
+  f.get("retrySetup").fire("click");
+  await f.show({live,projectChoice});
+  assert.equal(f.get("settings").value,"");
+  assert.equal(f.get("newSession").disabled,true);
+  assert.equal(f.get("omit").disabled,true);
+  chooseValue(f,"settings",west.id);
+  assert.match(f.get("settingDetails").textContent,/Deployment west.*Operator Orbit.*Lab.*BE, NL.*Personal/);
+  assert.equal(f.get("transfer").hidden,true);
+  assert.equal(f.get("newSession").disabled,true);
   assert.equal(f.requests.length,0);
 });
 

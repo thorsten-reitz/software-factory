@@ -3,6 +3,9 @@ import { randomUUID } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
+import { createHandler } from "../admin/main.ts";
+import { installedQueue } from "../admin/workspace-installed.ts";
+import { serveIssueChecks } from "../admin/workspace-issue-check.ts";
 import { inspectHistory } from "./action-history.ts";
 import { syntheticFacts } from "./deployment-facts-fixture.ts";
 import type { InferenceAccount } from "./inference-accounts.ts";
@@ -16,12 +19,14 @@ import { fingerprint } from "./security-action-storage.ts";
 import { digest } from "./security-manifest.ts";
 import { policyWorkItem } from "./security-work-item.ts";
 import { conversationInbox, savedConversation } from "./workbench-conversation.ts";
+import { conversationClient } from "./workbench-conversation-client.ts";
 import { conversationWorker } from "./workbench-conversation-worker.ts";
 import { EligibilityHold, workbenchTargets } from "./workbench-eligibility.ts";
 import { installedExample } from "./workbench-installed-fixture.ts";
 import { installedHost } from "./workbench-installed-host.ts";
 import { askPrompts } from "./workbench-pilot-input.ts";
 import { registeredModels, registeredSummary, type IonosDeployment } from "./workbench-registration.ts";
+import { assistantService, serveAssistant } from "./workbench-service.ts";
 
 function setup(t: TestContext, simulate?: (report: IonosReport) => Report) {
   const { provider, posts, response, port } = recording(t);
@@ -154,8 +159,51 @@ async function funded(t: TestContext) {
   const inbox = () => conversationInbox(cfg, subject, offer);
   const change = { action: "ask" as const, lang: "en" as const, requestId: randomUUID(), version: 1,
     base: subject.item.revision, start: 0, end: x.text.length, selection: x.text, prompt: askPrompts[1] };
-  return { ...x, save, host, worker, inbox, model, change, offer };
+  return { ...x, save, host, worker, inbox, model, models, change, offer };
 }
+
+test("#303 AC-1/2/4 an approved IONOS default is Ask-only and never survives a withdrawn payer as an offer", async t => {
+  const x = await funded(t);
+  const { options: { load }, project, models, row, profile, posts, change, write, workspace: { root } } = x;
+  const socket = process.platform === "win32" ? "\\\\.\\pipe\\sf-" + randomUUID() : join(root, "choice.sock");
+  const reader = socket + ".reader";
+  const contributions = async () => ({ sources: [row], incomplete: false });
+  const issues = await serveIssueChecks(load, reader, contributions);
+  t.after(() => { issues.close(); });
+  write("profiles.json", [profile]);
+  const worker = assistantService({ load, models, profiles: join(root, "profiles.json"), reader });
+  const stop = await serveAssistant(worker, socket, 600000);
+  t.after(stop);
+  const client = conversationClient({ ...x, handler: () => async (req: Request) => {
+    if (new URL(req.url).pathname === "/workspace/conversation") req.headers.set("x-workbench-offer", selected);
+    const queue = await installedQueue(load, req, socket);
+    return createHandler(load, undefined, async () => [], { ...queue, contributions })(req);
+  } });
+  const start = await client.page();
+  const { owner } = start.projectChoice;
+  await client.call("model-default", { project, requestId: randomUUID(), expected: owner.expected,
+    choice: owner.options[0].id }, owner.token, 202);
+  await worker.tick();
+  const page = await client.page();
+  const { selected, state } = page.projectChoice;
+  const [offer] = page.live.offers;
+  assert.equal(state, "available");
+  assert.equal(selected, offer.id);
+  assert.deepEqual([offer.operator, offer.locations, offer.actions], ["ionos", ["DE"], ["ask"]]);
+  assert.equal(offer.billing.ownerType, "project");
+  await client.submit(page, { ...change, action: "edit" }, 412);
+  await worker.tick();
+  assert.equal(posts.length, 0);
+  await client.submit(page, change);
+  x.save({ revoked: true });
+  await worker.tick();
+  const held = await client.page();
+  assert.equal(held.projectChoice.state, "unavailable");
+  assert.equal(held.projectChoice.selected, undefined);
+  assert.equal(held.live.offers, undefined);
+  assert.equal((await client.call("document")).document.text, x.text);
+  assert.equal(posts.length, 0);
+});
 
 test("#301 AC-1/2/3 funded Ask posts only screened bytes and refuses forged edits without changing the draft", async t => {
   const x = await funded(t);
