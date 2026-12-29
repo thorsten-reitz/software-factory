@@ -52,10 +52,20 @@ export const NAVIGATION_JS = `
     }
     if (target?.closest("details")) target.closest("details").open = true;
     const control = target?.querySelector("button") || (saved.identity ? search : null);
-    control?.focus({preventScroll:true});
     window.scrollTo(0, saved.scroll);
-    // Translation and reordering may move focus outside the old viewport.
-    control?.scrollIntoView({block:"nearest"});
+    if (!control) return;
+    // A return through another document can still be restoring browser
+    // focus as the modal closes and the list is rebuilt. Wait for layout
+    // before focusing the new row. Never steal focus from a later visit.
+    const visit = generation, active = document.activeElement;
+    const focus = () => {
+      if (visit !== generation || page.open || itemRef !== null || sessionGuard.closed ||
+          document.activeElement !== active && document.activeElement !== document.body) return;
+      control.focus({preventScroll:true});
+      control.scrollIntoView({block:"nearest"});
+    };
+    if (window.requestAnimationFrame) window.requestAnimationFrame(focus);
+    else focus();
   }
   function leaveItem(ref) {
     clearReview();

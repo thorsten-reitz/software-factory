@@ -142,6 +142,9 @@ async function browser(executable: string, home: string, children: ChildProcess[
     const loaded = once(events, "load");
     await send("Page.navigateToHistoryEntry", { entryId: entries[currentIndex - 1].id });
     await loaded;
+    // Keyboard traversal can leave focus in the browser chrome. Activate
+    // the restored tab without selecting a control inside its document.
+    if (!await evaluate("document.hasFocus()")) await send("Page.bringToFront");
   }
   return { navigate, reload, evaluate, wait, click, enter, key, tabTo, choose, insertText, saveShortcut, clickAndWaitForLoad, back };
 }

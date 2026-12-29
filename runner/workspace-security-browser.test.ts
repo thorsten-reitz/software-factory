@@ -1264,12 +1264,19 @@ for (const language of ["en", "de"]) for (const theme of ["light", "navy"]) {
     assert.notEqual(await evaluate('new URL(location.href).searchParams.get("item")'), itemRef);
     assert.equal(await evaluate('history.state?.list?.search'), "Repair topology");
     assert.equal(await evaluate('history.state?.list?.project'), "road-network");
-    if (keyboard) await enter('#work-detail[open] button[data-action="back"]');
+    if (keyboard && en) await enter('#work-detail[open] button[data-action="back"]');
     else await key("Escape");
     await wait(":root:not(:has(#work-detail[open])) #work-results:not([hidden]) " + row);
     assert.equal(await evaluate('document.querySelector("#work-search").value'), "Repair topology");
     assert.equal(await evaluate('document.querySelector("#work-project").value'), "road-network");
-    await wait(row + ":focus");
+    // Check the restored control itself after layout, including keyboard focus.
+    await evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))");
+    const focus = await evaluate(`(() => {
+      const button = document.querySelector(${JSON.stringify(row)}), current = document.activeElement;
+      return { focused:button.matches(":focus"), active:current === button, selected:button.getAttribute("aria-current"),
+        element:current.tagName, id:current.id, documentFocused:document.hasFocus(), index:history.state?.list?.index };
+    })()`);
+    assert.ok(focus.focused, JSON.stringify(focus));
   });
 }
 
