@@ -43,7 +43,9 @@ test("#166 OFF workspace security by mouse and keyboard at 200% text size", opti
   }
 });
 
-test("#250 #283 inspect a revision and enforcement coverage at 200% by keyboard and pointer", options, async t => {
+for (const merged of [false,true]) test(merged
+  ? "#284 inspect deployment and rollback evidence at 200% by keyboard and pointer"
+  : "#250 #283 inspect a revision and enforcement coverage at 200% by keyboard and pointer", options, async t => {
   const { url, navigate, evaluate, wait, click, enter, key } = await walkthrough(t, "workspace-security-demo.ts");
   const row = 'li[data-key$="/pr/42"] .work-row';
   for (const language of ["en", "de"]) for (const theme of ["light", "navy"]) {
@@ -74,11 +76,24 @@ test("#250 #283 inspect a revision and enforcement coverage at 200% by keyboard 
             {kind:"acceptance",control:"roads",result:"success",required:true},
             {kind:"review",control:"release",result:"missing",required:true}
           ] };
+        if (${merged}) {
+          const commit = "d".repeat(40), at = Date.now(), digest = "sha256:" + "a".repeat(64), previous = "sha256:" + "b".repeat(64);
+          pr.evidence.history.state = "merged";
+          pr.evidence.history.landed = { head:pr.sourceRevision,branch:"main",commit,mergedAt:at-10000,strategy:"merge" };
+          pr.evidence.artefacts = { tag:"v1.2.3",commit,built:digest,tested:digest,published:digest,at,
+            packaging:"verified",publication:"verified",reasons:[],environments:[
+              { environment:"staging",target:"west",state:"held",at,running:previous,reasons:["mismatch"],attempts:[
+                { operation:"deploy",digest,status:"partial",at:at-3000 },
+                { operation:"rollback",digest:previous,status:"succeeded",at:at-1000,previous:at-3000 }
+              ] },
+              { environment:"production",target:"east",state:"unknown",at,reasons:["approval"],attempts:[] }
+            ] };
+        }
         return Response.json(body);
       };
     })()`);
     await select("#work-refresh");
-    await wait(row + ' .pr-proof[data-status="tested"]');
+    await wait(row + ' .pr-proof[data-status="' + (merged ? "merged" : "tested") + '"]');
     await select(row);
     await wait("#work-detail[open] .pr-evidence");
     if (await evaluate('document.querySelector("#work-detail").lang') !== language)
@@ -94,13 +109,25 @@ test("#250 #283 inspect a revision and enforcement coverage at 200% by keyboard 
     if (select === enter) await wait(".pr-evidence summary:focus-visible");
     const text = await evaluate('document.querySelector(".pr-evidence").innerText');
     assert.ok(text.includes("fc1ef17324".repeat(4)) && text.includes("b".repeat(40)));
-    assert.match(text, en ? /Tested commit/ : /Getesteter Commit/);
+    if (merged) {
+      const digest = "sha256:" + "a".repeat(64), previous = "sha256:" + "b".repeat(64);
+      assert.deepEqual(await evaluate('Array.from(document.querySelectorAll(".pr-digests dd"), d => d.textContent)'),
+        [digest,digest,previous,digest,digest,en ? "Unknown" : "Unbekannt"]);
+      assert.match(before,en ? /Digest mismatch/ : /Abweichende Prüfsummen/);
+      assert.match(before,en ? /Valid approval required/ : /Gültige Freigabe erforderlich/);
+      assert.match(before,en ? /Deployment and rollback history/ : /Verlauf von Deployments und Rollbacks/);
+      assert.match(text,en ? /Rollback · Succeeded/ : /Rollback · Erfolgreich/);
+      assert.match(text,en ? /Replaces deployment from/ : /Ersetzt Deployment vom/);
+      assert.ok(await evaluate('Array.from(document.querySelectorAll(".pr-digests, .pr-digests dd")).every(p => p.scrollWidth <= p.clientWidth + 1)'));
+    } else {
+      assert.match(text, en ? /Tested commit/ : /Getesteter Commit/);
+      assert.match(text, en ? /Review needed · alice · Review scope changed/ : /Review erforderlich · alice · Prüfumfang geändert/);
+    }
     assert.match(text, en ? /Independent acceptance/ : /Unabhängige Abnahme/);
     assert.match(text, en ? /Missing/ : /Fehlt/);
     assert.equal(await evaluate('document.querySelectorAll(".pr-coverage li").length'),8);
     assert.match(text, en ? /Merge · Monitored only/ : /Merge · Nur überwacht/);
     assert.match(text, en ? /Deployment · Unavailable/ : /Deployment · Nicht verfügbar/);
-    assert.match(text, en ? /Review needed · alice · Review scope changed/ : /Review erforderlich · alice · Prüfumfang geändert/);
     assert.match(text, en ? /alice · Approved · Out of date/ : /alice · Freigegeben · Veraltet/);
     assert.match(text, en ? /verifier · Accepted/ : /verifier · Abgenommen/);
     assert.ok(text.includes("c".repeat(40)));

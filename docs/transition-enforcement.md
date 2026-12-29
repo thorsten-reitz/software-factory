@@ -34,7 +34,7 @@ A held request stays held. Retry deliberately with a new ID after correcting the
 
 The service derives coverage from a retained, single-use rejection receipt for the same installation, operation, principal, subject, policy and effect. Withholding a request solely because enforcement is unverified cannot qualify the authority. The installer must independently observe zero outward effects before registering the receipt as proof. Missing mandatory coverage holds readiness. For each live boundary, arrange a separately authorised staging test with the repository or pipeline owner, verify direct denial and the unchanged target, supply fresh proof and verify one controlled retry. There is no live adapter, automatic merge, production approval or exception route in this change.
 
-For [#284](https://github.com/thorsten-reitz/software-factory/issues/284), `BoundaryCoverage` and `TransitionPlan.requires` reserve separate packaging, deployment and rollback points. These points remain unavailable until their own authority can verify the environment, digest and operation. They cannot be invoked as v1 operations. The [watch adapter](../runner/transition-watch.ts) reports the current holds to service consumers. Delivery aggregation belongs to #285.
+[Release watches](artefact-evidence.md) monitor packaging, publication, deployment and rollback using a separate versioned contract. The [watch adapter](../runner/transition-watch.ts) preserves v1 operations and their existing holds. Each enforcing service must verify its own environment, digest and operation. Delivery aggregation belongs to #285.
 
 ## Verification and recovery
 

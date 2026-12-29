@@ -19,6 +19,12 @@ export const PR_EVIDENCE_CSS = `
 .pr-evidence .pr-note { color:var(--muted); font-size:.875rem }
 .pr-evidence details { padding:.25rem 0 }
 .pr-evidence summary { cursor:pointer; font-weight:600; padding:.4rem 0 }
+.pr-digests { display:grid; grid-template-columns:repeat(auto-fit,minmax(min(100%,10rem),1fr)); gap:.5rem; margin:.5rem 0 }
+.pr-digests div { min-width:0; background:var(--tile); padding:.65rem; border-radius:.5rem }
+.pr-digests dt { font-weight:600; font-size:.925rem }
+.pr-digests dd { margin:.3rem 0 0; font-size:.875rem; overflow-wrap:anywhere }
+.pr-artefacts h4 { margin:.85rem 0 .25rem }
+.pr-artefacts .pr-hold { color:var(--warnText) }
 `;
 
 const copy = {
@@ -38,6 +44,18 @@ const copy = {
     retained:"Showing the verified merge recorded before the source became unavailable.",
     noChecks:"No check results available.", prPublished:"PR publication",
     stages:["Packaging","Publication","Deployment"],
+    artefact:{
+      title:"Release and deployment", built:"Built digest", tested:"Tested", published:"Published", running:"Running",
+      staging:"Staging", production:"Production", last:"Last observed", history:"Deployment and rollback history",
+      approval:"Approved by", until:"Valid until", replaces:"Replaces deployment from", evidenceMismatch:"Release evidence mismatch",
+      state:{ verified:"Verified",held:"On hold",unknown:"Unknown" },
+      attempt:{ failed:"Failed",partial:"Partial rollout",pending:"Pending",succeeded:"Succeeded" },
+      reason:{ build:"Build unverified",test:"Tests unverified",inventory:"Inventory unverified",
+        vulnerability:"Vulnerability check unverified",provenance:"Provenance unverified",gate:"Required check unmet",
+        publication:"Release unverified",mismatch:"Digest mismatch",approval:"Valid approval required",
+        attempt:"Deployment attempt unconfirmed",runtime:"Running version unconfirmed",stale:"Evidence expired",
+        unknown:"Source unavailable",rollback:"Rollback unverified",engineering:"Engineering checks incomplete" },
+    },
     checks: "Checks", none: "No evidence available.", restricted: "Some evidence has restricted access.",
     required: "Required for tested status", optional: "Optional for tested status", revisions: "Revision details", decisions: "Human decisions",
     exempt: "Excluded from tested status", ciRevision: "CI commit", run: "Run", attempt: "Attempt",
@@ -71,6 +89,18 @@ const copy = {
     retained:"Die Quelle ist nicht verfügbar. Angezeigt wird der zuvor bestätigte Merge.",
     noChecks:"Keine Prüfergebnisse verfügbar.", prPublished:"PR-Veröffentlichung",
     stages:["Paketierung","Veröffentlichung","Deployment"],
+    artefact:{
+      title:"Release und Deployment", built:"Prüfsumme des Builds", tested:"Getestet", published:"Veröffentlicht", running:"In Betrieb",
+      staging:"Staging", production:"Produktion", last:"Zuletzt beobachtet", history:"Verlauf von Deployments und Rollbacks",
+      approval:"Freigegeben von", until:"Gültig bis", replaces:"Ersetzt Deployment vom", evidenceMismatch:"Release-Nachweise widersprüchlich",
+      state:{ verified:"Bestätigt",held:"Zurückgestellt",unknown:"Unbekannt" },
+      attempt:{ failed:"Fehlgeschlagen",partial:"Teilweise ausgerollt",pending:"Ausstehend",succeeded:"Erfolgreich" },
+      reason:{ build:"Build unbestätigt",test:"Tests unbestätigt",inventory:"Inventar unbestätigt",
+        vulnerability:"Schwachstellenprüfung unbestätigt",provenance:"Herkunft unbestätigt",gate:"Pflichtprüfung nicht erfüllt",
+        publication:"Release unbestätigt",mismatch:"Abweichende Prüfsummen",approval:"Gültige Freigabe erforderlich",
+        attempt:"Deployment-Versuch unbestätigt",runtime:"Laufende Version unbestätigt",stale:"Nachweis abgelaufen",
+        unknown:"Quelle nicht verfügbar",rollback:"Rollback unbestätigt",engineering:"Technische Prüfungen unvollständig" },
+    },
     checks: "Prüfungen", none: "Keine Nachweise verfügbar.", restricted: "Einige Nachweise sind zugriffsbeschränkt.",
     required: "Für „Getestet“ erforderlich", optional: "Für „Getestet“ optional", revisions: "Versionsdetails", decisions: "Menschliche Entscheidungen",
     exempt: "Für „Getestet“ ausgenommen", ciRevision: "CI-Commit", run: "Lauf", attempt: "Versuch",
@@ -148,10 +178,13 @@ export const PR_EVIDENCE_JS = `
       badge.dataset.status === "tested" ? x.verified : x.head, e.head));
     if (h?.currentHead) section.append(revision(x.head,h.currentHead),revision(x.base,h.currentBase));
     if (h?.state === "unavailable") section.append(el("p",h.landed ? x.retained : x.noMerge));
+    const artefacts = h?.landed && !e.restricted && e.artefacts?.commit === h.landed.commit &&
+      Array.isArray(e.artefacts.environments) && e.artefacts;
     if (h?.landed) {
       const m = h.landed;
       section.append(note(x.branch,m.branch,m.strategy === "linear" ? x.linear : m.strategy,when(m.mergedAt)),
-        revision(x.actual,m.commit),note(...x.stages.map(stage => stage + " · " + x.unknown)));
+        revision(x.actual,m.commit));
+      if (!artefacts) section.append(note(...x.stages.map(stage => stage + " · " + x.unknown)));
     }
     const coverage = !e.restricted && e.coverage;
     if (coverage) section.append(el("p",x.unverified));
@@ -178,6 +211,63 @@ export const PR_EVIDENCE_JS = `
         points.append(el("li",label + " · " + mode));
       }
       revisions.append(el("h3",x.boundaries),points);
+    }
+    if (artefacts) {
+      const a = artefacts, labels = x.artefact;
+      const block = el("div",null,"pr-artefacts"), events = el("ul",null,"pr-rollouts");
+      const lookup = (terms,key) => Object.hasOwn(terms,key) ? terms[key] : x.unknown;
+      const digest = value => typeof value === "string" && /^sha256:[a-f0-9]{64}$/.test(value);
+      const last = at => Number.isSafeInteger(at) && labels.last + " " + when(at);
+      const reasons = (list,running,sources) => {
+        if (!Array.isArray(list) || !list.length) return;
+        // A time or release identity conflict can also produce a mismatch.
+        const different = new Set([a.built,a.tested,a.published,running].filter(digest)).size > 1;
+        for (const key of list) {
+          const reason = key === "mismatch" && !different ? labels.evidenceMismatch : lookup(labels.reason,key);
+          // Never substitute the latest pipeline observation for a missing source.
+          const at = ["build","test","inventory","vulnerability","provenance","gate","publication"].includes(key) && sources?.[key];
+          block.append(el("p",[reason,at > 0 && last(at)].filter(Boolean).join(" · "),"pr-hold"));
+        }
+      };
+      block.append(el("h3",labels.title + " · " + a.tag),
+        el("p",[x.boundary.package,lookup(labels.state,a.packaging)].join(" · ")),
+        el("p",[x.boundary.release,lookup(labels.state,a.publication)].join(" · ")));
+      if (a.at) block.append(note(last(a.at)));
+      reasons(a.reasons,undefined,a.last);
+      if (digest(a.built)) revisions.append(revision(labels.built,a.built));
+      function compare(running) {
+        const list = el("dl",null,"pr-digests");
+        for (const [label,value] of [[labels.tested,a.tested],[labels.published,a.published],[labels.running,running]]) {
+          const box = el("div"), dd = el("dd");
+          dd.append(digest(value) ? el("code",value) : el("span",x.unknown));
+          box.append(el("dt",label),dd);
+          list.append(box);
+        }
+        block.append(list);
+      }
+      if (!a.environments.length) compare();
+      for (const env of a.environments) {
+        const name = [lookup(labels,env.environment),env.target].join(" · ");
+        block.append(el("h4",[name,lookup(labels.state,env.state)].join(" · ")));
+        if (env.at) block.append(note(last(env.at)));
+        reasons(env.reasons,env.running);
+        compare(env.running);
+        const approval = env.approval;
+        if (approval) block.append(note(labels.approval + " " + approval.actor,when(approval.at),
+          labels.until + " " + when(approval.expiresAt)));
+        for (const attempt of env.attempts) {
+          const row = el("li");
+          row.append(el("strong",[name,lookup(x.boundary,attempt.operation),lookup(labels.attempt,attempt.status)].join(" · ")),
+            note(when(attempt.at),attempt.previous && labels.replaces + " " + when(attempt.previous)));
+          if (digest(attempt.digest)) row.append(el("code",attempt.digest));
+          events.append(row);
+        }
+      }
+      section.append(block);
+      if (events.children.length) {
+        summary.textContent += " · " + labels.history;
+        revisions.append(el("h3",labels.history),events);
+      }
     }
     section.append(revisions);
     if (h) {

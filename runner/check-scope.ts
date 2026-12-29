@@ -1,6 +1,7 @@
 // Reviewed runner registrations only. No browser, job, GitHub event or
 // issue body can choose an actor, workflow, candidate or set of readers.
 import { featureContext } from "../admin/workspace-feature-scope.ts";
+import type { Pipeline } from "./artefact-contract.ts";
 import { assessedChecks } from "./change-requirements.ts";
 import { publicationChecks } from "./check-build.ts";
 import { actionSource, validActionCheck, type ActionProfile, type ActionCheck } from "./check-provider.ts";
@@ -18,6 +19,7 @@ export type CheckWatch = {
   jobs: (ActionProfile & { control: string })[];
   // A distinct grant for retained originals, including earlier revisions.
   history?: { readers: string[]; reviewers: Reviewer[] };
+  pipeline?: Pipeline;
 };
 type Registration = { provider: "github-actions" | "recorded-actions"; ttlMs: number; watches: CheckWatch[] };
 export const watchId = (repoId: string, pr: number) => fingerprint(["check-watch/v1",repoId,pr]);

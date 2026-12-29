@@ -31,7 +31,7 @@ export function monitoredPr(raw: PrSource, s: CheckScope): PrSource {
     const batch = prSnapshot(raw);
     if (batch) return transitionHost(batch.host,() => plan);
   };
-  return { ...raw,history:login => raw.history?.(login),
+  return { ...raw,history:login => raw.history?.(login),artefacts:login => raw.artefacts?.(login),
     controls:() => planPin(plan),decide:q => resolve()?.decide(q),
     coverage(login) {
       if (!raw.permitted(login,s.change)) return;

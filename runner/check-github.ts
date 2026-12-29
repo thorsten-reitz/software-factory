@@ -15,6 +15,12 @@ const routes = [
   /^\/git\/commits\/[a-f0-9]{40}(?:[a-f0-9]{24})?$/,
   /^\/actions\/workflows\/\d+\/runs\?event=pull_request&head_sha=[a-f0-9]{40}(?:[a-f0-9]{24})?&per_page=100&page=\d+$/,
   /^\/actions\/runs\/\d+\/attempts\/\d+\/jobs\?per_page=100&page=\d+$/,
+  /^\/actions\/workflows\/[1-9]\d*\/runs\?event=push&head_sha=[a-f0-9]{40}(?:[a-f0-9]{24})?&per_page=100&page=[1-5]$/,
+  /^\/actions\/runs\/[1-9]\d*\/attempts\/[1-9]\d*$/,
+  /^\/actions\/runs\/[1-9]\d*\/artifacts\?per_page=100&page=[1-5]$/,
+  /^\/(?:git\/ref|releases)\/tags\/(?!.*\.\.)(?!.*(?:\.|\.lock)$)[A-Za-z0-9_][A-Za-z0-9._-]{0,127}$/,
+  /^\/git\/tags\/[a-f0-9]{40}(?:[a-f0-9]{24})?$/,
+  /^\/releases\/[1-9]\d*\/assets\?per_page=100&page=[1-5]$/,
 ];
 function check(ok: unknown): asserts ok {
   if (!ok) throw Error("Check source unavailable");
@@ -67,7 +73,7 @@ export async function withCheckGitHub<T>(cfg: Config, repo: string, current: () 
       target.node_id === repoId && target.full_name === repo && !target.disabled);
     result = await collect(async path => {
       const suffix = path.slice(base.length), heads = "/git/ref/heads/";
-      check(open && path.startsWith(base) && (routes.some(route => route.test(suffix)) ||
+      check(open && path.startsWith(base) && (path === base || routes.some(route => route.test(suffix)) ||
         suffix.startsWith(heads) && validWatchBranch(suffix.slice(heads.length))));
       return read(path);
     });

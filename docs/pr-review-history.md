@@ -7,7 +7,7 @@
 | Who tested the change? | **Build and acceptance history** lists the builder and the independent verifier separately. Each row shows its commit, time and result. A rework starts a separate attempt on the same PR. |
 | Who should look again? | **GitHub reviews** names the reviewer, the decision and the affected commit. The renewal reason distinguishes a changed head, base, policy or scope, a request for changes, loss of eligibility, a dismissal and a withdrawal. |
 | What landed? | Compare the synthetic merge used by CI with the **Resulting commit**, target branch and merge time. An approval alone cannot establish a merge. A closed PR may have no merge. |
-| Was it delivered? | Packaging, release publication and deployment each remain unknown until their own providers supply evidence. Publishing a PR and publishing a release are different events. |
+| Was it delivered? | For a [release watch](artefact-evidence.md), compare the tested, published and running digests per environment. Without the corresponding originals these stages remain unknown. |
 
 A specialist assessment in [#212](https://github.com/thorsten-reitz/software-factory/issues/212) cannot supply a formal GitHub approval. An unavailable source leaves approval unconfirmed. A verified historical merge can still be shown with its original time during a later outage. Contradictory merge observations hold the result for investigation.
 

@@ -488,6 +488,78 @@ test("#283 PR coverage distinguishes monitoring from unavailable enforcement wit
   }
 });
 
+test("#284 compares tested, published and running digests per target and preserves only history after an outage", async t => {
+  let now = Date.now();
+  t.mock.method(Date,"now",() => now);
+  const head = "a".repeat(40), base = "b".repeat(40), commit = "c".repeat(40), url = "https://github.com/org/shared/pull/9";
+  const digest = "sha256:" + "d".repeat(64), other = "sha256:" + "e".repeat(64);
+  const history = { state:"merged",status:"current",landed:{ head,branch:"main",commit,mergedAt:now-10000,strategy:"merge" },
+    revisions:[{ head,base,scope:"new" }],attempts:[],reviews:[],renewals:[] };
+  const staging = { environment:"staging",target:"west",running:other,at:now,state:"held",reasons:["mismatch"],
+    approval:{ actor:"alex",at:now-5000,expiresAt:now+60000 },attempts:[
+      { operation:"deploy",digest,at:now-4000,status:"failed" },
+      { operation:"deploy",digest,at:now-3000,status:"partial" },
+      { operation:"rollback",digest:other,at:now-1000,status:"succeeded",previous:now-3000 },
+    ] };
+  const artefacts = { tag:"v1.2.3",commit,built:digest,tested:digest,published:digest,packaging:"verified",
+    publication:"verified",at:now,reasons:[],environments:[staging,
+      { environment:"production",target:"east",state:"unknown",at:now-500,reasons:["runtime","approval"],attempts:[] }] };
+  for (const lang of ["en","de"]) {
+    now = artefacts.at;
+    const en = lang === "en", w = tab("https://factory.example.org/workspace?item=" + b.ref,null,lang);
+    const show = async (change = {}) => {
+      if (w.get("detail").querySelector(".pr-evidence")) {
+        now += 300_000;
+        w.event("validated");
+      }
+      const evidence = { project:"b",route:"supervised",pr:9,head,base,prUrl:url,checks:[],gates:{},history,artefacts,...change };
+      const item = { ...first,type:"pr",key:"org/shared/pr/9",number:9,url,contexts:[b],sourceRevision:head,
+        group:"history",reason:"merged",actor:"none",evidence };
+      await w.show([],{ selection:{ ...selection,source:"github",item } });
+      assert.doesNotMatch(JSON.stringify(w.history.state),/sha256|alex|v1\.2\.3/);
+      return w.get("detail").querySelector(".pr-evidence");
+    };
+    const section = await show(), block = section.querySelector(".pr-artefacts");
+    const [west,east] = block.querySelectorAll(".pr-digests");
+    assert.deepEqual(west.querySelectorAll("dt").map(n => n.textContent),
+      en ? ["Tested","Published","Running"] : ["Getestet","Veröffentlicht","In Betrieb"]);
+    assert.deepEqual(west.querySelectorAll("code").map(n => n.textContent),[digest,digest,other]);
+    assert.deepEqual(east.querySelectorAll("code").map(n => n.textContent),[digest,digest]);
+    assert.equal(east.querySelector("span").textContent,en ? "Unknown" : "Unbekannt");
+    const text = ["p","h3","h4","strong"].flatMap(s => section.querySelectorAll(s).map(n => n.textContent)).join(" ");
+    for (const part of en ? ["Packaging · Verified","Release publication · Verified","Staging · west · On hold",
+        "Production · east · Unknown","Last observed","Digest mismatch","Valid approval required","Approved by alex",
+        "Deployment · Failed","Deployment · Partial rollout","Rollback · Succeeded","Replaces deployment from"] :
+        ["Paketierung · Bestätigt","Release-Veröffentlichung · Bestätigt","Staging · west · Zurückgestellt",
+        "Produktion · east · Unbekannt","Zuletzt beobachtet","Abweichende Prüfsummen","Gültige Freigabe erforderlich",
+        "Freigegeben von alex","Deployment · Fehlgeschlagen","Deployment · Teilweise ausgerollt","Rollback · Erfolgreich",
+        "Ersetzt Deployment vom"]) assert.ok(text.includes(part),part);
+    assert.doesNotMatch(text,/Publication · Unknown|Veröffentlichung · Unbekannt/);
+    assert.match(section.querySelector("summary").textContent,en ? /Deployment and rollback history/ : /Verlauf von Deployments und Rollbacks/);
+    assert.equal(section.querySelectorAll("button").length,0);
+    const unavailable = { ...staging,running:undefined,approval:undefined,state:"unknown",reasons:["stale"] };
+    const refresh = await show({ artefacts:{ ...artefacts,environments:[unavailable] } });
+    assert.deepEqual(refresh.querySelector(".pr-digests").querySelectorAll("code").map(n => n.textContent),[digest,digest]);
+    assert.equal(refresh.querySelector(".pr-rollouts").querySelectorAll("li").length,3);
+    assert.ok(!refresh.querySelectorAll("p").some(n => n.textContent.includes("alex")));
+    const conflict = await show({ artefacts:{ ...artefacts,publication:"held",reasons:["mismatch"],environments:[] } });
+    const why = conflict.querySelector(".pr-hold").textContent;
+    assert.equal(why,en ? "Release evidence mismatch" : "Release-Nachweise widersprüchlich");
+    const scan = artefacts.at - 3_600_000;
+    const held = { ...artefacts,packaging:"unknown",publication:"unknown",reasons:["vulnerability","provenance"],environments:[] };
+    const scanLabel = en ? "Vulnerability check unverified" : "Schwachstellenprüfung unbestätigt";
+    const proofLabel = en ? "Provenance unverified" : "Herkunft unbestätigt";
+    const delayed = await show({ artefacts:{ ...held,last:{ vulnerability:scan,publication:artefacts.at } } });
+    assert.deepEqual(delayed.querySelectorAll(".pr-hold").map(n => n.textContent),
+      [scanLabel + (en ? " · Last observed " : " · Zuletzt beobachtet ") + new Date(scan).toLocaleString(lang),proofLabel]);
+    const missing = await show({ artefacts:held });
+    assert.deepEqual(missing.querySelectorAll(".pr-hold").map(n => n.textContent),[scanLabel,proofLabel]);
+    assert.equal((await show({ artefacts:{ ...artefacts,commit:head } })).querySelector(".pr-artefacts"),undefined);
+    assert.equal(await show({ restricted:true }),undefined);
+    assert.equal(w.decisions.length,0);
+  }
+});
+
 test("#282 retained PR history distinguishes the merged commit and preserves decisions without a new action", async () => {
   const head = "a".repeat(40), base = "b".repeat(40), old = "c".repeat(40), merge = "d".repeat(40), commit = "e".repeat(40);
   const url = "https://github.com/org/shared/pull/9", at = Date.now();

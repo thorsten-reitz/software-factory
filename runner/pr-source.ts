@@ -7,6 +7,7 @@ import { engineeringDecision, recordTransition } from "./engineering-gates.ts";
 import type { PrHistory } from "./pr-history.ts";
 import { fingerprint } from "./security-action-storage.ts";
 import type { WatchCoverage } from "./transition-policy.ts";
+import type { ArtefactReport } from "./artefact-store.ts";
 
 export type PrSnapshot = {
   context: Context; requirements: string;
@@ -19,6 +20,7 @@ export type PrSnapshot = {
 export type PrSource = Pick<EngineeringHost, "load" | "actor" | "visible" | "decide"> & {
   controls?: EngineeringHost["controls"];
   coverage?(login:string): WatchCoverage | undefined;
+  artefacts?(login:string): ArtefactReport | undefined;
   // Resolve the registered PR and authorised installation. A retained
   // record alone can never authorise a transition.
   read(): PrSnapshot | undefined;
