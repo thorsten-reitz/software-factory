@@ -4,9 +4,10 @@ import assert from "node:assert/strict";
 import { once } from "node:events";
 import { createServer } from "node:http";
 import { test, type TestContext } from "node:test";
+import { DEPLOYMENT_JS } from "../admin/model-deployments-view.ts";
 import { PAGE_CSS, PAGE_JS, pageHtml } from "../admin/page.ts";
 import { ADMIN_TEXT } from "../admin/strings.ts";
-import { parseDeploymentRequest, type DeploymentRequest, type DeploymentView, type Preset } from "./model-deployment-contract.ts";
+import { parseDeploymentRequest, type DeploymentRequest, type DeploymentView, type Preset, type Revision } from "./model-deployment-contract.ts";
 import { browserState, localBrowser, options, reviewControl } from "./workspace-browser-fixture.ts";
 
 const preset: Preset = {
@@ -116,6 +117,48 @@ test("#299 the Admin modal contains a localised, inert Models tab", () => {
   assert.doesNotThrow(() => new Function(PAGE_JS));
   assert.doesNotMatch(PAGE_JS, /innerHTML|insertAdjacentHTML|document\.write/);
 });
+
+// Exercise the served script even on hosts without Chrome. Each synthetic
+// snapshot gets a fresh view. No activation, qualification or POST is made.
+for (const lang of ["en", "de"]) {
+  test("#301 only live evidence can enable activation of a tested Ask-only revision (" + lang + ")", async () => {
+    const summary = { ...preset, id:"ionos", provider:"ionos", model:"mistral-small-24b", operator:"ionos",
+      destination:"ionos-chat", protocol:"chat-completions", effort:false };
+    const render = async (patch: Partial<Revision>) => {
+      const draft: Revision = { summary, selection:{ preset:summary.id, maxOutputTokens:2048 },
+        revision:"a".repeat(64), status:"tested", consent:"b".repeat(64), ask:"tested", edit:"unavailable",
+        preview:["Cite one synthetic passage."], ...patch };
+      const view: DeploymentView = { presets:[summary], rejected:0, preview:["Unrelated edit test"],
+        deployments:[{ deploymentId:"east", expected:"c".repeat(64), draft }] };
+      const ids = new Set<string>(), text: string[] = [];
+      const el = (_tag: string, attrs: { id?: string }, ...children: unknown[]) => {
+        if (attrs.id) ids.add(attrs.id);
+        for (const child of children) if (typeof child === "string") text.push(child);
+        return { dataset:{}, append() {}, replaceChildren() {} };
+      };
+      const ui = new Function("LANG", "el", "window", "document", "sessionGuard", "time", "fetch",
+        DEPLOYMENT_JS + "\nreturn modelDeployments;")(lang, el, new EventTarget(),
+          { getElementById:() => el("section", {}) }, {}, (ms: number) => new Date(ms).toISOString(),
+          async () => Response.json(view));
+      await ui.refresh();
+      assert.ok(ids.has("model-preview"));
+      assert.ok(text.includes("Cite one synthetic passage."));
+      assert.ok(!text.includes("Unrelated edit test"));
+      assert.match(text.join(" "), lang === "en" ? /Only Ask with citations/ : /nur Fragen mit Quellen/);
+      return { activate:ids.has("model-activate"), text:text.join(" ") };
+    };
+    const simulation = await render({ evidenceMode:"test", askUsage:{ calls:6, input:150, output:66, testedAt:1 } });
+    assert.match(simulation.text, /150 \/ 66/);
+    assert.ok(simulation.text.includes(new Date(1).toISOString()));
+    assert.match(simulation.text, lang === "en" ? /Model calls/ : /Modellaufrufe/);
+    assert.equal(simulation.activate,false);
+    assert.match(simulation.text,lang === "en" ? /Live qualification is still required/ : /Live-Prüfung steht noch aus/);
+    assert.equal((await render({})).activate,false);
+    assert.equal((await render({ evidenceMode:"live", ask:"failed" })).activate,false);
+    assert.equal((await render({ evidenceMode:"live", edit:"tested" })).activate,false);
+    assert.equal((await render({ evidenceMode:"live" })).activate,true);
+  });
+}
 
 for (const lang of ["en","de"] as const) for (const theme of ["light","navy"]) {
   test("#299 deployment review at 200% (" + lang + ", " + theme + ")", options, async t => {

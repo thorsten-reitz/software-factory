@@ -84,6 +84,8 @@ export type Config = {
   checkEvidence?: unknown;
   /** Validated only by the Workbench. A broken opt-in must not stop unrelated jobs or local editing. */
   workbenchAssistant?: unknown;
+  /** Explicit host opt-out for Claude Code. Never inferred from a Workbench provider or key. */
+  legacyEngineering?: boolean;
   securityProfiles?: SecurityProfiles;
   /** Host-only deployment restrictions and reviewed infrastructure facts. */
   deploymentEligibility?: { version: 1; file: string };
@@ -340,6 +342,8 @@ export function currentConfig(cfg: Config): Config {
 
 export function loadConfig(path = CONFIG_PATH): Config {
   const c = JSON.parse(readFileSync(path, "utf8"));
+  if (c.legacyEngineering !== undefined && typeof c.legacyEngineering !== "boolean")
+    throw Error("Invalid legacyEngineering configuration");
   if (c.actionHistoryDays !== undefined) historyDays(c.actionHistoryDays);
   if (c.securityProfiles !== undefined) c.securityProfiles = securitySettings(c.securityProfiles);
   if (c.enforcePolicies !== undefined) enforcePolicies(c.enforcePolicies);

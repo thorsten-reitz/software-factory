@@ -23,11 +23,17 @@ const labels = {
     ask: "Ask with citations", edit: "Suggest edits", revision: "Revision", evidence: "Test reference",
     history: "Revision and evidence", expires: "Valid until", made: "Saved", checked: "Tested", enabled: "Activated",
     review: "Review test", payload: "Synthetic test data and limits", test: "Run compatibility test",
+    simulation: "Controlled receiver only. Live qualification is still required.",
+    measured: "Ask completed", calls: "Model calls", askTokens: "Ask tokens (input / output)",
+    askOnly: "Only Ask with citations can be qualified on this deployment.",
     consent: "I authorise this live test at the displayed destination and any charges to the account above.",
     activate: "Activate tested revision", withdraw: "Deactivate", stop: "Stop further calls, including in open sessions?",
     confirm: "Confirm deactivation", next: "Testing never activates a draft. Project approval is still required for use.",
   },
   de: {
+    simulation: "Nur am Testempfänger geprüft. Die Live-Prüfung steht noch aus.",
+    askOnly: "Für diese Bereitstellung sind nur Fragen mit Quellen vorgesehen.",
+    measured: "Fragen abgeschlossen", calls: "Modellaufrufe", askTokens: "Tokens für Fragen (Eingabe / Ausgabe)",
     title: "Modellbereitstellungen für die Workbench", refresh: "Aktualisieren", loading: "Bereitstellungen werden geprüft…",
     denied: "Nur für den Betrieb freigegeben.", offline: "Assistenzdienst nicht erreichbar. Aktualisiere die Ansicht.",
     rejected: "Ungültige oder doppelte Einträge zurückgehalten", pending: "Warte auf den Assistenzdienst…",
@@ -217,6 +223,7 @@ const modelDeployments = (() => {
     const preview = el("div", { class:"model-option" });
     function update(selection) {
       const p = chosen();
+      tokens.min = p.provider === "ionos" ? "256" : "1";
       tokens.max = String(p.maxOutputTokens);
       tokens.value = selection?.maxOutputTokens ?? p.maxOutputTokens;
       effortField.hidden = !p.effort;
@@ -259,6 +266,8 @@ const modelDeployments = (() => {
     const request = (action, fields = {}) => submit({ action, requestId:crypto.randomUUID(), deploymentId, expected, ...fields });
     const stamp = event => event && event.actor + " · " + time(event.at);
     const { status, summary, selection, testRef, consent } = revision;
+    const askOnly = summary.provider === "ionos";
+    const payload = askOnly ? revision.preview ?? [] : view.preview;
     const tone = ["active","tested"].includes(status) ? "ok" : ["unavailable","failed"].includes(status) ? "warn" : "muted";
     const actions = el("div", { class:"row" });
     const panel = el("article", { class:"tile", "data-version":draft ? "draft" : "active", "data-status":status },
@@ -266,14 +275,20 @@ const modelDeployments = (() => {
       description(summary, selection),
       facts([[x.ask, x[revision.ask]], [x.edit, x[revision.edit]], [x.expires, revision.expiresAt && time(revision.expiresAt)]]),
       el("details", {}, el("summary", {}, x.history), facts([[x.revision, revision.revision], [x.evidence, testRef],
+        [x.measured, revision.askUsage && time(revision.askUsage.testedAt)],
+        [x.calls, revision.askUsage?.calls],
+        [x.askTokens, revision.askUsage && revision.askUsage.input + " / " + revision.askUsage.output],
         [x.made, stamp(revision.saved)], [x.checked, stamp(revision.tested)], [x.enabled, stamp(revision.activated)]])),
       actions);
+    if (askOnly) panel.append(el("p", {}, x.askOnly));
+    if (revision.evidenceMode === "test") panel.append(el("p", { class:"warn" }, x.simulation));
     if (view.presets.length) actions.append(button(draft ? "model-edit" : "model-copy", draft ? x.change : x.copy, () => edit(entry, revision)));
     if (draft) {
       if (!consent && status !== "testing") panel.append(el("p", { class:"warn" }, x.blocked));
-      if (consent && status === "tested" && revision.ask === "tested" && revision.edit === "tested")
+      if (consent && status === "tested" && revision.ask === "tested" &&
+          (askOnly ? revision.edit === "unavailable" && revision.evidenceMode === "live" : revision.edit === "tested"))
         actions.append(button("model-activate", x.activate, () => request("activate"), "primary"));
-      if (consent && view.preview.length) {
+      if (consent && payload.length) {
         const run = button("model-test", x.test, () => {
           if (check.checked) request("test", { consent });
         }, "primary");
@@ -281,7 +296,7 @@ const modelDeployments = (() => {
         const check = el("input", { id:"model-consent", type:"checkbox", autocomplete:"off",
           onchange:() => { run.disabled = !check.checked; } });
         panel.append(el("details", { id:"model-preview", class:"model-option" }, el("summary", {}, x.review),
-          el("h4", {}, x.payload), view.preview.map(line => el("p", { class:"model-test", lang:"en" }, line)),
+          el("h4", {}, x.payload), payload.map(line => el("p", { class:"model-test", lang:"en" }, line)),
           facts([[x.target, x[summary.deployment] + " · " + summary.target], [x.destination, summary.destination],
             [x.payer, summary.accountLabel], [x.tokens, selection.maxOutputTokens]]),
           el("label", { class:"model-consent" }, check, " ", x.consent), el("div", { class:"row" }, run)));

@@ -64,7 +64,9 @@ export function conversationFixture(t?: TestContext, interrupt = false, pilot?: 
   };
 
   const sessions = new Map<string, SessionHost>();
-  const settings = { driver: pilot ? "messages" : "recording", provider: session.provider, model: session.model, effort: "normal" };
+  const ionos = pilot && session.provider === "ionos";
+  const settings = { driver: ionos ? "chat-completions" : pilot ? "messages" : "recording",
+    provider: session.provider, model: session.model, effort: "normal" };
   const alternate = { ...x.provider, registration: { ...x.provider.registration, model: "review-model", revision: "review-v2" } };
   const alternateAdapter = modelAdapter(() => alternate);
   const variant = { model: alternate.registration.model, catalogueDigest: fingerprint(alternateAdapter.catalogue()) };
@@ -73,6 +75,7 @@ export function conversationFixture(t?: TestContext, interrupt = false, pilot?: 
   const parents = new Map<string, string>();
   const alternatives = pilot ? [] : [{ source: alternateSource, settings: { ...settings, model: variant.model, effort: "high" } }];
   const restart = () => conversationWorker({
+    ...(ionos && { actions: ["ask" as const] }),
     mode: pilot?.mode ?? "test", source: host.source, policy, limits: task.limits, tools: task.tools,
     settings, alternatives: () => alternatives,
     release: (_, task) => !pilot && task.input.selection === roadDraft,

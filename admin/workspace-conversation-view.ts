@@ -366,6 +366,8 @@ export const CONVERSATION_JS = `
         permission,
         personal,
         offer: () => choices && choice?.id,
+        hideEdits: () => enabled() && (choice ? choice.provider === "ionos" :
+          choices?.every(o => o.provider === "ionos")),
         blocked: action => !choice || choose && picker.value !== choice.id ||
           choice.actions && !choice.actions.includes(action) ||
           personal() && (!consent.checked || approved !== scopeKey()) ||
@@ -376,7 +378,7 @@ export const CONVERSATION_JS = `
           consent.disabled = !selection || !prompt.value.trim() || expired();
           updateLimits();
           warning.hidden = !expired();
-          prompt.setAttribute("aria-describedby", [preview.id, audience.id, "assistant-selection",
+          prompt.setAttribute("aria-describedby", [preview.id, audience.id, behaviour.id, "assistant-selection",
             enabled() && notice.id].filter(Boolean).join(" "));
           shorter.hidden = !tooLong();
           const text = enabled() && selection ? selection : x.select;

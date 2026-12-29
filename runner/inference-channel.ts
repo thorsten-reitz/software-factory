@@ -54,7 +54,7 @@ export async function serveInferenceChannel(load: () => Config, vault: Pick<Infe
     async function reply(request: Request) {
       const { action, scope, submission, id } = request;
       // No unattended dispatch adapter is installed on this channel.
-      if (scope.job || !["resolve", "exhaust"].includes(action)) return;
+      if (scope.provider !== "anthropic" || scope.job || !["resolve", "exhaust"].includes(action)) return;
       const check = () => resolveAccount(load(), readAccounts(options.file ?? accountsFile),
         scope, id, submission, (options.now ?? Date.now)());
       const grant = check();

@@ -15,3 +15,7 @@ export const prompts = Object.freeze([
     'at [0,16) with a specific distance criterion and "Check connectivity." at [17,36) with a graph test.',
 ]);
 export const maxMeasurementCalls = 16;
+// The IONOS qualification stops after the three cited Ask turns. Preserve
+// the same synthetic selection and guides for comparison with #292.
+export const askPrompts = Object.freeze(prompts.slice(0, 3));
+export const maxAskCalls = 4 * askPrompts.length;

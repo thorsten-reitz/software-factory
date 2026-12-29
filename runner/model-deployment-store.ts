@@ -3,13 +3,13 @@
 // losing a withdrawal or a claimed test cannot restore an old offer.
 import type { Config } from "./config.ts";
 import type { DeploymentRequest, DeploymentView, Preset, Selection } from "./model-deployment-contract.ts";
-import type { Qualification } from "./workbench-registration.ts";
+import type { ReviewedTest } from "./workbench-registration.ts";
 import { sessionStore, supervisedSession } from "./workbench-session-store.ts";
 
 type Decision = { actor: string; at: number; requestId: string };
 export type Draft = {
   selection: Selection; summary: Preset; saved: Decision; binding: string; candidate: string;
-  test?: Decision & { measurement?: Qualification };
+  test?: Decision & { measurement?: ReviewedTest };
 };
 export type Activation = Draft & { activated: Decision };
 export type Row = {

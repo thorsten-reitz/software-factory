@@ -44,6 +44,7 @@ test("#299 preview is inert and matches the measured synthetic inputs and witnes
   assert.ok(measurementPreview().length > 0);
   assert.equal(posts.length, 0);
   const result = await measureDeployment(adapter, candidate, () => true);
+  assert.equal(result.suite, "workbench-live/v1");
   assert.equal(result.candidate, candidate);
   assert.equal(posts.length, 8);
   assert.deepEqual([result.ask.input, result.ask.output, result.edit.input, result.edit.output], [210, 120, 70, 40]);

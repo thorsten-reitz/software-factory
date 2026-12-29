@@ -13,12 +13,22 @@ function summaries({ models, reason, rejected }: ReturnType<ReturnType<typeof in
 
 async function main() {
   const [mode, file, candidate, marker, ...extra] = process.argv.slice(2);
-  if ((mode === "--active" || mode === "--eligibility") && file === undefined) {
+  if (["--active", "--eligibility", "--account-targets"].includes(mode) && file === undefined) {
     // Owner review must see the service's actual active revisions, including
     // withdrawals. Never read a client-supplied path or export a draft.
     const { deploymentRegistry } = await import("../runner/model-deployments.ts");
     const { fundedModels } = await import("../runner/inference-funding.ts");
     const registry = deploymentRegistry({ load: loadConfig, file: "/etc/software-factory/assistant/models.json" });
+    if (mode === "--account-targets") {
+      const base = registry.models();
+      const { reason, rejected } = summaries(base);
+      const targets = base.models.filter(m => m.catalogue.provider === "ionos").map(m => {
+        const { revision, deployment, target, provider, model, routes } = m.catalogue;
+        return { id: m.account, label: m.accountLabel, version: m.accountRevision, deploymentId: m.deploymentId,
+          registration: revision, deployment, target, provider, model, ...routes.model };
+      });
+      return { reason, rejected, targets };
+    }
     const snapshot = fundedModels(loadConfig, registry.models)();
     if (mode === "--eligibility") {
       const { workbenchTargets } = await import("../runner/workbench-eligibility.ts");

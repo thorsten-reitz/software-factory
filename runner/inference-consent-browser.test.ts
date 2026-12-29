@@ -9,7 +9,7 @@ import { conversationClient } from "./workbench-conversation-client.ts";
 import { conversationFixture, roadDraft } from "./workbench-conversation-fixture.ts";
 import { browserState, documentState, editor, localBrowser, openWorkbench, options, reviewControl } from "./workspace-browser-fixture.ts";
 
-async function fixture(t: TestContext) {
+async function fixture(t: TestContext, ionos = false) {
   const x = conversationFixture(t), handler = x.handler();
   await x.worker.tick();
   await conversationClient(x).save(roadDraft);
@@ -28,7 +28,11 @@ async function fixture(t: TestContext) {
       const data = await response.json(), { live } = data;
       const { provider, model, limits, audience, sources } = live;
       const expires = Date.now() + 120000;
-      const offers = ["personal", "project"].map((ownerType, i) => ({
+      const offers = ionos ? [{
+        id: "c".repeat(64), account: "OFF pilot", actions: ["ask"], provider: "ionos",
+        model: "mistral-small-24b", destination: "ionos-chat", limits, audience, sources, expires,
+        billing: { ownerType: "project", projects: ["off-engine"], expiresAt: expires },
+      }] : ["personal", "project"].map((ownerType, i) => ({
         id: (i ? "b" : "a").repeat(64), account: i ? "OFF team" : "My OFF key",
         actions: [i ? "edit" : "ask"],
         provider, model, limits, audience, destination: audience[1], sources, expires,
@@ -53,6 +57,47 @@ async function fixture(t: TestContext) {
 }
 
 for (const [lang, theme] of [["en", "light"], ["de", "navy"], ["en", "navy"], ["de", "light"]] as const) {
+  test("#301 IONOS Ask and separate local edit controls at 200% (" + lang + ", " + theme + ")", options, async t => {
+    const { page, requests } = await fixture(t, true);
+    const { evaluate, wait, tabTo, click, choose, insertText } = page;
+    const keyboard = theme === "navy", focus = keyboard ? tabTo : click;
+    const offer = "c".repeat(64);
+    await openWorkbench(page, "engine/issue/42", lang, theme, keyboard, "off-engine");
+    await wait(documentState("saved"));
+    await wait(".assistant-mode:enabled");
+    await focus(editor);
+    await evaluate("document.activeElement.select()");
+    await choose(".assistant-mode", "live");
+    await wait(".assistant-edit[hidden]:disabled");
+    await choose(".assistant-offer", offer);
+    await wait(".assistant-scope[open] .assistant-allowedActions");
+    const text = (key: string) => evaluate('document.querySelector(".assistant-' + key + '").textContent');
+    assert.equal(await text("allowedActions"), lang === "en" ? "Ask" : "Fragen");
+    assert.equal(await text("behaviour"), conversationLabels[lang].askOnly);
+    assert.equal(await text("destination"), "ionos-chat");
+    await focus(".assistant-prompt:enabled");
+    assert.match(await evaluate('document.activeElement.getAttribute("aria-describedby")'), /assistant-behaviour/);
+    await insertText("Which source?");
+    await wait(".assistant-ask:enabled");
+    assert.equal(await evaluate('document.querySelector(".assistant-edit").getClientRects().length'), 0);
+    await tabTo(".assistant-mode", true);
+    await choose(".assistant-mode", "local");
+    await focus(".assistant-prompt:enabled");
+    assert.equal(await evaluate("document.activeElement.value"), "");
+    await insertText("Local suggestion");
+    await wait(".assistant-edit:not([hidden]):enabled");
+    await tabTo(".assistant-mode", true);
+    await choose(".assistant-mode", "live");
+    await wait(".assistant-edit[hidden]:disabled");
+    assert.equal(await evaluate('document.querySelector(".assistant-prompt").value'), "Which source?");
+    assert.deepEqual(requests, []);
+    await reviewControl(page, keyboard)(".assistant-ask:enabled");
+    await wait('.assistant-status[data-state="error"]');
+    assert.equal(requests.length, 1);
+    assert.deepEqual(requests[0], { action: "ask", requestId: requests[0].requestId, personal: undefined, offer });
+    assert.doesNotMatch(await evaluate(browserState), /OFF pilot|Which source\?|Local suggestion/);
+  });
+
   test("#300 #302 approve only the selected personal action at 200% (" + lang + ", " + theme + ")", options, async t => {
     const { page, requests } = await fixture(t);
     const { evaluate, wait, tabTo, click, choose, insertText } = page;
