@@ -172,6 +172,13 @@ export function validMessagesKey(key: string, port?: number) {
   return port === undefined ? /^sk-ant-[a-zA-Z0-9_-]{16,500}$/.test(key) : bounded(port, 65535) && key === loopbackKey;
 }
 
+// An account can replace only the direct API credential. There is no
+// configurable destination, native sign-in token or redirect on this path.
+export function accountSender(key: string, name: string, limits: ModelLimits) {
+  if (/^sk-ant-api03-[a-zA-Z0-9_-]{16,480}$/.test(key) && (name === model || name === "claude-haiku-5-5"))
+    return transport(endpoint, key, name, limits);
+}
+
 // Bind the exact adapter, including answer formats and effective limits.
 // Only the synthetic credential can be sent to a controlled receiver.
 export function installedAnthropic(profile: Connection, key: string, port?: number) {

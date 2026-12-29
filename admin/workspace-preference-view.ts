@@ -1,6 +1,7 @@
 export const preferenceLabels = {
   en: {
     title: "Preferences", close: "Done", account: "My account", item: "This item",
+    manageKey: "Manage my Anthropic API key (new tab)",
     personal: "My account", temporary: "This tab", page: "This view", organisation: "Organisation", offering: "Primary offering",
     project: "Project", language: "Language", theme: "Theme", order: "Queue order", view: "Opening view",
     en: "English", de: "Deutsch", light: "Light", navy: "Navy", oldest: "Oldest first", newest: "Newest first",
@@ -18,6 +19,7 @@ export const preferenceLabels = {
   },
   de: {
     title: "Einstellungen", close: "Fertig", account: "Mein Konto", item: "Diese Aufgabe",
+    manageKey: "Meinen Anthropic-API-Schlüssel verwalten (neuer Tab)",
     personal: "Mein Konto", temporary: "Dieser Tab", page: "Diese Ansicht", organisation: "Organisation", offering: "Primäres Angebot",
     project: "Projekt", language: "Sprache", theme: "Design", order: "Reihenfolge", view: "Startansicht",
     en: "English", de: "Deutsch", light: "Hell", navy: "Navy", oldest: "Älteste zuerst", newest: "Neueste zuerst",
@@ -214,6 +216,13 @@ window.workspacePreferences = (() => {
           group.append(button(t.reapply + " · " + (retry === null ? t.reset : t[retry]), () => apply(retry)));
         }
         content.append(group);
+      }
+      if (!local && snapshot.inferenceCredentials) {
+        const link = create("a", t.manageKey);
+        link.href = "/credentials/?" + new URLSearchParams({lang:mode.language, theme:mode.theme});
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        content.append(link);
       }
       if (focus) document.getElementById("preference-" + focus)?.focus();
     }

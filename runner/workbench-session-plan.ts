@@ -69,7 +69,7 @@ export type State = {
   status: "ready" | "running" | "review" | "held" | "stopped" | "confirmed" | "interrupted";
   reason: Reason; pending?: Pending; steps: Step[];
   attempts?: number; sent?: boolean; controlled?: boolean;
-  attribution?: { deploymentId: string; account: string };
+  attribution?: ReturnType<SessionHost["adapter"]["attribution"]>;
 };
 
 // The first attempt retains the original identity for old checkpoints. A

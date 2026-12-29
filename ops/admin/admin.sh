@@ -44,6 +44,7 @@ set_secret() {
 }
 conf() { jq -r "$1 // empty" "$CONFIG" 2>/dev/null || true; }
 admin_port() { local p; p=$(conf '.admin.port'); echo "${p:-4190}"; }
+credentials_enabled() { [ "$(conf '.admin.inferenceCredentials == true')" = true ]; }
 
 check_config() {
   local d users id
@@ -118,6 +119,7 @@ OAUTH2_PROXY_GITHUB_USERS=$users
 OAUTH2_PROXY_SCOPE=user:email read:org
 OAUTH2_PROXY_SKIP_PROVIDER_BUTTON=true
 OAUTH2_PROXY_PASS_USER_HEADERS=true
+OAUTH2_PROXY_SET_XAUTHREQUEST=$(if credentials_enabled; then echo true; else echo false; fi)
 OAUTH2_PROXY_SHOW_DEBUG_ON_ERROR=false
 EOF
   install -m 600 "$tmp" "$PROXY_ENV"; rm -f "$tmp"
@@ -131,15 +133,41 @@ EOF
   echo "  ✓ oauth2-proxy $PROXY_IMAGE (127.0.0.1:$PROXY_PORT, Konsole: $(conf '.admin.users | join(", ")'))"
 }
 
+# Auch nach dem Abschalten darf ein noch offener Tab keinen Schlüssel an Admin schicken.
+credentials_route() {
+  if ! credentials_enabled; then
+    echo 'respond /credentials/* 404'
+    return
+  fi
+  cat <<EOF
+route /credentials/* {
+    request_header -X-Forwarded-User
+    request_header -X-Auth-Request-User
+    forward_auth 127.0.0.1:$PROXY_PORT {
+        uri /oauth2/auth
+        copy_headers X-Auth-Request-User>X-Forwarded-User
+    }
+    reverse_proxy unix//etc/caddy/sites.d/credentials/web.sock {
+        header_up -Cookie
+        header_up -Authorization
+    }
+}
+EOF
+}
+
 # Caddy-Site für sites.d. Die Factory bindet sie beim nächsten Durchlauf ein (sf-caddy, Ports 80/443).
 write_site() {
   local d; d=$(conf '.admin.domain')
   install -d -m 755 "$CONF_DIR/sites.d"
+  if credentials_enabled; then
+    install -d -m 700 -o root -g root "$CONF_DIR/sites.d/credentials"
+  fi
   local tmp; tmp=$(mktemp)
   cat > "$tmp" <<EOF
 # Admin-Seite der Factory. Erzeugt von ops/admin/admin.sh, nicht von Hand ändern.
 $d {
 	encode zstd gzip
+	$(credentials_route)
 	reverse_proxy 127.0.0.1:$PROXY_PORT {
 		# Login-Header setzt allein oauth2-proxy, nie der Browser
 		header_up -X-Forwarded-User

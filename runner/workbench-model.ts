@@ -53,7 +53,9 @@ export type ModelHost = Omit<ActionHost, "control" | "lineage" | "receive"> & {
 export type ModelProvider = {
   registration: NonNullable<ReturnType<AssistantCatalogue>>;
   limits: ModelLimits; tools: ModelTool[];
-  attribution?: { deploymentId: string; account: string };
+  attribution?: { deploymentId: string; account: string;
+    funding?: { reference: string; version: string; ownerType: string; expiresAt: number; consent: boolean } };
+  acquire?: (signal: AbortSignal) => Promise<ModelProvider["send"] | undefined>;
   encode: (messages: Message[], tools: ModelTool[], response?: ModelInput["response"]) => string;
   send: (body: Uint8Array, tools: ModelTool[], signal: AbortSignal, text: (value: string) => void) =>
     Promise<{ result: ModelResult; providerRef?: string } | { error: Failure }>;
@@ -164,6 +166,13 @@ export function modelAdapter(resolve: () => ModelProvider | undefined) {
         const stop = signal ? AbortSignal.any([signal, expired]) : expired;
         const interrupted = () => signal?.aborted ? "cancelled" as const :
           expired.aborted || performance.now() - start >= timeout ? "timeout" as const : undefined;
+        // An inspected review or denial never resolves a key. Dispatch still
+        // repeats the full claim and synchronous checks after the async read.
+        let sender: ModelProvider["send"] | undefined;
+        if (provider.acquire && check.inspect(key).status === "allow") {
+          sender = await provider.acquire(stop);
+          if (!sender) return finish(unavailable());
+        }
         const action = await service(async (record, tools) => {
           // Synchronous handoff following verifyIntent. Never reconstruct a
           // different body here or let a caller replace the receiver.
@@ -171,9 +180,11 @@ export function modelAdapter(resolve: () => ModelProvider | undefined) {
           if (!current || fingerprint(current.registration) !== pin || host.beforeSend && !host.beforeSend()) return "stopped";
           const before = interrupted();
           if (before) { received = { type: before, uncertain: false }; return "stopped"; }
+          const send = current.acquire ? sender : current.send;
+          if (!send || !!provider.acquire !== !!current.acquire) return "stopped";
           sent = record;
           attempted = true;
-          const response = current.send(record.payload, tools, stop, text => {
+          const response = send(record.payload, tools, stop, text => {
             if (!interrupted()) emit({ type: "text", text });
           });
           // The adapter owns the request now. A third-party acceptance or

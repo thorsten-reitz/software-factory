@@ -206,7 +206,7 @@ export async function assistantRequest(current: Current, req: Request, params: U
           remaining: channel.current?.saved?.value.remaining,
           ...((!pending || channel.newQuestion) && { offers: choices.map(({ id, offer: o, answer, account }) => ({
             id, provider: o.provider, model: o.model, destination: o.audience[1], audience: o.audience,
-            limits: o.limits, expires: o.expires, sources: o.sources, decision: answer, account,
+            limits: o.limits, expires: o.expires, sources: o.sources, decision: answer, account, billing: o.billing,
           })) }),
         };
         return { ...details, ...installed, private: true, token: csrfToken(liveKey(), login),
@@ -243,7 +243,11 @@ export async function assistantRequest(current: Current, req: Request, params: U
           const stale = !currentTurn(turn);
           const { head, pins, policy, hunks, live, ...summary } = turn;
           const { authority, session, ...details } = live ?? {};
-          return { ...summary, ...(live && { live: details }), stale,
+          // A completed turn belongs to its original approved payer even
+          // when the contributor selects a different account next time.
+          const payer = live && choices.find(c => c.offer.authority === authority && c.offer.billing);
+          return { ...summary, ...(live && { live: { ...details,
+            ...(payer && { account: payer.account, ownerType: payer.offer.billing!.ownerType }) } }), stale,
             hunks: stale ? hunks.map(({ before, after, ...rest }) => rest) : hunks };
         }),
       } };
@@ -334,13 +338,16 @@ export async function assistantRequest(current: Current, req: Request, params: U
         if (doc.text.slice(input.start, input.end) !== input.selection) return response(true);
         beforeCommit(original);
         const channel = thread.inbox()!;
+        const optIn = req.headers.get("x-workbench-personal");
+        if (thread.offer?.billing?.ownerType === "personal" ? optIn !== input.requestId : optIn !== null)
+          return denied();
         if (channel.current && !channel.newQuestion && channel.current.change.requestId !== input.requestId)
           return response(true);
         // Per-model inboxes cannot detect the same request ID used on another
         // deployment after a lost reply. Bind it once before queuing any text.
         if (sources.installed && !conversationSlot(cfg, fingerprint(["workbench-offer/v1", id]))
           .submit(fingerprint([request, thread.offer!.authority, channel.retry]))) return response(true);
-        return response(!channel.submit(input));
+        return response(!channel.submit(input, optIn));
       }
       event = { ...receipt, projects: original, message: proposal(item, pins, doc, input, id, reply),
         ...(run?.evidence && { execution: run.evidence }) };
