@@ -43,10 +43,17 @@ test("#288 a read failure during handover is distinct from restricted access and
   await wait("[data-guide-handover]");
   await evaluate(`(() => {
     const send = window.fetch.bind(window);
-    const errors = [503,403];
-    window.fetch = (url,options) => String(url).startsWith("/workspace/rehearsals?run=") && errors.length
-      ? Promise.resolve(new Response(null,{status:errors.shift()})) : send(url,options);
+    const errors = [503,null,503,403];
+    window.fetch = async (url,options) => {
+      const status = String(url).startsWith("/workspace/rehearsals?run=") && errors.shift();
+      return status ? new Response(null,{status}) : send(url,options);
+    };
   })()`);
+  // The background poll may time out while the worker is busy. The handover
+  // must resume without needing someone to press Refresh.
+  await wait("[data-run=retry]");
+  assert.match(await evaluate('document.querySelector("#rehearsal").innerText'),/Checking again automatically/);
+  await wait("[data-guide-handover]");
   await click("#rehearsal [data-run=refresh]");
   await wait("[data-run=retry]");
   const text = () => evaluate('document.querySelector("#rehearsal").innerText');
@@ -151,7 +158,16 @@ for (const [language,theme,mode] of [["en","light","normal"],["de","navy","lost"
     await reviewer.navigate(keyboard ? owner.otherUrl+suffix : handoff.href);
     assert.equal(await reviewer.evaluate(zoom),"32px");
     if (keyboard) await use(open);
-    await reviewer.wait("[data-guide=review]",60000);
+    try { await reviewer.wait("[data-guide=review]",60000); }
+    catch (error) {
+      const status = await reviewer.evaluate(`({
+        step:document.querySelector("[data-guide]")?.dataset.guide,
+        retry:!!document.querySelector("[data-run=retry]"),
+        manual:!!document.querySelector("[data-run=retry][data-manual]"),
+        open:document.querySelector("#rehearsal")?.open
+      })`);
+      throw Error("Reviewer did not receive the handover "+JSON.stringify(status),{cause:error});
+    }
     assert.equal(await reviewer.evaluate(timing),"review");
     assert.equal(await reviewer.evaluate('document.querySelectorAll("[data-answer]").length'),4);
     assert.equal(await reviewer.evaluate('document.querySelectorAll("[data-edit] ins").length'),2);

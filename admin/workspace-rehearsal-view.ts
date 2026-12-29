@@ -76,6 +76,7 @@ ${GUIDED_EFFORT_JS}
   const checkRequest = l("Check request status","Anfragestatus prüfen");
   const disconnected = l("Could not load the current status. Reconnect to see who acts next.",
     "Der aktuelle Stand konnte nicht geladen werden. Stelle die Verbindung wieder her, um den nächsten Schritt zu sehen.");
+  const interrupted = error => typeof error !== "number" || error === 0 || error === 408 || error >= 500;
   const recording = l("Recording only · no live approval","Nur Aufzeichnung · keine Live-Freigabe");
   const date = at => new Date(at).toLocaleString(de ? "de-DE" : "en-GB");
   const join = (...items) => items.filter(Boolean).join(" · ");
@@ -548,12 +549,22 @@ ${GUIDED_TIMING_JS}
       current = undefined;
       // Only an attempted guided write can lose its acknowledgement. A
       // failed time save happens earlier and prevents dispatch altogether.
-      if (phase === "write" && update.action === "guide" &&
-          (typeof error !== "number" || error === 0 || error === 408 || error >= 500)) {
+      if (phase === "write" && update.action === "guide" && interrupted(error)) {
         return load(run,undefined,false,{requestId:update.operation === "request" ? update.requestId : undefined});
       }
-      panel(title,failureMessage(error,phase,update?.action,recovery));
-      dialog.append(button(recovery ? checkRequest : reloadRun,"retry",() => load(run,undefined,false,recovery)));
+      // A slow worker can outlast a poll. Resume passive observation with a
+      // fresh read, never a write. Keep the explicit status check for a lost
+      // acknowledgement separate so a heartbeat cannot discard its ID.
+      const resume = !recovery && !update && (phase === "display" ||
+        phase === "read" && (interrupted(error) || error === 412));
+      const reconnect = background && resume;
+      panel(title,reconnect ? l("Status update interrupted. Checking again automatically…",
+        "Aktualisierung unterbrochen. Der Stand wird automatisch erneut geprüft…") :
+        failureMessage(error,phase,update?.action,recovery));
+      const retry = button(recovery ? checkRequest : reloadRun,"retry",() => load(run,undefined,false,recovery));
+      if (!resume) retry.dataset.manual = "";
+      dialog.append(retry);
+      if (reconnect) timer = setTimeout(() => { if (live()) load(run); },3000);
       directory();
     } finally {
       if (seq === sequence) loadingRun = false;
@@ -602,7 +613,7 @@ ${GUIDED_TIMING_JS}
     suspended = false;
     directory();
     // A session heartbeat must not replace an unresolved status check.
-    if (saved() && !loadingRun && !dialog.querySelector("[data-run=retry]")) load(saved(),undefined,!!current);
+    if (saved() && !loadingRun && !dialog.querySelector("[data-run=retry][data-manual]")) load(saved(),undefined,!!current);
     else if (selection && !dialog.open) directory(selection.project,selection.delivery);
   });
   directory();
