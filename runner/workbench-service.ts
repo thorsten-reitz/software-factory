@@ -1,5 +1,5 @@
 // The installed assistant has no runner loop, GitHub client, job environment
-// or command RPC. Only its own poller may consume the existing inbox.
+// or command RPC. Only its own poller may consume the request inboxes.
 import { randomUUID } from "node:crypto";
 import { lstatSync } from "node:fs";
 import { createServer } from "node:net";
@@ -7,12 +7,14 @@ import { join } from "node:path";
 import { workspacePrincipal } from "../admin/workspace-access.ts";
 import { regular } from "./archive-files.ts";
 import { currentConfig, loadConfig, type Config } from "./config.ts";
+import { deploymentInbox } from "./model-deployment-inbox.ts";
+import type { DeploymentRegistry } from "./model-deployments.ts";
 import { fingerprint } from "./security-action-storage.ts";
 import { checkIssue, issueSocket, socketPath, type Available, type Metadata, type OperatorStatus, type Query } from "./workbench-bridge.ts";
 import { conversationInbox } from "./workbench-conversation.ts";
 import { conversationWorker, type Registration } from "./workbench-conversation-worker.ts";
 import { installedHost, type InstalledProfile } from "./workbench-installed-host.ts";
-import { installedModels, type RegisteredModel } from "./workbench-registration.ts";
+import type { installedModels, RegisteredModel } from "./workbench-registration.ts";
 import { assistanceStatus } from "./workbench-routing.ts";
 import { installedUsage } from "./workbench-session-store.ts";
 
@@ -22,6 +24,7 @@ const modelsFile = join(directory, "models.json");
 type Worker = ReturnType<typeof conversationWorker>;
 type Options = {
   load: () => Config; models: ReturnType<typeof installedModels>; profiles: string; reader?: string;
+  registry?: DeploymentRegistry;
 };
 type Entry = { worker: Worker; model: RegisteredModel; repo: string; actor: string };
 
@@ -60,6 +63,7 @@ function project(cfg: Config, { worker, model }: Entry): Available | undefined {
 
 export function assistantService(options: Options) {
   const { load, models } = options;
+  const deployments = options.registry && deploymentInbox(load, options.registry);
   // A stale, unclaimed request must not cross a restart or reactivation.
   const generations = new Map<string, string>();
   let running = false, draining = false, lastError: string | undefined;
@@ -106,7 +110,11 @@ export function assistantService(options: Options) {
     }
     return result(entries.length ? "ready" : "policy", rejected);
   }
-  function response(query: Query): Metadata | OperatorStatus {
+  function response(query: Query) {
+    if (query.kind === "deployments") {
+      if (Object.keys(query).some(k => !["kind", "actor", "requestId"].includes(k))) return;
+      return deployments?.view(query.actor, query.requestId);
+    }
     if (query.kind === "status") {
       const { cfg, entries, reason, rejected } = inventory();
       const offered = new Map<string, RegisteredModel>();
@@ -115,7 +123,8 @@ export function assistantService(options: Options) {
       }
       const enabled = offered.size > 0;
       const status: OperatorStatus = { enabled, reason: !enabled && reason === "ready" ? "policy" : reason,
-        models: [...offered.values()].map(({ catalogue, accountLabel }) => ({ model: catalogue.model, accountLabel })),
+        models: [...offered.values()].map(({ catalogue, accountLabel, deploymentId }) =>
+          ({ model: catalogue.model, accountLabel, deploymentId, revision: catalogue.revision })),
         held: held.size, lastError, rejected };
       try { status.usage = installedUsage(cfg); } catch { status.lastError = "unavailable"; }
       return status;
@@ -144,7 +153,11 @@ export function assistantService(options: Options) {
   }
 
   async function tick() {
-    if (running || draining) return;
+    if (draining) return;
+    // A model call can be in flight for many polls. Process withdrawals
+    // independently, before a worker claims another request.
+    try { deployments?.tick(); } catch { lastError = "unavailable"; }
+    if (running) return;
     running = true;
     try {
       const { entries, cfg } = inventory();
@@ -182,7 +195,7 @@ export function assistantService(options: Options) {
       lastError = "unavailable";
     } finally { running = false; }
   }
-  return { tick, response, drain() { draining = true; } };
+  return { tick, response, drain() { draining = true; options.registry?.drain?.(); } };
 }
 
 // RuntimeDirectory is 0700 and created afresh by systemd. A second instance
@@ -199,9 +212,9 @@ export async function serveAssistant(service: ReturnType<typeof assistantService
       socket.removeAllListeners("data");
       try {
         const query = JSON.parse(line);
-        if (!["status", "offers", "reviews"].includes(query.kind)) return socket.destroy();
+        if (!["status", "offers", "reviews", "deployments"].includes(query.kind)) return socket.destroy();
         const out = JSON.stringify(service.response(query));
-        if (Buffer.byteLength(out) < 4 * 1024 * 1024) return socket.end(out + "\n");
+        if (out && Buffer.byteLength(out) < 4 * 1024 * 1024) return socket.end(out + "\n");
       } catch { /* Neither transport errors nor operator input enter logs. */ }
       socket.destroy();
     });
@@ -210,15 +223,16 @@ export async function serveAssistant(service: ReturnType<typeof assistantService
     server.once("error", reject);
     server.listen({ path, exclusive: true }, resolve);
   });
-  await service.tick();
   const timer = setInterval(() => void service.tick(), interval);
+  await service.tick();
   return () => { service.drain(); clearInterval(timer); server.close(); };
 }
 
 if (import.meta.main) {
-  const models = installedModels({ file: modelsFile });
   if (!process.argv[2]) {
-    const stop = await serveAssistant(assistantService({ load: loadConfig, models, profiles: profilesFile }));
+    const { deploymentRegistry } = await import("./model-deployments.ts");
+    const registry = deploymentRegistry({ load: loadConfig, file: modelsFile });
+    const stop = await serveAssistant(assistantService({ load: loadConfig, models: registry.models, profiles: profilesFile, registry }));
     process.once("SIGTERM", stop);
   } else process.exitCode = 1;
 }

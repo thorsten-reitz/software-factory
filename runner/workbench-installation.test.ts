@@ -62,6 +62,11 @@ test("#292 the fenced encrypted recovery point contains sessions and witness, ne
   const stage = join(x.dir, "verification");
   assert.equal(restoreSupervisedBackup(host, point.archive, read, point.reference, stage).status, "held");
   assert.deepEqual(installedUsage({ ...cfg, dataDir: join(stage, "data") }), status.usage);
+  writeFileSync(join(registry, "model-presets.json"), "[]", { mode: 0o600 });
+  const withPresets = captureSupervisedBackup(host, write);
+  const restored = openEnvelope(withPresets.archive, read) as any;
+  assert.ok(restored.snapshot.registry.files.some((f: { path: string }) => f.path === "model-presets.json"));
+  assert.throws(() => restoreSupervisedBackup(host, point.archive, read, point.reference, stage));
   writeFileSync(join(registry, "workbench-api-key"), "unexpected");
   assert.throws(() => captureSupervisedBackup(host, write));
 });

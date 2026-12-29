@@ -1,5 +1,7 @@
 # Qualify an installed Workbench model
 
+For the operator workflow see [Admin > Models](model-deployments.md). This page covers the underlying single-provider file format and the separate CLI measurement. After an Admin activation or withdrawal use `assistant_check --active` for owner review. The `--check FILE` command inspects only that file.
+
 The assistant starts with no offers. Installing the service, preparing a candidate and checking the registry make **no model calls**. This pilot uses the [Messages adapter](../runner/anthropic-model.ts) and its existing host-controlled search, read, citation and edit checks. It has one operator-managed credential. Do not set a Workbench API key in the shell, factory config, runner environment or admin.
 
 ## Prepare one private candidate

@@ -10,6 +10,7 @@
 
 import type { AdminText } from "./strings.ts";
 import { SESSION_JS } from "./session-guard.ts";
+import { DEPLOYMENT_CSS, DEPLOYMENT_JS } from "./model-deployments-view.ts";
 
 export const escapeHtml = (s: string) => s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]!));
 /** JSON in einem <script type="application/json">: "<" maskieren, damit kein </script> den Block beendet */
@@ -46,7 +47,8 @@ export const vars = (t: Record<string, string>) => Object.entries(t).map(([k, v]
 const SEARCH_ICON = `<svg aria-hidden="true" width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-4-4"></path></svg>`;
 
 /** Drilldowns (#85), seit dem Feedback zu v0.2.0 je ein Modal über der Seite: id, Name, Untertitel */
-const DRILLS = [["stats", "stats", "drill_stats"], ["system", "drill_system", "drill_systemSub"], ["watched", "repos", "drill_reposSub"],
+const DRILLS = [["stats", "stats", "drill_stats"], ["system", "drill_system", "drill_systemSub"],
+  ["models", "modelDeployments", "modelDeploymentsSub"], ["watched", "repos", "drill_reposSub"],
   ["log", "log", "drill_logSub"]] as const;
 
 export function pageHtml(t: AdminText, login: string, csrf: string, lang: string, workspace = false, rehearsals = false): string {
@@ -135,6 +137,7 @@ export function pageHtml(t: AdminText, login: string, csrf: string, lang: string
       <section id="unassigned" class="tile" hidden><h3>${h(t.checksUnassignedTitle)}</h3><div class="body"></div></section>
     </div>
   </section>
+  <section id="models" class="drill" hidden></section>
   <section id="watched" class="drill" hidden>
     <div class="tiles repo-tiles">
       <section id="repolist" class="tile"><h3>${h(t.reposList)}</h3><div class="body"></div></section>
@@ -374,6 +377,7 @@ dialog#drill::backdrop { background: var(--scrim, #1A1F2B73); }
 .tile .banner { padding: 4px 0; }
 #workbench-assistant { overflow-wrap: anywhere; }
 #workbench-assistant .body > section { margin-top: 8px; }
+${DEPLOYMENT_CSS}
 .repo-tiles { grid-template-columns: minmax(0, 2fr) minmax(320px, 1fr); }
 @media (max-width: 760px) { .repo-tiles { grid-template-columns: minmax(0, 1fr); } }
 .repo-item { padding: 8px 0; }
@@ -510,7 +514,8 @@ function renderAssistant(a) {
     a.rejected ? el("div", { class: "warn" }, T.assistantRejected + " · " + count(a.rejected)) : null,
     a.lastError ? el("div", { class: "warn" }, T.assistantLast + " · " + reason(a.lastError)) : null,
     a.models?.length ? el("section", {}, el("b", {}, T.assistantModels),
-      a.models.map(m => el("div", {}, el("code", {}, m.model), " · ", m.accountLabel))) : null,
+      a.models.map(m => el("div", {}, el("code", {}, m.model), " · ", m.accountLabel,
+        m.deploymentId && el("details", {}, el("summary", {}, m.deploymentId), el("code", {}, m.revision))))) : null,
     a.usage?.length ? el("section", {}, el("b", {}, T.assistantUsage),
       a.usage.map(u => el("div", {}, el("code", {}, u.model),
         u.unknown && !u.input && !u.output ? null :
@@ -1911,7 +1916,8 @@ function renderBoard(s) {
 // aktualisiert: Rollposition, Entwürfe und die Pause des Logs bleiben.
 const dlg = document.getElementById("drill");
 const dlgBody = document.getElementById("drill-body");
-const DRILL_IDS = ["stats", "system", "watched", "log", "session-export"];
+const DRILL_IDS = ["stats", "system", "models", "watched", "log", "session-export"];
+${DEPLOYMENT_JS}
 let drillOpen = null;
 let drillOpener = null;
 function applyDrill() {
@@ -1950,6 +1956,7 @@ function openDrill(id, opener) {
   const tab = document.querySelector('[data-tab="' + id + '"]');
   if (tab) tab.focus({ preventScroll: true });
   if (id === "stats" && statsFilled) loadStats();
+  if (id === "models") modelDeployments.refresh();
   if (id === "watched" && last) { renderRepoList(last); renderRepos(last); }
 }
 /** Aufräumen nach dem Schließen, gleich auf welchem Weg (Esc, Knopf, daneben); einmal je Öffnen */

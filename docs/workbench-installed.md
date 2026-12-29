@@ -31,6 +31,8 @@ The [private reader](../admin/workspace-issue-check.ts) reopens one issue throug
 
 ## Enable and check
 
+For the [Admin model registry](model-deployments.md) start with empty lists, the reviewed presets and the approved staging opt-in. Qualify and activate the draft in Admin before preparing the issue profile. Keep contributor access held until the independent owner review below is complete.
+
 1. Obtain separate approval for the host, model qualification and spend. The paying operator sets and verifies the applicable provider account or workspace spending limit first. Use the host's secure provisioning process for the encrypted systemd credential `workbench-api-key` in `/etc/credstore.encrypted/`. Keep the key out of factory config, arguments, environment files, registry, shell history, logs, data and backup roots. Only the assistant and its isolated qualification instance receive it. Never reuse an engineering credential.
 2. Follow [qualification and registration](workbench-registration.md). The initial target is `claude-haiku-5-5` with thinking explicitly disabled. Rehearsal #233 cannot qualify it. This pilot uses only direct Anthropic Messages and an operator-owned account. Keep the list empty until measurement and review succeed.
 3. Follow [saved-issue owner review](workbench-installed-authority.md) for the actor, versioned access snapshot, exact issue, classified public or synthetic pins, limits, expiry and model summaries. Use the operator-maintained snapshots only while current. Withdraw access as soon as it changes. Only the contributor's own saved draft can supply selected text. A credential scan can miss confidential information entered by hand. Review this residual risk with owners.

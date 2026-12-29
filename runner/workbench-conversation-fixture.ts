@@ -8,6 +8,7 @@ import { decideFossSession, screeningBinding } from "./foss-assistance.ts";
 import { localPolicy } from "./security-local.ts";
 import { fingerprint } from "./security-action-storage.ts";
 import { modelAdapter } from "./workbench-model.ts";
+import { roadDraft } from "./workbench-pilot-input.ts";
 import { savedConversation } from "./workbench-conversation.ts";
 import { conversationWorker } from "./workbench-conversation-worker.ts";
 import { sessionFixture, type Pilot } from "./workbench-session-fixture.ts";
@@ -15,9 +16,10 @@ import type { SessionHost, SessionTask } from "./workbench-session.ts";
 import { selectionPins } from "./workbench-source-selection.ts";
 import { releaseBinding, workbenchSources } from "./workbench-sources.ts";
 
-export const roadDraft = "Match endpoints. Check connectivity.";
+export { roadDraft };
 type Rehearsal = Pilot & {
   mode: "test" | "live";
+  current: () => boolean;
   eligible: (task: SessionTask) => boolean;
   screen: (task: SessionTask, facts: Parameters<SessionHost["screen"]>[0]) => boolean;
 };
@@ -120,6 +122,9 @@ export function conversationFixture(t?: TestContext, interrupt = false, pilot?: 
           return { ...p, inventory: { ...p.inventory, models: [current.provider + "/" + current.model] } };
         },
         guard(step) {
+          // Rechecked synchronously at the provider handoff, even if a
+          // staging operator revoked consent after screening the request.
+          if (pilot && !pilot.current()) return "restricted";
           if (interrupt && step.operation === "model" && step.sources.length) {
             interrupt = false;
             return "interrupt";

@@ -8,12 +8,12 @@ import { fingerprint } from "./security-action-storage.ts";
 import { a, b, ra, rb } from "./security-adoption-fixture.ts";
 import { digest } from "./security-manifest.ts";
 import type { Handling } from "./security-provenance.ts";
+import { guides } from "./workbench-pilot-input.ts";
 import { selectionPins, type SavedSelection } from "./workbench-source-selection.ts";
 import type { Release, SourceHost, SourcePin, SourcePlan } from "./workbench-source-policy.ts";
 import { releaseBinding, workbenchSources } from "./workbench-sources.ts";
 
-export const endpoint = "Each road endpoint must match a neighbouring endpoint within one metre.";
-export const coverage = "A local match does not establish network-wide connectivity.";
+export { endpoint, coverage } from "./workbench-pilot-input.ts";
 export const explanation = "Endpoint matching checks neighbouring road ends. It does not prove network-wide connectivity.";
 
 export function sourceFixture(t?: TestContext, draft = true, recipient?: string) {
@@ -25,8 +25,8 @@ export function sourceFixture(t?: TestContext, draft = true, recipient?: string)
     revision: fingerprint(["draft", 1]) } : structuredClone(f.item);
   const handling: Handling = { categories: ["public"], obligations: [], destinations: [destination], audiences: [audience] };
   const bodies = new Map([
-    ["ends", "Roads — endpoint checks\n" + endpoint + "\nMore examples follow."],
-    ["coverage", "Limits\n" + coverage + "\nSee also graph traversal."],
+    ["ends", guides.ends],
+    ["coverage", guides.coverage],
     ["road-issue", "Check the crossings at intersections."],
   ]);
   const file = (id: string, path: string, project: string, repo: string): SourcePin => ({

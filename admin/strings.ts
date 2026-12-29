@@ -11,6 +11,8 @@ export const ADMIN_TEXT = {
     // Runner
     runner: "Runner",
     assistantTitle: "Workbench-Assistenz",
+    modelDeployments: "Modelle",
+    modelDeploymentsSub: "Bereitstellungen testen und aktivieren",
     assistantOn: "Aktiv", assistantOff: "Inaktiv", assistantModels: "Angebotene Modelle und Abrechnungskonten",
     assistantUsage: "Erfasste Token je Modell", assistantInput: "Eingabe", assistantOutput: "Ausgabe",
     assistantUnknown: "Aufrufe ohne Verbrauchsmeldung", assistantHeld: "Zurückgehaltene Anfragen",
@@ -789,6 +791,8 @@ export const ADMIN_TEXT = {
     loadError: "Status unavailable: {error}",
     runner: "Runner",
     assistantTitle: "Workbench assistant",
+    modelDeployments: "Models",
+    modelDeploymentsSub: "Test and activate deployments",
     assistantOn: "On", assistantOff: "Off", assistantModels: "Offered models and paying accounts",
     assistantUsage: "Reported tokens by model", assistantInput: "Input", assistantOutput: "Output",
     assistantUnknown: "Calls without usage reports", assistantHeld: "Held requests",

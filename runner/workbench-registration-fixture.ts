@@ -26,7 +26,7 @@ export function syntheticMessages(body: Buffer, options?: { missingUsage?: boole
   const { model, messages, output_config } = JSON.parse(body.toString());
   const { content } = messages.at(-1);
   const { passages } = JSON.parse(typeof content === "string" ? content : content[0].content);
-  const edit = !!output_config.format.schema.properties.hunks;
+  const edit = !!output_config?.format?.schema.properties.hunks;
   const answer = { text: "Local matches do not establish graph connectivity.",
     citations: passages.map((p: { key: string }) => p.key),
     ...(edit ? { hunks: [

@@ -25,11 +25,13 @@ export function offlineHost(load: () => Config, registry: string, stopped: () =>
     const cfg = load();
     if (cfg.agentExecution?.deployment !== "staging" || assistanceStatus(cfg).reason !== "off" || !stopped()) return;
     const names = readdirSync(directory(registry));
-    if (names.some(name => !["models.json", "profiles.json", "owners.json", "candidate.json"].includes(name))) return;
+    if (names.some(name => !["models.json", "profiles.json", "owners.json", "candidate.json", "model-presets.json"].includes(name))) return;
     const bind = (name: string) => digest(regular(join(registry, name), 4 * 1024 * 1024, true).data);
     // These bind public credential versions and reviewed metadata. A
     // recovered model still needs the independently provisioned credential.
-    return { fenced: true, credentials: bind("models.json"), grants: bind("profiles.json"),
+    const models = bind("models.json");
+    const credentials = names.includes("model-presets.json") ? fingerprint([models, bind("model-presets.json")]) : models;
+    return { fenced: true, credentials, grants: bind("profiles.json"),
       policy: fingerprint([cfg.securityProfiles, bind("owners.json")]) };
   } };
 }

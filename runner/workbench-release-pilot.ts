@@ -10,17 +10,12 @@ import { digest } from "./security-manifest.ts";
 import { conversationClient } from "./workbench-conversation-client.ts";
 import { conversationFixture, roadDraft } from "./workbench-conversation-fixture.ts";
 import { corrections, type modelAdapter } from "./workbench-model.ts";
+import { maxMeasurementCalls, prompts } from "./workbench-pilot-input.ts";
 import { measurementAdapter } from "./workbench-registration.ts";
 import { provisionGuides } from "./workbench-release-sources.ts";
 import type { SessionTask } from "./workbench-session.ts";
 
-export const prompts = [
-  'Read resource "ends" with the read tool. What is the local road endpoint criterion? Cite the passage.',
-  'Read resource "coverage". Can a network of two disconnected loops pass local endpoint checks? Cite the limitation.',
-  'Search for the literal "match" in the guides. How could we check connectivity separately? Cite both guides.',
-  'Search for the literal "match" and cite both guides. Suggest exactly two edits. Replace "Match endpoints." ' +
-    'at [0,16) with a specific distance criterion and "Check connectivity." at [17,36) with a graph test.',
-];
+export { prompts };
 const check: (ok: unknown) => asserts ok = ok => { if (!ok) throw Error("Incomplete pilot evidence"); };
 export type PilotReview = {
   instruction: string; answer: string; citations: { label: string; text: string }[];
@@ -43,15 +38,26 @@ export function qualificationPilot(file: string, expected: string) {
   const execution = loadConfig().agentExecution;
   check(execution?.deployment === "staging");
   const adapter = measurementAdapter(file, expected, execution.target);
-  check(adapter.catalogue()?.revision === expected);
-  return pilot("live", adapter, () => {
+  return deploymentPilot(adapter, expected, () => {
     const current = loadConfig().agentExecution;
     return current?.deployment === "staging" && current.target === execution.target;
-  }, 16);
+  });
+}
+
+// Only the trusted service and the approved CLI can supply this adapter.
+// A newly eligible deployment must never take over a measurement in flight.
+export function deploymentPilot(adapter: ReturnType<typeof modelAdapter>, expected: string, current: () => boolean) {
+  const eligible = () => {
+    const entry = adapter.catalogue();
+    return entry?.revision === expected && entry.deployment === "staging" &&
+      entry.routes.model?.audience === "engine-team" && !!adapter.attribution() && current();
+  };
+  check(eligible());
+  return pilot("live", adapter, eligible, maxMeasurementCalls);
 }
 
 function pilot(mode: "live" | "test", adapter: ReturnType<typeof modelAdapter>, current: () => boolean, maxCalls: number) {
-  check(Number.isSafeInteger(maxCalls) && maxCalls > 0 && maxCalls <= 16);
+  check(Number.isSafeInteger(maxCalls) && maxCalls > 0 && maxCalls <= maxMeasurementCalls);
   let step = 0;
   let guides: ReturnType<typeof provisionGuides>;
   const approved = new Map<string, string>();
@@ -59,7 +65,7 @@ function pilot(mode: "live" | "test", adapter: ReturnType<typeof modelAdapter>, 
     current() && step < prompts.length && action === (step === 3 ? "edit" : "ask") && lang === "en" &&
     input.instruction === prompts[step] && input.selection === roadDraft && input.start === 0 && input.end === roadDraft.length;
   const host = conversationFixture(undefined, false, {
-    adapter, mode, eligible,
+    adapter, mode, eligible, current,
     provision(example) {
       // Unlike the deterministic service fixtures use wall time, including
       // while the operator reviews evidence and starts the Legacy issue.

@@ -32,7 +32,7 @@ export function registeredSummary(model: RegisteredModel) {
   return structuredClone({ catalogue, deploymentId, account, accountLabel, settings, tools, parameters });
 }
 
-type Options = { file: string; credentials?: string; port?: number; now?: () => number };
+export type RegistrationOptions = { file: string; credentials?: string; port?: number; now?: () => number };
 type Snapshot = {
   models: RegisteredModel[]; reason: "ready" | "credential" | "registration" | "qualification"; rejected: number;
 };
@@ -117,10 +117,29 @@ export function measurementAdapter(file: string, expected: string, target: strin
   });
 }
 
-function snapshot({ file, credentials, port, now = Date.now }: Options) {
-  type Row = { provider: ModelProvider; deployment: Deployment };
+// Only the assistant may resolve a reviewed transport. Keep key material
+// within this module and its adapter, even during qualification.
+export function reviewedMessages(deployment: Deployment, credentials?: string, port?: number, metadata?: object) {
+  const key = credential(credentials);
+  // The reviewed alias and location fields can also reach the operator
+  // view. Apply the private credential exclusion to the entire projection.
+  const raw = JSON.stringify(metadata ?? {});
+  if (!valid(deployment, key) || raw.includes(key) || raw.includes(digest(key))) return;
+  const provider = installedAnthropic(deployment, key, port);
+  if (!provider) return;
+  provider.attribution = { deploymentId: deployment.deploymentId, account: deployment.account };
+  return {
+    provider,
+    sign: (report: MeasurementReport) => measurementProof(report, key),
+    verify: (q: Qualification, candidate: string, now: number) => qualified(q, candidate, now, key),
+  };
+}
+
+export function legacySnapshot({ file, credentials, port, now = Date.now }: RegistrationOptions) {
+  type Row = { provider: ModelProvider; deployment: Deployment; qualification: Qualification };
   const rows: Row[] = [];
-  const result = (reason: Snapshot["reason"], rejected = 0) => ({ rows, reason, rejected });
+  const ambiguous = new Set<string>();
+  const result = (reason: Snapshot["reason"], rejected = 0) => ({ rows, reason, rejected, ambiguous });
   let entries: (Deployment & { qualification: Qualification })[];
   try { entries = read(file); } catch { return result("registration"); }
   if (!Array.isArray(entries) || !entries.length || entries.length > 8) return result("registration");
@@ -143,17 +162,23 @@ function snapshot({ file, credentials, port, now = Date.now }: Options) {
       const { deploymentId, account } = deployment;
       provider.registration.revision = fingerprint(["installed-messages/v1", candidate, qualification]);
       provider.attribution = { deploymentId, account };
-      candidates.push({ provider, deployment });
+      candidates.push({ provider, deployment, qualification });
     } catch { /* A malformed entry cannot break a different deployment. */ }
   }
   // Reject ambiguous valid IDs together. A malformed sibling has no vote.
   const ids = candidates.map(c => c.deployment.deploymentId);
-  rows.push(...candidates.filter((_, i) => ids.indexOf(ids[i]) === ids.lastIndexOf(ids[i])));
+  for (const id of ids) if (ids.indexOf(id) !== ids.lastIndexOf(id)) ambiguous.add(id);
+  rows.push(...candidates.filter(row => !ambiguous.has(row.deployment.deploymentId)));
   return result(rows.length ? "ready" : reason, entries.length - rows.length);
 }
 
-export function installedModels(options: Options) {
-  const load = () => snapshot(options);
+export function installedModels(options: RegistrationOptions) {
+  return registeredModels(() => legacySnapshot(options));
+}
+
+export function registeredModels(load: () => {
+  rows: { provider: ModelProvider; deployment: Deployment }[]; reason: Snapshot["reason"]; rejected: number;
+}) {
   return (): Snapshot => {
     const { rows, reason, rejected } = load();
     const models = rows.map(({ provider, deployment }) => {
