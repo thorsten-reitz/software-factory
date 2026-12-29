@@ -110,6 +110,33 @@ test("#300 self-service isolates principals, validates without provider calls an
   assert.match(audit(), /"status":"rotated"/);
 });
 
+test("#300 loss of access while reading vault metadata prevents a subsequent write", async t => {
+  const { vault, calls, writes } = fixture(t);
+  const granted = () => !calls.some(url => url.includes("/api/v4/secrets/"));
+  assert.equal((await vault.manage("alice", add(), granted)).status, "unavailable");
+  assert.equal(granted(), false);
+  assert.deepEqual(writes, []);
+});
+
+test("#300 local withdrawal survives a vault outage or rejected deletion until confirmed", async t => {
+  const { vault, fault, restart, visible, secrets } = fixture(t);
+  const { version } = await vault.manage("alice", add());
+  const revoke = () => ({ action: "revoke", requestId: randomUUID(), expected: version! });
+  fault.offline = true;
+  assert.equal((await vault.manage("alice", revoke())).status, "unavailable");
+  fault.offline = false;
+  assert.equal((await restart().status("alice")).status, "withdrawn");
+  assert.equal(await restart().resolve(alice, version!), undefined);
+  fault.reject = true;
+  assert.equal((await restart().manage("alice", revoke())).status, "withdrawn");
+  assert.equal(await restart().resolve(alice, version!), undefined);
+  assert.equal(secrets.size, 1);
+  assert.deepEqual(visible, []);
+  fault.reject = false;
+  assert.equal((await restart().manage("alice", revoke())).status, "revoked");
+  assert.equal(secrets.size, 0);
+});
+
 test("#300 lost replies survive restart and retries never repeat a write or revive revoked versions", async t => {
   const { restart, fault, audit, writes, secrets } = fixture(t);
   const lost = async (request: { action: string; requestId: string }, outcome: string) => {

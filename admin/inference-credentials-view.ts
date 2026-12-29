@@ -2,6 +2,7 @@
 // workspace scripts, third-party resources, form submission or web storage.
 const labels = {
   en: {
+    withdrawn: "Use of this key is blocked. Retry revocation to remove it from Infisical.",
     title: "My Anthropic API key", owner: "GitHub account", version: "Version for account setup",
     intro: "Only you can use this key. Storing it does not authorise a charge. Choose it for each approved submission.",
     loading: "Checking your key…", saving: "Waiting for confirmation…",
@@ -22,6 +23,7 @@ const labels = {
     confirm: "Yes, revoke key", cancel: "Cancel", refresh: "Check again",
   },
   de: {
+    withdrawn: "Der Schlüssel ist gesperrt. Wiederhole den Widerruf, um ihn aus Infisical zu entfernen.",
     title: "Mein Anthropic-API-Schlüssel", owner: "GitHub-Konto", version: "Version für die Kontoeinrichtung",
     intro: "Nur du kannst diesen Schlüssel verwenden. Speichern gibt keine Kosten frei. Wähle ihn für jeden genehmigten Auftrag einzeln aus.",
     loading: "Schlüssel wird geprüft…", saving: "Warte auf Bestätigung…",
@@ -121,10 +123,12 @@ function paint(data) {
   el("refresh").hidden = false;
   if (state === "held" || state === "unavailable" || result === "pending") return;
   version = data.version || "new";
-  const existing = state === "active" || state === "exhausted";
+  const withdrawn = state === "withdrawn";
+  const existing = state === "active" || state === "exhausted" || withdrawn;
   action = existing ? "rotate" : "add";
   el("submit").textContent = t[action];
-  el("entry").hidden = false;
+  el("entry").hidden = withdrawn;
+  el("validate").hidden = withdrawn;
   el("existing").hidden = el("reference").hidden = !existing;
   if (existing) el("version").textContent = version;
 }

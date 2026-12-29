@@ -15,13 +15,13 @@ export type KeyRequest = {
 };
 type Outcome = "added" | "rotated" | "validated" | "revoked" | "pending" | "stale" | "invalid" | "unavailable";
 export type KeyView = {
-  status: "empty" | "active" | "exhausted" | "held" | "revoked" | "unavailable";
+  status: "empty" | "active" | "exhausted" | "held" | "withdrawn" | "revoked" | "unavailable";
   version?: string;
   result?: { requestId: string; status: Outcome };
 };
 export type InferenceVault = {
   status(actor: string, requestId?: string): Promise<KeyView>;
-  manage(actor: string, input: unknown): Promise<KeyView>;
+  manage(actor: string, input: unknown, authorised?: () => boolean): Promise<KeyView>;
   metadata(owner: InferenceOwner): Promise<KeyView>;
   resolve(owner: InferenceOwner, version: string): Promise<string | undefined>;
   exhaust(owner: InferenceOwner, version: string): Promise<void>;
@@ -66,7 +66,7 @@ function journal(directory: string, owner: InferenceOwner) {
   if (exists) privateDir(dir);
   const entries: RecordEntry[] = [];
   const files = exists ? readdirSync(dir) : [];
-  for (const file of files.filter(f => !/^spent-[a-f0-9]{64}$/.test(f)).sort()) {
+  for (const file of files.filter(f => !/^(?:spent|withdrawn)-[a-f0-9]{64}$/.test(f)).sort()) {
     requireVault(file === String(entries.length + 1).padStart(10, "0") + ".json");
     const row = JSON.parse(regular(join(dir, file), 2048, true).data.toString());
     requireVault(row.scope === scope && keyRequestId(row.requestId) && (digest(row.expected) || row.expected === "new") &&
@@ -86,7 +86,13 @@ function journal(directory: string, owner: InferenceOwner) {
     syncDirectory(dir);
   };
   const spent = (version: string) => !!lstatSync(join(dir, "spent-" + version), { throwIfNoEntry: false });
+  const withdrawn = (version: string) => !!lstatSync(join(dir, "withdrawn-" + version), { throwIfNoEntry: false });
   return {
+    withdrawn,
+    withdraw(version: string, requestId: string) {
+      requireVault(digest(version));
+      if (!withdrawn(version)) persist("withdrawn-" + version, { status: "withdrawn", requestId, version });
+    },
     head: () => entries.findLast(row => row.version),
     pending: () => entries.at(-1)?.status === "pending" ? entries.at(-1) : undefined,
     result: (id: string) => entries.findLast(row => row.requestId === id),
@@ -122,6 +128,7 @@ function inspect(log: ReturnType<typeof journal>, owner: InferenceOwner, remote?
     }
   }
   if (!remote) return { status: "empty" };
+  if (log.withdrawn(remote.version)) return { status: "withdrawn", version: remote.version };
   return { status: log.spent(remote.version) ? "exhausted" : "active", version: remote.version };
 }
 
@@ -141,7 +148,7 @@ export function inferenceVault(options: VaultOptions): InferenceVault {
   return {
     metadata,
     status(actor, requestId) { return metadata(personal(actor), requestId); },
-    async manage(actor, input) {
+    async manage(actor, input, authorised = () => true) {
       if (!validKeyRequest(input)) {
         const requestId = (input as KeyRequest | null)?.requestId;
         return keyRequestId(requestId) ? { status: "held", result: { requestId, status: "invalid" } } : { status: "held" };
@@ -150,13 +157,22 @@ export function inferenceVault(options: VaultOptions): InferenceVault {
       const reply = (view: KeyView, status: Outcome): KeyView => ({ ...view, result: { requestId, status } });
       try {
         const owner = personal(actor), log = history(owner);
+        requireVault(authorised());
+        // A withdrawal takes effect locally before the first network await.
+        // A rejected DELETE must never restore a previously approved version.
+        const head = log.head();
+        if (action === "revoke" && head?.version === expected && head.status !== "revoked" && !log.result(requestId))
+          log.withdraw(expected, requestId);
         const session = await connect(options, owner);
         const current = await session.read();
+        // A delayed metadata read cannot extend the signed-in user's grant.
+        requireVault(authorised());
         const view = inspect(log, owner, current);
         const prior = log.result(requestId);
         if (prior) return reply(view, prior.action === action && prior.expected === expected ? prior.status : "stale");
         const adding = view.status === "empty" || view.status === "revoked";
-        if (view.status === "held" || expected !== (view.version ?? "new") || adding !== (action === "add"))
+        if (view.status === "held" || view.status === "withdrawn" && action !== "revoke" ||
+            expected !== (view.version ?? "new") || adding !== (action === "add"))
           return reply(view, "stale");
         if (action === "validate") {
           // Local format and current resource identity only. Never probe a provider or consume allowance.

@@ -22,7 +22,7 @@ const fail = (status: number) => new Response(null, { status, headers });
 // must never become browser data or diagnostics.
 function reply(view: KeyView, requestId?: string) {
   const { status, version, result } = view;
-  if (!["empty", "active", "revoked", "exhausted", "held", "unavailable"].includes(status) ||
+  if (!["empty", "active", "revoked", "withdrawn", "exhausted", "held", "unavailable"].includes(status) ||
       (version !== undefined && (typeof version !== "string" || !/^[a-f0-9]{64}$/.test(version)))) return fail(503);
   if (result && (!requestId || requestId !== result.requestId || ![
     "added", "rotated", "validated", "revoked", "pending", "invalid", "stale", "unavailable",
@@ -76,7 +76,7 @@ export function credentialHandler(load: () => Config, vault: Management) {
         return fresh?.actor === actor && fresh.secret === secret && fresh.cfg.admin?.domain === cfg.admin?.domain;
       };
       if (!current()) return fail(403);
-      const view = read ? await vault.status(actor, requestId) : await vault.manage(actor, body);
+      const view = read ? await vault.status(actor, requestId) : await vault.manage(actor, body, current);
       return current() ? reply(view, requestId) : fail(403);
     } catch {
       return fail(503);

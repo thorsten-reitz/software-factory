@@ -219,7 +219,7 @@ window.workspacePreferences = (() => {
       }
       if (!local && snapshot.inferenceCredentials) {
         const link = create("a", t.manageKey);
-        link.href = "/credentials/?" + new URLSearchParams({lang:mode.language, theme:mode.theme});
+        link.href = "/credentials/?" + new URLSearchParams({lang:dialog.lang, theme:dialog.dataset.theme});
         link.target = "_blank";
         link.rel = "noopener noreferrer";
         content.append(link);

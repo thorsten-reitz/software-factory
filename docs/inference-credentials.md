@@ -9,6 +9,8 @@ From **Preferences** in the workspace, open **Manage my Anthropic API key** in a
 
 If a reply is lost, the page checks the request ID before offering a retry. **Check again** reads current state without sending a secret. A second device may have changed the version. Review the displayed state before entering a key again. A held or unavailable record stays blocked pending reconciliation. If your login or permissions changed, return through the workspace. After departure an operator should withdraw the grant, and the owner can revoke the key directly at Anthropic.
 
+The service records a local withdrawal before contacting Infisical. If the vault is offline or rejects the deletion, that version remains blocked across restarts. Check again and retry revocation to finish removing it. If delivery is uncertain, reconcile the pending operation first.
+
 ## Service and proxy
 
 Use the [rollout and rollback plan](inference-rollout.md) for a separately approved installation. The default is off. The service runs on the trusted factory host, with a private state directory and two separate Unix sockets.
