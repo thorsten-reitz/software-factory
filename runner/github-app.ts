@@ -142,11 +142,18 @@ export function appTokenIssuer(fetcher = fetch, now = Date.now, readKey = localK
     }
     const login = `${slug}[bot]`;
     // An agent can use the token with git without calling the user endpoint, which requires user authentication.
-    const bot = await request(`/users/${encodeURIComponent(login)}`, result.token);
-    if (!Number.isSafeInteger(bot?.id) || bot.type !== "Bot" || bot.login !== login) {
-      throw new Error("GitHub App: could not verify the bot identity");
+    try {
+      const bot = await request(`/users/${encodeURIComponent(login)}`, result.token);
+      if (!Number.isSafeInteger(bot?.id) || bot.type !== "Bot" || bot.login !== login) {
+        throw new Error("GitHub App: could not verify the bot identity");
+      }
+      return { token: result.token, expires, login, email: `${bot.id}+${login}@users.noreply.github.com`, ...(permissions ? { permissions } : {}) };
+    } catch (error) {
+      // The caller cannot release a scoped token it never received, e.g.
+      // when a grant is withdrawn between minting and identity verification.
+      if (permissions) await revokeInstallationToken(result.token, fetcher).catch(() => {});
+      throw error;
     }
-    return { token: result.token, expires, login, email: `${bot.id}+${login}@users.noreply.github.com`, ...(permissions ? { permissions } : {}) };
   }
 
   /** `permissions`: a new token limited to them (for one run, #76); implies fresh. */

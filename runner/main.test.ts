@@ -333,6 +333,20 @@ test("factory-verify: ganze Historie, wenn ein Workflow gitleaks nutzt, sonst nu
 
 import { finish, launch, JOB_OUTPUTS } from "./jobs.ts";
 import { tick } from "./main.ts";
+import { installedFixture } from "./check-collector-fixture.ts";
+import { installedCheckSource } from "./check-collector.ts";
+import { readPrEvidence } from "./pr-evidence.ts";
+
+test("#281 runner tick loads the registered adapter from disk without a pickup or injected receiver", async t => {
+  const f = installedFixture(t);
+  const { repoId,pr } = f.target;
+  calls.length = 0;
+  await tick(loadConfig(f.path));
+  const source = installedCheckSource(loadConfig(f.path),repoId,pr)!;
+  const checks = readPrEvidence(source,"auditor",f.target)!.checks;
+  assert.deepEqual(checks.filter(c => c.kind === "check").map(c => c.result),["success","success"]);
+  assert.ok(!calls.some(c => /gh (run rerun|workflow run|issue create)|docker run/.test(c.cmd.join(" "))));
+});
 import { limitResumeAt, limitUntil } from "./limit.ts";
 
 type Call = { cmd: string[]; stdin: string; env?: Record<string, string | undefined> };

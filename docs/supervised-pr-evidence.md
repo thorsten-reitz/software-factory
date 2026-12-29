@@ -8,6 +8,8 @@ Merge and release have independent gates. Withdrawing a required assessment can 
 
 ## Connect a trusted host
 
+For the runner's optional GitHub Actions collector and the offline OFF matrix, see [Inspect original checks for one PR](original-checks.md).
+
 1. Provide a [PrSource](../runner/pr-source.ts) per repository and PR. Re-read the actual open PR, stable repository and node IDs, reviewed base, current head, candidate tree, installation, grants and applicable policy. Pin the complete inventory and requirements revision independently of incoming events. Supply the expected CI name, ID, provider, run, attempt and exact head or merge SHA. An incomplete receiver response must be marked unavailable. A webhook can prompt a fresh read but cannot supply the authoritative result.
 2. Use [recordingPrSource](../runner/pr-recording.ts) for the existing offline host. It checks the current pickup and access reviews, the [published commit](supervised-publication.md), original build checks and [independent acceptance](supervised-acceptance.md). A commit check can precede PR creation. The reader joins it only to the same origin, tree and commit. Publication and acceptance also require the exact PR identity, base and head. Their receipts remain unchanged.
 3. Invoke `importPrCI` in the runner when the receiver changes. It imports only [matched original checks](../runner/engineering-ci.ts) into the [engineering journal](engineering-evidence.md). Use the same decision provider as #138. Re-resolve the requirements, observations and expiry for every operation. The offline `recordPrTransition` service rechecks the subject before recording a rehearsal. No admin endpoint invokes it.

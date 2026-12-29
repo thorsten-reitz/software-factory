@@ -7,6 +7,7 @@ import { inspectResolved } from "./security-inspection.ts";
 import { localPolicy } from "./security-local.ts";
 import { resolvePolicy } from "./security-policy.ts";
 import { issueScope, policyWorkItem } from "./security-work-item.ts";
+import { fingerprint } from "./security-action-storage.ts";
 
 const transitions = [
   ["send","publish"], ["review-access","publish"], ["verify-change","tested"], ["release","release"],
@@ -75,5 +76,6 @@ export function changePolicy(c: Context, id: string, seal: (key: unknown) => str
   }
   // Include readiness so expiry and withdrawal invalidate old decisions
   // even if the signed revision that triggered the hold has not changed.
-  return { controls, holds, off, policy: seal(["policy",revisions,holds]) };
+  const binding = ["policy",revisions,holds];
+  return { controls, holds, off, policy: seal(binding), stamp: fingerprint(binding) };
 }

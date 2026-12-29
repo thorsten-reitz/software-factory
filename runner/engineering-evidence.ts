@@ -165,6 +165,12 @@ export function importEngineeringEvidence(host: EngineeringHost): "recorded" | "
       if (previous?.conflict) { conflict = true; continue; }
       const known = entries.find(e => e.reference === reference);
       if (known) { imported.push(known); continue; }
+      // A delayed, previously unseen pending page cannot contradict a
+      // terminal check. Leave it unconfirmed until the next complete read.
+      if (previous && check.kind === "check" && o.result === "pending" && !unfinished(previous.observation) &&
+          o.observedAt <= previous.observation.observedAt &&
+          fingerprint(previous.observation.change) === fingerprint(change) &&
+          fingerprint(previous.observation.check) === fingerprint(check)) continue;
       if (previous && (!unfinished(previous.observation) || o.observedAt < previous.observation.observedAt ||
           fingerprint(previous.observation.change) !== fingerprint(change) ||
           fingerprint(previous.observation.check) !== fingerprint(check))) {
@@ -242,7 +248,7 @@ export function engineeringFacts(host: EngineeringHost) {
 // #139 / #212 receive references for permitted rows only. A reference is
 // not a download grant. Re-authorise the original at its owning service.
 export function engineeringHistory(host: EngineeringHost, login: string,
-    permitted?: (login: string, change: Change, control: string) => boolean) {
+    permitted?: (login: string, change: Change, control: string, original: { check: Check; reference: string }) => boolean) {
   try {
     const state = current(host);
     if (!state) return [];
@@ -259,7 +265,8 @@ export function engineeringHistory(host: EngineeringHost, login: string,
           origin.generation !== context.change.origin.generation || !verified(history, entry) ||
           !engineeringReadable(cfg, origin, e, memberships) ||
           host.visible(reader.login, reference) !== true ||
-          permitted && !permitted(reader.login, structuredClone(o.change), o.check.control)) return [];
+          permitted && !permitted(reader.login, structuredClone(o.change), o.check.control,
+            { check: structuredClone(o.check), reference })) return [];
       const fact = facts.find(f => f.reference === reference);
       return [{ reference, route: origin.route, handover: origin.handover, specification: origin.specification.pin,
         phase: e.phase, session: sessionKey(e.session), attempt: fingerprint(e.attempt), kind: o.check.kind,

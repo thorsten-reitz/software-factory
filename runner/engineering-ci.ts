@@ -5,14 +5,15 @@ import { runResult, statusState } from "./ci.ts";
 import type { Change, Check, EngineeringHost, Result } from "./engineering-contract.ts";
 import { fingerprint } from "./security-action-storage.ts";
 
-export type ExpectedCI = { check: Check; name: string; id: number; type: "run" | "status" };
+export type ExpectedCI = { check: Check; name: string; id: number; type: "run" | "status"; steps?: string[] };
 export type ObservedCI = Pick<ExpectedCI, "name" | "id" | "type"> &
   Pick<Check, "revision" | "producer" | "source" | "run" | "attempt"> & {
     repo: string; repoId: string; status: string; conclusion?: string | null;
     startedAt: number; completedAt?: number; expiresAt: number; url?: string;
+    jobDigest?: string; step?: string; jobConclusion?: string | null;
   };
 
-type Resolved = { check: Check; original: ReturnType<EngineeringHost["original"]>; url?: string };
+type Resolved = { check: Check; original: ReturnType<EngineeringHost["original"]>; url?: string; step?: string };
 const time = (n: number) => Number.isSafeInteger(n) && n > 0 && n <= 8640000000000000;
 const attempt = (s: string) => typeof s === "string" && /^[1-9]\d*$/.test(s) && Number.isSafeInteger(Number(s));
 const code = (s: string) => typeof s === "string" && /^[a-z][a-z_]{0,63}$/.test(s);
@@ -86,7 +87,13 @@ export function resolveCI(change: Change, expected: ExpectedCI,
     return unavailable;
   const url = checkUrl(match);
   const raw = conclusion ?? status;
-  const original = fingerprint([pr.repoId, check, type, name, id, status, conclusion, startedAt, completedAt, expiresAt, url]);
+  const { jobDigest, step } = match;
+  if (jobDigest !== undefined && !/^[0-9a-f]{64}$/.test(jobDigest) ||
+      step !== undefined && (!jobDigest || match.jobConclusion !== "success" ||
+        !expected.steps?.includes(step) || result === "success" ||
+        !step.trim() || step.length > 200 || /[\x00-\x1f\x7f]/.test(step))) return unavailable;
+  const original = fingerprint([pr.repoId, check, type, name, id, status, conclusion, startedAt, completedAt, expiresAt, url,
+    ...(jobDigest ? [jobDigest, step, match.jobConclusion] : [])]);
   return { check, original: { format: "factory-engineering-observation/v1", change: structuredClone(change),
-    check, raw, startedAt, observedAt, expiresAt, original, result }, ...(url && { url }) };
+    check, raw, startedAt, observedAt, expiresAt, original, result }, ...(url && { url }), ...(step && { step }) };
 }

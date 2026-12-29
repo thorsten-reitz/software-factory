@@ -61,6 +61,10 @@ function observation(a: Reader, record: PublicationRecord, row: PublicationRow) 
   return { host, original };
 }
 
+// Reconstruct the exact #248 observation for read-only verification. This
+// does not consult a live PR, grant access or write an evidence receipt.
+export { observation as publicationObservation };
+
 export function archivePublication(a: Authority, record: PublicationRecord, row: PublicationRow) {
   const result = observation(a, record, row);
   return !!result && importEngineeringEvidence(result.host) === "recorded";

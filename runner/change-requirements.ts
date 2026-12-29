@@ -24,8 +24,15 @@ export type ChangeInventory = Result & {
   format: typeof format; canDecide: boolean; history: Prior[];
 };
 type Row = { version: number; value: Draft };
-type State = { subject: string; latest: Prior; history: Prior[] };
+type State = { subject: string; latest: Prior; history: Prior[]; comparison?: string };
 type Options = { secret: string; diff?: ChangeDiff; decision?: { asset: ChangeAsset; priorRef: string } };
+
+// A runner can verify a previously authorised comparison without learning
+// the notebook's sealing secret or appending a new assessment on read.
+function comparisonPin(c: Context, row: Row, delivery: number | undefined, policy: string,
+    base: string, head: string) {
+  return fingerprint([c.scope,c.revision,c.cfg.featureRepositories?.[c.target.repo],row,delivery,policy,base,head]);
+}
 
 export function changeRequirements(c: Context, row: Row, snapshot: FeatureSnapshot,
                                    options: Options): ChangeInventory | undefined {
@@ -74,22 +81,38 @@ export function changeRequirements(c: Context, row: Row, snapshot: FeatureSnapsh
   const result = { policy:policy.policy, asset, risk, controls, holds, complete:!holds.length,
     actual:diff !== undefined, ...(choice && { decision:choice }) };
   const ref = seal([subject,result]);
-  if (last && previous?.ref === ref)
+  const comparison = diff?.complete && result.complete ?
+    comparisonPin(c,row,delivery,policy.stamp,diff.base,diff.head) : undefined;
+  if (last && previous?.ref === ref && last.value.comparison === comparison)
     return current() ? { format,...result,ref,canDecide,history:last.value.history } : undefined;
   const at = Date.now();
   const history = last ? [last.value.latest,...last.value.history].filter(item => item.ref !== ref).slice(0,5) : [];
   const latest = { ...result,ref,at,version:row.version };
-  if (!current() || !store.append(last?.version ?? 0,{subject,latest,history},at) || !current()) return;
+  if (!current() || !store.append(last?.version ?? 0,{subject,latest,history,comparison},at) || !current()) return;
   return { format,...result,ref,canDecide,history };
 }
 
 // Trusted consumers re-resolve first. Empty and incomplete are distinct.
 // An enforcing service still supplies the exact engineering binding, checks,
 // observations and its own decision. This function cannot issue a decision.
-export function operationRequirements(current: ChangeInventory, operation: Operation) {
+export function operationRequirements(current: Pick<ChangeInventory, "complete" | "ref" | "policy" | "controls">, operation: Operation) {
   if (!current.complete || !operations.includes(operation)) return;
   return {
     format, ref:current.ref, policy:current.policy, operation,
     controls:current.controls.filter(c => c.operation === operation),
   };
+}
+
+export function assessedChecks(c: Context, id: string, ref: string, base: string, head: string) {
+  const row = c.store.read(id);
+  if (!row || !c.current()) return;
+  const state = sessionStore<State>(c.cfg, fingerprint([format,c.scope,id])).read()?.value;
+  if (!state?.latest.actual || state.latest.ref !== ref || state.latest.version !== row.version) return;
+  const policy = changePolicy(c,row.value.form.id,fingerprint);
+  const delivery = row.value.delivery && c.deliveries.detail(row.value.delivery);
+  if (policy.holds.length || row.value.delivery && !delivery ||
+      state.comparison !== comparisonPin(c,row,delivery ? delivery.revision : undefined,policy.stamp,base,head)) return;
+  const plan = operationRequirements(state.latest,"tested");
+  if (plan && c.current()) return { plan, path:row.value.path, work:row.value.form.id,
+    ...(delivery && { delivery:{ id:delivery.id,revision:delivery.revision } }) };
 }

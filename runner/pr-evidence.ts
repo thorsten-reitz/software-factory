@@ -74,6 +74,23 @@ export function readPrEvidence(source: PrSource, login: string, target: PrLocato
     const latest = scope(source, login, target);
     if (latest?.pin !== state.pin || latest.member.revision !== member.revision) return;
     const checks: PrEvidence["checks"] = [];
+    // A newly discovered attempt can fail before its first observation.
+    // The previous attempt's timestamp requires its own visibility check.
+    const last = new Map<string,number>();
+    if (facts.some(f => f.result === "unknown" && f.observedAt && !f.reference)) {
+      const controls = new Map<string,string>();
+      const permitted = engineeringHistory(host, member.login, (login, subject, control, original) => {
+        const expected = context.checks.find(c => c.control === control);
+        const { check, reference } = original;
+        if (!expected || check.kind !== "check" || expected.producer !== check.producer ||
+            expected.source !== check.source || expected.revision !== check.revision ||
+            fingerprint(expected.execution) !== fingerprint(check.execution) ||
+            fingerprint(change) !== fingerprint(subject) || !source.permitted(login,subject,control,original)) return false;
+        controls.set(reference,control);
+        return true;
+      });
+      for (const row of permitted) last.set(controls.get(row.reference)!,row.observedAt);
+    }
     let restricted = false;
     for (const [index, check] of context.checks.entries()) {
       const { control, kind } = check, fact = facts[index];
@@ -88,10 +105,11 @@ export function readPrEvidence(source: PrSource, login: string, target: PrLocato
       const original = host.original(check);
       const confirmed = typeof original !== "string" && fact.reference === fingerprint(original);
       const ci = confirmed && kind === "check";
+      const observedAt = fact.reference ? fact.observedAt : fact.result === "unknown" && last.get(control);
       checks.push({ control, kind, result: fact.result, required,
         ...(kind === "check" && { name: details.get(control)?.name }),
         ...(rule && "excluded" in rule && { excluded: rule.excluded }),
-        ...(fact.reference && fact.observedAt && { observedAt: fact.observedAt }),
+        ...(observedAt && { observedAt }),
         ...(confirmed && { startedAt: original.startedAt }),
         ...(ci && { raw: original.raw, producer: check.producer, url: details.get(control)?.url,
           revision: check.revision, run: check.run, attempt: check.attempt }) });
@@ -113,7 +131,7 @@ export function prEvidenceHistory(source: PrSource, login: string, target: PrLoc
     const state = scope(source, login, target);
     if (!state) return [];
     const history = engineeringHistory(state.host, state.member.login,
-      (login, change, control) => source.permitted(login, change, control));
+      (login, change, control, original) => source.permitted(login, change, control, original));
     return scope(source, login, target)?.pin === state.pin ? history : [];
   } catch { return []; }
 }
