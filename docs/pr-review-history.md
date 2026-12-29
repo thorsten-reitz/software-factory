@@ -9,7 +9,7 @@
 | What landed? | Compare the synthetic merge used by CI with the **Resulting commit**, target branch and merge time. An approval alone cannot establish a merge. A closed PR may have no merge. |
 | Was it delivered? | For a [release watch](artefact-evidence.md), compare the tested, published and running digests per environment. Without the corresponding originals these stages remain unknown. |
 
-A specialist assessment in [#212](https://github.com/thorsten-reitz/software-factory/issues/212) cannot supply a formal GitHub approval. An unavailable source leaves approval unconfirmed. A verified historical merge can still be shown with its original time during a later outage. Contradictory merge observations hold the result for investigation.
+A specialist assessment in [#212](https://github.com/thorsten-reitz/software-factory/issues/212) cannot supply a formal GitHub approval. The [review findings contract](review-findings.md) links each claim to the revision and the original check that a reviewer may inspect. An unavailable source leaves approval unconfirmed. A verified historical merge can still be shown with its original time during a later outage. Contradictory merge observations hold the result for investigation.
 
 ## Enable on a reviewed installation
 
