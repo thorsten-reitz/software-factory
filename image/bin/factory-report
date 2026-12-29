@@ -27,6 +27,8 @@
 #   --assessment safe|careful --assessment-reason "<1-2 sentences>"   --criteria <passed>/<total>   --assumption "<text>" (once each)
 # New secrets (#46), with built only: --secret <NAME>, once per new secret name the change needs. Names only, never a value.
 # These fields go into status.json; the runner copies them into the run summary under runs/ (admin board).
+# Private specialist review (#214): --review-file <review.json> on a terminal v1 event only.
+# Use a separate JSON object in the work directory or current directory. Never put private findings in the public body.
 set -euo pipefail
 
 # Local only. Never post handovers to GitHub or change terminal status.
@@ -37,7 +39,7 @@ fi
 
 STAGE="${1:-}"; SUMMARY="${2:-}"
 shift 2 || true
-QUESTION=""; PR_URL=""; BODY_FILE=""; NEEDS=""
+QUESTION=""; PR_URL=""; BODY_FILE=""; REVIEW_FILE=""; NEEDS=""
 # Structured report data (#46): question options, review summary, names of new secrets
 OPTIONS=(); RECOMMEND=""; ASSESSMENT=""; ASSESSMENT_REASON=""; CRITERIA=""; ASSUMPTIONS=(); SECRETS=()
 # One line without leading and trailing blanks (list items in the comment and in status.json)
@@ -48,6 +50,7 @@ while [ $# -gt 0 ]; do
     --question) QUESTION="$2"; shift 2 ;;
     --pr) PR_URL="$2"; shift 2 ;;
     --body-file) BODY_FILE="$2"; shift 2 ;;
+    --review-file) REVIEW_FILE="$2"; shift 2 ;;
     --needs) NEEDS="$2"; shift 2 ;;
     --option) OPTIONS+=("$(oneline "$2")"); shift 2 ;;
     --recommend) RECOMMEND="$2"; shift 2 ;;
@@ -59,6 +62,12 @@ while [ $# -gt 0 ]; do
     *) echo "Unknown option: $1" >&2; exit 2 ;;
   esac
 done
+
+# A private attachment must never double as the public Markdown body.
+if [[ -n "$REVIEW_FILE" && -n "$BODY_FILE" && "$REVIEW_FILE" -ef "$BODY_FILE" ]]; then
+  echo "Use separate files for the private review and public body" >&2
+  exit 2
+fi
 
 STEP=""; UNRESOLVED=false
 case "$STAGE" in
@@ -203,7 +212,7 @@ jq -n --arg status "$STATUS" --arg step "$STEP" --arg phase "$PHASE" --arg summa
    + (if $attempt != "" then {attempt:$attempt} else {} end)' > "$REPORT_FILE"
 
 if [ "${FACTORY_REPORT_PROTOCOL:-}" = 1 ]; then
-  node "$(dirname "$0")/factory-report-event.mjs" "$REPORT_FILE" "$STAGE" "$BODY_FILE"
+  node "$(dirname "$0")/factory-report-event.mjs" "$REPORT_FILE" "$STAGE" "$BODY_FILE" "$REVIEW_FILE"
   echo "Queued: $STAGE"
   exit 0
 fi

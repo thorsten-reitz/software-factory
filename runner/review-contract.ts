@@ -73,7 +73,7 @@ export function validReviewSubject(value: unknown): value is ReviewSubject {
     s.base.length === s.head.length && s.base !== s.head;
 }
 
-function finding(f: ReviewFinding) {
+export function validReviewFinding(f: ReviewFinding) {
   return fields(f, "key perspectives change relevance checked uncertainty request claims result files criteria examples evidence") &&
     token(f.key) && list(f.perspectives, 4, validPerspective) && f.perspectives.length > 0 &&
     [f.change, f.relevance, f.checked, f.uncertainty, f.request].every(text) &&
@@ -97,6 +97,6 @@ export function validReviewReport(value: unknown, now = Date.now()): value is Re
     (!Object.hasOwn(r, "attempt") || token(r.attempt!)) && (!Object.hasOwn(r, "run") || token(r.run!)) &&
     Number.isSafeInteger(now) && Number.isSafeInteger(r.observedAt) && r.observedAt > 0 &&
     r.observedAt <= now && r.observedAt <= 8640000000000000 &&
-    list(r.findings, 64, finding, f => f.key) && r.findings.length > 0 &&
+    list(r.findings, 64, validReviewFinding, f => f.key) && r.findings.length > 0 &&
     Buffer.byteLength(JSON.stringify(r)) <= 256 * 1024;
 }

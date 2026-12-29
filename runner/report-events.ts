@@ -47,8 +47,10 @@ const stages: Record<Phase, string[]> = {
   build: [...progress, "built", "updated"],
   accept: ["checking", ...progress, "accepted", "rework", "unresolved"],
 };
+// Only the supervised host can consume the private review. Keep it out of
+// the public event, legacy publication, status and ordinary run summaries.
 const fields = new Set(("version sequence repo issue attempt phase mode stage at sha body summary step question pr needs status update unresolved " +
-  "prComment options recommend assessment assessmentReason criteria assumptions secrets").split(" "));
+  "prComment options recommend assessment assessmentReason criteria assumptions secrets review").split(" "));
 const sha = /^[a-f0-9]{40}$/;
 const line = (v: unknown, max: number) => typeof v === "string" && !!v.trim() && v.length <= max && !/[\r\n]/.test(v);
 const texts = (v: unknown, max: number, count: number) =>

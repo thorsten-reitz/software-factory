@@ -17,6 +17,7 @@ export type PrLocator = {
   repoId?: string; issueId?: string; generation?: string; revision?: string;
 };
 export type PrEvidence = {
+  impacts?: import("./review-summary.ts").ReviewSummary;
   artefacts?: ArtefactView;
   coverage?: WatchCoverage;
   history?: ReturnType<typeof historyView>;

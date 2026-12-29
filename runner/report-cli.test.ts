@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { execFileSync, spawnSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, linkSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test, type TestContext } from "node:test";
@@ -87,6 +87,50 @@ test("a retried report cannot replace acceptance evidence or inject a second ter
   assert.deepEqual(reportEvents(work, ...context("accept")), [accepted]);
 });
 
+test("#214 private review travels only in the queued v1 event and cannot displace the public outcome", t => {
+  const { work, path, read, env, context } = setup(t);
+  const review = { format: "private", body: "PRIVATE_ROAD_CASE", status: "approved", role: "accept" };
+  const status = { phase: "build", status: "accepting", step: "", summary: "Ready", question: "",
+    attempt: env.ATTEMPT, at: "2026-12-20T01:02:03Z", pr: "42", needs: [], update: false, unresolved: false };
+  const emit = (name: string, n = 1) => {
+    const slot = "report-" + String(n).padStart(6, "0") + ".json";
+    rmSync(path(slot), { force: true });
+    writeFileSync(path("tmp"), JSON.stringify(status));
+    const r = spawnSync(process.execPath, [cli + "-event.mjs", path("tmp"), "built", "", path(name)],
+      { env, encoding: "utf8", timeout: 10000 });
+    assert.equal(r.status, 0, r.stderr);
+    assert.doesNotMatch(r.stdout + r.stderr + JSON.stringify(read("status.json")), /PRIVATE|review.json/);
+    const event = read(slot);
+    assert.equal(r.stderr.trim(), event.review ? "" : "Optional private review omitted");
+    return event;
+  };
+  writeFileSync(path("review.json"), JSON.stringify(review));
+  const raw = emit("review.json");
+  assert.deepEqual(raw.review, review);
+  const { review: _, ...legacy } = raw;
+  const projected = parseEvent(legacy, ...context("build"));
+  assert.deepEqual(reportEvents(work, ...context("build")), [projected]);
+  assert.equal(projected.status, "accepting");
+  assert.doesNotMatch(JSON.stringify(projected), /PRIVATE/);
+  assert.throws(() => parseEvent({ ...raw, reviewAuthority: true }, ...context("build")), /Invalid/);
+  if (process.platform !== "win32") {
+    symlinkSync(path("review.json"), path("linked.json"));
+    assert.deepEqual(emit("linked.json"), legacy);
+    linkSync(path("review.json"), path("other.json"));
+    assert.deepEqual(emit("other.json"), legacy);
+    rmSync(path("other.json"));
+  }
+  assert.deepEqual(emit("PRIVATE_MISSING.json"), legacy);
+  for (const invalid of ["{PRIVATE_INVALID", "null", "[]", JSON.stringify({ text: "x".repeat(65536) })]) {
+    writeFileSync(path("review.json"), invalid);
+    assert.deepEqual(emit("review.json"), legacy);
+  }
+  const pending = JSON.stringify({ stage: "implementing" }).padEnd(199_900);
+  for (let i = 1; i <= 10; i++) writeFileSync(path("report-" + String(i).padStart(6, "0") + ".json"), pending);
+  writeFileSync(path("review.json"), JSON.stringify({ text: "x".repeat(1024) }));
+  assert.deepEqual(emit("review.json", 11), { ...legacy, sequence: 11 });
+});
+
 test("the writer refuses to overflow the host's per-attempt queue", t => {
   const { path, env } = setup(t);
   const pending = JSON.stringify({ stage: "checking" }).padEnd(200_000);
@@ -142,8 +186,9 @@ const shell = process.platform !== "win32" && spawnSync("jq", ["--version"]).sta
 test("only an older runner uses direct publication, including for the same question", { skip: !shell }, t => {
   const { work, path, read, env, context } = setup(t);
   writeFileSync(path("gh"), '#!/bin/sh\necho "$1 $2" >> "$FACTORY_WORK/calls"\nif [ "$2" = comment ]; then cat > "$FACTORY_WORK/comment"; fi\n', { mode: 0o755 });
+  writeFileSync(path("review.json"), JSON.stringify({ question: "PRIVATE_DETAIL" }));
   const ask = (protocol: string) => spawnSync("bash", [cli, "question", "Which?", "--question", "Choose",
-    "--option", "A", "--option", "B", "--recommend", "2"], { encoding: "utf8",
+    "--option", "A", "--option", "B", "--recommend", "2", "--review-file", path("review.json")], { encoding: "utf8",
     env: { ...env, PHASE: "check", PATH: work + ":" + process.env.PATH, FACTORY_REPORT_PROTOCOL: protocol } });
   assert.notEqual(ask("2").status, 0);
   const queued = ask("1");
@@ -152,11 +197,14 @@ test("only an older runner uses direct publication, including for the same quest
   assert.equal(existsSync(path("report-intent.json")), false);
   assert.deepEqual(read("report-000001.json").options, ["A", "B"]);
   assert.equal(read("report-000001.json").recommend, 2);
+  assert.equal(read("report-000001.json").review.question, "PRIVATE_DETAIL");
   assert.equal(reportEvents(work, ...context("check"))[0].stage, "question");
   const legacy = ask("");
   assert.equal(legacy.status, 0, legacy.stderr);
   assert.match(readFileSync(path("calls"), "utf8"), /issue edit\nissue comment/);
   assert.match(readFileSync(path("comment"), "utf8"), /software-factory:question:check/);
+  for (const file of ["comment", "status.json", "report-intent.json"])
+    assert.doesNotMatch(readFileSync(path(file), "utf8"), /PRIVATE_DETAIL/);
   assert.equal(existsSync(path("report-000002.json")), false);
 });
 
@@ -164,6 +212,14 @@ test("acceptance queues evidence and review fields without contacting GitHub", {
   const { work, path, read, env, context } = setup(t);
   writeFileSync(path("gh"), '#!/bin/sh\ntouch "$FACTORY_WORK/calls"; exit 1\n', { mode: 0o755 });
   writeFileSync(path("report.md"), "Prüfung\nOK\n");
+  writeFileSync(path("private.json"), JSON.stringify({ change: "PRIVATE_CHECK" }));
+  const mixed = spawnSync("bash", [cli, "review", "Passed", "--pr", "42",
+    "--body-file", path("private.json"), "--review-file", path("private.json")], { encoding: "utf8",
+    env: { ...env, PHASE: "accept", PATH: work + ":" + process.env.PATH } });
+  assert.equal(mixed.status, 2);
+  assert.match(mixed.stderr, /separate files/);
+  assert.doesNotMatch(mixed.stderr, /PRIVATE_CHECK/);
+  assert.equal(existsSync(path("report-000001.json")), false);
   const queued = spawnSync("bash", [cli, "review", "Passed", "--pr", "https://github.com/acme/tool/pull/42",
     "--body-file", path("report.md"), "--criteria", "3/3", "--assessment", "safe", "--assessment-reason", "OK",
     "--assumption", "No changes"], { encoding: "utf8", env: { ...env, PHASE: "accept", PATH: work + ":" + process.env.PATH } });

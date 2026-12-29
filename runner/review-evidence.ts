@@ -7,6 +7,8 @@ import type { Change, Check, Result } from "./engineering-contract.ts";
 import { engineeringHistory } from "./engineering-evidence.ts";
 import { readPrEvidence, type PrLocator } from "./pr-evidence.ts";
 import { prSnapshot, type PrSource } from "./pr-source.ts";
+import { retainedAcceptance } from "./review-acceptance.ts";
+import type { ReviewOrigin } from "./review-journal.ts";
 import { fingerprint } from "./security-action-storage.ts";
 
 export type ReviewEvidenceRef = { reference:string; control:string; revision:string };
@@ -22,7 +24,7 @@ const sha = (s:string) => typeof s === "string" && /^(?:[a-f0-9]{40}|[a-f0-9]{64
 // The host passes the finding's exact base and head, including for a prior
 // revision. A stale reference can explain history but cannot attest a new PR.
 export function reviewEvidence(source:PrSource, login:string, target:PrLocator,
-    base:string, ref:ReviewEvidenceRef):ReviewEvidence | undefined {
+    base:string, ref:ReviewEvidenceRef, account?:ReviewOrigin):ReviewEvidence | undefined {
   try {
     if (!sha(base) || !sha(target.head) || !sha(ref.revision) || Object.keys(ref).length !== 3 ||
         typeof ref.reference !== "string" || !/^[a-f0-9]{64}$/.test(ref.reference)) return;
@@ -37,7 +39,8 @@ export function reviewEvidence(source:PrSource, login:string, target:PrLocator,
     const { host,context:{ change,checks } } = initial;
     const { pr,origin } = change;
     const expected = checks.find(c => c.control === ref.control);
-    if (!pr || !expected) return;
+    if (!pr) return;
+    if (!expected) return retainedAcceptance(source,login,target,base,ref,account);
     // Re-authorise today's project, repository, issue, PR and control even
     // when the head or base has moved since review.
     const now = readPrEvidence(local,login,{ ...target,head:pr.head });
@@ -91,6 +94,10 @@ export function reviewEvidence(source:PrSource, login:string, target:PrLocator,
       return;
     }
     const { check,expiresAt } = selected;
+    if (account?.phase === "acceptance" && check.kind === "acceptance" &&
+        (check.execution.phase !== "accept" || check.producer !== account.producer ||
+          account.attempt && check.execution.attempt !== account.attempt ||
+          account.run && check.run !== account.run)) return;
     if (!permitted()) return;
     const state = row.state === "conflict" || now.history?.conflict ? "conflict" :
       prior || now.history?.state === "stale" || row.state === "stale" || expiresAt <= Date.now() ||

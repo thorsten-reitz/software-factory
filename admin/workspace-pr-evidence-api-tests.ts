@@ -6,6 +6,8 @@ import { prFixture } from "../runner/pr-evidence-fixture.ts";
 import { historyFixture } from "../runner/pr-history-fixture.ts";
 import { loadConfig } from "../runner/config.ts";
 import { importPrCI } from "../runner/pr-source.ts";
+import { reviewFixture, roadImport } from "../runner/review-findings-fixture.ts";
+import { fingerprint } from "../runner/security-action-storage.ts";
 import { createHandler } from "./main.ts";
 import type { QueueSources } from "./workspace-queue.ts";
 import type { WorkFact } from "./workspace-work-facts.ts";
@@ -73,6 +75,74 @@ test("#250 My Work resolves the current shared PR on list and direct access with
   pull.sourceId = "replaced-pr";
   assert.deepEqual(await get("owner", ref, 404), { error: "not-found" });
   assert.deepEqual(log(), before);
+});
+
+test("#214 My Work rechecks private review summaries on list and direct access without changing engineering evidence", async t => {
+  const { f,shared,other } = reviewFixture(t);
+  f.local();
+  f.result("success");
+  assert.equal(importPrCI(f.source),"recorded");
+  const original = f.originals.get("acceptance");
+  assert.ok(original && typeof original !== "string");
+  const { check } = original;
+  const ref = { reference:fingerprint(original),control:check.control,revision:check.revision };
+  assert.equal(shared.publish("build").save(),"recorded");
+  assert.equal(shared.publish("acceptance",{ phase:"acceptance",producer:check.producer,
+    attempt:check.execution.attempt,findings:[{ ...roadImport(),evidence:[ref] }] }).save(),"recorded");
+  const { repo,number,sourceId,head } = f.pr;
+  const pull:WorkFact = { type:"pr",number,sourceId,sourceRevision:head,title:"Road network",
+    factoryIssue:f.context.change.origin.issue.number,assignment:[],since:null };
+  let reports:QueueSources["reviewReports"];
+  const sources:QueueSources = {
+    read:async (_,r) => r === repo ? [pull] : [], historical:async () => null,
+    prEvidence:() => f.source, reviewReports:(r,n) => reports?.(r,n),
+  };
+  const serve = createHandler(() => f.cfg,undefined,undefined,sources);
+  async function get(query = "",login = "auditor",status = 200) {
+    const res = await serve(new Request("https://factory.example.org/workspace/work" + query,
+      { headers:{ "x-forwarded-user":login } }));
+    assert.equal(res.status,status);
+    return res.json();
+  }
+  const before = (await get()).items[0];
+  assert.equal(before.evidence.impacts,undefined);
+  reports = () => shared.host;
+  const [row] = (await get()).items;
+  const { impacts,...unchanged } = row.evidence;
+  assert.deepEqual(unchanged,before.evidence);
+  assert.equal(impacts.head,head);
+  assert.equal(impacts.findings[0].verification,"verified");
+  assert.doesNotMatch(JSON.stringify(impacts),/PRIVATE|sourceId|road-import|warning|assessor|acceptance|AC-2/);
+  const query = "?ref=" + row.contexts[0].ref;
+  const detail = async () => (await get(query)).selection.item.evidence;
+  assert.deepEqual((await detail()).impacts,impacts);
+  assert.deepEqual(await get(query,"partial",404),{ error:"not-found" });
+  f.controls.denied.add("acceptance");
+  assert.equal((await detail()).impacts.findings[0].verification,"untested");
+  f.controls.denied.clear();
+  shared.blocked.add("build");
+  shared.blocked.add("acceptance");
+  assert.deepEqual(await detail(),unchanged);
+  shared.blocked.clear();
+  shared.controls.available = false;
+  assert.deepEqual(await detail(),unchanged);
+  shared.controls.available = true;
+  const originalIssue = shared.access.issue;
+  shared.access.issue = 100;
+  assert.deepEqual(await detail(),unchanged);
+  shared.access.issue = originalIssue;
+  shared.controls.after = () => { shared.blocked.add("acceptance"); };
+  assert.equal((await detail()).impacts.findings[0].verification,"untested");
+  shared.controls.after = () => {};
+  shared.blocked.clear();
+  reports = () => other.host;
+  assert.deepEqual(await detail(),unchanged);
+  reports = () => { throw Error("PRIVATE_SOURCE"); };
+  assert.deepEqual(await detail(),unchanged);
+  reports = () => shared.host;
+  assert.deepEqual((await detail()).impacts,impacts);
+  shared.controls.after = () => { f.controls.access = false; };
+  assert.equal(await detail(),undefined);
 });
 
 test("#282 an existing PR link retains verified facts after merge only for authorised history readers", async t => {

@@ -65,21 +65,23 @@ function collect(host:ReviewHost,login:string,target:ReviewTarget,state:NonNulla
     if (status !== "allow") return false;
     return !handling.obligations.length && !handling.deploymentRules?.length || sources.satisfies?.(handling) === true;
   }
-  function evidence(row:ReviewFinding,original:ReviewSubject,stale:boolean) {
+  function evidence(row:ReviewFinding,account:ReviewPin["origin"],stale:boolean) {
+    const original = account.subject;
     const observations:Account["evidence"] = [];
     for (const ref of row.evidence) {
       const id = fingerprint(["review-original/v1",project,generation,original,ref]);
-      if (!checked.has(id)) {
+      const key = account.phase === "acceptance" ? fingerprint([id,account]) : id;
+      if (!checked.has(key)) {
         if (checked.size >= 128) throw Error("Review outside evidence bounds");
         const source = host.engineering;
         if (!source || source.load().dataDir !== cfg.dataDir) return;
         const { repo,repoId,pr,sourceId,head,base } = original;
         const match = reviewEvidence(source,login,{ project,generation,revision,repo,repoId,pr,sourceId,head,
-          issue:access.issue },base,ref);
+          issue:access.issue },base,ref,account);
         if (match?.route !== access.route) return;
-        checked.set(id,match);
+        checked.set(key,match);
       }
-      const proof = checked.get(id);
+      const proof = checked.get(key);
       if (!proof) return;
       observations.push(stale ? { id,route:proof.route,synthetic:proof.synthetic,state:"stale",
         revision:proof.revision,control:proof.control,observedAt:proof.observedAt } : { id,...proof });
@@ -104,7 +106,7 @@ function collect(host:ReviewHost,login:string,target:ReviewTarget,state:NonNulla
     const { subject:original,...origin } = pin.origin;
     const source = fingerprint(["review-source/v1",project,generation,pin]);
     for (const finding of value.findings) {
-      const observations = evidence(finding,original,stale);
+      const observations = evidence(finding,pin.origin,stale);
       if (!observations) continue;
       const { key,perspectives,evidence:refs,result,...fields } = finding;
       const id = fingerprint(["review-finding/v1",project,generation,original,key]);

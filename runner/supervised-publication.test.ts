@@ -18,6 +18,8 @@ import { recordingPublication } from "./publication-receiver.ts";
 import { publicationStore } from "./publication-store.ts";
 import { reportPolicyFixture } from "./report-authority-fixture.ts";
 import { recordingReports } from "./report-receiver.ts";
+import { comparison, impactFixture, prediction } from "./review-reports-fixture.ts";
+import { reviewSummary } from "./review-summary.ts";
 import { fingerprint } from "./security-action-storage.ts";
 import { digest } from "./security-manifest.ts";
 import { verifyImplementation } from "./supervised-acceptance.ts";
@@ -38,7 +40,9 @@ async function fixture(t: TestContext, image?: string, beforeHandover?: BeforeHa
   t.mock.method(Date, "now", () => now);
   const f = await buildFixture(t, image, beforeHandover);
   f.cfg.maxReworks = 1;
-  const approved = await checkSpecification(f.checkout, f.lease, review);
+  const approved = await checkSpecification(f.checkout, f.lease, input => ({
+    ...review(input), ...(beforeHandover && { impacts:[prediction] }),
+  }));
   assert.equal(approved.status, "approved");
   const { handling } = f.profile.files.find(p => p.path === code)!.source;
   handling.destinations.push("local-git", "github-branch");
@@ -227,7 +231,19 @@ test("#248 reconcile commit, push, PR creation and #249 independent rework on on
   assert.equal(publishReport(reporter, build, event).status, "held");
   assert.equal(recording.state.writes.length, 0);
   state.head = first.pr.head;
-  assert.equal(publishReport(reporter, build, event).status, "published");
+  const impacts = impactFixture(f.cfg,first.observation.change,recordingPrSource(f.pickup,{
+    inventory:() => ({ requirements:fingerprint("pending"),ci:[],rows:[] }),
+    permitted:() => true,visible:() => true,decide:() => undefined,
+  }));
+  const builtReview = comparison(code);
+  impacts.approve("specification",[prediction]);
+  impacts.approve("build",builtReview);
+  reporter.impacts = impacts.archive;
+  const reported = publishReport(reporter,build,{ ...event,review:builtReview });
+  assert.equal(reported.status,"published");
+  assert.equal(reported.impacts,"recorded");
+  assert.equal(publishReport(reporter,build,{ ...event,review:{ format:"unknown" } }).impacts,"unsupported");
+  assert.doesNotMatch(JSON.stringify(recording.state.writes),/road-import|undirected|two-roads/);
   assert.equal(recording.state.label, "accepting");
   assert.ok(recording.state.writes[0].effect.body.includes("https://github.com/off-demo/shared/pull/" + first.pr.number));
   assert.ok(completePickup(f.pickup, build, "passed", first.reference));
@@ -245,20 +261,29 @@ test("#248 reconcile commit, push, PR creation and #249 independent rework on on
   assert.equal(rejected.observations[0].check.producer, "assessor");
   assert.equal(rejected.observations[0].raw, "mismatch");
   const feedback = f.reporter(acceptance, first.pr);
+  assert.deepEqual(acceptanceScenarios(checkout,acceptance)?.impacts,[prediction]);
+  const counterexample = comparison(code,true);
+  impacts.approve("acceptance",counterexample);
+  feedback.service.impacts = impacts.archive;
+  const sendFeedback = () => publishReport(feedback.service,acceptance,{ ...feedback.event,review:counterexample });
   const forged = { ...feedback.report, stage: "accepted", summary: "Builder claims success." };
   assert.equal(publishReport({ ...feedback.service, resolve: () => ({ target: feedback.state.target, plan: forged }) },
     acceptance, reportFixtureEvent(forged)).status, "held");
   assert.equal(feedback.state.writes.length, 0);
   feedback.state.loseReply = true;
-  assert.equal(feedback.send().status, "uncertain");
+  assert.equal(sendFeedback().status, "uncertain");
   assert.ok(!completePickup(f.pickup, acceptance, "rework", rejected.reference));
   feedback.state.loseReply = false;
   assert.deepEqual(await verifyImplementation(checkout, acceptance), rejected);
-  assert.equal(feedback.send().status, "published");
+  assert.equal(sendFeedback().impacts,"recorded");
+  assert.equal(sendFeedback().impacts,"replayed");
   assert.deepEqual(feedback.state.writes.map(w => w.effect.kind), ["comment", "label"]);
   assert.match(feedback.state.writes[0].effect.body, /AC-1 requires rework/);
   assert.ok(completePickup(f.pickup, acceptance, "rework", rejected.reference));
   assert.equal(currentAcceptance(f.pickup)?.stage, "rework");
+  const impact = reviewSummary(impacts.read()!)!.findings[0];
+  assert.equal(impact.expectation,"anticipated");
+  assert.equal(impact.verification,"contradicted");
 
   const second = f.advance(acceptance, "build", true);
   assert.equal(currentAcceptance(f.pickup), undefined);

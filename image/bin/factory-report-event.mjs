@@ -1,13 +1,14 @@
 // Image only. The runner revalidates every field against the reserved attempt and GitHub.
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
-import { appendFileSync, closeSync, fsyncSync, linkSync, lstatSync, openSync, readFileSync,
+import { appendFileSync, closeSync, constants, fstatSync, fsyncSync, linkSync, lstatSync, openSync, readFileSync, readSync,
   renameSync, statSync, unlinkSync, writeFileSync } from "node:fs";
-import { join } from "node:path";
+import { dirname, join, resolve } from "node:path";
 
-const [file, command, bodyFile] = process.argv.slice(2);
+const [file, command, bodyFile, reviewFile] = process.argv.slice(2);
 const { FACTORY_WORK: work = "/work", REPO: repo, ISSUE, MODE: mode, ATTEMPT, ACCEPT_HEAD } = process.env;
 const status = JSON.parse(readFileSync(file, "utf8"));
+delete status.review; // Private findings never belong to the status mirror.
 const issue = Number(ISSUE), stage = command === "review" ? "accepted" : command;
 if (!repo || !Number.isSafeInteger(issue) || issue <= 0 || !mode || !ATTEMPT || status.attempt !== ATTEMPT)
   throw new Error("Missing factory report context");
@@ -63,6 +64,22 @@ if (status.secrets?.length > 100) throw new Error("At most 100 secret names");
 const text = [status.summary, status.question, ...(status.options ?? []), body].join("\n");
 if (/<!--\s*(?:software-factory|factory-attempt|factory-publication)|\0/i.test(text)) throw new Error("Reserved marker in factory report");
 
+// Read the optional private object in the job, never via a host-side path.
+// Require a bounded regular file, even if the path changes during the read.
+function privateReview(file) {
+  const path = resolve(file);
+  if (![resolve(work), process.cwd()].includes(dirname(path)) || !path.endsWith(".json") || !lstatSync(path).isFile()) return;
+  const fd = openSync(path, constants.O_RDONLY | constants.O_NONBLOCK | constants.O_NOFOLLOW);
+  try {
+    const st = fstatSync(fd);
+    if (!st.isFile() || st.nlink !== 1 || st.size > 65536) return;
+    const bytes = Buffer.alloc(st.size + 1);
+    if (readSync(fd, bytes, 0, bytes.length, 0) !== st.size) return;
+    const review = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(bytes.subarray(0, st.size)));
+    if (review && typeof review === "object" && !Array.isArray(review)) return review;
+  } finally { closeSync(fd); }
+}
+
 // Each attempt has its own work mount. Link the flushed file without replacing
 // an existing slot, even if two invocations race. Never append after a terminal.
 const slot = n => join(work, `report-${String(n).padStart(6, "0")}.json`);
@@ -73,11 +90,23 @@ for (; n <= 100; n++) {
   if (!prior.isFile() || prior.size > 200_000) throw new Error("Invalid report queue");
   bytes += prior.size;
 }
-const event = JSON.stringify({ ...status, version: 1, sequence: n, stage, repo, issue, mode, sha, body }) + "\n";
+const proposal = { ...status, version: 1, sequence: n, stage, repo, issue, mode, sha, body };
+let event = JSON.stringify(proposal) + "\n";
 if (text.length > 60_010 || Buffer.byteLength(event) > 200_000) throw new Error("Factory report too large");
 if (bytes + Buffer.byteLength(event) > 2_000_000) throw new Error("Factory report queue too large");
 if (n > 100) throw new Error("Too many reports in this attempt");
 if (n > 1 && !progress.includes(JSON.parse(readFileSync(slot(n - 1), "utf8")).stage)) throw new Error("Terminal report already queued");
+// Reserve all normal queue capacity for progress and the outcome first.
+// An unreadable or malformed attachment must never lose the outcome.
+if (reviewFile) {
+  try {
+    const review = !progress.includes(stage) && privateReview(reviewFile);
+    if (!review) throw Error();
+    const candidate = JSON.stringify({ ...proposal, review }) + "\n";
+    if (Buffer.byteLength(candidate) > Math.min(200_000, 2_000_000 - bytes)) throw Error();
+    event = candidate;
+  } catch { console.error("Optional private review omitted"); }
+}
 const temporary = join(work, ".event-" + randomUUID());
 writeFileSync(temporary, event, { flag: "wx", mode: 0o600, flush: true });
 try { linkSync(temporary, slot(n)); } finally { unlinkSync(temporary); }

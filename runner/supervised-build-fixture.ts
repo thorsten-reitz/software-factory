@@ -44,7 +44,7 @@ export async function buildFixture(t: TestContext, image = "sha256:" + "a".repea
   const { profile, worker, planPickup: { decision } } = f;
   const model = profile.model!;
   function advance(previous: Lease, phase: "check" | "build" | "accept", rework = false,
-      acceptance?: typeof profile.acceptance) {
+      acceptance?: typeof profile.acceptance, briefDigest = digest(brief)) {
     profile.phase = phase;
     if (acceptance) {
       profile.acceptance = acceptance;
@@ -55,9 +55,9 @@ export async function buildFixture(t: TestContext, image = "sha256:" + "a".repea
     }
     profile.edits = phase === "build" ? [code] : [];
     if (phase === "build") {
-      profile.build = { brief: digest(brief), image, setup: digest(setup), timeoutMs: 15000,
+      profile.build = { brief: briefDigest, image, setup: digest(setup), timeoutMs: 15000,
         scanner: candidateScannerRevision() ?? fingerprint("unavailable"), checks: [{ name: "roads", path: check }] };
-      for (const row of profile.model!.disclosure) row.inputs.payloadDigest = digest(brief);
+      for (const row of profile.model!.disclosure) row.inputs.payloadDigest = briefDigest;
     } else delete profile.build;
     decision.previous = previous.execution.attempt;
     if (rework) decision.rework = true;

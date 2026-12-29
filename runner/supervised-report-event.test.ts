@@ -73,6 +73,9 @@ test("#247 only the observed same-repository PR receives acceptance, review rema
   assert.equal(approved.status, "accepting");
   assert.equal(approved.marker, "passed:accept");
   assert.equal(approved.prText, accept.body);
+  for (const review of [null, "invalid", { summary: "PRIVATE", stage: "rework", approval: true, body: "PRIVATE" }])
+    assert.deepEqual(parseSupervisedReport(accept, { ...event, review }), approved);
+  assert.equal(parseSupervisedReport(accept, { ...event, review: {}, approval: true }), undefined);
   assert.ok(approved.text.includes("https://github.com/" + pr.repo + "/pull/" + pr.number));
   assert.equal(parse({ ...accept, pr: undefined }), undefined);
   assert.equal(parse({ ...accept, body: "Read https://other.example" }), undefined);

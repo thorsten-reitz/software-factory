@@ -19,8 +19,11 @@ import { runningPickup, supervisedDispatch } from "./supervised-pickup.ts";
 import { observationLease } from "./supervised-reconciliation.ts";
 import { implementationHead } from "./supervised-publication.ts";
 import { reportStatus, reportStore, type ReportRecord, type ReportRow } from "./supervised-report-store.ts";
+import type { ReviewArchive } from "./review-archive.ts";
+import { supervisedImpacts } from "./supervised-impacts.ts";
 
 export type ReportHost = {
+  impacts?: ReviewArchive;
   checkout: CheckoutHost; receiver: ReportReceiver; policy: ReportPolicy;
   implementation?: PublicationReceiver;
   // Read the independently reviewed projection and expected transition.
@@ -115,6 +118,11 @@ function follows(last: ReportRecord | undefined, sequence: number, stage: string
 }
 
 function publish(host: ReportHost, lease: Lease, input: unknown, resume: boolean, reconcileOnly = false) {
+  // An optional private comparison has its own immutable source key.
+  // Never bind its contents to the public effect or continuation.
+  const proposal = input && typeof input === "object" && Object.hasOwn(input,"review") ?
+    (input as { review:unknown }).review : undefined;
+  if (input && typeof input === "object") delete (input as { review?:unknown }).review;
   const start = runningPickup(host.checkout.pickup, lease);
   if (!start) return held;
   const request = structuredClone(host.resolve());
@@ -262,6 +270,10 @@ function publish(host: ReportHost, lease: Lease, input: unknown, resume: boolean
   }
   if (!current()) return stop();
   if (record.state === "held") save({ ...record, state: resume ? "answered" : "published" });
+  if (!resume && !progress && host.impacts && proposal !== undefined) {
+    try { return { ...result(record),impacts:supervisedImpacts(host,lease,input,proposal) }; }
+    catch { return { ...result(record),impacts:"unavailable" as const }; }
+  }
   return result(record);
 }
 

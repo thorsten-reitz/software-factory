@@ -15,6 +15,29 @@ import { code, edit, model, spec } from "./supervised-checkout-fixture.ts";
 import { completePickup, engineeringReadable, pickupView } from "./supervised-pickup.ts";
 import { acceptanceScenarios, builderInput, checkSpecification } from "./supervised-specification.ts";
 import { inventory, pilotGit } from "./workbench-release-sources.ts";
+import { prediction } from "./review-reports-fixture.ts";
+
+test("#214 the builder receives only the approved prediction bytes and cannot read private examples",async t => {
+  const f = await buildFixture(t);
+  const checked = await checkSpecification(f.checkout,f.lease,input => ({ ...review(input),impacts:[prediction] }));
+  assert.equal(checked.status,"approved");
+  assert.ok(checked.impactBriefDigest && checked.impactBriefDigest !== checked.briefDigest);
+  const build = f.advance(f.lease,"build",false,undefined,checked.impactBriefDigest);
+  const a = checkoutAuthority(f.checkout,build,false)!;
+  const input = builderInput(a)!;
+  assert.deepEqual(JSON.parse(input.content).impacts,[prediction]);
+  assert.doesNotMatch(input.content,/PRIVATE|probe|edges|S-1/);
+  assert.equal(builderInput({ ...a,profile:{ ...a.profile,build:{ ...a.profile.build!,brief:digest(brief) } } })?.content,brief);
+  const steps = [{ tool:"read",path:spec },model];
+  const replies:ToolReply[] = [];
+  const run = await runCheckout(f.checkout,build,reply => {
+    if (reply) replies.push(reply);
+    return steps.shift();
+  },input.content);
+  assert.equal(run.status,"finished");
+  assert.equal(replies[0].content,input.content);
+  assert.equal(f.receiver.receipts()[0].digest,checked.impactBriefDigest);
+});
 
 test("#246 waiting, clarification and renewed checking retain one handover and distinct sessions", async t => {
   const f = await buildFixture(t);
