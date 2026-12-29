@@ -114,7 +114,9 @@ function tab(initial = "https://factory.example.org/workspace", saved: unknown =
   const fetch = (url: string, init: RequestInit = {}) => {
     urls.push(url);
     if (url === "/workspace/session") return Promise.resolve(Response.json(identity));
-    if (url.startsWith("/workspace/document?")) {
+    if (url.startsWith("/workspace/perspectives?")) {
+      assert.match(url, /^\/workspace\/perspectives\?revision=v1&ref=[a-zA-Z0-9_-]+$/);
+    } else if (url.startsWith("/workspace/document?")) {
       assert.match(url, /^\/workspace\/document\?revision=v1&ref=[a-zA-Z0-9_-]+&scope=alice-v1(?:&version=\d+)?$/);
       documents.push(init);
     } else if (url.startsWith("/workspace/context?")) {
@@ -379,6 +381,43 @@ const first = {
 };
 const second = { ...first, key:"org/rb/issue/8", repo:"org/rb", projects:["b"], contexts:[other], title:"Other item" };
 const selection = { project:"b", ref:b.ref, item:first, related:[{...second,relation:"blocks"}] };
+
+test("#215 a scoped review reloads after an interrupted save and clears the finding on a denied return", async () => {
+  const url = "https://factory.example.org/workspace?item=" + b.ref + "#review";
+  const w = tab(url), panel = w.get("detail");
+  const control = (action:string) => panel.querySelectorAll("button").find(n => n.dataset.action === action)!;
+  const id = "9".repeat(64), base = "a".repeat(40), head = "b".repeat(40);
+  const item = { ...first,type:"pr",url:"https://github.com/org/shared/pull/8",sourceRevision:head };
+  const review = {
+    head,base,state:"available",token:"private-token",applicability:[],
+    preferences:{ selected:["ui-ux","product-delivery-domain"],dismissed:[],version:"v0" },
+    findings:[{ id,base,head,perspectives:["ui-ux"],verification:"untested",accounts:[{
+      phase:"build",request:"Examine this change",change:"A change",relevance:"Visible",
+      claims:[],criteria:[],examples:[],evidence:[],files:[],reported:"passed",evidenceState:"missing"
+    }] }],
+  };
+  const show = () => w.show([],{selection:{...selection,source:"github",item,review}});
+  await show();
+  control("copy").fire("click");
+  assert.equal(w.copied(),url);
+  control("toggle-ui-ux").fire("click");
+  await w.fail(503);
+  assert.match(panel.querySelector("h1").textContent,/interrupted/);
+  panel.querySelectorAll("button").find(n => n.textContent === "Try again")!.fire("click");
+  await show();
+  control("finding-" + id).fire("click");
+  await show();
+  assert.equal(w.location.href,url + "/" + id);
+  assert.ok(panel.querySelector(".perspective-originals"));
+  control("back").fire("click");
+  assert.equal(w.location.href,url);
+  assert.equal(panel.querySelector(".perspective-originals"),undefined);
+  await w.fail(404);
+  assert.equal(panel.querySelector(".perspective-view"),undefined);
+  assert.equal(panel.querySelectorAll("a").length,0);
+  assert.equal(w.decisions.length,0);
+  assert.equal(w.urls.filter(s => s.startsWith("/workspace/perspectives?")).length,5);
+});
 
 test("#250 PR evidence follows only the current authorised head, preserves focus and leaves no links on expiry", async t => {
   let now = Date.now();

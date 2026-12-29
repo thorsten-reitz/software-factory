@@ -7,6 +7,7 @@ export const NAVIGATION_JS = `
   const navigation = document.querySelectorAll("nav a");
   const sharedUrl = id => location.origin + "/workspace?item=" + encodeURIComponent(id);
   const inWorkbench = () => new URL(location.href).hash === "#workbench";
+  const inPerspectives = () => /^#review(?:\\/(?:checks|[a-f0-9]{64}))?$/.test(new URL(location.href).hash);
   const rows = () => [...results.querySelectorAll("li[data-key]")];
   let itemRef, pending, focusHeading, selectedProject, activeProject;
 
@@ -79,6 +80,7 @@ export const NAVIGATION_JS = `
     leaveItem();
     if (page.open) page.close();
     page.classList.remove("maximized");
+    page.classList.remove("perspectives");
     page.classList.remove("workbench");
     page.replaceChildren();
   }
@@ -125,8 +127,26 @@ export const NAVIGATION_JS = `
     else history.pushState(state, "", url);
     route();
   }
+  function perspectives(id, replace = false) {
+    const url = new URL(location.href);
+    url.hash = id ? "review/" + id : "review";
+    if (replace) history.replaceState({scope}, "", url);
+    else {
+      // Return focus through the original entry. Never cache finding text
+      // or settings in the URL or the history stack.
+      const returnTo = id ? id === "checks" ? id : "finding-" + id : "perspectives";
+      history.replaceState({...history.state, scope, returnTo}, "");
+      history.pushState({scope, fromItem:true}, "", url);
+    }
+    route();
+  }
   function back() {
     if (itemRef === null) { closePanel(); updateLinks(project.value); return; }
+    if (inPerspectives()) {
+      if (history.state?.fromItem) return history.back();
+      if (new URL(location.href).hash !== "#review") return perspectives(null, true);
+      return navigate(itemRef, true);
+    }
     if (workbench && inWorkbench()) {
       if (!leaveWorkbench()) return;
       if (history.state?.editing) return history.back();
@@ -134,12 +154,13 @@ export const NAVIGATION_JS = `
     }
     navigate(null, true);
   }
-  const controls = {back, open:id => navigate(id), switchProject:id => navigate(id, true), url:sharedUrl,
+  const controls = {back, perspectives, open:id => navigate(id), switchProject:id => navigate(id, true), url:sharedUrl,
     workbench:id => navigate(id, false, true)};
   function detailMessage(message, retry) {
     if (!retry && history.state?.position) history.replaceState(null, "");
     if (retry) suspendWorkbench();
     else clearWorkbench();
+    page.classList.remove("perspectives");
     page.classList.remove("workbench");
     leaveItem();
     activeProject = undefined;
@@ -222,7 +243,12 @@ export const NAVIGATION_JS = `
     }
     if (focusHeading) {
       page.scrollTop = 0;
-      page.querySelector("h1").focus({preventScroll:true});
+      const wanted = history.state?.returnTo;
+      const restore = wanted && [...page.querySelectorAll("[data-action]")].find(n => n.dataset.action === wanted);
+      if (restore) {
+        restore.focus();
+        restore.scrollIntoView({block:"nearest"});
+      } else page.querySelector("h1").focus({preventScroll:true});
     } else if (action) {
       const next = [...page.querySelectorAll("[data-action]")].find(n => n.dataset.action === action);
       (next || page.querySelector("h1")).focus({preventScroll:true});

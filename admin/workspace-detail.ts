@@ -2,6 +2,7 @@ import { REVIEW_CSS, REVIEW_JS } from "./workspace-review-view.ts";
 import { CONTRIBUTION_JS } from "./workspace-contribution-view.ts";
 import { WORKBENCH_CSS, WORKBENCH_JS } from "./workspace-workbench-view.ts";
 import { PR_EVIDENCE_CSS, PR_EVIDENCE_JS } from "./workspace-pr-evidence-view.ts";
+import { PERSPECTIVE_CSS, PERSPECTIVE_JS } from "./workspace-perspective-view.ts";
 
 // Inserted into WORK_JS. All labels, contexts and relations come from the
 // current scoped overview. Only the canonical item URL goes on the clipboard.
@@ -9,6 +10,7 @@ export const DETAIL_CSS = `
 ${REVIEW_CSS}
 ${WORKBENCH_CSS}
 ${PR_EVIDENCE_CSS}
+${PERSPECTIVE_CSS}
 body:has(#work-detail[open]) { overflow:hidden }
 .item-choices { display:grid; gap:.65rem; margin-top:1rem }
 .item-choices button { padding:.85rem 1rem; font:inherit; text-align:left; color:var(--accent); background:var(--soft); border:1px solid var(--line); border-radius:.6rem; cursor:pointer; overflow-wrap:anywhere }
@@ -74,6 +76,7 @@ export const DETAIL_JS = `
   ${CONTRIBUTION_JS}
   ${WORKBENCH_JS}
   ${PR_EVIDENCE_JS}
+  ${PERSPECTIVE_JS}
   function appendSource(card, item, verifiedDraft = false) {
     const draft = item.type === "draft";
     const kind = draft ? t.reason.draft : item.type === "pr" ? "GitHub Pull Request" : "GitHub Issue";
@@ -97,6 +100,8 @@ export const DETAIL_JS = `
     const proof = selection.source === "github" && prProof(item, project);
     const available = selection.source === "github" && ["issue","pr"].includes(item.type) && !!item.sourceRevision;
     const editing = available && inWorkbench();
+    const reviewing = !!selection.review && inPerspectives();
+    root.classList.toggle("perspectives", reviewing);
     root.classList.toggle("workbench", editing);
     const d = lang === "de" ? {
       back: "Zurück zu „Meine Arbeit“", copy: "Link kopieren", copied: "Link kopiert.",
@@ -124,7 +129,10 @@ export const DETAIL_JS = `
       relation: { blocks: "Blocks", blockedBy: "Blocked by", issue: "Related issue", pr: "Related pull request" },
     };
     const tools = el("div", null, "item-tools");
-    const label = editing ? d.details : d.back;
+    const label = reviewing ? new URL(location.href).hash === "#review"
+      ? lang === "de" ? "Zurück zum Pull Request" : "Back to pull request"
+      : lang === "de" ? "Zurück zur Prüfung" : "Back to review"
+      : editing ? d.details : d.back;
     const back = el("button", "← " + label), copy = el("button", d.copy);
     back.type = copy.type = "button";
     back.setAttribute("aria-label", label);
@@ -145,11 +153,11 @@ export const DETAIL_JS = `
     resize(root.classList.contains("maximized"));
     expand.addEventListener("click", () => resize(extra.hidden));
     tools.append(back, copy);
-    if (!editing) tools.append(expand);
+    if (!editing && !reviewing) tools.append(expand);
     const result = el("div", null, "item-copy");
     result.setAttribute("role", "status");
     copy.addEventListener("click", async () => {
-      const url = controls.url(selection.ref) + (editing ? "#workbench" : "");
+      const url = controls.url(selection.ref) + (editing ? "#workbench" : reviewing ? new URL(location.href).hash : "");
       try {
         await navigator.clipboard.writeText(url);
         result.textContent = d.copied;
@@ -165,6 +173,13 @@ export const DETAIL_JS = `
 
     const stamp = offers?.find(offer => offer.kind === "continue")?.stamp;
     if (editing) return renderWorkbench(root, selection, tools, result, stamp);
+    if (!reviewing && item.type === "pr" && selection.source === "github") {
+      const review = el("button", lang === "de" ? "Prüfen" : "Review");
+      review.type = "button";
+      review.dataset.action = "perspectives";
+      review.addEventListener("click", () => controls.perspectives());
+      tools.append(review);
+    }
     if (available) {
       const open = el("button", d.open, "workbench-open");
       open.type = "button";
@@ -172,6 +187,7 @@ export const DETAIL_JS = `
       open.addEventListener("click", () => controls.workbench(selection.ref));
       tools.append(open);
     }
+    if (reviewing) return renderPerspectives(root, selection, tools, result, proof, controls);
     const card = el("article", null, "item-card");
     const context = el("div", null, "item-context");
     if (item.contexts.length > 1) {

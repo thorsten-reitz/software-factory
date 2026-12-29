@@ -2,7 +2,7 @@
 
 A road importer can warn about a gap and still discard a valid segment. The same finding can ask a frontend reviewer to check the warning and a consultant to check the retained segments. Both see one finding. If a builder reports success and acceptance reports a dropped segment, the reader keeps both accounts and flags the disagreement.
 
-[#213](https://github.com/thorsten-reitz/software-factory/issues/213) provides a private runner contract for [specialist review](https://github.com/thorsten-reitz/software-factory/issues/212). The [optional reporting workflow](review-reports.md) supplies predictions, build claims and acceptance observations. The visible review belongs to [#215](https://github.com/thorsten-reitz/software-factory/issues/215). No approval, assignment or merge gate is enabled here.
+[#213](https://github.com/thorsten-reitz/software-factory/issues/213) provides a private runner contract for [specialist review](https://github.com/thorsten-reitz/software-factory/issues/212). The [optional reporting workflow](review-reports.md) supplies predictions, build claims and acceptance observations. [Review in My Work](pr-review-perspectives.md) displays authorised findings and personal filters. No approval, assignment or merge gate is enabled here.
 
 ## Write a report in the trusted workflow
 

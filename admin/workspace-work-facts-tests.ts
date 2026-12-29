@@ -55,13 +55,13 @@ test("History reads one typed terminal target with its original identity and no 
   assert.deepEqual(result, { type: "issue", number: 1, title: "Example 1", sourceId: "I_1", sourceRevision: start,
     terminal: "closed", since: at, assignment: null });
   const pr = { ...pull(3, user), id: "PR_3", __typename: "PullRequest", state: "MERGED", headRefOid: head,
-    closedAt: at, mergedAt: start };
+    baseRefOid: "b".repeat(40), closedAt: at, mergedAt: start };
   const read = (state: string) => historicalFact(cfg, repo, "pr", 3, async args => {
-    assert.match(args.find(s => s.startsWith("query="))!, /on PullRequest \{ id number title state closedAt headRefOid mergedAt/);
+    assert.match(args.find(s => s.startsWith("query="))!, /on PullRequest \{ id number title state closedAt headRefOid baseRefOid mergedAt/);
     return response({ issueOrPullRequest: { ...pr, state } });
   });
   assert.deepEqual(await read("MERGED"), { type: "pr", number: 3, title: "Review 3", sourceId: "PR_3",
-    sourceRevision: head, terminal: "merged", since: start, assignment: null });
+    sourceRevision: head, baseRevision:pr.baseRefOid, terminal: "merged", since: start, assignment: null });
   assert.deepEqual(await read("CLOSED"), { ...await read("MERGED"), terminal: "closed", since: at });
   assert.equal(await read("OPEN"), null);
 });

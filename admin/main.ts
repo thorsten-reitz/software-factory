@@ -865,7 +865,8 @@ export function createHandler(getConfig: (strict?: boolean) => Config, github = 
       const out = await watchRequest(() => getConfig(true), req, adminSecret, watches);
       return json(out.status, out.body);
     }
-    if (url.pathname === "/workspace/context" || url.pathname === "/workspace/document" || url.pathname === "/workspace/experiment" ||
+    if (url.pathname === "/workspace/perspectives" ||
+        url.pathname === "/workspace/context" || url.pathname === "/workspace/document" || url.pathname === "/workspace/experiment" ||
         url.pathname === "/workspace/assistant" || url.pathname === "/workspace/conversation" ||
         url.pathname === "/workspace/model-default" ||
         url.pathname === "/workspace/run" || url.pathname === "/workspace/continuation" ||
