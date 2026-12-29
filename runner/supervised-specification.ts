@@ -1,5 +1,6 @@
 // Private link between the consultant's handover, check, build and acceptance.
-// No scenario, finding or checking transcript belongs in the builder's input.
+// Only the approved brief and explicitly pinned predictions can reach
+// the builder. No independent scenario or checking transcript is included.
 import { checkoutAuthority, type Authority, type CheckoutHost } from "./checkout-scope.ts";
 import type { Execution } from "./engineering-contract.ts";
 import type { Lease } from "./pickup-scope.ts";
@@ -45,6 +46,8 @@ export async function checkSpecification(host: CheckoutHost, lease: Lease, evalu
     if (!completePickup(host.pickup, lease, outcome, reference)) return held;
     return { status, next, work, handover: origin.handover, reference,
       ...(status === "approved" && { briefDigest: digest(canonicalJSON(assessment.brief)) }),
+      ...(status === "approved" && assessment.impacts && {
+        impactBriefDigest:digest(canonicalJSON({ ...assessment.brief,impacts:assessment.impacts })) }),
       ...(status === "clarification" && { questions: assessment.findings.map(f => f.detail),
         missing: assessment.dependencies.filter(d => d.state === "missing").map(d => d.issue) }),
       ...(status === "waiting" && { needs: assessment.dependencies.filter(d => d.state === "open").map(d => d.issue) }) };
@@ -63,9 +66,25 @@ function approved(a: Authority) {
 export function builderInput(a: Authority) {
   const row = approved(a);
   if (!row || a.profile.phase !== "build" || !eligibleFor("build", "task")) return;
-  const content = canonicalJSON(row.assessment.brief);
+  const { brief,impacts } = row.assessment;
+  const expanded = impacts && canonicalJSON({ ...brief,impacts });
+  // Existing disclosure grants cover exactly the old bytes. Never
+  // silently enlarge the material supplied to an existing builder.
+  const content = expanded && digest(expanded) === a.profile.build?.brief ? expanded : canonicalJSON(brief);
   if (digest(content) !== a.profile.build?.brief) return;
   return { content, revision: row.assessment.revision, checked: fingerprint(row) };
+}
+
+// Private input for the host to compare the actual diff with the
+// specification after it acquires a PR identity. No new check job.
+export function reviewExpectations(a: Authority) {
+  const row = approved(a);
+  if (!row) return;
+  const { assessment,execution,at } = row;
+  const followUp = a.prior.filter(p => p.execution.phase === "check").length > 1;
+  return { checked:fingerprint(row),criteria:assessment.brief.criteria.map(c => c.id),
+    phase:followUp ? "clarification" as const : "specification" as const,
+    attempt:execution.attempt,observedAt:at,impacts:assessment.impacts };
 }
 
 // #249 can obtain these only from its own eligible acceptance session.
@@ -76,6 +95,7 @@ export function acceptanceScenarios(host: CheckoutHost, lease: Lease) {
     const row = a && approved(a);
     if (!row || row.execution.session === lease.execution.session) return;
     return { checked: fingerprint(row), revision: row.assessment.revision,
-      scenarios: structuredClone(row.assessment.scenarios) };
+      scenarios: structuredClone(row.assessment.scenarios),
+      ...(row.assessment.impacts && { impacts:structuredClone(row.assessment.impacts) }) };
   } catch { return; }
 }

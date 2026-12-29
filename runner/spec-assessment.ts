@@ -3,10 +3,12 @@
 import { readFileSync } from "node:fs";
 import { scan } from "./archive-files.ts";
 import { fingerprint } from "./security-action-storage.ts";
+import { predictions, type Prediction } from "./review-prediction.ts";
 
 type Criterion = { id: string; text: string };
 export type BuilderBrief = { criteria: Criterion[] };
 type Review = {
+  impacts?: Prediction[];
   findings: { rule: number; outcome: "question" | "rejected"; detail: string }[];
   dependencies: { issue: number; state: "open" | "merged" | "missing" }[];
   scenarios: { id: string; criterion: string; given: string; when: string; then: string;
@@ -85,7 +87,7 @@ export function assessSpecification(spec: string, evaluate: SpecEvaluator): Spec
     if (!brief) return;
     const { rules, playbook, revision } = instructions(spec);
     const review = structuredClone(evaluate({ spec, rules, playbook, revision, criteria: structuredClone(brief.criteria) }));
-    if (!exact(review, ["findings", "dependencies", "scenarios"])) return;
+    if (!exact(review, ["findings", "dependencies", "scenarios", ...(Object.hasOwn(review,"impacts") ? ["impacts"] : [])])) return;
     const { findings, dependencies, scenarios } = review;
     if (![findings, dependencies, scenarios].every(bounded) ||
         ![...findings].every(f => exact(f, ["rule", "outcome", "detail"]) &&
@@ -102,6 +104,8 @@ export function assessSpecification(spec: string, evaluate: SpecEvaluator): Spec
           [...s.probe.edges].every(e => Array.isArray(e) && e.length === 2 && [...e].every(Number.isSafeInteger))) &&
         text(s.id) && /^S-[1-9]\d*$/.test(s.id) && ids.has(s.criterion) && [s.given, s.when, s.then].every(text)) ||
         !unique(scenarios.map(s => s.id))) return;
+    const impacts = predictions(review.impacts,[...ids]);
+    delete review.impacts;
     const bytes = Buffer.from(JSON.stringify(review));
     if (bytes.length > 256 * 1024) return;
     scan(bytes);
@@ -112,6 +116,7 @@ export function assessSpecification(spec: string, evaluate: SpecEvaluator): Spec
     const next = { rejected: "author", clarification: "owner", waiting: "dependency", approved: "builder" } as const;
     const retain = status === "approved" || status === "waiting";
     if (retain && brief.criteria.some(c => !c.id.startsWith("EC-") && !scenarios.some(s => s.criterion === c.id))) return;
-    return { status, next: next[status], brief, scenarios: retain ? scenarios : [], findings, dependencies, revision };
+    return { status, next: next[status], brief, scenarios: retain ? scenarios : [], findings, dependencies, revision,
+      ...(impacts && { impacts }) };
   } catch { return; }
 }

@@ -214,6 +214,15 @@ export function candidateHistory(host: CheckoutHost, lease: Lease) {
   } catch { return []; }
 }
 
+// The full changed paths against the original base, including rework.
+// The deltas against an intermediate commit may omit unchanged edits.
+export function publishedPaths(a: Pick<Authority,"cfg"|"origin">, p: PublicationRecord) {
+  const value = journal(a,p.execution).read()?.value;
+  if (!value?.changes || value.commit !== p.head || value.frozen.tree !== p.tree ||
+      p.reference !== fingerprint([p.binding,fingerprint(value),p.rows,p.pull])) return;
+  return Object.keys(value.changes).sort();
+}
+
 // Resolve only the commit-specific originals behind the exact #248
 // publication reference. Never return edits or the private checkout.
 export function publishedChecks(a: Pick<Authority, "cfg" | "origin">, p: PublicationRecord) {

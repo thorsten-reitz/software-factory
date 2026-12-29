@@ -4,6 +4,8 @@ import type { Config } from "../runner/config.ts";
 import { registeredPr } from "./workspace-evidence.ts";
 import { readPrEvidence, type PrEvidence, type PrLocator } from "../runner/pr-evidence.ts";
 import type { PrSource } from "../runner/pr-source.ts";
+import type { ReviewHost } from "../runner/review-findings.ts";
+import { scopedReviewSummary } from "../runner/review-summary.ts";
 import type { ReviewProvider, ReviewListing } from "../runner/action-reviews.ts";
 import { reviewRow } from "./workspace-review.ts";
 import { redact } from "../runner/jobfiles.ts";
@@ -29,6 +31,7 @@ export type QueueSources = {
   // Registered, read-only engineering evidence. Never infer a supervised
   // handover from a branch name, label or GitHub's aggregate CI colour.
   prEvidence?(repo: string, number: number): PrSource | undefined;
+  reviewReports?(repo: string, number: number): ReviewHost | undefined;
   // Capability metadata only. No credentials, receivers or agent controls.
   assistance?: import("../runner/workbench-routing.ts").AssistantCatalogue;
   // Read-only #228 plan for a notebook. The runner alone can dispatch a conversation.
@@ -78,7 +81,19 @@ export type WorkItem = {
 // as for a live PR, including the separate retained-record grant.
 export function scopedPrEvidence(cfg: Config, sources: QueueSources, login: string, target: PrLocator) {
   const source = sources.prEvidence ? sources.prEvidence(target.repo,target.pr) : registeredPr(cfg,target.repo,target.pr);
-  if (source && source.load().dataDir === cfg.dataDir) return readPrEvidence(source,login,target);
+  if (!source || source.load().dataDir !== cfg.dataDir) return;
+  const evidence = readPrEvidence(source,login,target);
+  if (!evidence || evidence.route === "legacy" || !sources.reviewReports) return evidence;
+  let impacts: PrEvidence["impacts"];
+  try {
+    const host = sources.reviewReports(target.repo,target.pr);
+    if (host) impacts = scopedReviewSummary(source,host,login,target,evidence);
+  } catch { /* An unavailable optional report cannot change the original checks. */ }
+  // The optional reader can race a push or loss of the original PR grant.
+  const latest = readPrEvidence(source,login,target);
+  if (!latest || !impacts || latest.base !== impacts.base || latest.head !== impacts.head ||
+      latest.project !== evidence.project || latest.issue !== evidence.issue || latest.route !== evidence.route) return latest;
+  return { ...latest, impacts };
 }
 
 export async function collectWork(cfg: Config, member: Member, sources: QueueSources, selected?: Repository) {
