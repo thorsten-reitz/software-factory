@@ -10,6 +10,7 @@ const copy = {
     hint: "Select an item to view details and available actions.",
     choose: "Choose a project", back: "Back to My Work", missingId: "A stable source link is unavailable.",
     moved: "The selected item is no longer in these results.", gone: "This item is unavailable.",
+    evidenceStale: "The pull request revision changed. Go back and refresh the assessment.",
     refresh: "Refresh", reset: "Reset", retry: "Try again", loading: "Loading your work…",
     search: "Search", placeholder: "Title, repository or ID", project: "Project", allProjects: "All projects",
     assignment: "Assignment", all: "All", mine: "Mine", others: "Others", unassigned: "Unassigned",
@@ -33,6 +34,7 @@ const copy = {
     hint: "Wähle eine Aufgabe aus, um Details und verfügbare Aktionen anzuzeigen.",
     choose: "Projekt auswählen", back: "Zurück zu „Meine Arbeit“", missingId: "Kein dauerhafter Link zur Quelle verfügbar.",
     moved: "Die ausgewählte Aufgabe ist nicht mehr in diesen Ergebnissen.", gone: "Diese Aufgabe ist nicht verfügbar.",
+    evidenceStale: "Die Version des Pull Requests hat sich geändert. Gehe zurück und aktualisiere die Bewertung.",
     refresh: "Aktualisieren", reset: "Zurücksetzen", retry: "Erneut versuchen", loading: "Aufgaben werden geladen…",
     search: "Suche", placeholder: "Titel, Repository oder ID", project: "Projekt", allProjects: "Alle Projekte",
     assignment: "Zuweisung", all: "Alle", mine: "Mir zugewiesen", others: "Anderen zugewiesen", unassigned: "Nicht zugewiesen",
@@ -286,6 +288,7 @@ export const WORK_JS = `
       if (res.status === 409) { clearWorkbench(); purge(); return location.reload(); }
       if (res.type === "opaqueredirect" || [401,403].includes(res.status)) return sessionGuard.restart();
       if (showingDetail && res.status === 404) return detailMessage(t.gone, false);
+      if (showingDetail && res.status === 412) return detailMessage(t.evidenceStale, false);
       if (!res.ok) throw new Error("Queue unavailable");
       const body = await res.json();
       if (current !== generation) return;

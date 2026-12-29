@@ -1,6 +1,6 @@
 // Trusted, host-only boundary for #138. Expectations are pinned separately
 // from observations. Neither an incomplete list of records nor a browser
-// request can decide which gates apply. No live collector is installed here.
+// request can decide which gates apply.
 import { isDeepStrictEqual } from "node:util";
 import type { HistoryView } from "../runner/action-history.ts";
 import type { resolvePolicy } from "../runner/security-policy.ts";
@@ -35,13 +35,23 @@ export type Fact = {
 };
 export type Rule = {
   criterion: string; policy: string; expiresAt: number; allowed: boolean; human: boolean;
-  independent: boolean; initiator: string; service: string; preparer?: string;
+  independent: boolean; initiator: string; initiators?: string[]; service: string; preparer?: string;
   // An adapter for a protected source must supply the actual host decision.
   decisions?: ReturnType<typeof resolvePolicy>[];
 };
 export type AssessmentBatch = {
   format: "delivery-evidence/v1"; binding: string; synthetic: boolean;
   requirements: Requirement[]; facts: Fact[]; rules: Rule[];
+};
+// Safe display metadata from a scoped provider. No raw records, log text
+// or actor grants. Never use these fields to satisfy an observation.
+export type CheckDetail = {
+  revision?:string; commit?:string; artifact?:string; route?:"recording"|"legacy"|"supervised";
+  raw?:string; reason?:"missing"|"failed"|"stale"|"unavailable"|"conflict"|"approval"|"policy"|"gate"|"mismatch";
+  role?:"owner"|"reviewer"|"builder"|"operator"|"acceptance"|"ci"; policy?:string;
+  coverage?:"enforced"|"observation-only"|"unavailable";
+  issueUrl?:string; specificationUrl?:string; repo?:string; observedAt?:string;
+  review?:State; tested?:State; merge?:State; awaitingDeployment?:boolean;
 };
 export type AssessmentProvider = {
   synthetic: boolean; dataDir: string;
@@ -53,6 +63,14 @@ export type AssessmentProvider = {
   access(scope: AssessmentScope, batch: AssessmentBatch, criterion: string, reader: string): "read" | "decide" | "deny";
   original?(scope: AssessmentScope, original: Detail, fact: Fact): boolean;
   retained?(scope: AssessmentScope, digest: string): boolean;
+  // Pin the original source grants independently of the reader's role.
+  archiveScope?(scope: AssessmentScope): string | undefined;
+  detail?(scope: AssessmentScope, batch: AssessmentBatch, requirement: Requirement): CheckDetail | undefined;
+  // The same rollout can have many fresh runtime samples.
+  decisionSubject?(batch:AssessmentBatch, requirement:Requirement):string | undefined;
+  // Only a host that rechecks the full witnessed handover may follow a
+  // specification or issue to a PR without a second manual link.
+  attributed?(scope:AssessmentScope,batch:AssessmentBatch,item:NonNullable<Subject["item"]>):boolean;
 };
 
 export const assessmentBinding = (project: string, generation: string, plan: Detail) =>
@@ -101,7 +119,8 @@ export function validBatch(scope: AssessmentScope, provider: AssessmentProvider,
 export function ruleCurrent(rule: Rule, scope: AssessmentScope, b: AssessmentBatch, required: Requirement[], now: number) {
   if (rule.allowed !== true || !hash(rule.policy) || !time(rule.expiresAt) || now >= rule.expiresAt ||
       typeof rule.human !== "boolean" || typeof rule.independent !== "boolean" ||
-      ![rule.initiator, rule.service, ...(rule.preparer === undefined ? [] : [rule.preparer])].every(s =>
+      rule.initiators !== undefined && (!Array.isArray(rule.initiators) || rule.initiators.length > 32) ||
+      ![rule.initiator, rule.service, ...rule.initiators ?? [], ...(rule.preparer === undefined ? [] : [rule.preparer])].every(s =>
         typeof s === "string" && GITHUB_LOGIN.test(s))) return false;
   const repos = new Set(required.flatMap(r => r.subject.repo ? [r.subject.repo] : []));
   if (!rule.decisions) return b.synthetic || !repos.size;

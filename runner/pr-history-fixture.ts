@@ -1,4 +1,5 @@
 import type { TestContext } from "node:test";
+import type { BuildSetup } from "./check-build-fixture.ts";
 import { installedFixture } from "./check-collector-fixture.ts";
 import { installedCheckSource, pollOriginalChecks } from "./check-collector.ts";
 import { checkScope } from "./check-scope.ts";
@@ -9,8 +10,8 @@ import { reviewFixture } from "./pr-reviews-fixture.ts";
 
 // The very same response map drives the ordinary runner and the existing
 // PR reader. Restart by reopening config and all stores on each operation.
-export function historyFixture(t: TestContext, release?:string) {
-  const f = installedFixture(t,false,release);
+export function historyFixture(t: TestContext, release?:string, setup?:BuildSetup) {
+  const f = installedFixture(t,false,release,setup);
   const { cfg,id,watch,ci,target,path } = f;
   const { change } = checkScope(cfg,id)!;
   const reviews = reviewFixture(change), merge = mergeFixture(change);

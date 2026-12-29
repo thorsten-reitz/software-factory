@@ -6,13 +6,13 @@ import type { TestContext } from "node:test";
 import { roadForm } from "../admin/workspace-feature-fixture.ts";
 import { featureContext } from "../admin/workspace-feature-scope.ts";
 import { changeRequirements, operationRequirements } from "./change-requirements.ts";
-import { checkBuildFixture } from "./check-build-fixture.ts";
+import { checkBuildFixture, type BuildSetup } from "./check-build-fixture.ts";
 import { actionFixture } from "./check-provider-fixture.ts";
 import { watchId, type CheckWatch } from "./check-scope.ts";
 import { loadConfig, type Config } from "./config.ts";
 
-export function installedFixture(t: TestContext, docs = false, release?:string) {
-  const f = checkBuildFixture(t,true,true);
+export function installedFixture(t: TestContext, docs = false, release?:string, setup?:BuildSetup) {
+  const f = checkBuildFixture(t,true,true,false,setup);
   const { publication,origin,first } = f, { repo,repoId } = origin.issue;
   const pr = first.context.change.pr!, actor = "owner";
   const path = join(f.cfg.dataDir,"runner.json");

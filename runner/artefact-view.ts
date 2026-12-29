@@ -49,7 +49,9 @@ function environment(s:CheckScope, ledger:Ledger, active:boolean, d:Destination,
   const until = view.state === "verified" ?
     Math.min(expiresAt,runtime!.expiresAt,runtime!.at+s.ttlMs,approval!.expiresAt) : expiresAt;
   const decision = rolloutDecision({ ...q,expiresAt:until,eligible:eligible && !reasons.length });
-  return { view,decision,until };
+  const identity = view.state === "verified" && runtime && event ?
+    fingerprint([event,runtime.binding,runtime.observer,runtime.digest]) : undefined;
+  return { view,decision,until,identity };
 }
 
 export function projectArtefacts(s:CheckScope, scope:PipelineScope, ledger:Ledger,
@@ -104,7 +106,12 @@ export function projectArtefacts(s:CheckScope, scope:PipelineScope, ledger:Ledge
     ...(active && publication && { published:publication.digest }),environments:environments.map(e => e.view),
   };
   const expiresAt = Math.min(until,...environments.map(e => e.until));
+  const deliveryProof = {
+    release:fingerprint([binding,snapshot.merge,build,publication,snapshot.proofs]),
+    environments:environments.map(e => e.identity),
+  };
   return { view,change:s.change,deliveryTarget:p.target,assessment,original,expiresAt,
+    deliveryProof,
     ...(active && publication && { publishedAt:publication.at }),subject,binding,synthetic:s.provider === "recorded-actions",
     decisions:[monitor("package",packageReasons),monitor("release",reasons),...environments.map(e => e.decision)],last };
 }

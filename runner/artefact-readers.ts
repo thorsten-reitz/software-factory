@@ -69,7 +69,7 @@ function reports(snapshot:Config, scope:AssessmentScope, read:Reader) {
 
 // These are observations for independently defined requirements. #285 owns
 // the criterion mapping, completeness, current policy and human decisions.
-function contribution(report:ArtefactReport, link:string):Contribution {
+export function artefactContribution(report:ArtefactReport, link:string):Contribution {
   const { view,synthetic,change,deliveryTarget,original,expiresAt,publishedAt } = report;
   const { repo,repoId,type,sourceId,number } = change.pr!;
   const item = { repo,repoId,type,sourceId,number };
@@ -99,7 +99,7 @@ function contribution(report:ArtefactReport, link:string):Contribution {
 
 export function deliveryArtefacts(cfg:Config,scope:AssessmentScope,read:Reader = readArtefacts):Contribution[] {
   try {
-    return reports(cfg,scope,read).map(({report,link}) => contribution(report,link));
+    return reports(cfg,scope,read).map(({report,link}) => artefactContribution(report,link));
   } catch { return []; }
 }
 

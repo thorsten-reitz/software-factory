@@ -1,8 +1,7 @@
 // Per-request projection. No queue snapshots, actor lists or eligibility decisions
 // survive the request. Only repository-level inputs are read, never item details.
 import type { Config } from "../runner/config.ts";
-import { installedCheckSource } from "../runner/check-collector.ts";
-import { registeredChecks } from "../runner/check-scope.ts";
+import { registeredPr } from "./workspace-evidence.ts";
 import { readPrEvidence, type PrEvidence, type PrLocator } from "../runner/pr-evidence.ts";
 import type { PrSource } from "../runner/pr-source.ts";
 import type { ReviewProvider, ReviewListing } from "../runner/action-reviews.ts";
@@ -78,14 +77,7 @@ export type WorkItem = {
 // A historical bookmark is a locator only. Repeat the same scoped read
 // as for a live PR, including the separate retained-record grant.
 export function scopedPrEvidence(cfg: Config, sources: QueueSources, login: string, target: PrLocator) {
-  let source: PrSource | undefined;
-  if (sources.prEvidence) source = sources.prEvidence(target.repo,target.pr);
-  else {
-    const watches = registeredChecks(cfg)?.watches;
-    const match = watches && [...watches.values()].filter(w => w.history &&
-      w.origin.issue.repo === target.repo && w.pr === target.pr);
-    if (match?.length === 1) source = installedCheckSource(cfg,match[0].origin.issue.repoId,target.pr);
-  }
+  const source = sources.prEvidence ? sources.prEvidence(target.repo,target.pr) : registeredPr(cfg,target.repo,target.pr);
   if (source && source.load().dataDir === cfg.dataDir) return readPrEvidence(source,login,target);
 }
 

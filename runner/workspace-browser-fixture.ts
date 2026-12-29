@@ -132,9 +132,9 @@ async function browser(executable: string, home: string, children: ChildProcess[
     await send("Page.reload");
     await loaded;
   }
-  async function clickAndWaitForLoad(selector: string) {
+  async function clickAndWaitForLoad(selector: string, keyboard = false) {
     const loaded = once(events, "load");
-    await click(selector);
+    await (keyboard ? enter : click)(selector);
     await loaded;
   }
   async function back() {

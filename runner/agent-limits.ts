@@ -159,6 +159,10 @@ function restricted(cfg: Config, key: string, call?: CallContext) {
 export function sessionLimited(cfg: Config, session: string) {
   return restricted(cfg, sessionKey(session));
 }
+// Retained readers hold only the scoped registration key.
+export function sessionKeyLimited(cfg: Config, key: string) {
+  return !hash(key) || restricted(cfg,key);
+}
 export function sessionDenial(cfg: Config, r: ActionRecord, refs: SourceRef[]) {
   const call = callContext(r, refs, "check");
   return restricted(cfg, call.session, call);

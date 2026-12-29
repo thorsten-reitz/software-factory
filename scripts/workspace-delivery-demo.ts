@@ -10,11 +10,13 @@ import { assessmentFixture, recordingAssessments } from "../admin/workspace-asse
 import type { ContributionSource } from "../admin/workspace-contribution-sources.ts";
 import { completeFixture } from "../admin/workspace-delivery-fixture.ts";
 import { deliveryStore } from "../admin/workspace-delivery-store.ts";
+import { installedAssessments } from "../admin/workspace-evidence.ts";
 import { recordingHandover } from "../admin/workspace-handover-fixture.ts";
 import { sessionFixture } from "../admin/workspace-session-fixture.ts";
 import type { WorkspaceMap } from "../admin/workspace-map.ts";
 import { activateWorkspace, previewWorkspace, projectGenerations } from "../admin/workspace-store.ts";
 import { loadConfig } from "../runner/config.ts";
+import { fingerprint } from "../runner/security-action-storage.ts";
 
 // R#7 and S#7 are distinct. S#7 is open only in the Workbench walkthrough.
 const r = "off-demo/r", s = "off-demo/s";
@@ -31,7 +33,9 @@ if (import.meta.main) {
   const [port = "0", role = "contributor", scenario = "normal", extra] = process.argv.slice(2);
   const roles = ["contributor", "owner", "auditor", "operator", "mixed"];
   const sessionScenarios = ["sessions", "revoke-sessions", "unavailable-sessions", "partial-sessions"];
-  const assessmentScenarios = ["assessment", "lost-decision", "stale-decision", "revoke-assessment", "unavailable-assessment"];
+  const evidenceScenarios = ["evidence", "stale-evidence", "empty-evidence", "wrong-evidence", "revoke-evidence", "unavailable-evidence"];
+  const assessmentScenarios = ["assessment", "lost-decision", "stale-decision", "revoke-assessment", "unavailable-assessment",
+    ...evidenceScenarios];
   const documentScenarios = ["workbench", "unavailable-document", "failed-document",
     "lost-document", "stale-document", "revoke-document"];
   const experimentScenarios = ["experiments", "lost-experiment", "revoke-experiment"];
@@ -43,6 +47,7 @@ if (import.meta.main) {
     throw new Error("Expected [port] [" + roles.join("|") + "] [" + scenarios.join("|") + "]");
 
   const login = "demo-" + role;
+  const installed = evidenceScenarios.includes(scenario);
   const assessing = assessmentScenarios.includes(scenario);
   const contextual = contextScenarios.includes(scenario);
   const experimenting = experimentScenarios.includes(scenario);
@@ -54,11 +59,17 @@ if (import.meta.main) {
   const sources = linking ? [
     issue(r, 4, "Validate geometry"), issue(r, 7, "Publish roads"), issue(s, 7, "Review topology", !workbench),
   ] : [];
+  const pull: ContributionSource = {
+    repo: s, repoId: "repo-s", sourceId: "pr-s-8", sourceRevision: "b".repeat(40),
+    number: 8, type: "pr", title: "Repair topology",
+  };
+  if (installed) sources.push(pull);
   const root = mkdtempSync(join(tmpdir(), "sf-delivery-demo-"));
   process.on("exit", () => rmSync(root, { recursive: true, force: true }));
   const file = join(root, "config.json");
   writeFileSync(file, JSON.stringify({
     dataDir: root, language: "en", repos: linking ? [r, s] : ["off-demo/road-network"],
+    ...(installed && { agentExecution: { deployment: "test", target: "off-evidence", mandates: [] } }),
     admin: { domain: "demo.invalid", users: ["demo-operator"], workspace: { enabled: true } },
   }));
   const cfg = loadConfig(file);
@@ -96,6 +107,23 @@ if (import.meta.main) {
   const example = assessing ? assessmentFixture(store, revision) : undefined;
   const evidence = example && recordingAssessments(root, roads, generation,
     example.release, example.goal, example.training, sources);
+  let assessments = evidence?.provider;
+  const batch = installed && example && evidence?.batches.get(example.release.id);
+  if (batch && evidence) {
+    // S#8 is held while the validation image from R#7 has reached staging.
+    // Capture the complete expected inventory before simulating any outage.
+    const gate = batch.requirements.find(r => r.id === "topology")!;
+    const fact = batch.facts.find(f => f.requirement === gate.id)!;
+    const { repo, repoId, sourceId, type, number } = pull;
+    gate.subject.item = { repo, repoId, sourceId, type, number };
+    fact.subject = structuredClone(gate.subject);
+    fact.result = "failed";
+    fact.record = fingerprint(["off-record", gate.id, fact.subject]);
+    fact.evidence = fingerprint([fact.record, fact.observedAt, fact.result]);
+    assessments = installedAssessments(() => cfg, () => ({ batches: evidence.batches, readers: [login] }));
+    if (scenario === "empty-evidence") batch.facts = [];
+    if (scenario === "wrong-evidence") batch.binding = fingerprint(["other plan revision", batch.binding]);
+  }
   const delivery = example?.release ?? store.save("demo-owner", revision, {
     requestId: randomUUID(), base: 0, owner: "demo-owner", reopen: false,
     ...(linking ? { name: "Road service release", kind: "release", target: "v2.1.0" } :
@@ -108,7 +136,7 @@ if (import.meta.main) {
   const handle = createHandler(() => cfg, undefined,
     async (_, repo) => open(repo).map(f => ({ number: f.number, clarification: false })), {
       handovers: recording?.provider,
-      assessments: evidence?.provider,
+      assessments,
       // This is a read-only recording of a single authorised experiment.
       experiments: contextual && !experimenting ? target => {
         if (!publication || target.login !== login || target.project !== roads || target.generation !== generation ||
@@ -121,7 +149,9 @@ if (import.meta.main) {
       contributions: async (_, repo, numbers) => ({
         sources: sources.filter(f => f.repo === repo && (!numbers || numbers.includes(f.number))), incomplete: false,
       }),
-      read: async (_, repo) => open(repo).map(f => ({ ...f, stage: "review", assignment: [], since: f.sourceRevision })),
+      read: async (_, repo) => open(repo).map(f => ({ ...f, stage: "review", assignment: [],
+        ...(f.type === "pr" ? { since: "2026-11-09T09:00:00.000Z", requested: true, factoryIssue: 7 } : { since: f.sourceRevision }),
+      })),
       historical: async (_, repo, type, number) => {
         const f = sources.find(f => f.repo === repo && f.type === type && f.number === number && f.terminal);
         return f ? { ...f, assignment: null, since: f.sourceRevision } : null;
@@ -135,8 +165,8 @@ if (import.meta.main) {
       scenario === "revoke-shared" || scenario === "revoke-handover")) {
     const path = "https://demo.invalid" + links + "?revision=" + revision + "&project=" + roads + "&delivery=" + delivery.id;
     const headers = { "x-forwarded-user": "demo-owner" };
-    async function link(repo: string, specification: boolean) {
-      const search = await handle(new Request(path + (specification ? "&q=check" : "&q=7"), { headers }));
+    async function link(repo: string, specification: boolean, number = 7) {
+      const search = await handle(new Request(path + (specification ? "&q=check" : "&q=" + number), { headers }));
       const { token, items, specifications, planRevision } = await search.json();
       const item = (specification ? specifications : items)?.find((i: { repo: string; sourceRevision: string }) =>
         i.repo === repo && (!specification || i.sourceRevision === "v1"));
@@ -150,6 +180,7 @@ if (import.meta.main) {
     }
     for (const repo of [r, s]) await link(repo, handover);
     if (sessions) await link(r, false); // R#7 also contributes directly.
+    if (installed) await link(s, false, pull.number);
   }
   let simulate = true;
   const serve = (actor: string) => createServer(async (req, res) => {
@@ -201,7 +232,17 @@ if (import.meta.main) {
           target: "A reviewer can publish two road networks.",
         }, () => {});
       }
+      if (simulate && scenario === "stale-evidence" && url.pathname === "/workspace/work" && url.searchParams.has("ref")) {
+        simulate = false;
+        pull.sourceRevision = "c".repeat(40);
+      }
+      const outage = simulate && scenario === "unavailable-evidence" && url.pathname === assessment;
+      if (outage) evidence!.batches.delete(delivery.id);
       const response = await handle(new Request(url, { method: req.method, headers, body }));
+      if (outage && batch) {
+        simulate = false;
+        evidence!.batches.set(delivery.id, batch);
+      }
       if (simulate && response.ok) {
         const history = url.pathname === "/workspace/delivery-sessions";
         const change = isContext && body ? JSON.parse(body).action : undefined;
@@ -224,7 +265,7 @@ if (import.meta.main) {
         const revokeLinks = (scenario === "revoke-shared" || scenario === "revoke-handover") &&
           url.pathname === links && url.searchParams.has("delivery");
         if (revokeLinks || (history && scenario === "revoke-sessions" && url.searchParams.has("session")) ||
-            (url.pathname === assessment && scenario === "revoke-assessment") ||
+            (url.pathname === assessment && (scenario === "revoke-assessment" || scenario === "revoke-evidence")) ||
             (change === "pin" && scenario === "revoke-context") ||
             (experiment === "edit" && scenario === "revoke-experiment") ||
             (isAssistant && scenario === "revoke-assistant" && req.method === "POST") ||

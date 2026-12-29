@@ -34,15 +34,19 @@ function mark(s: CheckScope, value: object) {
   renameSync(tmp,path);
   syncDirectory(s.cfg.dataDir);
 }
-function freshUntil(s: CheckScope, version: number, history?: number, artefacts?: number) {
+export function checkFreshness(s: CheckScope) {
   try {
-    const row = JSON.parse(regular(marker(s),1024,true).data.toString("utf8"));
+    const row:{ binding:string; at:number; version:number; history?:number; artefacts?:number } =
+      JSON.parse(regular(marker(s),1024,true).data.toString("utf8"));
     const now = Date.now(), until = row.at + Math.max(120000,3 * s.cfg.pollSeconds * 1000);
-    return row.binding === s.binding && row.version === version &&
-      (history === undefined || row.history === history) && (artefacts === undefined || row.artefacts === artefacts) &&
-      Number.isSafeInteger(row.at) &&
-      row.at <= now && now < until ? until : 0;
-  } catch { return 0; }
+    if (row.binding === s.binding && Number.isSafeInteger(row.at) && row.at <= now && now < until)
+      return { until,version:row.version,history:row.history,artefacts:row.artefacts };
+  } catch { return; }
+}
+function freshUntil(s: CheckScope, version: number, history?: number, artefacts?: number) {
+  const row = checkFreshness(s);
+  return row && row.version === version && (history === undefined || row.history === history) &&
+    (artefacts === undefined || row.artefacts === artefacts) ? row.until : 0;
 }
 
 // Keep the provider attempt across policy edits, reordered matrices and

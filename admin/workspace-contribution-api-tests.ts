@@ -270,6 +270,37 @@ test("#194 verify the original object, kind, parent and project, even on retries
   assert.equal((await call("editor", path())).count, 1);
 });
 
+test("#285 evidence links pin the assessed head even if the queue changes during opening", async t => {
+  const { cfg, revision, sources, state, call, work, draft, publish } = fixture(t);
+  const pr = sources[3], head = pr.sourceRevision, later = "b".repeat(40);
+  const links = workLinks(() => adminSecret(cfg));
+  const ref = (pin?: string) => links.linksFor(["roads"], pr.repo, pr.type, pr.number, pr.sourceId,
+    { repoId: pr.repoId, generation: revision, head: pin })[0].ref;
+  const pinned = ref(head), ordinary = ref();
+  const selected = async (id: string) => (await call("audit", work(id))).selection.item;
+  assert.equal((await selected(pinned)).sourceRevision, head);
+  const { assessmentPin } = await call("audit", "&project=roads&ref=" + ordinary);
+  assert.equal(assessmentPin.head, head);
+  assert.equal((await selected(assessmentPin.ref)).sourceRevision, head);
+  // The first read returns the original object, but a newer queue row cannot
+  // silently become its replacement. This includes a non-actionable PR.
+  for (const replacement of [{ sourceRevision: later }, { sourceId: "replacement" }]) {
+    state.after = () => { sources[3] = { ...pr, ...replacement }; };
+    await call("audit", work(pinned), 412);
+    sources[3] = pr;
+  }
+  state.after = () => {};
+  sources[3] = { ...pr, sourceRevision: later };
+  await call("audit", work(pinned), 412);
+  await call("audit", work(assessmentPin.ref), 412);
+  await call("audit", "&project=roads&ref=" + pinned, 412);
+  assert.equal((await selected(ordinary)).sourceRevision, later);
+  sources[3] = { ...pr, terminal: "merged" };
+  assert.equal((await selected(pinned)).sourceRevision, head);
+  draft.memberships = draft.memberships.filter(m => m.login !== "audit" || m.project !== "roads");
+  await call("audit", work(pinned, publish()), 404);
+});
+
 test("#194 reject forged requests and recheck effective grants during lookup and under the commit lock", async t => {
   const { cfg, call, path, pick, send, service, state, calls, draft, publish, two } = fixture(t);
   const page = await pick(), input = change(page, s);

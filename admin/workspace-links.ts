@@ -5,7 +5,8 @@ import type { WorkFact } from "./workspace-work-facts.ts";
 import type { WorkItem } from "./workspace-queue.ts";
 
 const digest = (parts: string[]) => createHash("sha256").update(JSON.stringify(parts)).digest("base64url");
-type Binding = { repoId: string; generation: string };
+// Only evidence links pin a reviewed PR head. Ordinary work bookmarks follow updates.
+type Binding = { repoId: string; generation: string; head?: string };
 export type Target = {
   project: string; repo: string; type: WorkItem["type"] | "review" | "spec"; number: number | null; id: string;
   binding?: Binding;

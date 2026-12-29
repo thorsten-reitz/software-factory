@@ -3,6 +3,7 @@
 const labels = {
   en: {
     work: "Contributing work", plans: "Linked deliveries", loading: "Checking links…",
+    assessment: "Open assessment",
     empty: "No linked work items.", none: "No linked deliveries.", search: "Find work", repo: "Repository",
     all: "All permitted repositories", query: "Title, number or workspace item link",
     hint: "Search recent issues and pull requests by title. Use a number to find older or closed work.",
@@ -27,6 +28,7 @@ const labels = {
   },
   de: {
     work: "Zugeordnete Aufgaben", plans: "Verknüpfte Lieferungen", loading: "Verknüpfungen werden geprüft…",
+    assessment: "Bewertung öffnen",
     empty: "Keine zugeordneten Aufgaben.", none: "Keine verknüpften Lieferungen.", search: "Aufgaben suchen", repo: "Repository",
     all: "Alle zugänglichen Repositorys", query: "Titel, Nummer oder Link zur Aufgabe im Arbeitsbereich",
     hint: "Suche aktuelle Issues und Pull Requests nach Titel. Mit der Nummer findest du auch ältere oder geschlossene Aufgaben.",
@@ -52,6 +54,10 @@ const labels = {
 };
 
 export const CONTRIBUTION_JS = `
+  function assessmentItemUrl(check) {
+    return "/workspace?" + new URLSearchParams({item:check.ref}) + "#contributions";
+  }
+
   // Recheck the grant after provider I/O. A valid result may already have
   // been in transit when the account or the map changed.
   async function currentWorkspaceScope(live) {
@@ -65,7 +71,7 @@ export const CONTRIBUTION_JS = `
     return true;
   }
 
-  function contributionPanel(project, delivery, ref, refreshDetail) {
+  function contributionPanel(project, delivery, ref, refreshDetail, head) {
     const x = ${JSON.stringify(labels)}[lang];
     const panel = el("details", null, "contributions");
     if (delivery) panel.name = "delivery-work";
@@ -77,7 +83,7 @@ export const CONTRIBUTION_JS = `
     summary.append(count);
     panel.append(summary, status, body);
     const base = {revision, project, ...(delivery ? {delivery:delivery.id} : {ref})};
-    let sequence = 0, repository = "", query = "";
+    let sequence = 0, repository = "", query = "", assessmentPin;
 
     function button(text, cls, click) {
       const control = el("button", text, "contribution-" + cls);
@@ -99,7 +105,20 @@ export const CONTRIBUTION_JS = `
         const li = el("li"), label = rowLabel(r);
         if (specs) li.append(el("strong", r.title));
         else if (delivery) li.append(routeLink(label + " · " + r.title, {item:r.ref}));
-        else li.append(routeLink(label, {view:"projects", project, delivery:r.id}));
+        else {
+          const params = {view:"projects", project, delivery:r.id};
+          const assessment = el("a", x.assessment, "contribution-assessment");
+          assessment.href = "/workspace?" + new URLSearchParams(params) + "#assessment";
+          assessment.setAttribute("aria-label", x.assessment + " · " + label);
+          if (assessmentPin && assessmentPin !== ref) assessment.addEventListener("click", event => {
+            if (event.button || event.ctrlKey || event.metaKey || event.shiftKey || event.altKey) return;
+            const url = new URL(location.href);
+            if (url.hash !== "#contributions" || url.searchParams.get("item") !== ref) return;
+            url.searchParams.set("item", assessmentPin);
+            window.history.replaceState(window.history.state, "", url);
+          });
+          li.append(routeLink(label, params), assessment);
+        }
         const info = [];
         if (delivery) {
           li.dataset.repo = r.repo;
@@ -280,12 +299,13 @@ export const CONTRIBUTION_JS = `
         if (data.login !== login || data.revision !== revision || data.project !== project ||
             (delivery && data.delivery !== delivery.id)) return sessionGuard.restart();
         if (!await currentWorkspaceScope(live)) return;
-        if (delivery && data.planRevision !== delivery.revision) {
+        if ((delivery && data.planRevision !== delivery.revision) || (head && data.assessmentPin?.head !== head)) {
           reset();
           return fail(x.stale, x.refresh, refreshDetail);
         }
         if (change) return run(null, null, null, data.replayed ? x.replayed : x.saved);
         status.textContent = notice || "";
+        assessmentPin = head && data.assessmentPin?.ref;
         display(data, search);
         if (notice) status.focus();
       } catch {

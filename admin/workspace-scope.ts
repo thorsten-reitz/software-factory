@@ -203,6 +203,14 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
       : reference ? await collectWork(cfg, member, sources, selectedRepo).catch(() => snapshotOnly(true))
       : await collectWork(cfg, member, sources, inspection ? selectedRepo : undefined);
     const fresh = refresh(member.revision, cfg.label);
+    // A push or replacement can land between the identity lookup and the queue
+    // read. Never substitute another head or fall back to the earlier snapshot.
+    const head = target?.binding?.head;
+    if (head !== undefined && reference && !reference.terminal) {
+      const rows = (inputs.facts.get(reference.repo) ?? []).filter(f => f.number === reference.number);
+      if (rows.length > 1 || rows.some(f => f.type !== "pr" || f.sourceId !== reference.sourceId || f.sourceRevision !== head))
+        throw new ScopeError("stale");
+    }
     const queue = projectWork(fresh.member, scope =>
       answerReason(fresh.cfg, fresh.runnerLogin, fresh.member.login, scope, true) === "allowed", inputs, links.linksFor, !!target, target?.project);
     if (!lookup || !target || ref === undefined) return queue;
@@ -218,6 +226,7 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
     }, authority: typeof fresh) => {
       const binding = repository(authority.member, lookup);
       const item = selected.item;
+      if (head !== undefined && item.sourceRevision !== head) throw new ScopeError("stale");
       if (!inspection && item.group === "history" && item.type === "pr" && item.sourceRevision &&
           (item.reason === "merged" || item.reason === "closed")) {
         try {

@@ -50,7 +50,7 @@ export const SESSION_VIEW_JS = `
     const bookmark = id => {
       const url = new URL(location.href);
       url.hash = id ? "sessions=" + id : panel.open ? "sessions" : "";
-      history.replaceState({scope}, "", url);
+      history.replaceState(history.state?.scope === scope ? history.state : {scope}, "", url);
     };
     function detail(item, attempts) {
       const list = el("ol", null, "session-attempts");

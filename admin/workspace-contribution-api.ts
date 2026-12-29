@@ -47,11 +47,13 @@ export async function resolveContribution(cfg: Config, repo: string, generation:
                                           verify: () => void, read: Reader = contributionSources) {
   const number = checkTarget(target, generation);
   const { sources, incomplete } = await checkedEffects(verify, () => read(cfg, repo, [number])).finally(verify);
-  if (!sources.length && incomplete) throw new ScopeError("unavailable");
+  const head = target.binding?.head;
+  if (incomplete && (!sources.length || head !== undefined)) throw new ScopeError("unavailable");
   const source = sources[0];
   if (sources.length !== 1 || !validSource(source) || source.repo !== repo || source.number !== number ||
       source.type !== target.type || source.sourceId !== target.id || !validRevision(source.type, source.sourceRevision) ||
       (target.binding && source.repoId !== target.binding.repoId)) return notFound();
+  if (head !== undefined && (source.type !== "pr" || source.sourceRevision !== head)) throw new ScopeError("stale");
   return source;
 }
 
@@ -279,7 +281,15 @@ export async function contributionRequest(current: Current, req: Request, params
       deliveries.push({ ...latest.get(id), ...route({ direct, via }), history: direct ? store.history(direct) : [] });
     }
     checked();
-    return response({ deliveries, count: deliveries.length, incomplete });
+    // The My Work bookmark ordinarily follows the current PR. Supply a
+    // revision-bound return link only for a visit to its linked assessment.
+    const source = records.get(selectedKey)!;
+    const assessmentPin = source.type === "pr" ? {
+      head: source.sourceRevision,
+      ref: selected?.target.binding?.head ? ref : links.linksFor([project], source.repo, source.type, source.number,
+        source.sourceId, { repoId: source.repoId, generation, head: source.sourceRevision })[0].ref,
+    } : undefined;
+    return response({ deliveries, count: deliveries.length, incomplete, assessmentPin });
   }
 
   // An item that was unlinked before it disappeared is history, not a gap in this delivery.
