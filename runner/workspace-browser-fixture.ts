@@ -29,7 +29,7 @@ async function browser(executable: string, home: string, children: ChildProcess[
     const id = ++seq;
     return new Promise((resolve, reject) => {
       pending.set(id, { resolve, reject });
-      input.write(JSON.stringify({ id, sessionId, method, params }) + "\0");
+      input.write(JSON.stringify({ id, sessionId:method.startsWith("Target.") ? undefined : sessionId, method, params }) + "\0");
     });
   }
   output.setEncoding("utf8").on("data", chunk => {
@@ -48,12 +48,40 @@ async function browser(executable: string, home: string, children: ChildProcess[
   output.once("close", () => {
     for (const request of pending.values()) request.reject(new Error("Chrome closed the test pipe"));
   });
-  const { targetId } = await send("Target.createTarget", { url: "about:blank" });
-  sessionId = (await send("Target.attachToTarget", { targetId, flatten: true })).sessionId;
-  await send("Page.enable");
-  await send("Page.bringToFront");
-  await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
-  await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+  async function attach(targetId:string) {
+    sessionId = (await send("Target.attachToTarget", { targetId, flatten: true })).sessionId;
+    await send("Page.enable");
+    await send("Page.bringToFront");
+    await send("Emulation.setDeviceMetricsOverride", { width: 1280, height: 900, deviceScaleFactor: 1, mobile: false });
+    await send("Emulation.setEmulatedMedia", { features: [{ name: "prefers-reduced-motion", value: "reduce" }] });
+  }
+  await attach((await send("Target.createTarget", { url: "about:blank" })).targetId);
+  // The demo only opens a synthetic loopback preview. Stay on the same
+  // isolated child pipe and attach exclusively to that newly created page.
+  async function withPreview(open:()=>Promise<void>,inspect:()=>Promise<void>) {
+    type Target = { targetId:string; type:string; url:string };
+    const pages = async ():Promise<Target[]> => (await send("Target.getTargets")).targetInfos;
+    const workspace = sessionId, before = new Set((await pages()).map(p => p.targetId));
+    await open();
+    const deadline = Date.now() + 10000;
+    while (Date.now() < deadline) {
+      const page = (await pages()).find(p => !before.has(p.targetId) && p.type === "page" &&
+        /^http:\/\/127\.0\.0\.1:\d+\/$/.test(p.url));
+      if (page) {
+        try {
+          await attach(page.targetId);
+          await inspect();
+        } finally {
+          sessionId = workspace;
+          await send("Target.closeTarget",{ targetId:page.targetId });
+          await send("Page.bringToFront");
+        }
+        return;
+      }
+      await new Promise(resolve => setTimeout(resolve,50));
+    }
+    assert.fail("The loopback preview did not open");
+  }
   const evaluate = async (expression: string) => {
     const data = await send("Runtime.evaluate", { expression, returnByValue: true, awaitPromise: true });
     assert.ok(!data.exceptionDetails, data.exceptionDetails?.exception?.description);
@@ -146,7 +174,7 @@ async function browser(executable: string, home: string, children: ChildProcess[
     // the restored tab without selecting a control inside its document.
     await send("Page.bringToFront");
   }
-  return { navigate, reload, evaluate, wait, click, enter, key, tabTo, choose, insertText, saveShortcut, clickAndWaitForLoad, back };
+  return { navigate, reload, evaluate, wait, click, enter, key, tabTo, choose, insertText, saveShortcut, clickAndWaitForLoad, back, withPreview };
 }
 
 async function stop(child: ChildProcess) {

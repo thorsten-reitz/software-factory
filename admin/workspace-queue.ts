@@ -33,6 +33,8 @@ export type QueueSources = {
   // handover from a branch name, label or GitHub's aggregate CI colour.
   prEvidence?(repo: string, number: number): PrSource | undefined;
   reviewReports?(repo: string, number: number): ReviewHost | undefined;
+  scenarios?(repo:string, pr:number): import("../runner/review-scenario.ts").ScenarioHost | undefined;
+  scenarioPreview?(repo:string, pr:number): import("../runner/review-preview.ts").PreviewHost | undefined;
   // Capability metadata only. No credentials, receivers or agent controls.
   assistance?: import("../runner/workbench-routing.ts").AssistantCatalogue;
   // Read-only #228 plan for a notebook. The runner alone can dispatch a conversation.

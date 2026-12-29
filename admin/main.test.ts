@@ -192,6 +192,8 @@ await import("./workspace-pr-evidence-api-tests.ts");
 await import("./workspace-perspective-preferences-tests.ts");
 await import("./workspace-perspective-review-tests.ts");
 await import("./workspace-perspective-api-tests.ts");
+await import("./workspace-observations-tests.ts");
+await import("./workspace-scenario-api-tests.ts");
 await import("./workspace-usage-view-tests.ts");
 const { resetReleaseCache } = await import("./health.ts");
 const {

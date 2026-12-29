@@ -7,6 +7,7 @@ import { workspacePrincipal } from "./workspace-access.ts";
 import { workLinks } from "./workspace-links.ts";
 import { readPerspectives, validPerspectiveChange, writePerspectives } from "./workspace-perspective-preferences.ts";
 import { perspectiveReview } from "./workspace-perspective-review.ts";
+import { scenarioAction, scenarioView } from "./workspace-scenario.ts";
 import type { QueueSources, WorkItem } from "./workspace-queue.ts";
 import { ScopeError } from "./workspace-scope-error.ts";
 
@@ -15,7 +16,7 @@ type Detail = { login:string; revision:string; selection:{
 } };
 
 export async function perspectiveRequest(current:()=>Config,req:Request,secret:(cfg:Config)=>string,
-    sources:QueueSources,revision:string,ref:string,open:()=>Promise<unknown>) {
+    sources:QueueSources,revision:string,ref:string,open:()=>Promise<unknown>,finding?:string) {
   const cfg = current(), member = workspacePrincipal(cfg,req.headers.get("x-forwarded-user"));
   if (!member) throw new ScopeError("denied");
   if (revision !== member.revision) throw new ScopeError("scope-changed");
@@ -27,14 +28,18 @@ export async function perspectiveRequest(current:()=>Config,req:Request,secret:(
   const { number:pr,project,id:sourceId,binding } = target;
   const identity = fingerprint(["pr-perspectives/v1",target.repo,pr,sourceId]);
   const key = (config:Config) => secret(config) + "/workspace/perspectives/v1/" + revision + "/" + ref;
+  const requestKey = (config:Config) => key(config) + (finding ? "/scenario/" + finding : "");
   const saving = req.method === "POST";
-  let input;
+  let input, action:unknown;
   if (saving) {
-    if (!postAllowed(cfg,req,key(cfg),login)) throw new ScopeError("denied");
-    input = await readWorkspaceJson(req,1024).catch(() => undefined) as {version:string;change:unknown} | undefined;
-    if (!input || Object.keys(input).length !== 2 || typeof input.version !== "string" ||
-        !/^[a-f0-9]{64}$/.test(input.version) || !validPerspectiveChange(input.change))
-      return { status:400,body:{ error:"invalid" } };
+    if (!postAllowed(cfg,req,requestKey(cfg),login)) throw new ScopeError("denied");
+    if (finding) action = await readWorkspaceJson(req,4096).catch(() => undefined);
+    else {
+      input = await readWorkspaceJson(req,1024).catch(() => undefined) as {version:string;change:unknown} | undefined;
+      if (!input || Object.keys(input).length !== 2 || typeof input.version !== "string" ||
+          !/^[a-f0-9]{64}$/.test(input.version) || !validPerspectiveChange(input.change))
+        return { status:400,body:{ error:"invalid" } };
+    }
   } else if (req.method !== "GET") throw new ScopeError("not-found");
 
   const detail = await open() as Detail;
@@ -57,12 +62,21 @@ export async function perspectiveRequest(current:()=>Config,req:Request,secret:(
   }
   const terminal = item.group === "history" && (item.reason === "merged" || item.reason === "closed") ?
     item.reason : undefined;
-  const { evidence,...report } = perspectiveReview(live,sources,login,{ repo:item.repo,pr,sourceId,project,revision,
+  const { evidence,guide,...report } = perspectiveReview(live,sources,login,{ repo:item.repo,pr,sourceId,project,revision,
     head:item.sourceRevision ?? "",issue:item.evidence?.issue,repoId:binding?.repoId,generation:binding?.generation,terminal,
-    unconfirmedOrigin:!item.evidence && !(item.group === "history" && item.reason === "open") });
-  const preferences = readPerspectives(check().dataDir,login,identity);
+    unconfirmedOrigin:!item.evidence && !(item.group === "history" && item.reason === "open") },finding);
+  const fresh = check();
   const changed = item.baseRevision && report.base && report.base !== item.baseRevision;
+  let scenario;
+  if (finding) {
+    if (!guide || changed || terminal) throw new ScopeError("not-found");
+    const canRecord = workspacePrincipal(fresh,login)?.repositories.some(r => r.repo === item.repo && r.answer) === true;
+    if (saving) return scenarioAction(fresh.dataDir,guide,canRecord,action);
+    scenario = scenarioView(fresh.dataDir,guide,canRecord,csrfToken(requestKey(fresh),login));
+  }
+  const preferences = readPerspectives(fresh.dataDir,login,identity);
   const review = { ...report,base:item.baseRevision ?? report.base,
+    ...(scenario && { scenario }),
     ...(changed && { state:"stale",findings:[],applicability:[] }),preferences,token:csrfToken(key(live),login) };
   // Never send the earlier queue snapshot if a grant or revision changed
   // while reading the accounts. Checks and findings share one projection.
