@@ -149,6 +149,9 @@ export async function stagingTick(load:()=>Config, resolve:Resolve, run:string) 
   catch { invalid = "invalid"; }
   if (invalid) return stop(invalid);
   state.receipts.push(result);
+  // Keep valid teardown receipts even if the final bill arrives late.
+  // Finish revocation and removal, but never certify an over-budget run.
+  if (cleaning && result.costCents > plan.profile.maxCostCents) state.reason ??= "budget";
   finish();
 }
 

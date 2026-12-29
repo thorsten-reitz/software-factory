@@ -228,6 +228,25 @@ test("#287 wrong admission evidence and changed permissions fail before the firs
   }
 });
 
+test("#287 a cost overrun first reported during cleanup fails the run without blocking removal",async t => {
+  const f = setup(t), provider = f.adapter();
+  assert.equal(f.submit(),200);
+  const service = ():StagingProvider => ({...provider,async apply(cmd) {
+    const result = await provider.apply(cmd);
+    if (typeof result === "object" && ["fence","revoke","remove"].includes(cmd.step))
+      result.costCents = f.profile.maxCostCents + 1;
+    return result;
+  }});
+  for (let i=0;i<=stagingSteps.length;i++) await f.tick(service);
+  const result = f.preview();
+  assert.deepEqual(result.completed,stagingSteps);
+  assert.equal(result.residual,false);
+  assert.equal(result.costCents,1);
+  assert.equal(result.status,"failed");
+  assert.equal(result.reason,"budget");
+  assert.equal(f.view().record.steps.find(s => s.id === "upgrade")?.state,"pending");
+});
+
 test("#287 expiry and policy withdrawal after provisioning allow only owned retirement",async t => {
   t.mock.timers.enable({apis:["Date"],now:Date.now()});
   for (const mode of ["expired","changed"]) {
