@@ -2,6 +2,7 @@
 // server. A tick acquires one witnessed lease and advances at most one step.
 import { randomUUID } from "node:crypto";
 import type { Config } from "./config.ts";
+import { stagePermission } from "./guided-state.ts";
 import { rehearsalEnabled, validRun, visibleRehearsal } from "./rehearsal-record.ts";
 import { fingerprint } from "./security-action-storage.ts";
 import { attachStaging } from "./staging-attachment.ts";
@@ -18,6 +19,8 @@ function authority(cfg:Config, plan:Plan):StagingReason|undefined {
   try {
     const v = visibleRehearsal(cfg,plan.actor,plan.run);
     if (!v?.staging.operator) return "denied";
+    if (v.guided !== !!plan.guided ||
+        plan.guided && stagePermission(cfg,plan.run,plan.guided) === "stop") return "changed";
     const profile = assignedProfile(cfg,v);
     if (!profile || fingerprint(profile) !== fingerprint(plan.profile) || v.staging.scope !== plan.scope) return "changed";
     return held(cfg,v,profile,Date.now());
@@ -51,6 +54,10 @@ export async function stagingTick(load:()=>Config, resolve:Resolve, run:string) 
     return;
   }
   const step = nextStep(state);
+  // The independent rehearsal controller uses the observed installation
+  // before restore and downgrade. Cancellation and expiry still retire it.
+  if (plan.guided && !state.reason && step === "restore" &&
+      stagePermission(cfg,run,plan.guided) !== "continue") return;
   if (!step) {
     // A restart between physical removal and attachment only rechecks the
     // existing receipts. No provider action is reachable in this branch.

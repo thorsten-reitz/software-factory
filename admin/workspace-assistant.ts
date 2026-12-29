@@ -177,7 +177,8 @@ export type Review = Omit<Turn, "provenance" | "hunks" | "lang" | "live"> & {
   live?: LiveDetails & { decision?: { answer: string; author: string; at: string; version: number } };
 };
 
-function pending(review: Review, decision: Decision) {
+type DecisionReview = Pick<Review, "id" | "head" | "action" | "live" | "hunks">;
+function pending(review: DecisionReview, decision: Decision) {
   if (decision.turn !== review.id) return false;
   if (decision.action === "answer")
     return review.action === "ask" && !!review.live?.question && !review.live.decision && humanAnswer(decision.answer);
@@ -218,7 +219,7 @@ export function reviews(events: AssistantEvent[]) {
   return result;
 }
 
-export function decide(doc: Document, review: Review, decision: Decision) {
+export function decide(doc: Pick<Document, "text" | "version">, review: DecisionReview, decision: Decision) {
   if (doc.version !== review.head || !pending(review, decision)) throw new ScopeError("stale");
   if (decision.action === "answer" || decision.action === "cancel" || decision.action === "reject") return doc.text;
   const h = review.hunks[decision.hunk];

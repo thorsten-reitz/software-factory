@@ -11,7 +11,7 @@ export type StagingReason = "changed"|"expired"|"denied"|"failed"|"uncertain"|"c
 type Operation = "start"|"cancel"|"reconcile";
 export type Plan = {
   profile:StagingProfile; run:string; scope:string; actor:string; requestedAt:number;
-  deadline:number; requestId:string; owner:string;
+  deadline:number; requestId:string; owner:string; guided?:string;
 };
 type Intent = { plan:Plan; cancelled:boolean; last:{ by:string; at:number; key:string; operation:Operation } };
 export type Progress = {
@@ -81,9 +81,10 @@ export function stagingPreview(cfg:Config, view:Rehearsal, now=Date.now()) {
 
 // Only caller-supplied identifiers are an opaque request UUID and the
 // confirmation that was returned to this exact actor for this preview.
-export function requestStaging(cfg:Config, view:Rehearsal, body:Record<string,unknown>, current:()=>boolean) {
+export function requestStaging(cfg:Config, view:Rehearsal, body:Record<string,unknown>, current:()=>boolean, guided?:string) {
   if (!view.staging.operator) return 403;
   const {operation,requestId,confirmation} = body;
+  if (operation === "start" && view.guided !== !!guided) return 403;
   if (!validRun(requestId) || typeof confirmation !== "string" ||
       (operation !== "start" && operation !== "cancel" && operation !== "reconcile") ||
       (operation === "start" && body.rollback !== true)) return 400;
@@ -97,7 +98,7 @@ export function requestStaging(cfg:Config, view:Rehearsal, body:Record<string,un
   if (operation === "start") {
     const profile = assignedProfile(cfg,view);
     if (!profile || prior || held(cfg,view,profile,now)) return 412;
-    const draft = { profile,run,scope:view.staging.scope,actor,requestedAt:now,requestId,
+    const draft = { profile,run,scope:view.staging.scope,actor,requestedAt:now,requestId,...guided && {guided},
       deadline:Math.min(view.accessUntil,profile.expiresAt,now+profile.maxMinutes*60000) };
     const list = index.read();
     if (!list?.value.includes(run) &&

@@ -122,10 +122,13 @@ export function visibleRehearsal(cfg: Config, login: string, run: string, now = 
   const staging = { operator:assigned("operator"), repo:source.repo, policy:source.policy,
     checks:source.checks, manifest:source.images.reviewed, scope:stagingScope };
   return { overview, binding, record, editor, review, finishedAt, machineWaitMs, staging,
+    guided:!!source.guidance, owner:assigned("owner"),
     unattended:unattended.filter(automatic), accessUntil:access.expiresAt, who };
 }
 
-export function rehearsalList(cfg: Config, login: string) {
+type View = NonNullable<ReturnType<typeof visibleRehearsal>>;
+export function rehearsalList<T extends {at:number} = View["overview"]>(cfg:Config,login:string,
+    project?:(view:View)=>T) {
   const member = workspacePrincipal(cfg,login);
   if (!member || !rehearsalEnabled(cfg)) return [];
   const ids = projectGenerations(cfg,member.revision);
@@ -133,7 +136,7 @@ export function rehearsalList(cfg: Config, login: string) {
     const list = directory(cfg,id,ids.get(id)!).read()?.value ?? [];
     return list.flatMap(run => {
       const view = visibleRehearsal(cfg,login,run);
-      return view && view.record.project === id ? [view.overview] : [];
+      return view && view.record.project === id ? [project ? project(view) : view.overview] : [];
     });
   }).sort((a,b) => b.at - a.at);
 }

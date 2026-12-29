@@ -95,8 +95,19 @@ function observation(dir: string, kind: Observation) {
 // Reopen the private action journal and its independent witness. Never
 // echo arbitrary strings from a report, provider or GitHub response.
 export function verifiedCalls(dataDir: string, proof: Assistant) {
-  requireRelease(proof.policy === assistanceRevision && proof.questions === 3 && proof.accepted === 1 &&
-    proof.rejected === 1 && proof.writes === 0 && proof.disabled === true && hash(proof.item) &&
+  requireRelease(proof.accepted === 1 && proof.rejected === 1);
+  return pilotCalls(dataDir, proof);
+}
+
+// Only for the guided worker before a human reviews the two edits.
+export function verifiedDraftCalls(dataDir: string, proof: Assistant) {
+  requireRelease(proof.accepted === 0 && proof.rejected === 0);
+  return pilotCalls(dataDir, proof);
+}
+
+function pilotCalls(dataDir: string, proof: Assistant) {
+  requireRelease(proof.policy === assistanceRevision && proof.questions === 3 &&
+    proof.writes === 0 && proof.disabled === true && hash(proof.item) &&
     proof.sources === inventory(join(dataDir, "guides")) && Array.isArray(proof.calls));
   const history = inspectHistory({ dataDir } as Config, proof.item);
   const dispatches = history.rows.filter(r => r.kind === "dispatch");

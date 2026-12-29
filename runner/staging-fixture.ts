@@ -6,13 +6,14 @@ import { rehearsalReceipt } from "./rehearsal-evidence.ts";
 import type { StagingProfile } from "./staging-contract.ts";
 import { imageFixture } from "./supervised-compatibility-fixture.ts";
 
-export function stagingFixture(t?:TestContext, previous = "v0.6.2") {
+export function stagingFixture(t?:TestContext, previous = "v0.6.2", configure?:Parameters<typeof controllerFixture>[1]) {
   const baseline = imageFixture(previous).reviewed;
   const f = controllerFixture(t,source => {
     source.previous = previous;
     source.previousCommit = baseline.runner.commit;
     source.images.installed = structuredClone(baseline);
     source.target = "staging-off";
+    configure?.(source);
     const ci = source.observations.ci!;
     const { pin,receipt } = rehearsalReceipt(source,"ci",ci.at,ci.expiresAt,"observed",ci.facts);
     source.observations = {ci:receipt};
