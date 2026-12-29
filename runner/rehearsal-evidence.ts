@@ -3,7 +3,7 @@
 import { REPO_NAME } from "./config.ts";
 import { GITHUB_LOGIN } from "./issues.ts";
 import { fingerprint } from "./security-action-storage.ts";
-import { supervisedImages, type SupervisedImages } from "./supervised-compatibility.ts";
+import { legacyImages, supervisedImages, type SupervisedImages } from "./supervised-compatibility.ts";
 import type { verifiedCalls } from "./workbench-release.ts";
 import type { inspectReleaseLegacy } from "./workbench-release-legacy.ts";
 import type { PilotReview } from "./workbench-release-pilot.ts";
@@ -173,6 +173,11 @@ function assess(s: RehearsalSource, id: StepId, actor: string, now: number, prio
     if (s.grants.some(g => g.expiresAt <= now)) return expired;
     if (!grantScopes.every(k => s.grants.some(g => g.scope === k))) return {state:"unknown",reason:"missing"};
   }
+  // An observed prior installation is expected before the first upgrade.
+  // It cannot verify the candidate or excuse a missing pinned result.
+  if (id === "upgrade" && !row && !pin && s.images.reviewed.runner.commit === s.candidate &&
+      s.images.installed.runner.commit === s.previousCommit && s.images.installed.runner.version === s.previous &&
+      legacyImages({reviewed:s.images.installed,installed:s.images.installed})) return pending;
   if (id === "upgrade" && (s.images.reviewed.runner.commit !== s.candidate || !supervisedImages(s.images)))
     return { state:"failed", reason:"inventory" };
   if (!row) return pin ? {state:"unknown",reason:"missing"} : pending;

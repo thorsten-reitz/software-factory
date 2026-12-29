@@ -41,13 +41,26 @@ export function supervisedImages(images: SupervisedImages | undefined): string |
     return fingerprint(["supervised-images/v1", set]);
 }
 
-// 0.6.0 cannot see the handover reservations. Before allowing unrelated
+// These two source trees share the same pause and Legacy policy checks.
+// A reviewed build still has to match each independently observed digest.
+export function legacyCommit(version: string) {
+  if (version === "v0.6.0") return "045135e8f873ebed730db1c51a203941be633676";
+  if (version === "v0.6.2") return "f3f9737eba668dcafdd0d2ab86b42593ddfa0278";
+}
+
+export function legacyImages(images: SupervisedImages | undefined): string | undefined {
+  const set = matched(images);
+  if (set && legacyCommit(set.runner.version) === set.runner.commit)
+    return fingerprint(["legacy-images/v1", set]);
+}
+
+// Neither baseline can see the handover reservations. Before allowing unrelated
 // Legacy polling, each protected repository must also be blocked by a
 // restriction understood by the old reader, even on direct launch.
 export function legacyDowngrade(snapshot: Config, repo: string, images: SupervisedImages | undefined) {
   try {
     const cfg = currentConfig(snapshot);
-    return matched(images)?.runner.version === "v0.6.0" && cfg.repos.includes(repo) &&
+    return !!legacyImages(images) && cfg.repos.includes(repo) &&
       isPaused(cfg, repo) && legacyGate(cfg, repo).reason === "policy";
   } catch { return false; }
 }

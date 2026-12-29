@@ -32,6 +32,11 @@ function directory(cfg: Config, project: string, generation: string) {
 function observations(cfg: Config, id: string) {
   return sessionStore<Entry>(cfg,fingerprint(["rehearsal-run/v1",cfg.rehearsalController,id]));
 }
+// Trusted collectors use the current version for a conditional update.
+// Never return the underlying source directly to a workspace client.
+export function controllerSnapshot(cfg:Config, run:string) {
+  if (rehearsalEnabled(cfg) && validRun(run)) return observations(cfg,run).read();
+}
 function check(ok: unknown): asserts ok {
   if (!ok) throw Error("Invalid rehearsal checkpoint");
 }
@@ -110,7 +115,13 @@ export function visibleRehearsal(cfg: Config, login: string, run: string, now = 
   const overview = { run, project:source.project, delivery:plan.id, name:plan.name, version,
     candidate:source.candidate, target:source.target, recording:source.recording, at, tasks,
     next:next && { id:next.id, role:next.role, actor:next.actor, reason:next.reason, state:next.state, automatic:automatic(next.id) } };
-  return { overview, binding, record, editor, review, finishedAt, machineWaitMs,
+  // Used by the independent staging worker. Never project the source ACL
+  // or unfiltered source into the workspace response.
+  const stagingScope = fingerprint([binding,map,access,source.policy,source.checks,source.actors.operator,
+    record.steps.find(s => s.id === "ci")?.revision]);
+  const staging = { operator:assigned("operator"), repo:source.repo, policy:source.policy,
+    checks:source.checks, manifest:source.images.reviewed, scope:stagingScope };
+  return { overview, binding, record, editor, review, finishedAt, machineWaitMs, staging,
     unattended:unattended.filter(automatic), accessUntil:access.expiresAt, who };
 }
 

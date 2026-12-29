@@ -9,7 +9,7 @@ import { deliveryStore } from "./workspace-delivery-store.ts";
 import { projectGenerations } from "./workspace-store.ts";
 import { createHandler } from "./main.ts";
 
-export function controllerFixture(t?: TestContext) {
+export function controllerFixture(t?: TestContext, configure?:(source:RehearsalUpdate["source"])=>void) {
   const f = adoptionFixture(t);
   const cfg = { ...f.cfg, rehearsalController:"demo-controller", admin:{ ...f.cfg.admin!, users:["owner","operator"] } };
   const generation = projectGenerations(cfg,f.revision).get(a)!;
@@ -18,6 +18,7 @@ export function controllerFixture(t?: TestContext) {
     reopen:false, criteria:[{id:randomUUID(),text:"Verify road connectivity",human:true}],
   },() => {}).delivery;
   const source = rehearsalFixture(Date.now(),{project:a,generation,delivery:plan.id,deliveryRevision:plan.revision});
+  configure?.(source);
   const packet: RehearsalUpdate = {source,access:{
     readers:["owner","contributor","author","auditor","partial","operator"], repositories:[repo],
     revision:fingerprint("demo-only"), expiresAt:Date.now()+86400000,

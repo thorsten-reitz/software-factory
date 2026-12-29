@@ -1,5 +1,7 @@
 # Resume a release rehearsal
 
+For operator-managed disposable installations, see [Prepare and retire a release rehearsal](staging-controller.md). The independent worker is optional and requires a reviewed profile.
+
 The controller holds one private record per candidate and target. Keep it outside the installation being upgraded or rolled back. Everyone opens the same record, even when the candidate is unavailable.
 
 ## Review a release
@@ -36,7 +38,7 @@ See [the evidence contract](rehearsal-evidence.md) for the exact receipt sources
 
 The feature is off by default. Use a **separate controller installation** with its own workspace, data directory, action history and independent witness. Set its top-level `rehearsalController` to a stable identifier such as `release-control`. Enable the workspace, map the repositories and create the release delivery on that controller. The identifier names the journal and must differ from the candidate target. This setting does not provision or connect hosts.
 
-A trusted host integration supplies the recording. The browser can neither register a target nor post observations. No live collector, infrastructure automation or deployment worker is installed by this change. Until collectors are available keep the existing private [A](workbench-release-record.md) and [OFF](off-journey-record.md) records for any missing checks.
+A trusted host integration supplies the recording. The browser can neither register a target nor post observations. The optional staging service accepts bounded requests from the assigned operator. Keep the existing private [A](workbench-release-record.md) and [OFF](off-journey-record.md) records for checks without a collector.
 
 - Start from [the typed source and receipts](../runner/rehearsal-evidence.ts) and [the controller example](../admin/workspace-rehearsal-fixture.ts). The host chooses a random UUID v4, reviewed release manifest, candidate and prior commits, target, active project generation, release delivery revision, actor assignments, policy, required CI checks and approved scope. Bind a separate OFF project and outcome delivery through `source.off` where needed. Use the original start time. Never label a recording as live.
 - Read [the original sources](../runner/rehearsal-evidence-sources.ts). Use `workbenchEvidence` on sealed #233 records or `recordedAssistant` with the offline journal. Supply independently pinned review digests. Use `recoveryEvidence` on #251 backup and held restore results. For #252, use [recordOffJourney](../runner/off-journey.ts) in its existing authorised workflow. Read its exact private engineering attachment through `engineeringEvidence`. That observation alone cannot complete the milestone.

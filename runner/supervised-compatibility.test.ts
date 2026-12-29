@@ -1,7 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
 import type { Config } from "./config.ts";
-import { legacyDowngrade, supervisedImages } from "./supervised-compatibility.ts";
+import { legacyDowngrade, legacyImages, supervisedImages } from "./supervised-compatibility.ts";
 import { imageFixture } from "./supervised-compatibility-fixture.ts";
 
 test("#251 every installed component must match its reviewed release, digest and reporting protocol", () => {
@@ -32,11 +32,29 @@ test("#251 every installed component must match its reviewed release, digest and
   }
 });
 
-test("#251 a downgrade needs a separate enforceable hold for every protected repository", () => {
+for (const [version,commit] of [
+  ["v0.6.0","045135e8f873ebed730db1c51a203941be633676"],
+  ["v0.6.2","f3f9737eba668dcafdd0d2ab86b42593ddfa0278"],
+]) test("#251 #287 " + version + " requires pinned images and a separate enforceable hold for every protected repository", () => {
   const repo = "private-demo/network";
   const cfg = { repos: [repo], dataDir: "unused", paused: { [repo]: {} },
     securityProfiles: { mode: "foss", requiredSources: { "private-demo": "mandatory" } } } as Config;
-  const images = imageFixture("v0.6.0");
+  const images = imageFixture(version);
+  assert.equal(images.reviewed.runner.commit,commit);
+  assert.ok(legacyImages(images));
+  assert.equal(supervisedImages(images),undefined);
+  assert.equal(legacyImages(imageFixture("v0.6.1")),undefined);
+  for (const role of ["runner","admin","job"] as const) {
+    for (const change of [{version:"main"},{commit:"a".repeat(40)},{protocol:"2"},{digest:"sha256:"+"a".repeat(64)}]) {
+      const mixed = structuredClone(images);
+      Object.assign(mixed.installed[role],change);
+      assert.equal(legacyImages(mixed),undefined);
+    }
+  }
+  const unreviewed = structuredClone(images);
+  for (const set of [unreviewed.installed,unreviewed.reviewed])
+    for (const c of Object.values(set)) c.commit = "0".repeat(40);
+  assert.equal(legacyImages(unreviewed),undefined);
   assert.ok(legacyDowngrade(cfg, repo, images));
   assert.equal(legacyDowngrade(cfg, repo, imageFixture()), false);
   assert.equal(legacyDowngrade({ ...cfg, paused: {} }, repo, images), false);

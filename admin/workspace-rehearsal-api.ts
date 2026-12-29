@@ -1,10 +1,10 @@
-// Reads operate entirely on the controller. The only mutations are human
-// navigation checkpoints, timing entries and review of a redacted draft.
-// None is an approval, observation or request to execute anything.
+// Reads operate entirely on the controller. Staging requests are bounded
+// intents only. This process has no provider capability.
 import type { Config } from "../runner/config.ts";
 import { redactedRehearsal, type StepId } from "../runner/rehearsal-evidence.ts";
 import { rehearsalEnabled, rehearsalList, validRun, visibleRehearsal } from "../runner/rehearsal-record.ts";
 import { fingerprint } from "../runner/security-action-storage.ts";
+import { requestStaging, stagingPreview } from "../runner/staging-requests.ts";
 import { sessionStore } from "../runner/workbench-session-store.ts";
 import { csrfToken, postAllowed, readWorkspaceJson } from "./request-protection.ts";
 import { workspaceAccess } from "./workspace-access.ts";
@@ -90,12 +90,29 @@ export async function rehearsalRequest(load: () => Config, req: Request, secret:
     }
     function reopen() {
       const stored = store.read();
-      return current() ? result(privateView(view!,stored?.value,stored?.version ?? 0,Date.now())) : stale;
+      const host = fresh();
+      if (!host) return stale;
+      const staging = stagingPreview(host,view!);
+      return current() ? result({...privateView(view!,stored?.value,stored?.version ?? 0,Date.now()),staging}) : stale;
     }
     if (!write) return reopen();
     if (!view.editor) return denied;
     const fields = ["action","requestId","base","subject"];
     const action = (body as {action?:unknown})?.action;
+    if (action === "stage") {
+      const start = (body as {operation?:unknown}).operation === "start";
+      if (!exact(body,[...fields,"operation","confirmation",...start ? ["rollback"] : []])) return invalid;
+      if (!view.staging.operator) return denied;
+      if (body.subject !== overview.version || body.base !== version) return stale;
+      const host = fresh();
+      if (!host) return stale;
+      const status = requestStaging(host,view,body,() => {
+        const latest = fresh();
+        return !!latest && current() && fingerprint(latest.stagingProfiles ?? []) === fingerprint(host.stagingProfiles ?? []) &&
+          visibleRehearsal(latest,login,run)?.staging.operator === true;
+      });
+      return status === 200 ? reopen() : status === 400 ? invalid : status === 403 ? denied : stale;
+    }
     const extras = { checkpoint:["step"], start:["timer"], stop:[], correct:["totals"], review:[] };
     if (typeof action !== "string" || !Object.hasOwn(extras,action) ||
         !exact(body,[...fields,...extras[action as keyof typeof extras]]) || !validRun(body.requestId)) return invalid;
