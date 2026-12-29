@@ -55,6 +55,11 @@ for (const [lang,theme,mode] of [["en","light","normal"],["de","navy","lost"]]) 
     await fits();
     await action("preview");
     await wait("[data-check=ready]");
+    await use("#feature [data-impact=complete] > [data-requirements] > summary");
+    await wait("#feature [data-requirements][open] [data-classification=required]");
+    assert.match(await text(),lang === "en" ? /Responsible role/ : /Zuständige Rolle/);
+    assert.match(await text(),lang === "en" ? /Next action/ : /Nächster Schritt/);
+    assert.match(await text(),/AUTH-TEST/);
     assert.doesNotMatch(await text(),/Elm Street|isolated groups/);
     assert.match(await text(),/features\/INDEX.md/);
     await fits();
@@ -69,6 +74,8 @@ for (const [lang,theme,mode] of [["en","light","normal"],["de","navy","lost"]]) 
     await action("check");
     await wait("[data-feature=confirm]");
     const issue = await text();
+    assert.match(issue,mode === "normal" ? /Implementation change[\s\S]*Authentication/ :
+      /Einschätzung anhand der Spezifikation[\s\S]*Anwendung/);
     assert.match(issue,/Spec: features\/PROJ-1-road-connectivity\/spec.md/);
     assert.match(issue,/Road network checks/);
     assert.doesNotMatch(issue,/Elm Street|isolated groups/);
@@ -89,5 +96,42 @@ for (const [lang,theme,mode] of [["en","light","normal"],["de","navy","lost"]]) 
     assert.equal(await evaluate('document.querySelector("[data-next=clarification] a").textContent'),"off-demo/shared #43");
     assert.doesNotMatch(await evaluate(browserState),/Elm Street|off-demo|road-connectivity|components|guide\.md/);
     assert.equal(await evaluate('window.dispatchEvent(new Event("session-unavailable")), document.getElementById("feature").open'),false);
+  });
+
+  test("#280 private scope clarification and history at 200% (" + lang + ")",options,async t => {
+    const page = await walkthrough(t,"workspace-feature-demo.ts","0","normal");
+    const { wait, evaluate, navigate, url, insertText, tabTo, click, choose } = page;
+    const keyboard = lang === "de", use = reviewControl(page,keyboard);
+    const action = (key: string) => use("#feature [data-feature=" + key + "]:enabled");
+    const text = () => evaluate('document.querySelector("#feature .feature-impact").innerText');
+    await navigate(url + "?view=projects&project=off-engine&lang=" + lang + "&theme=" + theme);
+    const zoom = () => evaluate('document.documentElement.style.fontSize = "200%"');
+    await zoom();
+    await use("[data-feature-project=off-engine]");
+    await action("repo");
+    await action("create");
+    await (keyboard ? tabTo : click)("#feature [name=title]");
+    await insertText("New result");
+    if (keyboard) await page.saveShortcut();
+    else await action("save");
+    const selector = "#feature [data-impact=incomplete] [name=asset]";
+    await wait(selector);
+    assert.match(await text(),keyboard ? /Klärung erforderlich/ : /Clarification required/);
+    await choose(selector,"authentication");
+    await action("classify");
+    await wait("#feature [data-impact=complete]");
+    await page.reload();
+    await zoom();
+    await wait("#feature [data-impact=complete]");
+    assert.match(await text(),keyboard ? /Authentifizierung/ : /Authentication/);
+    await use("#feature [data-impact-history] > summary");
+    await use("#feature [data-impact-history] > details > summary");
+    assert.match(await text(),keyboard ? /Klärung erforderlich/ : /Clarification required/);
+    assert.ok(await evaluate('document.querySelector("#feature").scrollWidth <= document.querySelector("#feature").clientWidth + 1'));
+    assert.doesNotMatch(await evaluate(browserState),/New result|authentication|Authentifizierung|AUTH-TEST/);
+    await (keyboard ? tabTo : click)("#feature [name=scope]");
+    await insertText("Edited scope");
+    await wait("#feature [data-impact=stale]");
+    assert.equal(await evaluate('document.querySelector("#feature [data-feature=preview]").disabled'),true);
   });
 }

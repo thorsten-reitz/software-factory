@@ -1,4 +1,5 @@
 import { currentConfig, type Config } from "../runner/config.ts";
+import type { ChangeDiff } from "../runner/change-requirements.ts";
 import { githubWatchReader } from "../runner/context-watch-github.ts";
 import type { WatchReader } from "../runner/context-watch.ts";
 import { featureEnabled, type FeatureRepository, type FeatureTarget } from "../runner/feature-repository.ts";
@@ -26,6 +27,9 @@ export type FeatureServices = {
   // Registered host lookups only. No evaluator, evidence or receiver is
   // selected by the browser. The runner owns dispatch and reconciliation.
   evaluator?(target: FeatureTarget, snapshot: FeatureSnapshot): SpecEvaluator | undefined;
+  // A registered implementation reader supplies a complete path delta,
+  // including additions and both sides of renames. Never take it from the form.
+  changeDiff?(target: FeatureTarget, snapshot: FeatureSnapshot, path: string): ChangeDiff | undefined;
   evidence?(request: EvidenceRequest): Evidence[];
   handover?: Pick<FeatureHandover, "preview" | "status" | "request">;
 };

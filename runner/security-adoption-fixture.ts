@@ -111,7 +111,8 @@ export function adoptionFixture(t?: TestContext, { experiments = false, allowedM
         id, profiles: opts.restricted && id === "roads" ? [limit] : [],
       })),
       projects: targets.map(({ project: id, offerings }) => ({
-        id, ownerRef: "project.owner", offerings, profiles: [{ id: "OPEN-SOURCE", revision: 1 }], workItems: [],
+        id, ownerRef: "project.owner", offerings, profiles: [{ id: "OPEN-SOURCE", revision: 1 }],
+        workItems: opts.workItem ? [{ id: opts.workItem, profiles: [] }] : [],
       })),
     };
     const { profiles, organisation } = plan;

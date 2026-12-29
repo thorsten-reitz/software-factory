@@ -22,6 +22,8 @@ node scripts/workspace-feature-demo.ts 0 lost
 7. Check the project, delivery, repository, commit, path, label, complete issue, policy revision, scope and engineering route. Choose **Cancel** to leave without submitting. Check the default branch again and choose **Confirm handover** once. Use **Refresh status** until the recorded result is visible. In the lost-reply run, the runner reconciles the original request. Never create another issue to recover a reply.
 8. Check the recorded issue link `off-demo/shared #43`. Choose **Test · Ask for clarification**, reopen the same draft and follow the issue link. Verify that the next action changes and the permitted decision and example are still available in the draft. Inspect the [delivery contribution](delivery-handover.md). Switching offerings should preserve a single issue.
 
+After saving a draft, use [Change impact](change-requirements.md) to inspect expected checks, resolve missing asset information privately and compare previous assessments. Check the impact again on the merged version before confirming handover.
+
 ## Enable the workflow
 
 Keep admin and runner versions aligned. Start with a [configured workspace project](project-setup.md) and [protected action history](action-history.md). Existing installations need no migration. Without `featureRepositories`, there are no selectable targets. [Enable review](feature-review.md) for each repository individually and grant only the necessary proposers access. A shared repository requires editing rights across all attached projects.

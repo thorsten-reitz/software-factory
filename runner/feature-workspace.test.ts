@@ -16,9 +16,9 @@ async function client(t: TestContext) {
     assert.equal(response.status,200);
     const { token, revision, targets } = await response.json();
     const slot = targets?.find((target: any) => target.project === project)?.slot;
-    async function post(action: string, data: object = {}, status = 200, auth = token) {
+    async function post(action: string, data: object = {}, status = 200, auth = token, signal?: AbortSignal) {
       const result = await handler(new Request(url, { method: "POST",
-        headers: { ...headers, "x-csrf-token": auth },
+        headers: { ...headers, "x-csrf-token": auth }, signal,
         body: JSON.stringify({ action, slot, revision, ...data }) }));
       const row = await result.json();
       assert.equal(result.status, status, action + " " + JSON.stringify(row).slice(0,250));
@@ -206,4 +206,101 @@ test("#137 a rejected merged specification needs a new review on the original pa
   assert.equal(checked.issue.title,"PROJ-1: Component count");
   assert.equal(checked.report.state,"ready");
   assert.deepEqual(h.received,[]);
+});
+
+test("#280 an owner and contributor can inspect their own controls while a partial or read-only grant cannot", async t => {
+  const { cfg, save, endpoint, id, recorded } = await client(t);
+  cfg.featureRepositories![recorded.snapshot.repo].proposers.push("contributor","partial","auditor");
+  const owner = await endpoint("features");
+  const contributor = await endpoint("features","contributor");
+  const form = { ...roadForm, title:"Fix the README typo", scope:"Documentation correction" };
+  const docs = (await owner.post("save",{...save,form})).inventory;
+  assert.equal(docs.asset,"documentation");
+  assert.equal(docs.canDecide,false);
+  assert.match(docs.risk.en,/guidance/);
+  assert.ok(docs.controls.some(c => c.classification === "excluded" && c.source === "AUTH-TEST"));
+  await contributor.post("open",{id},404);
+  const auth = (await contributor.post("save",{...save,form:{...form,title:"Change authentication"}})).inventory;
+  assert.equal(auth.asset,"authentication");
+  assert.equal(auth.canDecide,false);
+  assert.deepEqual(auth.history,[]);
+  const required = auth.controls.find(c => c.source === "AUTH-TEST");
+  assert.equal(required.classification,"required");
+  assert.ok(required.revision && required.reason.de && required.next.de && required.role.de);
+  assert.equal((await owner.post("open",{id})).inventory.ref,docs.ref);
+  for (const login of ["partial","auditor"]) {
+    const denied = await endpoint("features",login);
+    assert.equal(denied.slot,undefined);
+    const response = await denied.post("open",{id,slot:owner.slot},404);
+    assert.doesNotMatch(JSON.stringify(response),/guidance|authentication|AUTH-TEST|inventory/);
+  }
+  recorded.blocked.add("contributor");
+  await contributor.post("open",{id},404);
+});
+
+test("#280 private clarification uses the current assessment, survives reload and stays out of publication", async t => {
+  const { post, save, draft, id, recorded, merge } = await client(t);
+  const form = { ...roadForm, title:"New result", scope:"Boundaries" };
+  const pending = (await post("save",{...save,form})).inventory;
+  assert.equal(pending.complete,false);
+  assert.equal(pending.canDecide,true);
+  assert.match(pending.holds[0].en,/asset/);
+  const decision = { ...draft, asset:"authentication", priorRef:pending.ref };
+  await post("classify",decision,403,"bad token");
+  await post("classify",{...decision,asset:"other"},400);
+  await post("classify",{...decision,controls:[]},400);
+  await post("classify",{...decision,priorRef:"0".repeat(64)},412);
+  const stop = new AbortController(), read = recorded.adapter.read;
+  recorded.adapter.read = async (...args) => { stop.abort(); return read(...args); };
+  await post("classify",decision,412,undefined,stop.signal);
+  recorded.adapter.read = read;
+  assert.equal((await post("open",{id})).inventory.ref,pending.ref);
+  const saved = (await post("classify",decision)).inventory;
+  assert.equal(saved.asset,"authentication");
+  assert.ok(saved.complete);
+  assert.equal(saved.history[0].ref,pending.ref);
+  await post("classify",{...decision,asset:"documentation"},412);
+  assert.equal((await post("open",{id})).inventory.decision,"authentication");
+  const preview = await post("preview",draft);
+  assert.equal(preview.inventory.ref,saved.ref);
+  assert.doesNotMatch(preview.spec + preview.index,/authentication|identity checks|AUTH-TEST/);
+  const merged = await merge();
+  const checked = await post("validate",merged);
+  assert.doesNotMatch(JSON.stringify([checked.issue,...recorded.changes.values()]),/authentication|identity checks|AUTH-TEST/);
+  // Merging changes the base. The previous clarification remains visible,
+  // but the owner must confirm it for this exact reviewed specification.
+  assert.equal(checked.inventory.canDecide,true);
+  assert.equal(checked.inventory.complete,false);
+  assert.equal(checked.handover,undefined);
+  assert.equal(checked.inventory.history[0].decision,"authentication");
+  await post("classify",{...merged,asset:"authentication",priorRef:checked.inventory.ref});
+  assert.ok((await post("validate",merged)).handover.confirmation);
+});
+
+test("#280 only a trusted comparison can expand the plan and a changed or missing source holds the old request", async t => {
+  const { post, save, merge, queue, h, tick } = await client(t);
+  await post("save",{...save,form:{...roadForm,title:"Fix the README typo",scope:"Documentation correction"}});
+  const merged = await merge();
+  const estimate = await post("validate",merged);
+  assert.equal(estimate.inventory.asset,"documentation");
+  assert.equal(estimate.inventory.actual,false);
+  const diff = { base:merged.head, head:"c".repeat(40), paths:["docs/readme.md","src/auth/login.ts"], complete:true };
+  await post("validate",{...merged,diff},400);
+  queue.features!.changeDiff = () => diff;
+  await post("confirm",{...merged,confirmation:estimate.handover.confirmation},412);
+  const actual = await post("validate",merged);
+  assert.equal(actual.inventory.actual,true);
+  assert.equal(actual.inventory.asset,"authentication");
+  assert.ok(actual.inventory.history.some(v => v.ref === estimate.inventory.ref));
+  assert.ok(actual.inventory.controls.some(c => c.source === "AUTH-REVIEW" && c.classification === "required"));
+  assert.doesNotMatch(JSON.stringify(actual.inventory),/src\/auth\/login/);
+  await post("confirm",{...merged,confirmation:actual.handover.confirmation},202);
+  queue.features!.changeDiff = () => { throw Error("private source detail"); };
+  await tick();
+  assert.deepEqual(h.received,[]);
+  const lost = await post("validate",merged);
+  assert.equal(lost.inventory.complete,false);
+  assert.match(lost.inventory.holds[0].en,/complete comparison/);
+  assert.doesNotMatch(JSON.stringify(lost),/private source detail/);
+  assert.equal(lost.handover,undefined);
 });

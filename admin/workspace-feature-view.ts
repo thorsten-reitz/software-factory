@@ -1,3 +1,5 @@
+import { FEATURE_CONTROLS_CSS, FEATURE_CONTROLS_JS } from "./workspace-feature-controls-view.ts";
+
 const copy = {
   en: {
     title: "Feature specification", repositories: "Choose a repository", drafts: "Private drafts", create: "New specification",
@@ -88,6 +90,7 @@ export const FEATURE_CSS = `
 #feature .primary {color:var(--tile); background:var(--accent)}
 #feature [hidden] {display:none}
 #feature :focus-visible {scroll-margin-block:1rem}
+${FEATURE_CONTROLS_CSS}
 `;
 
 export const FEATURE_JS = String.raw`
@@ -243,6 +246,7 @@ export const FEATURE_JS = String.raw`
     return box;
   }
   const identity = () => ({id,version:current.version,head:current.head});
+${FEATURE_CONTROLS_JS}
   function edit(data) {
     current = catalogue = data;
     const {version,draft,review,merged,status:state} = data;
@@ -279,6 +283,8 @@ export const FEATURE_JS = String.raw`
       : button("preview",() => request("preview",identity(),proposal),t.preview,true);
     if (version && !frozen && (merged || draft.base === data.head)) panel.append(row(action));
     if (!review && draft.base !== data.head) panel.append(el("p",t.saveAgain));
+    const assessment = data.inventory && impact(data.inventory,!active);
+    if (assessment) panel.append(assessment);
     const form = el("div"), plan = el("select");
     plan.add(new Option(t.none,""));
     for (const d of catalogue.deliveries) plan.add(new Option(d.name,d.id));
@@ -294,7 +300,16 @@ export const FEATURE_JS = String.raw`
         ? "Angenommen … wenn … dann …" : "Given … when … then …";
       form.append(labelled(key,input));
     }
-    form.oninput = () => { action.disabled = true; };
+    form.oninput = () => {
+      if (action.disabled) return;
+      action.disabled = true;
+      if (assessment) {
+        assessment.dataset.impact = "stale";
+        const offset = form.getBoundingClientRect().top;
+        assessment.replaceChildren(el("p",impactLabels.stale));
+        dialog.scrollTop += form.getBoundingClientRect().top - offset;
+      }
+    };
     form.onchange = form.oninput;
     panel.append(note(data),form);
     if (!frozen) panel.append(row(button("save",() => {
@@ -305,7 +320,8 @@ export const FEATURE_JS = String.raw`
     panel.append(graph(catalogue));
   }
   dialog.addEventListener("keydown",e => {
-    const save = panel.querySelector("[data-feature=save]");
+    const save = panel.querySelector(e.target.closest(".feature-impact") ?
+      "[data-feature=classify]" : "[data-feature=save]");
     if (save && (e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "s") {
       e.preventDefault(); e.stopPropagation(); save.click();
     }
@@ -326,9 +342,10 @@ export const FEATURE_JS = String.raw`
     for (const a of data.approvals) panel.append(el("p",[a.action,a.measure,
       !manual && a.verified ? t.verified : t.required].join(" · ")));
   }
-  const cancel = () => button("cancel",() => edit(current));
+  const cancel = () => button("cancel",() => open(id));
   function proposal(data) {
     page(t.preview,info(data),cancel());
+    panel.append(impact(data.inventory));
     results(data);
     const before = el("details");
     before.append(el("summary",t.before),el("pre",data.before));
@@ -351,6 +368,7 @@ export const FEATURE_JS = String.raw`
     const h = data.handover;
     page(t.validate,info(data),cancel(),el("p",t.delivery + " · " + (data.delivery ?
       data.delivery.name + " · " + data.delivery.id + " · v" + data.delivery.revision : t.none)));
+    panel.append(impact(data.inventory));
     results(data);
     panel.append(el("h3",t.issue + " · " + data.label),el("strong",data.issue.title),el("pre",data.issue.body),
       el("h3",t.handover + " · " + (t[h?.route] || t.held)));
