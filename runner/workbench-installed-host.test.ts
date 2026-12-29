@@ -42,13 +42,14 @@ function setup(t: TestContext, options: Parameters<typeof installedExample>[3] =
   };
   const model: RegisteredModel = {
     catalogue: provider.registration, adapter: modelAdapter(() => provider),
-    deploymentId: "test-haiku", account: "off-account", accountLabel: "OFF pilot", members: ["owner", "author"],
+    deploymentId: "test-haiku", account: "off-account", accountLabel: "OFF pilot", members: ["owner", "author", "contributor"],
     parameters: { maxOutputTokens: 2048, thinking: "disabled", effort: "low" }, tools: provider.tools,
     settings: { model: provider.registration.model, driver: "messages", effort: "low", provider: "anthropic" },
   };
   const x = installedExample(t, model, [], options);
   const { cfg, actor, profile, subject } = x;
-  const args = { load: () => cfg, actor, profile: () => profile, model };
+  const args = { load: () => cfg, actor, profile: () => profile, model,
+    refreshIssue: async ({ item }: { item: typeof x.item }) => fingerprint(item) === fingerprint(x.item) };
   const register = (overrides: Partial<Parameters<typeof installedHost>[0]> = {}) => installedHost({ ...args, ...overrides });
   function queue(prompt = "Why might these two tests differ?", reg = register()) {
     const worker = conversationWorker(reg);
@@ -67,6 +68,10 @@ function setup(t: TestContext, options: Parameters<typeof installedExample>[3] =
 test("#292 AC-4/5 authenticated adoption, free question and claimed source read survive worker replacement", async t => {
   const x = setup(t, { adopt: false });
   assert.throws(() => x.register());
+  const { pin } = x.profile.resources[0], blob = pin.sourceId;
+  pin.sourceId = "0".repeat(40);
+  assert.throws(() => x.approve("adopt"), "operator text must match the exact reviewed Git blob");
+  pin.sourceId = blob;
   for (const actor of ["contributor", "outsider", "auditor"]) assert.throws(() => x.approve("adopt", actor));
   x.approve("adopt");
   assert.equal(conversationWorker(x.register()).catalogue(x.subject), undefined, "missing ACL review");
@@ -175,7 +180,7 @@ test("#292 AC-3/5 two accounts see only their eligible models and saved drafts i
 });
 
 test("#292 AC-5 normal workspace saves, follow-up and hunk decisions stay inside the adopted scope", async t => {
-  const x = setup(t);
+  const x = setup(t, { actor: "contributor" });
   const { cfg, f, row, model, actor, register } = x;
   const worker = () => conversationWorker(register());
   const handler = () => createHandler(() => cfg, undefined, async () => [], {
@@ -228,7 +233,7 @@ test("#292 AC-4/6 a changed owner, grant, target, expiry, document or disabled h
     await worker.tick();
     Object.assign(profile, structuredClone(original));
   }
-  assert.throws(() => x.register({ issue: () => undefined }));
+  assert.throws(() => x.register({ refreshIssue: undefined }));
   assert.throws(() => x.register({ current: () => false }));
   assert.throws(() => x.register({ actor: "contributor" }));
   assert.throws(() => x.register({ actor: "author" }), "another contributor cannot release this author's words");

@@ -13,7 +13,7 @@ import {
   pendingHunk, rejectedHunk, reviewControl, versionCount,
 } from "./workspace-browser-fixture.ts";
 
-for (const [lang,theme] of [["en","light"],["de","navy"]]) {
+for (const [lang,theme] of [["en","light"],["de","navy"],["en","navy"],["de","light"]]) {
   test("#292 choose a session model, follow a citation and review edits at 200% (" + lang + ", " + theme + ")",
     {...options,timeout:180_000}, async t => {
     const x = await installation(t), {row, actor} = x;
@@ -39,7 +39,7 @@ for (const [lang,theme] of [["en","light"],["de","navy"]]) {
     const address = server.address();
     assert.ok(address && typeof address !== "string");
     const page = {...(await localBrowser(t))!,url:"http://127.0.0.1:" + address.port + "/workspace"};
-    const {wait,evaluate,insertText} = page, keyboard = lang === "de";
+    const {wait,evaluate,insertText} = page, keyboard = theme === "navy";
     const focus = keyboard ? page.tabTo : page.click;
     const activate = reviewControl(page,keyboard);
     const text = (selector: string) => evaluate("document.querySelector(" + JSON.stringify(selector) + ").innerText");

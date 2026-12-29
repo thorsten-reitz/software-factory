@@ -5,8 +5,11 @@ import type { ReviewView } from "./action-reviews.ts";
 import type { Offer, Subject } from "./workbench-conversation.ts";
 import type { AssistantCatalogue } from "./workbench-routing.ts";
 import type { Recovery } from "./workbench-recovery.ts";
+import type { InstalledProfile } from "./workbench-installed-approval.ts";
 
 export const socketPath = "/run/software-factory-assistant/workbench.sock";
+export const issueSocket = "/run/software-factory-admin/workbench-issue.sock";
+export type IssueCheck = { actor: string; binding: string; item: InstalledProfile["item"] };
 export type Available = {
   subject: Subject; catalogue: NonNullable<ReturnType<AssistantCatalogue>>; account: string;
   offer: Omit<Offer, "recovery"> & { recovery: Pick<Recovery, "resources" | "routes" | "tools" | "pickup"> };
@@ -25,19 +28,30 @@ export type Query = { kind: "status" } | { kind: "offers" | "reviews"; actor: st
 // Only the installed service binds this private socket. A connection failure
 // cannot fall back to a cached offer or block the local editor indefinitely.
 export function readAssistant(query: Query, path = socketPath) {
-  return new Promise<Metadata | OperatorStatus | undefined>(resolve => {
+  return exchange<Metadata | OperatorStatus>(query, path, 4000, 4 * 1024 * 1024);
+}
+
+// No issue content, GitHub credential or access grant crosses this channel.
+// Each model operation requires a separate, uncached answer from the reader.
+export async function checkIssue(query: IssueCheck, path = issueSocket) {
+  try { return await exchange<boolean>(query, path, 12000, 16) === true; }
+  catch { return false; }
+}
+
+function exchange<T>(query: Query | IssueCheck, path: string, timeout: number, limit: number) {
+  return new Promise<T | undefined>(resolve => {
     const socket = createConnection(path);
     let data = Buffer.alloc(0);
-    function finish(result?: Metadata | OperatorStatus) {
+    function finish(result?: T) {
       clearTimeout(timer);
       socket.destroy();
       resolve(result);
     }
-    const timer = setTimeout(finish, 4000);
+    const timer = setTimeout(finish, timeout);
     socket.on("error", () => finish());
     socket.on("connect", () => socket.write(JSON.stringify(query) + "\n"));
     socket.on("data", bytes => {
-      if (data.length + bytes.length > 4 * 1024 * 1024) return finish();
+      if (data.length + bytes.length > limit) return finish();
       data = Buffer.concat([data, bytes]);
       if (data.at(-1) !== 10) return;
       try { finish(JSON.parse(data.toString("utf8"))); } catch { finish(); }

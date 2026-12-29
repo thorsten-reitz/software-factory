@@ -200,6 +200,9 @@ export const CONVERSATION_JS = `
       }
     }
     function modeControls(source, preview, audience, behaviour, prompt) {
+      // Keep an unsent choice through a refresh only while that exact
+      // actor, version and registered deployment are still offered.
+      if (data.conflict || !source?.offers?.some(o => o.id === picked)) picked = undefined;
       if (!source) return;
       if (!["test","live"].includes(source.mode) || !source.token) {
         if (source.reason !== data.routes?.assistance?.reason || ["unavailable","changed"].includes(source.reason))
@@ -237,7 +240,8 @@ export const CONVERSATION_JS = `
         }
         info.append(label, picker);
       }
-      let choice = !choices ? source : choices.length === 1 ? choices[0] : undefined;
+      let choice = !choices ? source : choices.length === 1 ? choices[0] : choices.find(o => o.id === picked);
+      if (choices?.length > 1 && choice) picker.value = choice.id;
       const details = el("details", null, "assistant-scope"), list = el("dl");
       details.append(el("summary", x.scopeTitle), list);
       const field = (key, text) => list.append(el("dt", x[key]), el("dd", text, "assistant-" + key));
@@ -306,6 +310,7 @@ export const CONVERSATION_JS = `
       mode.addEventListener("change", () => { switchMode(); updateControls(); });
       picker.addEventListener("change", () => {
         choice = choices.find(o => o.id === picker.value);
+        picked = choice?.id;
         disclose();
         previewChoice();
         updateControls();

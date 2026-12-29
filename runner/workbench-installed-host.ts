@@ -12,6 +12,7 @@ import { fingerprint } from "./security-action-storage.ts";
 import { localPolicy } from "./security-local.ts";
 import { policyWorkItem } from "./security-work-item.ts";
 import { currentObjective, savedConversation, type Subject } from "./workbench-conversation.ts";
+import type { IssueCheck } from "./workbench-bridge.ts";
 import type { Registration } from "./workbench-conversation-worker.ts";
 import { catalogueSession, installedApproval, requireApproval, sourceDocument,
   type InstalledProfile } from "./workbench-installed-approval.ts";
@@ -27,7 +28,7 @@ export { credentialFree };
 export { decideInstalledProfile, type InstalledProfile } from "./workbench-installed-approval.ts";
 type Host = {
   load: () => Config; actor: string; model: RegisteredModel; profile: () => InstalledProfile | undefined;
-  current?: () => boolean; issue?: () => InstalledProfile["item"] | undefined; now?: () => number;
+  current?: () => boolean; refreshIssue: (query: IssueCheck) => Promise<boolean>; now?: () => number;
   scanner?: (bytes: Uint8Array) => boolean;
 };
 
@@ -37,7 +38,7 @@ export function installedHost(options: Host): Registration & { subject: Subject 
   const target = registeredSummary(model);
   const { destination, audience } = catalogue.routes.model!;
   const initial = structuredClone(options.profile());
-  requireApproval(initial);
+  requireApproval(initial && typeof options.refreshIssue === "function");
   const { dataDir } = options.load();
   const load = () => {
     const cfg = currentConfig(options.load());
@@ -53,7 +54,6 @@ export function installedHost(options: Host): Registration & { subject: Subject 
     const profile = options.profile();
     requireApproval(profile && profile.members.includes(actor) && model.members.includes(actor) &&
       (!options.current || options.current()) &&
-      (!options.issue || fingerprint(options.issue() ?? null) === fingerprint(item)) &&
       fingerprint(adapter.catalogue() ?? null) === fingerprint(catalogue) &&
       installedApproval(load(), profile, target, now()).approval === approval);
   }
@@ -179,6 +179,7 @@ export function installedHost(options: Host): Registration & { subject: Subject 
     const unavailable = (): never => { throw Error("Session operation required"); };
     return {
       session: () => session, source, adapter, current,
+      refreshIssue: () => options.refreshIssue({ actor, binding, item }),
       sourceBytes: pin => {
         const resource = resources.find(r => fingerprint(r.pin) === fingerprint(pin));
         return resource && Buffer.byteLength(resource.text);

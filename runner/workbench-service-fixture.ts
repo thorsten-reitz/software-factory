@@ -71,6 +71,9 @@ export async function installation(t: TestContext, exact = false) {
   const configure = (options: object = {}) => privateFile(config, { ...cfg, ...options });
   configure();
   privateFile(join(dir, "profiles.json"), [x.profile]);
+  const updateIssue = (sources: object[], incomplete = false) =>
+    privateFile(join(dir, "current-issue.json"), { sources, incomplete });
+  updateIssue([row]);
   const { repo, type, number, sourceId, repoId, project, generation } = item;
   const origin = "https://" + cfg.admin!.domain;
   const { ref } = workLinks(() => adminSecret(cfg)).linksFor([project], repo, type, number, sourceId, { generation, repoId })[0];
@@ -110,7 +113,7 @@ export async function installation(t: TestContext, exact = false) {
         const exited = once(child, "exit");
         child.kill();
         await exited;
-        if (role === "assistant" && !windows) rmSync(path, { force: true }); // systemd RuntimeDirectory
+        if (role !== "runner" && !windows) rmSync(role === "assistant" ? path : path + ".reader", { force: true });
       },
     };
   }
@@ -135,8 +138,9 @@ export async function installation(t: TestContext, exact = false) {
   const control = (p: any, action: string) => request("conversation", { action, requestId: p.live.pending.requestId,
     ...(action !== "collect" && { reference: p.live.pending.reference }) }, p.live.token);
   return { ...x, sends, path, port, credentials, request, ask, control, page, setModels, primary, other, configure, key, dir, logs,
-    chat: () => assistant, status: () => admin.call(), runner, start, respond: (fn: typeof reply) => { reply = fn; },
+    chat: () => assistant, status: () => admin.call(), runner, start, updateIssue, respond: (fn: typeof reply) => { reply = fn; },
     review: (review: string, refuse = false) => admin.call({ review, refuse, row }),
+    accept: (review: string) => admin.call({ review, approve: true, row }),
     restartAdmin: async () => { await admin.stop(); admin = (await start("admin"))!; },
     restartAssistant: async () => { assistant = (await start("assistant"))!; } };
 }

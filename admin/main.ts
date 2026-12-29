@@ -23,6 +23,7 @@ import { listPreviews, previewLink } from "../runner/previews.ts";
 import { executionStatus, manualImprovementAllowed } from "../runner/agent-gate.ts";
 import { REPO_NAME, isPaused, loadConfig, type Config } from "../runner/config.ts";
 import { assistantStatus, installedQueue } from "./workspace-installed.ts";
+import { serveIssueChecks } from "./workspace-issue-check.ts";
 import { redact } from "../runner/jobfiles.ts";
 import { configureGitHub, run } from "../runner/shell.ts";
 import { textLang } from "../runner/strings.ts";
@@ -1097,6 +1098,10 @@ function main() {
     return cfg;
   });
   Bun.serve({ hostname: "127.0.0.1", port, fetch: handler, idleTimeout: 0 });
+  // Optional private RuntimeDirectory. A failed reader holds model sends
+  // without affecting HTTP startup, local editing or independent jobs.
+  if (process.env.RUNTIME_DIRECTORY === "/run/software-factory-admin")
+    void serveIssueChecks(loadConfig).catch(() => log("config:warning", { warning: "Workbench issue reader unavailable" }));
   log("admin:started", { port, domain: cfg.admin.domain, users: cfg.admin.users });
 }
 

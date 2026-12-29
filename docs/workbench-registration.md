@@ -47,6 +47,7 @@ assistant_check() {
     -p PrivateNetwork=yes -p ProtectSystem=strict -p NoNewPrivileges=yes -p LimitCORE=0 \
     -p ProtectHome=tmpfs -p BindReadOnlyPaths=/root/.bun/bin/bun -p CapabilityBoundingSet= \
     -p "InaccessiblePaths=-/etc/software-factory/secrets.env -/etc/software-factory/credentials -/run/docker.sock" \
+    -p "InaccessiblePaths=/var/lib/software-factory/run-tokens -/etc/software-factory/github-personal.pem -/etc/software-factory/policy-reader.pem" \
     /root/.bun/bin/bun run --no-env-file "$probe" "$@"
 }
 assistant_check --fingerprint "$dir/candidate.json"
@@ -68,6 +69,7 @@ systemd-run --quiet --wait --pipe --collect --unit=software-factory-assistant-me
   -p ProtectSystem=strict -p NoNewPrivileges=yes -p LimitCORE=0 -p "ReadWritePaths=$evidence" \
   -p ProtectHome=tmpfs -p BindReadOnlyPaths=/root/.bun/bin/bun -p CapabilityBoundingSet= \
   -p "InaccessiblePaths=-/etc/software-factory/secrets.env -/etc/software-factory/credentials -/run/docker.sock" \
+  -p "InaccessiblePaths=/var/lib/software-factory/run-tokens -/etc/software-factory/github-personal.pem -/etc/software-factory/policy-reader.pem" \
   --setenv="TMPDIR=$evidence" --setenv=FACTORY_CONFIG=/etc/software-factory/config.json \
   /root/.bun/bin/bun run --no-env-file "$probe" --measure-staging "$dir/candidate.json" "$candidate" "$evidence/run-01.json"
 ```

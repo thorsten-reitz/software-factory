@@ -32,6 +32,9 @@ export type SessionHost = {
     remaining?: SessionTask["limits"] }) => void;
   // Optional additional guard for an issue-bound Workbench request.
   current?: () => boolean;
+  // The installed host reopens the GitHub issue in the admin reader
+  // before the synchronous claim. The provider never receives a reader.
+  refreshIssue?: () => Promise<boolean>;
   // Resolve verified citations together while the confirmed transcript
   // is open. Never fetch a source again for the workspace projection.
   includePassages?: boolean;

@@ -169,6 +169,12 @@ export function workbenchSession(host: SessionHost) {
       return {
         inspect: call.inspect, reviews: call.reviews,
         async dispatch(signal: AbortSignal) {
+          // Await the independent read before dispatch, never between
+          // verifyIntent and handoff. Recheck local controls after the read.
+          if (host.refreshIssue) {
+            requireStep(await host.refreshIssue() === true, "changed");
+            requireStep(allowed(), "permission");
+          }
           const event = await call.dispatch({ signal });
           if (event.type === "completed") return event;
           if (event.uncertain) requireStep(false, "uncertain");

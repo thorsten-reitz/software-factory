@@ -404,6 +404,19 @@ function current(cfg: Config, now: number) {
   const retained = state.rows.filter(({ receipt }) => !expired(receipt.at, now, days));
   return { ...state, days, retained };
 }
+
+// Check completeness even when an entire checkpoint directory disappeared.
+// Return no history or identifiers. Older entries may have expired, in which
+// case the caller must also check the surviving opaque witness keys.
+export function verifyCheckpoints(cfg: Config, service: string, present: ReadonlySet<string>) {
+  ensure(hash(service));
+  const state = current(cfg, Date.now());
+  ensure(!state.interrupted && !state.purge.length);
+  for (const { receipt } of state.retained)
+    if (receipt.service === service && receipt.reason === "checkpoint") ensure(present.has(receipt.item));
+  return { pruned: !!state.removed.size || state.retained.length !== state.rows.length };
+}
+
 export function inspectHistory(cfg: Config, item: string, now = Date.now()): HistoryView {
   try {
     ensure(hash(item));
