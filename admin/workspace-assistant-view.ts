@@ -154,7 +154,7 @@ export const ASSISTANT_JS = `
       const body = {...command, requestId:crypto.randomUUID(), base:data.base, version:data.version};
       if (conversation) {
         submitted = body.requestId;
-        picked = undefined;
+        clearModelChoice();
       }
       local.pending = {conversation, offer, mode:local.mode, token:conversation ? data.live.token : data.token, body};
       syncContinuation();
@@ -226,6 +226,7 @@ export const ASSISTANT_JS = `
         otherDrafts(updates);
       }
       if (!writable && !data.stale && current()) content.append(el("p", x.readonly));
+      projectDefaultControls(updates);
       content.append(row(button("refresh", () => request(null, true))));
       thread.append(el("h2", x.history));
       if (!data.turns.length) thread.append(el("p", x.none));

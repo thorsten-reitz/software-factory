@@ -12,11 +12,14 @@ import { deploymentInbox } from "./model-deployment-inbox.ts";
 import type { DeploymentRegistry } from "./model-deployments.ts";
 import { fingerprint } from "./security-action-storage.ts";
 import { checkIssue, issueSocket, socketPath, type Available, type Metadata, type OperatorStatus, type Query } from "./workbench-bridge.ts";
+import { offerId, type Placement, type ProjectChoices } from "./workbench-choice.ts";
+import { defaultInbox, projectDefault } from "./workbench-defaults.ts";
 import { conversationInbox } from "./workbench-conversation.ts";
 import { conversationWorker, type Registration } from "./workbench-conversation-worker.ts";
-import { EligibilityHold } from "./workbench-eligibility.ts";
+import { EligibilityHold, workbenchEligibility } from "./workbench-eligibility.ts";
+import { installedApproval } from "./workbench-installed-approval.ts";
 import { installedHost, type InstalledProfile } from "./workbench-installed-host.ts";
-import type { installedModels, RegisteredModel } from "./workbench-registration.ts";
+import { registeredSummary, type installedModels, type RegisteredModel } from "./workbench-registration.ts";
 import { assistanceStatus } from "./workbench-routing.ts";
 import { installedUsage } from "./workbench-session-store.ts";
 
@@ -38,12 +41,25 @@ function profiles(path: string): InstalledProfile[] {
   return list;
 }
 
+// Bind the exact activation and shared payer. A namesake, reactivation,
+// changed grant or personal variant must never inherit this preference.
+function activation(project: string, model: RegisteredModel) {
+  if (model.funding?.summary.ownerType === "personal") return;
+  return fingerprint(["project-deployment/v1", project, model.deploymentId, model.catalogue.revision]);
+}
+
+function placement(model: RegisteredModel): Placement {
+  return { deployment: model.deploymentId, operator: model.placement?.operator ?? model.catalogue.provider,
+    locations: model.placement?.locations ?? ["unspecified"] };
+}
+
 // Project a positive checkpoint check or release only for its precise
 // arguments. The worker repeats the actual checks under the execution claim.
 function project(cfg: Config, { worker, model }: Entry): Available | undefined {
   const row = worker.describe();
   if (!row) return;
   const { subject, decision, offer } = row;
+  offer.id = offerId(subject, offer, decision);
   const { verify, release, now, ...meta } = offer.recovery;
   const resumes: string[] = [], releases: string[] = [];
   const recovery = { ...meta, now,
@@ -60,12 +76,14 @@ function project(cfg: Config, { worker, model }: Entry): Available | undefined {
   };
   conversationInbox(cfg, subject, { ...offer, recovery }, decision).pending();
   return { subject, catalogue: model.catalogue, account: model.accountLabel,
+    activation: activation(subject.item.project, model), placement: placement(model),
     offer: { ...offer, recovery: meta }, resumes, releases };
 }
 
 export function assistantService(options: Options) {
   const { load, models } = options;
   const deployments = options.registry && deploymentInbox(load, options.registry);
+  const defaults = defaultInbox(load, (actor, project) => candidates(actor, project).map(o => o.id));
   // A stale, unclaimed request must not cross a restart or reactivation.
   const generations = new Map<string, string>();
   let running = false, draining = false, lastError: string | undefined;
@@ -113,7 +131,56 @@ export function assistantService(options: Options) {
     }
     return result(entries.length ? "ready" : restricted ? "eligibility" : "policy", rejected);
   }
+  // Owner administration is independent of the author of a particular draft.
+  // Limit the list to active, approved project registrations. Neither the
+  // decision nor this list can grant the owner or another actor a live offer.
+  function candidates(actor: string, project: string) {
+    const cfg = currentConfig(load()), member = workspacePrincipal(cfg, actor);
+    if (!member?.memberships.some(m => m.id === project && m.role === "owner")) return [];
+    const plans = profiles(options.profiles).filter(p => p.item.project === project &&
+      member.repositories.some(r => r.repo === p.item.repo && r.answer && r.projects.includes(project)));
+    const choices = [];
+    for (const model of models().models) {
+      const id = activation(project, model);
+      if (!id || assistanceStatus(cfg, model.adapter.catalogue).mode !== "live") continue;
+      const target = registeredSummary(model);
+      const approved = plans.some(p => {
+        try {
+          if (!p.members.some(m => model.members.includes(m))) return false;
+          installedApproval(cfg, p, target, Date.now());
+          workbenchEligibility(cfg, p, model, Date.now());
+          return true;
+        } catch { return false; }
+      });
+      if (approved) {
+        const { deployment, operator } = placement(model);
+        choices.push({ id, label: [model.catalogue.model, deployment, operator, model.accountLabel].join(" · ") });
+      }
+    }
+    return choices;
+  }
+
+  function preference({ actor, project, requestId }: Extract<Query, { kind: "project-choice" }>): ProjectChoices | undefined {
+    const cfg = currentConfig(load()), member = workspacePrincipal(cfg, actor);
+    const role = member?.memberships.find(m => m.id === project)?.role;
+    if (!role || role === "auditor") return;
+    if (role !== "owner") return { project, ...projectDefault(cfg, project) };
+    const view = defaults.view(actor, project, requestId);
+    if (!view) return;
+    const { expected, selected, result } = view;
+    let options: { id: string; label: string }[] = [];
+    // Clearing and reconciling a previous request need no catalogue.
+    if (!requestId) try { options = candidates(actor, project); } catch { /* no candidates */ }
+    if (defaults.view(actor, project)?.expected !== expected) return;
+    return { project, expected, choice: selected, result,
+      owner: { options, selected: options.some(o => o.id === selected) ? selected : undefined } };
+  }
+
   function response(query: Query) {
+    if (query.kind === "project-choice") {
+      if (Object.keys(query).some(k => !["kind", "actor", "project", "requestId"].includes(k))) return;
+      return preference(query);
+    }
     if (query.kind === "deployments") {
       if (Object.keys(query).some(k => !["kind", "actor", "requestId"].includes(k))) return;
       return deployments?.view(query.actor, query.requestId);
@@ -160,6 +227,7 @@ export function assistantService(options: Options) {
     // A model call can be in flight for many polls. Process withdrawals
     // independently, before a worker claims another request.
     try { deployments?.tick(); } catch { lastError = "unavailable"; }
+    try { defaults.tick(); } catch { lastError = "unavailable"; }
     if (running) return;
     running = true;
     try {
@@ -209,13 +277,13 @@ export async function serveAssistant(service: ReturnType<typeof assistantService
     socket.setTimeout(5000, () => socket.destroy());
     socket.on("error", () => socket.destroy());
     socket.on("data", bytes => {
-      if (line.length + bytes.length > 256) return socket.destroy();
+      if (line.length + bytes.length > 512) return socket.destroy();
       line += bytes.toString("utf8");
       if (!line.endsWith("\n")) return;
       socket.removeAllListeners("data");
       try {
         const query = JSON.parse(line);
-        if (!["status", "offers", "reviews", "deployments"].includes(query.kind)) return socket.destroy();
+        if (!["status", "offers", "reviews", "deployments", "project-choice"].includes(query.kind)) return socket.destroy();
         const out = JSON.stringify(service.response(query));
         if (out && Buffer.byteLength(out) < 4 * 1024 * 1024) return socket.end(out + "\n");
       } catch { /* Neither transport errors nor operator input enter logs. */ }

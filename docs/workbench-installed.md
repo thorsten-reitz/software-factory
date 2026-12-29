@@ -54,7 +54,7 @@ For the [Admin model registry](model-deployments.md) start with empty lists, the
 ```
 
 5. Start only `systemctl start software-factory-assistant.service`. Check its state and `sudo factory-admin workspace routes`. Compare the engineering rows with the baseline. Check **Admin → System → Workbench assistant** and the authenticated operator's `/api/status` response. Inspect offered models and account labels, rejected entries, witnessed input and output tokens per model, unknown usage, currently held turns and the latest error seen by this process. Missing usage needs reconciliation. A fresh process can rediscover holds. The witness remains authoritative.
-6. Through normal sign-in, open the saved issue and select **Live assistance**. Check one automatic choice or choose among the eligible models. Verify the account, audience, source revisions, selection, destination, remaining limits and confidentiality notice before sending. Refresh as a second user. No personal default is stored. These checks need no live question.
+6. Through normal sign-in, open the saved issue and select **Live assistance**. Check the [project default and session choice](workbench-project-choice.md). Verify the deployment, operator, processing locations, account, audience, source revisions, selection, destination, remaining limits and confidentiality notice before sending. Refresh as a second user. No personal model preference is stored. These checks need no live question.
 
 | If held | Check first |
 | --- | --- |

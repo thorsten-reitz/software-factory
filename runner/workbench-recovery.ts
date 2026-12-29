@@ -5,7 +5,7 @@ import { uuid } from "../admin/workspace-contribution-store.ts";
 import type { Config } from "./config.ts";
 import type { ContinuationSettings } from "./execution-scope.ts";
 import { fingerprint } from "./security-action-storage.ts";
-import type { Change, Update } from "./workbench-conversation.ts";
+import type { Change, Offer, Update } from "./workbench-conversation.ts";
 import type { SessionOperation } from "./workbench-session.ts";
 import { sessionStore } from "./workbench-session-store.ts";
 
@@ -13,20 +13,23 @@ type Kind = "source" | "model" | "provider" | "tool" | "destination";
 type Limit = { kind: Kind; label: string; id: string };
 export type Route = {
   id: string; settings: ContinuationSettings; authority: string; destination: string; audience: string;
+  // A peer is a separate registration. Only display facts and its pickup
+  // generation cross the read-only bridge, never an account grant.
+  pickup?: string; billing?: Offer["billing"]; actions?: Offer["actions"];
 };
 export type Recovery = {
   pickup?: string;
   resources: { id: string; label: string; identity: string }[]; tools: string[];
   routes: Route[];
   verify: (key: string, row: Update, cuts: string[]) => boolean;
-  release: (change: Change, route: Route) => boolean;
+  release: (change: Change, route: Route, from: Route) => boolean;
   now: () => number;
 };
 export type Control = { requestId: string; reference: string } & (
   { action: "stop" | "resume" } | { action: "restrict"; limit: string } |
   { action: "retry"; settings: string; transfer: boolean });
 export type Retry = {
-  pickup?: string;
+  pickup?: string; targetPickup?: string;
   route: string; parent: string; requestId: string; transfer: boolean; material?: string; sources: string[];
 };
 type Intent = {
@@ -82,6 +85,7 @@ export const controls = (cfg: Config, id: string) =>
 
 export type Objective = {
   id: string; key: string; change: Change; route: Route; retry?: Retry; depth: number;
+  from?: Route;
   ancestors: string[];
   saved?: { version: number; value: Update };
 };
@@ -115,7 +119,7 @@ export function ownerControls(cfg: Config, actor: string, recovery: Recovery, cu
     const retryable = depth < 8 && value?.reference && ["interrupted", "restricted", "stopped"].includes(status);
     const retry = retryable ? recovery.routes.map(r => {
       const next = handover(change);
-      const context = recovery.release(next, r) ? preview(next) : undefined;
+      const context = recovery.release(next, r, route) ? preview(next) : undefined;
       return { id: r.id, ...r.settings, context, reference: fingerprint([reference, r, context]) };
     }) : [];
     return { requestId: change.requestId, reference, status, canStop, canResume, limits, retry,
@@ -135,8 +139,10 @@ export function ownerControls(cfg: Config, actor: string, recovery: Recovery, cu
     if (command.action === "retry") {
       const option = project().retry.find(r => r.id === command.settings && r.reference === command.reference);
       if (!option || command.transfer && !option.context) return false;
+      const target = recovery.routes.find(r => r.id === option.id)!;
       next.retry = { parent: value!.reference!, route: option.id, transfer: command.transfer,
         ...(recovery.pickup && { pickup: recovery.pickup }),
+        ...(target.pickup && { targetPickup: target.pickup }),
         requestId: randomUUID(), sources: restrictions.filter(r => r.kind === "source").map(r => r.id),
         ...(command.transfer && { material: fingerprint(handover(change)) }) };
     } else {

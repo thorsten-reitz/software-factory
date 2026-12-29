@@ -11,6 +11,7 @@ import { fossSessionRevoked } from "./foss-assistance.ts";
 import { conversationSlot } from "./execution-scope.ts";
 import { fingerprint } from "./security-action-storage.ts";
 import { canonicalJSON } from "./security-catalogue.ts";
+import { offerId } from "./workbench-choice.ts";
 import type { SessionTask } from "./workbench-session.ts";
 import {
   controls, handover, options, ownerControls, type Objective, type Recovery, type Retry,
@@ -20,6 +21,7 @@ import { sessionStore } from "./workbench-session-store.ts";
 export type Change = AssistantChange & Message;
 export type Subject = { actor: string; binding: string; item: DocumentIdentity & { sourceRevision: string; revision: string } };
 export type Offer = {
+  id?: string;
   actions?: ("ask" | "edit")[];
   billing?: { ownerType: "personal" | "organisation" | "project"; projects: string[]; expiresAt: number };
   pickup?: string;
@@ -83,12 +85,16 @@ export function conversationInbox(cfg: Config, subject: Subject, offer: Offer, d
   const seen = new Map<string, string>();
   // The offer authority pins the account, credential version and source plan.
   // Consent belongs to one exact message, including its new request id on retry.
-  const personal = offer.billing?.ownerType === "personal";
-  const consent = (change: Change, retry?: Retry) =>
-    fingerprint(["personal-inference/v1", key, change, offer.billing, offer.limits, retry]);
+  const primary = recovery.routes[0];
+  const billing = (route?: Objective["route"]) =>
+    !route || route.id === primary.id ? offer.billing : route.billing;
+  const personal = (route?: Objective["route"]) => billing(route)?.ownerType === "personal";
+  const consent = (change: Change, retry?: Retry, route?: Objective["route"]) =>
+    fingerprint(["personal-inference/v1", key, change, billing(route), offer.limits, retry]);
   let index = 0;
   let waiting: { retry: Retry; id: string } | undefined;
-  function resolve(change: Change, id: string, original: Objective["route"], retry?: Retry, ancestors: string[] = []): (Objective & {
+  function resolve(change: Change, id: string, original: Objective["route"], retry?: Retry, ancestors: string[] = [],
+      from?: Objective["route"]): (Objective & {
     journal: ReturnType<typeof sessionStore<Update>>;
   }) | undefined {
     const depth = ancestors.length;
@@ -103,24 +109,27 @@ export function conversationInbox(cfg: Config, subject: Subject, offer: Offer, d
         throw Error("Invalid retry parent");
       const next = fingerprint(["retry/v1", id, link]);
       const lineage = [...ancestors, saved.value.session];
+      const selected = recovery.routes.find(r => r.id === link.route);
+      if (!selected) throw Error("Retry settings changed");
       if (link.transfer) {
-        const task = handover(change), selected = recovery.routes.find(r => r.id === link.route);
-        if (!selected || fingerprint(task) !== link.material || !recovery.release(task, selected))
+        const task = handover(change);
+        if (personal(route) || personal(selected) || fingerprint(task) !== link.material ||
+            !recovery.release(task, selected, route))
           throw Error("Transfer unavailable");
-        return resolve({ ...task, requestId: link.requestId }, next, original, link, lineage);
+        return resolve({ ...task, requestId: link.requestId }, next, original, link, lineage, route);
       }
       const raw = conversationSlot(cfg, next).read();
       if (!raw) { waiting = { retry: link, id: next }; return; }
       const entry = JSON.parse(raw);
-      const fresh = personal ? entry.change : entry;
-      if (personal && entry.consent !== consent(fresh, link)) throw Error("Missing personal approval");
+      const fresh = personal(selected) ? entry.change : entry;
+      if (personal(selected) && entry.consent !== consent(fresh, link, selected)) throw Error("Missing personal approval");
       if (!assistantChange(fresh) || "turn" in fresh) throw Error("Invalid retry input");
-      return resolve(fresh, next, original, link, lineage);
+      return resolve(fresh, next, original, link, lineage, route);
     }
     if (retry) seen.set(change.requestId, fingerprint(change));
     const request = retry ? fingerprint([subject, authority, id, change, route.id]) :
       fingerprint([subject, authority, change, decision]);
-    return { id, key: request, route, retry, depth, ancestors, change, journal, saved };
+    return { id, key: request, route, retry, from, depth, ancestors, change, journal, saved };
   }
   function latest() {
     for (; index < 16; index++) {
@@ -128,8 +137,12 @@ export function conversationInbox(cfg: Config, subject: Subject, offer: Offer, d
       if (!raw) return;
       // Bind the reviewed driver and effort even before the first pickup.
       // Drain old, unbound requests with the version that accepted them.
-      const { change, route, pickup, consent: approval } = JSON.parse(raw);
-      if (personal && approval !== consent(change)) throw Error("Missing personal approval");
+      const { change, route, pickup, consent: approval, offerId: enrolled } = JSON.parse(raw);
+      // Verified resumes reopen the original pickup generation. Only the
+      // first claim also requires that generation to be current at dispatch.
+      if (enrolled !== undefined && enrolled !== offerId(subject, { ...offer, pickup }, decision))
+        throw Error("Stale model choice");
+      if (personal() && approval !== consent(change)) throw Error("Missing personal approval");
       if (!route || route.authority !== authority || route.id !== fingerprint([route.settings, authority]))
         throw Error("Unbound conversation");
       if (!assistantChange(change) || "turn" in change || change.base !== subject.item.revision)
@@ -138,7 +151,7 @@ export function conversationInbox(cfg: Config, subject: Subject, offer: Offer, d
       seen.set(change.requestId, digest);
       const row = resolve(change, fingerprint([key, index, digest, route.id]), route);
       if (row && closed(row) && index < 15 && slot(index + 1).read()) continue;
-      return row && { ...row, pickup };
+      return row && { ...row, pickup, enrolled };
     }
   }
   function closed(row: Objective) {
@@ -151,14 +164,18 @@ export function conversationInbox(cfg: Config, subject: Subject, offer: Offer, d
   if (waiting && !route) throw Error("Retry settings changed");
   const owner = current && ownerControls(cfg, subject.actor, recovery, current);
   function submit(change: Change, optIn?: string | null) {
-    if (offer.actions && !offer.actions.includes(change.action)) return false;
-    if (personal ? optIn !== change.requestId : optIn != null) return false;
+    const target = waiting ? route : undefined;
+    const actions = target && target.id !== primary.id ? target.actions : offer.actions;
+    if (actions && !actions.includes(change.action)) return false;
+    if (personal(target) ? optIn !== change.requestId : optIn != null) return false;
     if (seen.has(change.requestId)) return seen.get(change.requestId) === fingerprint(change);
-    const approval = personal ? { consent: consent(change, waiting?.retry) } : {};
-    if (waiting) return conversationSlot(cfg, waiting.id).submit(canonicalJSON(personal ? { change, ...approval } : change));
+    const approval = personal(target) ? { consent: consent(change, waiting?.retry, target) } : {};
+    if (waiting) return conversationSlot(cfg, waiting.id).submit(canonicalJSON(personal(target) ? { change, ...approval } : change));
     if (current && !closed(current)) return false;
+    if (offer.id !== undefined && offer.id !== offerId(subject, offer, decision)) return false;
     const next = current ? index + 1 : index;
-    return next < 16 && slot(next).submit(canonicalJSON({ change, route: recovery.routes[0], pickup: offer.pickup, ...approval }));
+    return next < 16 && slot(next).submit(canonicalJSON({ change, route: primary, pickup: offer.pickup,
+      ...(offer.id && { offerId: offer.id }), ...approval }));
   }
   function pending(offset?: number) {
     if (waiting) return { status: "retry", requestId: waiting.retry.requestId, parent: waiting.retry.parent,

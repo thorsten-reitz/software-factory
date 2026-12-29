@@ -11,6 +11,20 @@ export const conversationLabels = {
     payerHelp: "If billing is unavailable, check the key and balance or ask the owner to renew approval. Start a new request after a key change.",
     mode: "Assistant mode", local: "Local preview", live: "Live assistance", test: "Test assistant",
     holds: assistantHolds.en, chooseModel: "Choose a model", sessionModel: "Model for this session only",
+    deployment: "Deployment", operator: "Operator", locations: "Processing locations", unspecified: "Unspecified",
+    projectDefault: "Project default", soleModel: "Only eligible choice", sessionOverride: "Chosen for this session only",
+    resetModel: "Use project default", noDefault: "No project default. Choose a model and paying account.",
+    chooseAccount: "Choose a model and paying account for this session.",
+    missingDefault: "The project default is unavailable here. Choose another eligible model for this session.",
+    changedModel: "The previous choice is no longer current. Review the available options and choose again.",
+    ownerDefault: "Manage project default", ownerModel: "Default deployment for new sessions",
+    ownerHelp: "Changes apply to new sessions across this project. Each request still requires access to the model, account and sources.",
+    setDefault: "Set project default", clearDefault: "Clear project default", checkDefault: "Check request",
+    defaultChecking: "Checking the project default…", defaultSaved: "Project default saved.",
+    defaultCleared: "Project default cleared.", defaultDenied: "Only a current project owner can change the default.",
+    defaultStale: "The project or deployment changed. Review the latest options.",
+    defaultUnknown: "The change is unconfirmed. Check the original request before making another change.",
+    defaultFailed: "The project default could not be changed. Refresh and check the available deployments.",
     destination: "Destination", account: "Paying account", remaining: "Remaining session limits",
     confidential: "Leave customer data and other confidential information out of your question and selection. The credential check cannot identify all confidential text.",
     testNotice: "This test uses synthetic data. No live provider is called.",
@@ -60,6 +74,20 @@ export const conversationLabels = {
     payerHelp: "Bei Abrechnungsproblemen Schlüssel und Guthaben prüfen oder die Freigabe erneuern lassen. Nach einem Schlüsselwechsel eine neue Anfrage starten.",
     mode: "Assistenzmodus", local: "Lokale Vorschau", live: "Live-Assistenz", test: "Testassistenz",
     holds: assistantHolds.de, chooseModel: "Modell wählen", sessionModel: "Modell nur für diese Sitzung",
+    deployment: "Bereitstellung", operator: "Betreiber", locations: "Verarbeitungsorte", unspecified: "Nicht angegeben",
+    projectDefault: "Projektstandard", soleModel: "Einzige zulässige Auswahl", sessionOverride: "Nur für diese Sitzung gewählt",
+    resetModel: "Projektstandard verwenden", noDefault: "Kein Projektstandard. Wähle Modell und Abrechnungskonto.",
+    chooseAccount: "Wähle Modell und Abrechnungskonto für diese Sitzung.",
+    missingDefault: "Der Projektstandard ist hier nicht verfügbar. Wähle ein anderes zulässiges Modell für diese Sitzung.",
+    changedModel: "Die bisherige Auswahl ist nicht mehr aktuell. Prüfe die verfügbaren Optionen und wähle erneut.",
+    ownerDefault: "Projektstandard verwalten", ownerModel: "Standardbereitstellung für neue Sitzungen",
+    ownerHelp: "Änderungen gelten für neue Sitzungen im gesamten Projekt. Jede Anfrage erfordert weiterhin Zugriff auf Modell, Konto und Quellen.",
+    setDefault: "Projektstandard festlegen", clearDefault: "Projektstandard entfernen", checkDefault: "Anfrage prüfen",
+    defaultChecking: "Projektstandard wird geprüft…", defaultSaved: "Projektstandard gespeichert.",
+    defaultCleared: "Projektstandard entfernt.", defaultDenied: "Nur aktuelle Projektverantwortliche dürfen den Standard ändern.",
+    defaultStale: "Projekt oder Bereitstellung geändert. Prüfe die aktuellen Optionen.",
+    defaultUnknown: "Änderung unbestätigt. Prüfe vor einer weiteren Änderung die ursprüngliche Anfrage.",
+    defaultFailed: "Der Projektstandard konnte nicht geändert werden. Aktualisiere die Ansicht und prüfe die verfügbaren Bereitstellungen.",
     destination: "Ziel", account: "Abrechnungskonto", remaining: "In dieser Sitzung noch verfügbar",
     confidential: "Gib in Frage und Auswahl keine Kundendaten oder anderen vertraulichen Informationen an. Die Prüfung auf Zugangsdaten erkennt nicht alle vertraulichen Inhalte.",
     testNotice: "Dieser Test nutzt synthetische Daten. Es wird kein produktiver Anbieter aufgerufen.",
@@ -105,11 +133,13 @@ export const conversationLabels = {
 };
 
 export const CONVERSATION_CSS = `
-.workbench-assistant :is(.assistant-mode,.assistant-offer,.assistant-settings,.assistant-limit) { box-sizing:border-box; width:100%; min-width:0; min-height:2.75rem; padding:.45rem;
+.workbench-assistant :is(.assistant-mode,.assistant-offer,.assistant-settings,.assistant-limit,.assistant-defaultMenu) { box-sizing:border-box; width:100%; min-width:0; min-height:2.75rem; padding:.45rem;
   font:inherit; color:var(--fg); background:var(--tile); border:1px solid var(--muted); border-radius:.5rem }
 .workbench-assistant :is(.assistant-scope,.assistant-steps) { margin:.65rem 0; font-size:.875rem }
 .workbench-assistant summary { cursor:pointer; color:var(--accent); padding-block:.35rem; font-weight:600 }
-.workbench-assistant :is(.assistant-mode,.assistant-offer,.assistant-settings,.assistant-limit,summary,pre):focus-visible { outline:2px solid var(--accent); outline-offset:2px }
+.workbench-assistant :is(.assistant-mode,.assistant-offer,.assistant-settings,.assistant-limit,.assistant-defaultMenu,summary,pre):focus-visible { outline:2px solid var(--accent); outline-offset:2px }
+.workbench-assistant .assistant-defaultAdmin { margin:.85rem 0; padding:.5rem; border:1px solid var(--line); border-radius:.5rem }
+.workbench-assistant .assistant-origin { color:var(--fg); margin-block:.45rem }
 .workbench-assistant .assistant-scope dd { margin-inline-start:0 }
 .workbench-assistant .assistant-notice { border-inline-start:.2rem solid currentColor; padding-inline-start:.65rem }
 .workbench-assistant :is(.assistant-context,.assistant-passage,.assistant-handover) { overflow:auto; max-height:13rem;
@@ -213,10 +243,131 @@ export const CONVERSATION_JS = `
         });
       }
     }
-    let requireChoice = false;
+    // Project administration is a separate, versioned request. Never use
+    // the session picker or personal billing consent to change a project.
+    let defaultRequest, defaultResult, defaultDraft;
+    function projectDefaultControls(updates) {
+      const view = data, owner = view.projectChoice?.owner;
+      const note = el("p", null, "assistant-defaultStatus");
+      note.setAttribute("role","status");
+      note.id = "assistant-defaultStatus";
+      note.tabIndex = -1;
+      if (defaultResult) note.textContent = x[defaultResult];
+      if (!owner) {
+        defaultRequest = defaultDraft = undefined;
+        if (defaultResult) content.append(note);
+        return;
+      }
+      const admin = el("details", null, "assistant-defaultAdmin");
+      const title = el("summary", summary([x.ownerDefault,view.projectChoice.project]));
+      const label = el("label", x.ownerModel), menu = el("select", null, "assistant-defaultMenu");
+      menu.id = label.htmlFor = "assistant-defaultMenu";
+      menu.autocomplete = "off";
+      const empty = el("option", x.chooseModel);
+      empty.value = "";
+      menu.append(empty);
+      for (const option of owner.options) {
+        const item = el("option", option.label);
+        item.value = option.id;
+        menu.append(item);
+      }
+      if (defaultDraft?.expected !== owner.expected || !owner.options.some(o => o.id === defaultDraft?.id))
+        defaultDraft = undefined;
+      menu.value = defaultDraft?.id || owner.selected || "";
+      const selected = () => owner.options.find(o => o.id === menu.value);
+      const configured = view.projectChoice.state !== "none";
+      const save = button("setDefault", () => submitDefault(selected()?.id));
+      const clear = button("clearDefault", () => submitDefault(null));
+      const check = button("checkDefault", () => submitDefault(undefined, true));
+      admin.open = !!(defaultRequest || defaultResult || defaultDraft);
+      admin.append(title, el("p", x.ownerHelp), label, menu, row(save, clear, check), note);
+      content.append(admin);
+      let checking = false;
+      const active = () => data === view && visible() && !sessionGuard.closed;
+      const writable = () => active() && !busy && !checking && !defaultRequest && !view.conflict;
+      function update() {
+        menu.disabled = !writable() || !owner.options.length;
+        save.disabled = !writable() || !selected() || menu.value === owner.selected;
+        clear.hidden = !configured;
+        clear.disabled = !writable() || !configured;
+        check.hidden = !defaultRequest;
+        check.disabled = !active() || busy || checking || !defaultRequest;
+      }
+      updates.push(update);
+      menu.addEventListener("change", () => {
+        defaultDraft = { expected:owner.expected, id:menu.value };
+        update();
+      });
+      if (defaultRequest) note.textContent = x.defaultUnknown;
+      async function submitDefault(choice, recheck = false) {
+        if (!active()) return;
+        if (recheck ? check.disabled : !writable() || (choice === null ? clear.disabled : !choice || save.disabled)) return;
+        checking = true;
+        defaultResult = defaultDraft = undefined;
+        const requestId = defaultRequest ??= crypto.randomUUID();
+        update();
+        note.textContent = x.defaultChecking;
+        note.focus();
+        const url = "/workspace/model-default?" + new URLSearchParams({revision,ref,scope});
+        const options = () => ({cache:"no-store", redirect:"manual", signal:AbortSignal.timeout(6000)});
+        const currentRequest = () => active() && requestId === defaultRequest;
+        function complete(result) {
+          if (!currentRequest()) return;
+          defaultResult = result;
+          defaultRequest = undefined;
+          note.textContent = x[result];
+          // Reopen through the normal read path, preserving unsent text,
+          // editor selection, and focus during the background refresh.
+          request(null, false, null, null, false, true);
+        }
+        if (!recheck) {
+          try {
+            const response = await fetch(url, {...options(), method:"POST",
+              headers:{"content-type":"application/json","x-csrf-token":owner.token},
+              body:JSON.stringify({project:view.project, expected:owner.expected, requestId, choice})});
+            if (response.status === 412 || response.status === 409) return complete("defaultStale");
+            if (response.status === 403) return complete("defaultDenied");
+            if (response.status === 400) return complete("defaultFailed");
+          } catch { /* A lost reply can conceal a committed decision. */ }
+        }
+        const outcomes = {saved:"defaultSaved", cleared:"defaultCleared", stale:"defaultStale",
+          denied:"defaultDenied", unavailable:"defaultFailed"};
+        for (const delay of [0, 500, 1000, 2000]) {
+          if (delay) await new Promise(resolve => setTimeout(resolve,delay));
+          if (!currentRequest()) return;
+          try {
+            const response = await fetch(url + "&requestId=" + requestId, options());
+            if (response.status === 403) return complete("defaultDenied");
+            if (response.status === 412 || response.status === 409) return complete("defaultStale");
+            if (!response.ok) break;
+            const {result} = await response.json();
+            if (result?.requestId === requestId && Object.hasOwn(outcomes,result.status))
+              return complete(outcomes[result.status]);
+          } catch { break; }
+        }
+        if (currentRequest()) {
+          checking = false;
+          note.textContent = x.defaultUnknown;
+          update();
+        }
+      }
+    }
+
+    let requireChoice = false, offered, needsChoice = false;
+    function clearModelChoice() {
+      picked = offered = undefined;
+      needsChoice = false;
+    }
     function modeControls(source, preview, audience, behaviour, prompt) {
       // Keep an unsent choice through a refresh only while that exact
       // actor, version and registered deployment are still offered.
+      const projectChoice = data.projectChoice;
+      if (activeRequest(source?.pending) || source?.pending?.status === "retry") clearModelChoice();
+      // A refresh must not silently redirect an unsent prompt just because
+      // both the old and new defaults are still available.
+      if (projectChoice && offered && !picked && local.prompts.live?.trim() &&
+          offered !== projectChoice.selected) needsChoice = true;
+      if (data.conflict || offered && !source?.offers?.some(o => o.id === offered)) needsChoice = true;
       if (data.conflict || !source?.offers?.some(o => o.id === picked)) picked = undefined;
       if (!source) return;
       if (!["test","live"].includes(source.mode) || !source.token) {
@@ -244,23 +395,42 @@ export const CONVERSATION_JS = `
       const picker = el("select", null, "assistant-offer");
       // Never automatically choose a replacement after a restricted offer
       // disappears, even if the remaining deployment has no restrictions.
-      if (choices?.some(o => o.actions !== undefined)) requireChoice = true;
-      const choose = choices && (choices.length > 1 || requireChoice);
+      if (!projectChoice && choices?.some(o => o.actions !== undefined)) requireChoice = true;
+      const recommended = projectChoice && choices?.find(o => o.id === projectChoice.selected &&
+        o.billing?.ownerType !== "personal" && (projectChoice.state === "available" ||
+          projectChoice.state === "none" && choices.length === 1));
+      // A sole eligible shared offer needs disclosure, but no redundant
+      // selector. Keep the explicit step for personal or stale choices.
+      const choose = choices && (choices.length > 1 ||
+        (projectChoice ? needsChoice || !recommended : requireChoice));
+      const origin = el("p", null, "assistant-origin");
+      origin.setAttribute("role", "status");
+      origin.id = "assistant-origin";
+      const reset = button("resetModel", () => {
+        if (!recommended || !enabled()) return;
+        picker.value = recommended.id;
+        selectChoice();
+        picker.focus();
+      });
       if (choose) {
         const label = el("label", x.sessionModel);
         picker.id = label.htmlFor = "assistant-offer";
+        picker.autocomplete = "off";
         const empty = el("option", x.chooseModel);
         empty.value = "";
         picker.append(empty);
         for (const choice of choices) {
-          const option = el("option", summary([choice.provider, choice.model, choice.account, choice.destination,
+          const option = el("option", summary([choice.provider, choice.model, choice.deployment, choice.account, choice.destination,
             ...(choice.actions ?? []).map(action => x[action])]));
           option.value = choice.id;
           picker.append(option);
         }
         info.append(label, picker);
+        if (projectChoice) picker.setAttribute("aria-describedby", origin.id);
       }
-      let choice = !choices ? source : !choose ? choices[0] : choices.find(o => o.id === picked);
+      if (choices && projectChoice) info.append(origin, reset);
+      let choice = !choices ? source : !choose ? choices[0] :
+        choices.find(o => o.id === picked) ?? (!needsChoice ? recommended : undefined);
       if (choose && choice) picker.value = choice.id;
       const details = el("details", null, "assistant-scope"), list = el("dl");
       details.append(el("summary", x.scopeTitle), list);
@@ -294,11 +464,26 @@ export const CONVERSATION_JS = `
         list.replaceChildren();
         included.replaceChildren();
         details.hidden = !choice;
+        if (choices && projectChoice) {
+          offered = choice?.id;
+          const initial = choice && choice === recommended;
+          const hasDefault = projectChoice.state === "available";
+          const missing = projectChoice.state === "unavailable";
+          const noChoice = needsChoice ? x.changedModel : missing ? x.missingDefault : hasDefault ? x.chooseAccount : x.noDefault;
+          const automatic = hasDefault ? x.projectDefault : x.soleModel;
+          const reason = !choice ? noChoice : initial ? automatic : x.sessionOverride;
+          origin.textContent = summary([projectChoice.project, reason]);
+          origin.className = !choice && (needsChoice || missing) ? "assistant-origin assistant-warning" : "assistant-origin";
+          reset.hidden = !recommended || !hasDefault || !!initial;
+        }
         if (!choice) return;
         const scope = {...source, ...choice};
         field("provider",scope.provider);
         field("model",scope.model);
-        if (choice.actions) field("allowedActions", summary(choice.actions.map(action => x[action])));
+        if (choice.deployment) field("deployment",choice.deployment);
+        if (choice.operator || projectChoice) field("operator",choice.operator || x.unspecified);
+        if (choice.locations || projectChoice) field("locations",locations(choice.locations));
+        if (choice.actions || projectChoice) field("allowedActions", summary((choice.actions ?? ["ask","edit"]).map(action => x[action])));
         if (scope.destination) field("destination",scope.destination);
         if (scope.account) field("account",scope.account);
         if (choice.billing) {
@@ -352,13 +537,15 @@ export const CONVERSATION_JS = `
         JSON.stringify({instruction:prompt.value,decision:choice.decision}).length > 4000;
       const expired = () => Date.now() >= (choice?.expires ?? source.expires);
       mode.addEventListener("change", () => { switchMode(); updateControls(); });
-      picker.addEventListener("change", () => {
+      function selectChoice() {
         choice = choices.find(o => o.id === picker.value);
         picked = choice?.id;
+        needsChoice = !choice;
         disclose();
         previewChoice();
         updateControls();
-      });
+      }
+      picker.addEventListener("change", selectChoice);
       disclose();
       switchMode();
       return {

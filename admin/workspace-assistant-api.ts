@@ -7,6 +7,7 @@ import { fingerprint } from "../runner/security-action-storage.ts";
 import type { ProvenanceRecord } from "../runner/security-provenance.ts";
 import { policyWorkItem } from "../runner/security-work-item.ts";
 import { conversationBase, conversationInbox, currentObjective, followUp } from "../runner/workbench-conversation.ts";
+import { offerId, type ProjectChoices } from "../runner/workbench-choice.ts";
 import { controlCommand, controls, type Control } from "../runner/workbench-recovery.ts";
 import { credentialFree } from "../runner/workbench-credential-check.ts";
 import { assistantPlan, assistanceStatus, itemEngineering } from "../runner/workbench-routing.ts";
@@ -23,6 +24,7 @@ import { sourceKey, uuid } from "./workspace-contribution-store.ts";
 import { documentAccess, documentSources, type Current } from "./workspace-document-api.ts";
 import { documentStore, validDocumentText, type BoundProject } from "./workspace-document-store.ts";
 import { historyScope, workLinks } from "./workspace-links.ts";
+import { defaultRequest, projectSelection } from "./workspace-model-default.ts";
 import type { QueueSources } from "./workspace-queue.ts";
 import { runCommand, runRequest } from "./workspace-run-api.ts";
 import { ScopeError } from "./workspace-scope-error.ts";
@@ -39,8 +41,12 @@ export async function assistantRequest(current: Current, req: Request, params: U
   const write = req.method === "POST";
   if (!write && req.method !== "GET") return denied();
   const revision = params.get("revision"), ref = params.get("ref"), scope = params.get("scope");
+  const path = new URL(req.url).pathname;
+  const managing = path === "/workspace/model-default";
+  const receiptId = managing && !write ? params.get("requestId") : null;
   const offset = params.get("progress");
-  if (!revision || !ref || !scope || params.size !== (offset === null ? 3 : 4) ||
+  if (!revision || !ref || !scope || managing && !write && !uuid(receiptId) ||
+      params.size !== (offset === null && receiptId === null ? 3 : 4) ||
       (offset !== null && (write || new URL(req.url).pathname !== "/workspace/assistant" ||
         !/^\d{1,4}$/.test(offset) || Number(offset) > 4000))) return invalid;
   const { cfg, member } = current(revision), { login } = member;
@@ -51,10 +57,19 @@ export async function assistantRequest(current: Current, req: Request, params: U
   const { access, generation, projects, check, grant } = documentAccess(current, cfg, member, secret, target, write);
   if (target.binding.generation !== generation) return hidden();
   const item = { project, generation, repo, type, number, repoId: target.binding.repoId, sourceId: target.id };
-  const path = new URL(req.url).pathname;
   const running = path === "/workspace/run", continuing = path === "/workspace/continuation";
   const conversation = path === "/workspace/conversation";
   const binding = "/v1/" + JSON.stringify([revision, project, generation, sourceKey(item)]);
+  if (managing) {
+    if (type !== "issue" || !access.answer) return denied();
+    return defaultRequest(req, current, revision, project, login, binding, secret, sources.installed, receiptId ?? undefined);
+  }
+  let preference: ProjectChoices | undefined;
+  async function refreshPreference() {
+    const view = type === "issue" && sources.installed?.projectChoices
+      ? await sources.installed.projectChoices(project).catch(() => undefined) : undefined;
+    preference = view?.project === project ? view : undefined;
+  }
   const tokenKey = key + path + binding;
   let collect: string | undefined, reply: LiveReply | undefined, verifyLive: (() => void) | undefined;
   let control: Control | undefined;
@@ -144,8 +159,8 @@ export async function assistantRequest(current: Current, req: Request, params: U
         const installed = sources.installed;
         const ordinary = !installed && sources.conversation?.(subject);
         const available = installed ? installed.choices(subject) : ordinary ?
-          [{ offer: ordinary, catalogue: sources.assistance?.(), account: undefined }] : [];
-        return available.flatMap(({ offer, catalogue, account }) => {
+          [{ offer: ordinary, catalogue: sources.assistance?.(), account: undefined, activation: undefined, placement: undefined }] : [];
+        return available.flatMap(({ offer, catalogue, account, activation, placement }) => {
           const { actions } = offer;
           if (offer.provider === "ionos" && (!Array.isArray(actions) || actions.length !== 1 || actions[0] !== "ask") ||
               actions !== undefined && (!Array.isArray(actions) || !actions.length ||
@@ -160,9 +175,13 @@ export async function assistantRequest(current: Current, req: Request, params: U
           const prior = followUp(events, turns, offer.authority, version);
           const answer = prior && currentObjective(cfg, prior.session) ? prior.answer : undefined;
           const inbox = () => conversationInbox(cfg, subject, offer, answer);
-          const id = fingerprint([subject, offer.authority, offer.pickup, offer.recovery.routes[0].id, answer,
+          // The installed service issues the handle. Local recordings and
+          // older unversioned integrations retain their original contract.
+          if (offer.id !== undefined && offer.id !== offerId(subject, offer, answer) ||
+              installed?.projectChoices && !offer.id) return [];
+          const id = offer.id ?? fingerprint([subject, offer.authority, offer.pickup, offer.recovery.routes[0].id, answer,
             ...(actions ? [actions] : [])]);
-          return [{ id, offer, inbox, answer, account, catalogue }];
+          return [{ id, offer, inbox, answer, account, catalogue, activation, placement }];
         });
       } catch { /* A disconnected runner must not disable the editor. */ }
       return [];
@@ -185,10 +204,11 @@ export async function assistantRequest(current: Current, req: Request, params: U
         return false;
       } catch { return false; }
     });
+    const matches = (choice: typeof choices[number], authority: string | undefined) => sources.installed
+      ? choice.offer.authority === authority : choice.offer.recovery.routes.some(r => r.authority === authority);
     const chosen = active ?? choices.find(c => c.id === requested) ??
-      choices.find(c => c.offer.recovery.routes.some(r => r.authority ===
-        (input && "turn" in input ? turns.get(input.turn)?.live?.authority : undefined))) ??
-      closed ?? choices[0];
+      choices.find(c => matches(c, input && "turn" in input ? turns.get(input.turn)?.live?.authority : undefined)) ??
+      closed ?? choices.find(c => preference?.choice && c.activation === preference.choice) ?? choices[0];
     const offer = chosen?.offer;
     const allowedAction = (action: "ask" | "edit" | undefined, routeId?: string) => {
       const selected = sources.installed && routeId ? routeChoice(routeId) : chosen;
@@ -196,24 +216,30 @@ export async function assistantRequest(current: Current, req: Request, params: U
     };
     const visible = (turn: Review) => !turn.live || (choices.some(c =>
       (!c.offer.actions || c.offer.actions.includes(turn.action)) &&
-      c.offer.recovery.routes.some(r => r.authority === turn.live!.authority)) &&
+      matches(c, turn.live!.authority)) &&
       turn.author.toLowerCase() === subject.actor && currentObjective(cfg, turn.live.session));
     const currentTurn = (turn: Review) =>
       visible(turn) && !stale && allowed(decision) && turn.head === version && turn.pins === pinSet &&
       turn.policy === policy && turn.sourceRevision === sourceRevision;
     const answer = chosen?.answer;
     const inbox = () => chosen?.inbox();
-    const liveKey = () => key + "/workspace/conversation" + binding + base +
-      fingerprint([choices.map(c => c.id).sort(), inbox()?.retry]);
+    function liveKey() {
+      const channel = inbox();
+      const fresh = !channel?.retry && (!channel?.current || channel.newQuestion);
+      return key + "/workspace/conversation" + binding + base +
+        fingerprint([choices.map(c => c.id).sort(), channel?.retry,
+          ...(fresh && sources.installed?.projectChoices ? [preference?.expected] : [])]);
+    }
     const selectionValid = !sources.installed ? !requested :
       !conversation || !write ? true : collect || control || active?.inbox().retry ?
         !requested : !!requested && requested === chosen?.id;
     function projection(reason: string) {
       if (offer) try {
-        const { mode, provider, model, audience, limits, expires, excluded, billing, recovery } = offer;
+        const { mode, provider, model, audience, recovery } = offer;
         const channel = inbox()!, { route, retry } = channel;
         const selected = sources.installed && route ? routeChoice(route.id) : chosen;
         if (!selected) return { mode: "unavailable", reason: "changed" };
+        const { limits, expires, excluded, billing } = selected.offer;
         const permitted = allowedAction(channel.current?.change.action, route?.id);
         if (!permitted && channel.current?.saved?.value.status === "ready")
           return { mode: "unavailable", reason: "eligibility" };
@@ -223,16 +249,18 @@ export async function assistantRequest(current: Current, req: Request, params: U
           if (!permitted) pending.canResume = false;
           pending.retry = pending.retry.flatMap(option => {
             const next = routeChoice(option.id);
-            return next ? [{ ...option, account: next.account, actions: next.offer.actions,
+            return next ? [{ ...option, ...next.placement, account: next.account, actions: next.offer.actions,
+              billing: next.offer.billing,
               context: allowedAction(channel.current?.change.action, option.id) ? option.context : undefined,
               destination: recovery.routes.find(r => r.id === option.id)?.destination }] : [];
           });
         }
         const installed = sources.installed && {
+          ...selected.placement,
           account: selected.account, destination: route?.destination ?? offer.audience[1],
           remaining: channel.current?.saved?.value.remaining,
-          ...((!pending || channel.newQuestion) && { offers: choices.map(({ id, offer: o, answer, account }) => ({
-            id, actions: o.actions, provider: o.provider, model: o.model, destination: o.audience[1], audience: o.audience,
+          ...((!pending || channel.newQuestion) && { offers: choices.map(({ id, offer: o, answer, account, placement }) => ({
+            id, ...placement, actions: o.actions, provider: o.provider, model: o.model, destination: o.audience[1], audience: o.audience,
             limits: o.limits, expires: o.expires, sources: o.sources, decision: answer, account, billing: o.billing,
           })) }),
         };
@@ -240,7 +268,7 @@ export async function assistantRequest(current: Current, req: Request, params: U
           ...installed, private: true, token: csrfToken(liveKey(), login),
           ...(route && { provider: route.settings.provider, model: route.settings.model,
             audience: [route.audience, route.destination] }),
-          sources: offer.sources.filter(s => !blocked?.includes(s)),
+          sources: selected.offer.sources.filter(s => !blocked?.includes(s)),
           decision: retry ? undefined : answer, pending };
       } catch { return { mode: "unavailable", reason: "changed" }; }
       return { mode: "unavailable", reason: reason === "live" ? "unavailable" : reason };
@@ -260,6 +288,10 @@ export async function assistantRequest(current: Current, req: Request, params: U
         { mode: "unavailable", reason: eligibilityHeld ? "eligibility" :
           serviceReasons.has(sources.installed.reason) ? sources.installed.reason : "policy" } : assistance;
       const live = projection(unavailable.reason);
+      const membership = member.memberships.find(m => m.id === project);
+      const projectChoice = type === "issue" && sources.installed?.projectChoices && membership && writable
+        ? projectSelection(preference, choices, membership.name, login, key, binding, membership.role === "owner")
+        : undefined;
       const routes = { local: writable, assistance: offer?.mode === "test" ?
         { mode: "recording", reason: "recording" } :
         "reason" in live && live.reason === "eligibility" ? live : unavailable, engineering };
@@ -267,7 +299,7 @@ export async function assistantRequest(current: Current, req: Request, params: U
         login, revision, project, ref, version, sourceRevision: known ? root.sourceRevision : sourceRevision,
         base, stale, editable: writable, routes,
         full: conversationFull(turns.size, state.bytes),
-        live,
+        live, ...(projectChoice && { projectChoice }),
         ...(writable && { token: csrfToken(key + "/workspace/assistant" + binding, login) }),
         ...(conflict && { conflict: true }), ...(replayed && { replayed: true }),
         turns: [...turns.values()].filter(visible).map(turn => {
@@ -284,6 +316,7 @@ export async function assistantRequest(current: Current, req: Request, params: U
       } };
     }
     return { state, events, turns, currentTurn, writable, stale, base, response, offer, inbox, liveKey, selectionValid, allowedAction,
+      personal: (id?: string) => (sources.installed && id ? routeChoice(id) : chosen)?.offer.billing?.ownerType === "personal",
       verify: (session?: string) => {
         const fresh = capabilities().find(c => c.id === chosen?.id)?.offer;
         if (!offer || fresh?.authority !== offer.authority ||
@@ -295,6 +328,7 @@ export async function assistantRequest(current: Current, req: Request, params: U
   // The remote issue and context reads above may outlive a model or grant.
   // Resolve the projection again before using it to commit a local decision.
   if (write && sources.installed) sources = { ...sources, installed: undefined, ...await sources.installed.refresh() };
+  await refreshPreference();
   const thread = read();
   if (continuing) return requestContinuation({ cfg, item, login, ref, revision, context: contextVersion, policy,
     token: csrfToken(tokenKey, login), catalogue: sources.continuation }, thread, continuation, () => beforeCommit(original));
@@ -374,7 +408,7 @@ export async function assistantRequest(current: Current, req: Request, params: U
         const channel = thread.inbox()!;
         if (!thread.allowedAction(input.action, channel.route?.id)) return response(true);
         const optIn = req.headers.get("x-workbench-personal");
-        if (thread.offer?.billing?.ownerType === "personal" ? optIn !== input.requestId : optIn !== null)
+        if (thread.personal(channel.route?.id) ? optIn !== input.requestId : optIn !== null)
           return denied();
         if (channel.current && !channel.newQuestion && channel.current.change.requestId !== input.requestId)
           return response(true);
@@ -392,6 +426,7 @@ export async function assistantRequest(current: Current, req: Request, params: U
       beforeCommit, () => derived(item, pins, "document", String(doc.version + 1), text),
       { snapshot: state.snapshot, bytes: state.bytes, event, change: text !== doc.text });
     if (sources.installed) sources = { ...sources, installed: undefined, ...await sources.installed.refresh() };
+    await refreshPreference();
     const latest = read();
     return run?.respond ? run.respond(!!result.conflict, latest.events) : latest.response(!!result.conflict);
   } catch (error) {

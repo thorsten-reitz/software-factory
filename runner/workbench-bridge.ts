@@ -4,6 +4,7 @@ import { createConnection } from "node:net";
 import type { ReviewView } from "./action-reviews.ts";
 import type { DeploymentView } from "./model-deployment-contract.ts";
 import type { Offer, Subject } from "./workbench-conversation.ts";
+import type { Placement, ProjectChoices } from "./workbench-choice.ts";
 import type { AssistantCatalogue } from "./workbench-routing.ts";
 import type { Recovery } from "./workbench-recovery.ts";
 import type { InstalledProfile } from "./workbench-installed-approval.ts";
@@ -12,6 +13,7 @@ export const socketPath = "/run/software-factory-assistant/workbench.sock";
 export const issueSocket = "/run/software-factory-admin/workbench-issue.sock";
 export type IssueCheck = { actor: string; binding: string; item: InstalledProfile["item"] };
 export type Available = {
+  activation?: string; placement?: Placement;
   subject: Subject; catalogue: NonNullable<ReturnType<AssistantCatalogue>>; account: string;
   offer: Omit<Offer, "recovery"> & { recovery: Pick<Recovery, "resources" | "routes" | "tools" | "pickup"> };
   resumes: string[]; releases: string[];
@@ -27,7 +29,8 @@ export type OperatorStatus = {
 };
 type DeploymentQuery = { kind: "deployments"; actor: string; requestId?: string };
 type AssistantQuery = { kind: "status" } | { kind: "offers" | "reviews"; actor: string };
-export type Query = AssistantQuery | DeploymentQuery;
+type ChoiceQuery = { kind: "project-choice"; actor: string; project: string; requestId?: string };
+export type Query = AssistantQuery | DeploymentQuery | ChoiceQuery;
 
 // Only the installed service binds this private socket. A connection failure
 // cannot fall back to a cached offer or block the local editor indefinitely.
@@ -37,6 +40,10 @@ export function readAssistant(query: AssistantQuery, path = socketPath) {
 
 export function readDeployments(query: DeploymentQuery, path = socketPath) {
   return exchange<DeploymentView>(query, path, 4000, 4 * 1024 * 1024);
+}
+
+export function readProjectChoices(query: ChoiceQuery, path = socketPath) {
+  return exchange<ProjectChoices>(query, path, 4000, 128 * 1024);
 }
 
 // No issue content, GitHub credential or access grant crosses this channel.

@@ -2,7 +2,7 @@
 
 [PROJ-52](https://github.com/thorsten-reitz/software-factory/issues/231) adds a supervised mode to the existing Workbench **Assistant**. Start from a saved issue. The [local preview](workbench-assistant.md) stays available without a model. An operator must explicitly register an approved host before **Live assistance** appears. **Test assistant** uses synthetic evidence and a recording. Changing mode keeps unsent prompts separate.
 
-For an [installed assistant](workbench-installed.md), select the intended model before the first question if several are eligible. One eligible model appears automatically. Check the destination, paying account, audience, sources, selected text and remaining limits. Keep customer data, secrets and other confidential information out of both fields. The choice lasts for this session only. Follow the [recovery steps](workbench-recovery.md) if a turn is held.
+For an [installed assistant](workbench-installed.md), check the [project default and session choice](workbench-project-choice.md). A valid project default or a sole eligible shared option can be preselected. Explicitly choose an alternative if the configured default is unavailable. Check the deployment, operator, processing locations, paying account, audience, sources, selected text and remaining limits. Keep customer data, secrets and other confidential information out of both fields. An override lasts for this session only. Follow the [recovery steps](workbench-recovery.md) if a turn is held.
 
 ## Try the road network example
 

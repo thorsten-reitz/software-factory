@@ -120,8 +120,10 @@ export async function installation(t: TestContext, exact = false) {
   const runner = (await start("runner"))!;
   let admin = (await start("admin"))!;
   let assistant = (await start("assistant"))!;
-  async function request(route: string, body?: object, token = "", offer?: string, expected = 200, login = actor) {
+  async function request(route: string, body?: object, token = "", offer?: string, expected = 200, login = actor,
+      requestId?: string) {
     const params = new URLSearchParams({ ref, revision, scope: historyScope(login, revision) });
+    if (requestId) params.set("requestId", requestId);
     const url = origin + "/workspace/" + route + "?" + params;
     const res = await admin.call({ url, row, init: {
       method: body ? "POST" : "GET", headers: { origin, "content-type": "application/json",
