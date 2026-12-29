@@ -71,7 +71,8 @@ export const RECOVERY_JS = `
     const summary = parts => parts.filter(Boolean).join(" · ");
     const confirmed = step => step.evidence && (!step.state || step.state === "confirmed");
     const operation = step => summary([x.operations[step.operation], step.source, step.destination]);
-    const settings = option => summary(["provider","model","driver","effort"].map(k => x[k] + " " + option[k]));
+    const settings = option => summary(["provider","model","destination","account","driver","effort"]
+      .filter(k => option[k] != null).map(k => x[k] + " " + option[k]));
     function sessionDetails(pending) {
       if (pending.attempt == null && !pending.receipt && !pending.checkpoint && !pending.restrictions?.length &&
           !pending.settings && !pending.parent) return;
@@ -206,6 +207,7 @@ export const RECOVERY_JS = `
         if (enabled() && decision && option && option === decision.option)
           command("retry",{settings:option.id,reference:option.reference,transfer:decision.transfer});
       });
+      if (options.some(option => option.account)) form.append(el("p", x.confidential, "assistant-warning"));
       form.append(el("p", x.fresh), label, select, details, el("h3",x.handover), el("p",x.separate),
         preview, empty, row(yes,no), hint, row(confirm,button("retryCancel",close)));
       function update() {

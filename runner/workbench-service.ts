@@ -1,0 +1,218 @@
+// The installed assistant has no runner loop, GitHub client, job environment
+// or command RPC. Only its own poller may consume the existing inbox.
+import { randomUUID } from "node:crypto";
+import { createServer } from "node:net";
+import { join } from "node:path";
+import { workspacePrincipal } from "../admin/workspace-access.ts";
+import { regular } from "./archive-files.ts";
+import { currentConfig, loadConfig, type Config } from "./config.ts";
+import { fingerprint } from "./security-action-storage.ts";
+import { socketPath, type Available, type Metadata, type OperatorStatus, type Query } from "./workbench-bridge.ts";
+import { conversationInbox } from "./workbench-conversation.ts";
+import { conversationWorker, type Registration } from "./workbench-conversation-worker.ts";
+import { installedHost, type InstalledProfile } from "./workbench-installed-host.ts";
+import { installedModels, type RegisteredModel } from "./workbench-registration.ts";
+import { assistanceStatus } from "./workbench-routing.ts";
+import { installedUsage } from "./workbench-session-store.ts";
+
+const directory = "/etc/software-factory/assistant";
+const profilesFile = join(directory, "profiles.json");
+const modelsFile = join(directory, "models.json");
+type Worker = ReturnType<typeof conversationWorker>;
+type Options = {
+  load: () => Config; models: ReturnType<typeof installedModels>; profiles: string;
+};
+type Entry = { worker: Worker; model: RegisteredModel; repo: string; actor: string };
+
+function profiles(path: string): InstalledProfile[] {
+  const list = JSON.parse(regular(path, 4 * 1024 * 1024, true).data.toString("utf8"));
+  if (!Array.isArray(list) || list.length > 32) throw Error("Invalid profiles");
+  const ids = list.map(profile => fingerprint(profile.item));
+  if (ids.length !== new Set(ids).size) throw Error("Ambiguous profile");
+  return list;
+}
+
+// Project a positive checkpoint check or release only for its precise
+// arguments. The worker repeats the actual checks under the execution claim.
+function project(cfg: Config, { worker, model }: Entry): Available | undefined {
+  const row = worker.describe();
+  if (!row) return;
+  const { subject, decision, offer } = row;
+  const { verify, release, now, ...meta } = offer.recovery;
+  const resumes: string[] = [], releases: string[] = [];
+  const recovery = { ...meta, now,
+    verify(...args: Parameters<typeof verify>) {
+      if (!verify(...args)) return false;
+      resumes.push(fingerprint(args));
+      return true;
+    },
+    release(...args: Parameters<typeof release>) {
+      if (!release(...args)) return false;
+      releases.push(fingerprint(args));
+      return true;
+    },
+  };
+  conversationInbox(cfg, subject, { ...offer, recovery }, decision).pending();
+  return { subject, catalogue: model.catalogue, account: model.accountLabel,
+    offer: { ...offer, recovery: meta }, resumes, releases };
+}
+
+export function assistantService(options: Options) {
+  const { load, models } = options;
+  // A stale, unclaimed request must not cross a restart or reactivation.
+  const generations = new Map<string, string>();
+  let running = false, draining = false, lastError: string | undefined;
+  const held = new Map<string, string>();
+  function inventory(reader?: string) {
+    const cfg = currentConfig(load());
+    const entries: Entry[] = [];
+    const initial = assistanceStatus(cfg);
+    const result = (reason: string, rejected = 0) => ({ cfg, entries, reason, rejected });
+    if (initial.reason !== "provider") return result(initial.reason);
+    const { models: registry, rejected, reason } = models();
+    if (!registry.length) return result(reason, rejected);
+    let plans: InstalledProfile[];
+    try { plans = profiles(options.profiles); } catch { return result("policy", rejected); }
+    for (const plan of plans) {
+      if (!Array.isArray(plan.members) || plan.members.length > 512 || !Array.isArray(plan.registrations)) continue;
+      const item = fingerprint(plan.item);
+      const profile = () => profiles(options.profiles).find(p => fingerprint(p.item) === item);
+      for (const actor of new Set(plan.members)) {
+        if (typeof actor !== "string" || reader && actor !== reader) continue;
+        const hosts: Registration[] = [];
+        for (const model of registry) {
+          if (!model.members.includes(actor) || !plan.registrations.some(r => r?.catalogue?.revision === model.catalogue.revision))
+            continue;
+          try {
+            const key = fingerprint([item, actor, model.catalogue.revision]);
+            const generation = generations.get(key) ?? randomUUID();
+            const current = () => generations.get(key) === generation && !!model.adapter.catalogue();
+            generations.set(key, generation);
+            const host: Registration = installedHost({ load, model, profile, actor, current });
+            host.pickup = generation;
+            host.draining = () => draining;
+            host.peers = () => hosts.filter(h => h !== host);
+            hosts.push(host);
+            entries.push({ worker: conversationWorker(host), model, repo: plan.item.repo, actor });
+          } catch { /* Hold a withdrawn scope independently. */ }
+        }
+      }
+    }
+    return result(entries.length ? "ready" : "policy", rejected);
+  }
+  function response(query: Query): Metadata | OperatorStatus {
+    if (query.kind === "status") {
+      const { cfg, entries, reason, rejected } = inventory();
+      const offered = new Map<string, RegisteredModel>();
+      for (const { worker, model } of entries) {
+        try { if (worker.describe()) offered.set(model.catalogue.revision, model); } catch { /* denied */ }
+      }
+      const enabled = offered.size > 0;
+      const status: OperatorStatus = { enabled, reason: !enabled && reason === "ready" ? "policy" : reason,
+        models: [...offered.values()].map(({ catalogue, accountLabel }) => ({ model: catalogue.model, accountLabel })),
+        held: held.size, lastError, rejected };
+      try { status.usage = installedUsage(cfg); } catch { status.lastError = "unavailable"; }
+      return status;
+    }
+    const { actor, kind } = query;
+    const data: Metadata = { choices: [], reviews: [], reason: "access" };
+    if (typeof actor !== "string" || !workspacePrincipal(load(), actor)) return data;
+    const { cfg, entries, reason } = inventory(kind === "offers" ? actor : undefined);
+    data.reason = reason;
+    for (const entry of entries) {
+      try {
+        if (kind === "offers") {
+          const choice = project(cfg, entry);
+          if (choice) data.choices.push(choice);
+        } else if (kind === "reviews") {
+          const { worker, repo } = entry;
+          for (const row of worker.reviews.list(actor, repo)) {
+            const detail = worker.reviews.detail(actor, repo, row.issue, row.id);
+            if (detail && !data.reviews.some(r => r.id === row.id)) data.reviews.push(detail);
+          }
+        }
+      } catch { /* One unavailable item must not hide unrelated choices. */ }
+    }
+    if (kind === "offers" && !data.choices.length && reason === "ready") data.reason = "policy";
+    return data;
+  }
+
+  async function tick() {
+    if (running || draining) return;
+    running = true;
+    try {
+      const { entries, cfg } = inventory();
+      // A catalogue query can introduce a new scope while a call is in
+      // flight. Only retire generations covered by this poll's snapshot.
+      const observed = new Map(generations);
+      const live = new Set<string>(), pending = new Set<string>();
+      for (const { worker } of entries) {
+        if (draining) break;
+        try {
+          const view = worker.describe();
+          if (!view) continue;
+          const { subject, offer, decision } = view;
+          live.add(offer.pickup!);
+          const inbox = () => conversationInbox(cfg, subject, offer, decision);
+          const before = inbox();
+          if (!before.current) continue;
+          if (before.current.saved?.value.status === "running") worker.recover();
+          else if (!before.current.saved || before.owner?.resuming || before.current.saved.value.status === "review")
+            await worker.poll();
+          const after = inbox().current;
+          const state = after?.saved?.value;
+          if (state && ["uncertain", "refused", "restricted", "review", "interrupted"].includes(state.status)) {
+            const reason = state.reason ?? "unavailable";
+            pending.add(after!.id);
+            if (!held.has(after!.id) && state.status !== "review") lastError = reason;
+            held.set(after!.id, reason);
+          } else if (after) held.delete(after.id);
+        } catch { lastError = "unavailable"; }
+      }
+      for (const [key, generation] of observed) if (!live.has(generation)) generations.delete(key);
+      for (const id of held.keys()) if (!pending.has(id)) held.delete(id);
+    } catch {
+      generations.clear();
+      lastError = "unavailable";
+    } finally { running = false; }
+  }
+  return { tick, response, drain() { draining = true; } };
+}
+
+// RuntimeDirectory is 0700 and created afresh by systemd. A second instance
+// must win the exclusive listener before it can reconcile any running work.
+export async function serveAssistant(service: ReturnType<typeof assistantService>, path = socketPath, interval = 1000) {
+  const server = createServer(socket => {
+    let line = "";
+    socket.setTimeout(5000, () => socket.destroy());
+    socket.on("error", () => socket.destroy());
+    socket.on("data", bytes => {
+      if (line.length + bytes.length > 256) return socket.destroy();
+      line += bytes.toString("utf8");
+      if (!line.endsWith("\n")) return;
+      socket.removeAllListeners("data");
+      try {
+        const query = JSON.parse(line);
+        if (!["status", "offers", "reviews"].includes(query.kind)) return socket.destroy();
+        const out = JSON.stringify(service.response(query));
+        if (Buffer.byteLength(out) < 4 * 1024 * 1024) return socket.end(out + "\n");
+      } catch { /* Neither transport errors nor operator input enter logs. */ }
+      socket.destroy();
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen({ path, exclusive: true }, resolve);
+  });
+  await service.tick();
+  const timer = setInterval(() => void service.tick(), interval);
+  return () => { service.drain(); clearInterval(timer); server.close(); };
+}
+
+if (import.meta.main) {
+  const models = installedModels({ file: modelsFile });
+  if (!process.argv[2]) {
+    const stop = await serveAssistant(assistantService({ load: loadConfig, models, profiles: profilesFile }));
+    process.once("SIGTERM", stop);
+  } else process.exitCode = 1;
+}

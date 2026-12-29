@@ -1,0 +1,33 @@
+[Unit]
+Description=Software Factory supervised Workbench assistant
+ConditionPathExists=/etc/software-factory/config.json
+After=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/opt/software-factory
+Environment=FACTORY_CONFIG=/etc/software-factory/config.json
+# Optional by name. A missing credential leaves a readable unavailable state.
+LoadCredentialEncrypted=workbench-api-key
+UnsetEnvironment=ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN GH_TOKEN GITHUB_TOKEN
+ExecStart=/root/.bun/bin/bun run --no-env-file /opt/software-factory/runner/workbench-service.ts
+UMask=0077
+RuntimeDirectory=software-factory-assistant
+RuntimeDirectoryMode=0700
+PrivateTmp=yes
+PrivateDevices=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=tmpfs
+BindReadOnlyPaths=/root/.bun/bin/bun
+ReadWritePaths=/var/lib/software-factory /var/lib/software-factory.action-witness
+InaccessiblePaths=-/etc/software-factory/secrets.env -/etc/software-factory/credentials -/run/docker.sock
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6
+CapabilityBoundingSet=
+LimitCORE=0
+TimeoutStopSec=45
+Restart=on-failure
+RestartSec=10

@@ -20,7 +20,7 @@ export type SessionView = {
   reference: string; status: State["status"]; reason: Reason; steps: Progress[]; last?: Progress;
   attempts: number; checkpoint?: string; operations?: SessionOperation[]; pending?: SessionOperation & { sent: boolean };
   next?: "reviewer" | "operator" | "owner";
-  answer?: SessionAnswer;
+  answer?: SessionAnswer; remaining?: SessionTask["limits"];
   passages?: { path: string; revision: string; start: number; end: number; text: string }[];
 };
 type Transcript = ReturnType<typeof transcript>;
@@ -59,6 +59,7 @@ export function workbenchSession(host: SessionHost) {
     const steps = state.steps.map(s => ({ operation: s.intent.operation, evidence: s.evidence }));
     const view: SessionView = { reference, steps, last: steps.at(-1), status: state.status, reason: state.reason,
       attempts: attempts(state) };
+    if (context && state.attribution && !state.sent) view.remaining = context.remaining();
     if (details && (host.guard || host.onOperation)) {
       view.operations = state.steps.map((step, index) => describe(state, step, index));
       if (state.pending) view.pending = { ...describe(state, state.pending), sent: state.sent === true };
@@ -241,10 +242,12 @@ export function workbenchSession(host: SessionHost) {
         if (!host.onProgress || stop.aborted || !access(state, reference)) return;
         try { host.onProgress(event); } catch { /* detached observer */ }
       };
+      let available: SessionTask["limits"] | undefined;
       const notify = (step: Pending, stage: "proposed" | "sent" | "confirmed", evidence?: string) => {
         if (!host.onOperation || !access(state, reference)) return;
         const index = stage === "confirmed" ? state.steps.length - 1 : state.steps.length;
-        const event = { ...describe(state, step, index), stage, ...(evidence && { evidence }) };
+        const event = { ...describe(state, step, index), stage, ...(evidence && { evidence }),
+          ...(stage === "confirmed" && available && { remaining: available }) };
         try { host.onOperation(event); } catch { /* detached observer */ }
       };
       const commit = (status: State["status"], reason: Reason) => {
@@ -293,7 +296,9 @@ export function workbenchSession(host: SessionHost) {
           state.steps.push(confirmed);
           delete state.pending;
           delete state.sent;
+          available = undefined;
           context.accept(step, result);
+          if (state.attribution) available = context.remaining();
           requireStep(authority.now() < state.expires && !timeout.aborted, "expired");
           if (context.answer()) {
             requireDelivery(state);
@@ -324,7 +329,7 @@ export function workbenchSession(host: SessionHost) {
           }
         }
         const status = reason === "approval" ? "review" : interrupted ? "interrupted" :
-          ["budget", "expired", "repeated", "refused", "timeout", "cancelled", "restricted"].includes(reason) ? "stopped" : "held";
+          ["budget", "expired", "repeated", "refused", "timeout", "cancelled", "restricted", "spending"].includes(reason) ? "stopped" : "held";
         if (!commit(status, reason)) return view(reference);
         if (access(state, reference)) return project(state, undefined, !["changed", "permission", "unavailable"].includes(reason));
       } finally { active.delete(reference); }

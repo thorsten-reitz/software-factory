@@ -2,6 +2,8 @@
 
 [PROJ-52](https://github.com/thorsten-reitz/software-factory/issues/231) adds a supervised mode to the existing Workbench **Assistant**. Start from a saved issue. The [local preview](workbench-assistant.md) stays available without a model. An operator must explicitly register an approved host before **Live assistance** appears. **Test assistant** uses synthetic evidence and a recording. Changing mode keeps unsent prompts separate.
 
+For an [installed assistant](workbench-installed.md), select the intended model before the first question if several are eligible. One eligible model appears automatically. Check the destination, paying account, audience, sources, selected text and remaining limits. Keep customer data, secrets and other confidential information out of both fields. The choice lasts for this session only. Follow the [recovery steps](workbench-recovery.md) if a turn is held.
+
 ## Try the road network example
 
 With Node 24, run `node scripts/workspace-conversation-demo.ts 0 owner`. Open the printed loopback URL. The fixture creates its own OFF projects, users, file revisions, grants and test provider. It needs no GitHub installation or credentials.

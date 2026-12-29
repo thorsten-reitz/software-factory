@@ -28,7 +28,8 @@ export type SessionHost = {
   // Monotone controls are resolved on the runner, including under claim.
   // Resource IDs always refer to the reviewed inventory. No raw queries.
   guard?: (step: SessionOperation) => "allow" | "interrupt" | "stop" | "restricted";
-  onOperation?: (event: SessionOperation & { stage: "proposed" | "sent" | "confirmed"; evidence?: string }) => void;
+  onOperation?: (event: SessionOperation & { stage: "proposed" | "sent" | "confirmed"; evidence?: string;
+    remaining?: SessionTask["limits"] }) => void;
   // Optional additional guard for an issue-bound Workbench request.
   current?: () => boolean;
   // Resolve verified citations together while the confirmed transcript
@@ -59,12 +60,13 @@ export type Pending = { intent: Intent; request: string; effect: string; binding
 export type Step = Pending & { evidence: string; result: Completed | SourceSnapshot };
 export type Reason = "waiting" | "received" | "checkpoint" | "uncertain" | "approval" | "permission" |
   "changed" | "unsupported" | "expired" | "budget" | "repeated" | "incomplete" | "refused" | "provider" |
-  "timeout" | "cancelled" | "invalid" | "unavailable" | "restricted";
+  "timeout" | "cancelled" | "invalid" | "unavailable" | "restricted" | "spending";
 export type State = {
   task: SessionTask; session: FossSession; reference: string; sources: string; start: number; expires: number;
   status: "ready" | "running" | "review" | "held" | "stopped" | "confirmed" | "interrupted";
   reason: Reason; pending?: Pending; steps: Step[];
   attempts?: number; sent?: boolean; controlled?: boolean;
+  attribution?: { deploymentId: string; account: string };
 };
 
 // The first attempt retains the original identity for old checkpoints. A
@@ -95,20 +97,24 @@ const shape = (v: object, n: number) => v && Object.getPrototypeOf(v) === Object
 // Lost, refused, restricted or changed operations are never corrected.
 const maxCorrections = 2;
 const max = { turns: 8, tools: 16, bytes: 512 * 1024, durationMs: 300000, tokens: 1000000 };
+export function validSessionLimits(limits: SessionTask["limits"]) {
+  return shape(limits, 5) && (Object.keys(max) as (keyof typeof max)[]).every(k =>
+    Number.isSafeInteger(limits[k]) && limits[k] > 0 && limits[k] <= max[k]);
+}
 export function initialState(host: SessionHost, task: SessionTask): State {
   const session = structuredClone(host.session()), start = host.authority.now();
   const live = shape(task, 5) && (task.action === "ask" || task.action === "edit") &&
     (task.lang === "en" || task.lang === "de");
-  requireStep((shape(task, 3) || live) && shape(task.limits, 5) &&
-    (Object.keys(max) as (keyof typeof max)[]).every(k =>
-      Number.isSafeInteger(task.limits[k]) && task.limits[k] > 0 && task.limits[k] <= max[k]) &&
+  requireStep((shape(task, 3) || live) && validSessionLimits(task.limits) &&
     Array.isArray(task.tools) && new Set(task.tools).size === task.tools.length &&
     [...task.tools].every(t => t === "search" || t === "read") &&
     session.deployment !== "test" && session.operations.includes("model") &&
     (!task.tools.length || session.operations.includes("source-read")), "unsupported");
   const sources = fingerprint(host.source.reviewed());
   const reference = fingerprint(["supervised/v1", session, task, sources]);
-  return { task, session, reference, sources, start, expires: Math.min(session.expiresAt, start + task.limits.durationMs),
+  const attribution = host.adapter.attribution();
+  return { task, session, reference, sources, start, ...(attribution && { attribution }),
+    expires: Math.min(session.expiresAt, start + task.limits.durationMs),
     status: "ready", reason: "waiting", steps: [], ...(host.guard && { controlled: true }) };
 }
 
@@ -304,5 +310,10 @@ export function transcript(host: SessionHost, state: State) {
     requireStep(fingerprint(confirm(step, saved.result, retained)) === fingerprint(saved), "checkpoint");
     accept(step, saved.result);
   }
-  return { sources, next, current, confirm, accept, answer: () => answer };
+  function remaining() {
+    return { turns: limits.turns - turns, tools: limits.tools - tools,
+      bytes: limits.bytes - bytes, tokens: limits.tokens - tokens,
+      durationMs: Math.max(0, expires - host.authority.now()) };
+  }
+  return { sources, next, current, confirm, accept, remaining, answer: () => answer };
 }

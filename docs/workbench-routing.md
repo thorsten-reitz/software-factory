@@ -16,6 +16,8 @@ To inspect exact passages from a saved project draft or issue, see [Verify a Wor
 
 ## Operator checks
 
+For the optional saved-issue service, follow the [installed assistant runbook](workbench-installed.md). It covers credential separation, registration, owner approvals, safe disablement and the pending staging exercise.
+
 Before a 0.7 rollout, use the [Workbench release rehearsal](workbench-release.md) to check upgrade and rollback, disposable staging assistance and continued Legacy processing on the same installation.
 
 Run `sudo factory-admin workspace routes` on the host. The command works before the first [workspace activation](workspace-map.md). Compare `engineering` and `heldIfPoliciesEnforced` before and after each change. This read-only report describes new work. The runner still checks individual jobs, stops, pauses and recovery state at use time.

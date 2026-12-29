@@ -3,12 +3,14 @@
 // No arbitrary chat, repository selection, command or network tool.
 import { inspectHistory } from "./action-history.ts";
 import { anthropicModel, type AnthropicSettings } from "./anthropic-model.ts";
+import { loadConfig } from "./config.ts";
 import { assistanceRevision } from "./foss-assistance.ts";
 import { fingerprint } from "./security-action-storage.ts";
 import { digest } from "./security-manifest.ts";
 import { conversationClient } from "./workbench-conversation-client.ts";
 import { conversationFixture, roadDraft } from "./workbench-conversation-fixture.ts";
 import { corrections, type modelAdapter } from "./workbench-model.ts";
+import { measurementAdapter } from "./workbench-registration.ts";
 import { provisionGuides } from "./workbench-release-sources.ts";
 import type { SessionTask } from "./workbench-session.ts";
 
@@ -30,9 +32,26 @@ export type PilotReview = {
 // recordings. The live path constructs its own pinned HTTPS transport.
 export function releasePilot(input: ReturnType<typeof modelAdapter> | (() => AnthropicSettings),
     current = () => true, maxCalls = 16) {
-  check(Number.isSafeInteger(maxCalls) && maxCalls > 0 && maxCalls <= 16);
   const mode = typeof input === "function" ? "live" : "test";
   const adapter = typeof input === "function" ? anthropicModel(input) : input;
+  return pilot(mode, adapter, current, maxCalls);
+}
+
+// Separate, approval-only CLI. Reuse the four bounded synthetic exercises
+// without mistaking the new candidate for the legacy release proof.
+export function qualificationPilot(file: string, expected: string) {
+  const execution = loadConfig().agentExecution;
+  check(execution?.deployment === "staging");
+  const adapter = measurementAdapter(file, expected, execution.target);
+  check(adapter.catalogue()?.revision === expected);
+  return pilot("live", adapter, () => {
+    const current = loadConfig().agentExecution;
+    return current?.deployment === "staging" && current.target === execution.target;
+  }, 16);
+}
+
+function pilot(mode: "live" | "test", adapter: ReturnType<typeof modelAdapter>, current: () => boolean, maxCalls: number) {
+  check(Number.isSafeInteger(maxCalls) && maxCalls > 0 && maxCalls <= 16);
   let step = 0;
   let guides: ReturnType<typeof provisionGuides>;
   const approved = new Map<string, string>();

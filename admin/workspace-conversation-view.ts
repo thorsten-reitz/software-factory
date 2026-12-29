@@ -1,9 +1,14 @@
+import { assistantHolds } from "./workspace-route-view.ts";
+
 // Extra controls for the existing Assistant. All content, including source
 // passages and model output, is displayed as text. Only the host can grant
 // access to a route, approve an operation or confirm a result.
 export const conversationLabels = {
   en: {
     mode: "Assistant mode", local: "Local preview", live: "Live assistance", test: "Test assistant",
+    holds: assistantHolds.en, chooseModel: "Choose a model", sessionModel: "Model for this session only",
+    destination: "Destination", account: "Paying account", remaining: "Remaining session limits",
+    confidential: "Leave customer data and other confidential information out of your question and selection. The credential check cannot identify all confidential text.",
     testNotice: "This test uses synthetic data. No live provider is called.",
     scopeTitle: "Provider, sources and limits", provider: "Provider", model: "Model",
     sources: "Permitted sources", expires: "Expires", readers: "Audience", limits: "Session limits",
@@ -43,6 +48,9 @@ export const conversationLabels = {
   },
   de: {
     mode: "Assistenzmodus", local: "Lokale Vorschau", live: "Live-Assistenz", test: "Testassistenz",
+    holds: assistantHolds.de, chooseModel: "Modell wählen", sessionModel: "Modell nur für diese Sitzung",
+    destination: "Ziel", account: "Abrechnungskonto", remaining: "In dieser Sitzung noch verfügbar",
+    confidential: "Gib in Frage und Auswahl keine Kundendaten oder anderen vertraulichen Informationen an. Die Prüfung auf Zugangsdaten erkennt nicht alle vertraulichen Inhalte.",
     testNotice: "Dieser Test nutzt synthetische Daten. Es wird kein produktiver Anbieter aufgerufen.",
     scopeTitle: "Anbieter, Quellen und Grenzen", provider: "Anbieter", model: "Modell",
     sources: "Erlaubte Quellen", expires: "Gültig bis", readers: "Leserkreis", limits: "Sitzungsgrenzen",
@@ -83,11 +91,13 @@ export const conversationLabels = {
 };
 
 export const CONVERSATION_CSS = `
-.workbench-assistant :is(.assistant-mode,.assistant-settings,.assistant-limit) { width:100%; min-width:0; min-height:2.75rem; padding:.45rem;
+.workbench-assistant :is(.assistant-mode,.assistant-offer,.assistant-settings,.assistant-limit) { box-sizing:border-box; width:100%; min-width:0; min-height:2.75rem; padding:.45rem;
   font:inherit; color:var(--fg); background:var(--tile); border:1px solid var(--muted); border-radius:.5rem }
 .workbench-assistant :is(.assistant-scope,.assistant-steps) { margin:.65rem 0; font-size:.875rem }
 .workbench-assistant summary { cursor:pointer; color:var(--accent); padding-block:.35rem; font-weight:600 }
-.workbench-assistant :is(.assistant-mode,.assistant-settings,.assistant-limit,summary,pre):focus-visible { outline:2px solid var(--accent); outline-offset:2px }
+.workbench-assistant :is(.assistant-mode,.assistant-offer,.assistant-settings,.assistant-limit,summary,pre):focus-visible { outline:2px solid var(--accent); outline-offset:2px }
+.workbench-assistant .assistant-scope dd { margin-inline-start:0 }
+.workbench-assistant .assistant-notice { border-inline-start:.2rem solid currentColor; padding-inline-start:.65rem }
 .workbench-assistant :is(.assistant-context,.assistant-passage,.assistant-handover) { overflow:auto; max-height:13rem;
   margin:.4rem 0; padding:.65rem; background:var(--tile); color:var(--fg); border:1px solid var(--line);
   border-radius:.5rem; font:.875rem/1.5 ui-monospace,monospace; white-space:pre-wrap; overflow-wrap:anywhere; unicode-bidi:plaintext }
@@ -108,6 +118,7 @@ export const CONVERSATION_CSS = `
 // sequence with local previews, decisions and the existing hunk review.
 export const CONVERSATION_JS = `
     const reasons = {
+      ...x.holds,
       off:x.off, access:x.access, stale:x.changed, provider:x.providerOff, unavailable:x.unavailable,
       full:x.full, policy:x.policy, unsupported:x.unsupported, scope:x.refusedScope,
       excluded:x.customer + " " + x.restricted, approval:x.review, uncertain:x.uncertainLive,
@@ -204,16 +215,58 @@ export const CONVERSATION_JS = `
       }
       mode.value = local.mode === source.mode ? source.mode : "local";
       const info = el("div", null, "assistant-disclosure");
+      const retry = source.pending?.status === "retry";
+      // Each choice lives only in this view of a new request. A pending
+      // session keeps its route. Changing that route requires a reviewed retry.
+      const choices = activeRequest(source.pending) || retry ? undefined : source.offers;
+      if (choices && !choices.length) {
+        content.append(el("p", x.holds.registration, "assistant-warning"));
+        return;
+      }
+      const picker = el("select", null, "assistant-offer");
+      if (choices?.length > 1) {
+        const label = el("label", x.sessionModel);
+        picker.id = label.htmlFor = "assistant-offer";
+        const empty = el("option", x.chooseModel);
+        empty.value = "";
+        picker.append(empty);
+        for (const choice of choices) {
+          const option = el("option", summary([choice.provider, choice.model, choice.account, choice.destination]));
+          option.value = choice.id;
+          picker.append(option);
+        }
+        info.append(label, picker);
+      }
+      let choice = !choices ? source : choices.length === 1 ? choices[0] : undefined;
       const details = el("details", null, "assistant-scope"), list = el("dl");
       details.append(el("summary", x.scopeTitle), list);
       const field = (key, text) => list.append(el("dt", x[key]), el("dd", text, "assistant-" + key));
-      const retry = source.pending?.status === "retry";
-      field("provider",source.provider);
-      field("model",source.model);
-      field("sources",source.sources.join("\\n"));
-      field("readers",source.audience.join("\\n"));
-      field("limits",["turns","tools","bytes","tokens","durationMs"].map(key => x[key] + " · " + source.limits[key]).join("\\n"));
-      field("expires",new Date(source.expires).toLocaleString(lang));
+      const included = el("div");
+      const limitLabel = source.mode === "live" ? "remaining" : "limits";
+      const amounts = el("dd", null, "assistant-" + limitLabel);
+      function updateLimits() {
+        if (!choice) return;
+        const limits = choice.remaining ?? choice.limits ?? source.remaining ?? source.limits;
+        const text = ["turns","tools","bytes","tokens","durationMs"].map(key => x[key] + " · " + limits[key]).join("\\n");
+        if (amounts.textContent !== text) amounts.textContent = text;
+      }
+      function disclose() {
+        list.replaceChildren();
+        included.replaceChildren();
+        details.hidden = !choice;
+        if (!choice) return;
+        const scope = {...source, ...choice};
+        field("provider",scope.provider);
+        field("model",scope.model);
+        if (scope.destination) field("destination",scope.destination);
+        if (scope.account) field("account",scope.account);
+        field("sources",scope.sources.join("\\n"));
+        field("readers",scope.audience.filter((a,i) => !i || a !== scope.destination).join("\\n"));
+        list.append(el("dt", x[limitLabel]), amounts);
+        field("expires",new Date(scope.expires).toLocaleString(lang));
+        details.open = scope.mode === "live";
+        if (!retry && choice.decision) included.append(el("h3", x.includedDecision), el("p", choice.decision, "assistant-included"));
+      }
       const excerpt = el("pre", null, "assistant-context");
       excerpt.tabIndex = 0;
       if (source.mode === "test") info.append(el("p", x.testNotice));
@@ -221,34 +274,54 @@ export const CONVERSATION_JS = `
         info.append(el("p", x.omitted));
         if (source.pending.settings) info.append(el("p", settings(source.pending.settings), "assistant-retrySettings"));
       }
-      info.append(el("p", x.boundary), details, el("h3", x.context), excerpt);
-      if (!retry && source.decision) info.append(el("h3", x.includedDecision), el("p", source.decision, "assistant-included"));
+      info.append(details, el("p", x.boundary), el("h3", x.context), excerpt, included);
       const excluded = source.excluded.map(key => Object.hasOwn(x.exclusions,key) ? x.exclusions[key] : key);
       info.append(el("h3", x.excluded), el("p", excluded.join("\\n") || x.noneExcluded, "assistant-excluded"),
         el("p", x.privacy));
       if (source.excluded.includes("customer")) info.append(el("p", x.restricted));
+      const notice = el("p", x.confidential, "assistant-warning assistant-notice");
+      if (source.mode === "live") {
+        notice.id = "assistant-notice";
+        info.append(notice);
+      }
       const warning = el("p", x.expired, "assistant-warning");
       const shorter = el("p", x.shorter, "assistant-warning");
       info.append(warning, shorter);
       content.append(title, mode, preview, audience, info);
       const enabled = () => mode.value === source.mode;
+      function previewChoice() {
+        preview.textContent = !enabled() ? x.preview : choice ? provider({...source,...choice}) : x.chooseModel;
+      }
       function switchMode() {
         local.mode = mode.value;
         prompt.value = local.prompts[local.mode] || "";
         info.hidden = !enabled();
-        preview.textContent = enabled() ? provider(source) : x.preview;
+        previewChoice();
         audience.textContent = enabled() ? source.private ? x.private : x.shared : x.scope;
         behaviour.textContent = enabled() ? x.intended : x.behaviour;
       }
-      const tooLong = () => !retry && source.decision &&
-        JSON.stringify({instruction:prompt.value,decision:source.decision}).length > 4000;
+      const tooLong = () => !retry && choice?.decision &&
+        JSON.stringify({instruction:prompt.value,decision:choice.decision}).length > 4000;
+      const expired = () => Date.now() >= (choice?.expires ?? source.expires);
       mode.addEventListener("change", () => { switchMode(); updateControls(); });
+      picker.addEventListener("change", () => {
+        choice = choices.find(o => o.id === picker.value);
+        disclose();
+        previewChoice();
+        updateControls();
+      });
+      disclose();
       switchMode();
       return {
         enabled,
-        blocked: () => activeRequest(source.pending) || Date.now() >= source.expires || tooLong(),
+        offer: () => choices && choice?.id,
+        blocked: () => !choice || choices?.length > 1 && picker.value !== choice.id ||
+          activeRequest(source.pending) || expired() || tooLong(),
         update(selection) {
-          warning.hidden = Date.now() < source.expires;
+          updateLimits();
+          warning.hidden = !expired();
+          prompt.setAttribute("aria-describedby", [preview.id, audience.id, "assistant-selection",
+            enabled() && notice.id].filter(Boolean).join(" "));
           shorter.hidden = !tooLong();
           const text = enabled() && selection ? selection : x.select;
           if (excerpt.textContent !== text) excerpt.textContent = text;

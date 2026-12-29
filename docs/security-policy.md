@@ -62,6 +62,12 @@ The [FOSS profile](../runner/security-foss.ts) ships with the factory. Its check
 
 The default public destination list is empty. A repository's visibility, a user assertion or an assistant suggestion cannot establish public content. The public transfer option applies only to the built-in profile. It never substitutes for another project's checks.
 
+### Saved-issue pilot under FOSS-ASSISTANT:2
+
+The [installed Workbench procedure](workbench-installed-authority.md) permits an explicit, revocable exception for a contributor's question and selected text from their own saved draft. Each linked project's authenticated owner must approve the classified inputs, deployments, account, audience, limits and expiry. The host checks current access, provenance and the exact outgoing bytes. A credential finding or unavailable scanner stops the request. The contributor sees a confidentiality warning because the scanner can miss customer information typed by hand.
+
+This procedure only covers routine, private model use within that approval. It produces no public-transfer evidence. Every source still requires an independent public or synthetic classification at its exact pinned revision. Existing independent reviews, stricter rules and refusals remain in force. Earlier session approvals confer no v2 permission.
+
 ## Service contract
 
 Use `workspaceSecurity(currentConfig, login, load)` with the authenticated login. Its `preview(request)` and `resolve(request)` methods take the same request. Supply the observed map `revision`, a linked `project`, the configured `repo`, an optional `workItem` and an `action` of `send`, `review-access`, `verify-change`, `release` or `edit-offline`. Use a stable repository-qualified work-item ID that distinguishes identically numbered items in different repositories. Resolve the real target on the host before any future execution.

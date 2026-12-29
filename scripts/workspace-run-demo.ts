@@ -75,6 +75,8 @@ export function workspaceServer(login: string, domain: string, writes: string[],
         if (!writes.includes(url.pathname) || req.headers.origin !== origin) return res.writeHead(403).end();
         headers.set("origin", "https://" + domain);
         headers.set("x-csrf-token", String(req.headers["x-csrf-token"] ?? ""));
+        if (url.pathname === "/workspace/conversation" && req.headers["x-workbench-offer"] !== undefined)
+          headers.set("x-workbench-offer", String(req.headers["x-workbench-offer"]));
         headers.set("content-type", String(req.headers["content-type"] ?? ""));
         const limit = url.pathname === "/workspace/document" ? 6 * 256 * 1024 + 1024 : 192 * 1024;
         body = "";

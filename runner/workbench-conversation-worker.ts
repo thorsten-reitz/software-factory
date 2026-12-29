@@ -14,7 +14,11 @@ import { controls, restricted, type Recovery, type Route } from "./workbench-rec
 import { workbenchSession, type SessionHost, type SessionOperation, type SessionTask, type SessionView } from "./workbench-session.ts";
 import { sourcePolicy, type SourceHost } from "./workbench-source-policy.ts";
 
-type Registration = {
+export type Registration = {
+  approval?: string;
+  pickup?: string;
+  draining?: () => boolean;
+  peers?: () => Registration[];
   source: SourceHost; mode: Offer["mode"]; limits: SessionTask["limits"]; tools: SessionTask["tools"];
   settings: ContinuationSettings;
   alternatives?: () => { source: SourceHost; settings: ContinuationSettings }[];
@@ -26,15 +30,15 @@ type Registration = {
   policy: () => string | undefined;
   // Resolve the same independently registered objective on recovery.
   prepare: (subject: Subject, request: string, task: SessionTask, settings: ContinuationSettings, retryOf?: string) =>
-    SessionHost | { reason: "excluded" | "scope" | "permission" };
+    SessionHost | { reason: "excluded" | "scope" | "permission" | "scanner" | "credential-content" };
   // Read-only lookup for the review desk. It cannot register an objective.
   lookup: (request: string) => SessionHost | undefined;
 };
 
 export function conversationWorker(registration: Registration) {
   const { source, mode, limits, tools } = registration;
-  function inspect(host = source) {
-    const plan = host.reviewed(), policy = registration.policy();
+  function inspect(host = source, owner = registration) {
+    const plan = host.reviewed(), policy = owner.policy();
     if (!plan || plan.item.type !== "issue" || !policy || !plan.resources.length || !plan.complete) return;
     const { item, binding, actor, provider, model, expiresAt: expires, audience, destination } = plan;
     const { revision: _, ...identity } = item;
@@ -51,16 +55,17 @@ export function conversationWorker(registration: Registration) {
     // delivery audience, policy and source evidence must remain identical.
     const authority = fingerprint(["conversation-scope/v1", mode, identity, binding, actor, policy, saved.pins,
       plan.service, plan.installation, plan.deployment, plan.catalogueDigest, provider, model, destination,
-      audience, expires, limits, tools, plan.resources, registration.excluded, evidence, pins.map(p => p.evidence)]);
+      audience, expires, limits, tools, plan.resources, owner.excluded, evidence, pins.map(p => p.evidence),
+      ...(owner.approval ? [owner.approval] : [])]);
     const offer = { mode, authority, projects, provider, model, limits, expires, audience: [audience, destination],
       sources, excluded: registration.excluded };
     const resources = plan.resources.map((r, index) => ({ id: r.id, label: sources[index],
       identity: fingerprint([r.repoId, r.kind, r.kind === "issue" ? r.number : r.path]) }));
-    return { cfg, subject, offer, saved, resources };
+    return { cfg, subject, offer, saved, resources, owner };
   }
   type Inspection = NonNullable<ReturnType<typeof inspect>>;
   function routesFor(row: Inspection) {
-    const routes: Route[] = [];
+    const routes: Route[] = [], owners = new Map<string, Registration>();
     function add(inspection: Inspection, raw: ContinuationSettings) {
       const { provider, model, driver, effort } = raw;
       const { authority, audience: [audience, destination] } = inspection.offer;
@@ -71,7 +76,10 @@ export function conversationWorker(registration: Registration) {
           fingerprint(row.offer.projects) !== fingerprint(inspection.offer.projects)) return;
       const settings = { provider, model, driver, effort };
       const id = fingerprint([settings, authority]);
-      if (!routes.some(r => r.id === id)) routes.push({ id, settings, authority, audience, destination });
+      if (!owners.has(id)) {
+        routes.push({ id, settings, authority, audience, destination });
+        owners.set(id, inspection.owner);
+      }
     }
     add(row, registration.settings);
     if (!routes.length) throw Error("Registration unavailable");
@@ -81,16 +89,27 @@ export function conversationWorker(registration: Registration) {
         if (candidate) add(candidate, option.settings);
       } catch { /* Withhold an unavailable alternative. */ }
     }
-    return routes;
+    // A retry may change the account behind the same model. Resolve the
+    // complete registration by route, never by matching the model name.
+    for (const peer of registration.peers?.() ?? []) {
+      try {
+        if (fingerprint([peer.limits, peer.tools]) !== fingerprint([limits, tools])) continue;
+        const candidate = inspect(peer.source, peer);
+        if (candidate) add(candidate, peer.settings);
+      } catch { /* A withdrawn peer cannot disable an independent session. */ }
+    }
+    return { routes, owners };
   }
-  function offered(row: Inspection): Offer {
+  function offered(row: Inspection, { routes, owners } = routesFor(row)): Offer {
     const recovery: Recovery = {
-      resources: row.resources, tools, routes: routesFor(row), now: source.now,
+      ...(registration.pickup && { pickup: registration.pickup }),
+      resources: row.resources, tools, routes, now: source.now,
       verify(key, record, cuts) {
         try {
-          const host = registration.lookup(key);
+          const selected = owners.get(record.settings!);
+          const host = selected?.lookup(key);
           if (!host || host.session().session !== record.session || !record.checkpoint ||
-              !recovery.routes.some(r => r.id === record.settings && r.authority === inspect(host.source)?.offer.authority))
+              !recovery.routes.some(r => r.id === record.settings && r.authority === inspect(host.source, selected)?.offer.authority))
             return false;
           return workbenchSession({ ...host, guard: step => restricted(recovery, cuts, step) ?
             "restricted" : host.guard?.(step) ?? "allow" }).canResume(record.reference!, record.checkpoint);
@@ -101,10 +120,10 @@ export function conversationWorker(registration: Registration) {
         if (change.version !== row.saved.document.version || row.saved.document.text.slice(start, end) !== selection)
           return false;
         const task = { action, lang, input: { selection, start, end, instruction }, limits, tools };
-        return registration.release?.(structuredClone(row.subject), structuredClone(task), { ...route.settings }) === true;
+        return owners.get(route.id)?.release?.(structuredClone(row.subject), structuredClone(task), { ...route.settings }) === true;
       },
     };
-    return { ...structuredClone(row.offer), recovery };
+    return { ...structuredClone(row.offer), recovery, ...(registration.pickup && { pickup: registration.pickup }) };
   }
   function catalogue(subject: Subject) {
     try {
@@ -120,12 +139,14 @@ export function conversationWorker(registration: Registration) {
     } catch { /* Unsaved, offline, withheld or an unverifiable journal. */ }
   }
   function open(row: Inspection) {
-    const { cfg, subject, saved } = row, offer = offered(row);
+    const { cfg, subject, saved } = row, choices = routesFor(row), offer = offered(row, choices);
     const prior = followUp(saved.events, saved.turns, offer.authority, saved.document.version);
     const decision = prior && currentObjective(cfg, prior.session) ? prior.answer : undefined;
     const { current, owner } = conversationInbox(cfg, subject, offer, decision);
     if (!current || !owner) return;
     const { change, journal, route, key, id, retry, ancestors } = current;
+    const selected = choices.owners.get(route.id);
+    if (!selected) return;
     const parentPlan = fingerprint(source.reviewed());
     const { action, lang, selection, start, end, prompt } = change;
     const instruction = !retry && decision ? JSON.stringify({ instruction: prompt, decision }) : prompt;
@@ -136,8 +157,8 @@ export function conversationWorker(registration: Registration) {
       if (saved.document.version !== change.version || saved.document.text.slice(start, end) !== selection)
         return { reason: "stale" };
       if (instruction.length > 4000) return { reason: "budget" };
-      const host = reference ? registration.lookup(key) :
-        registration.prepare(structuredClone(subject), key, structuredClone(task), { ...route.settings }, retry?.parent);
+      const host = reference ? selected.lookup(key) :
+        selected.prepare(structuredClone(subject), key, structuredClone(task), { ...route.settings }, retry?.parent);
       if (!host) return { reason: "unavailable" };
       if ("reason" in host) return host;
       objective = host.session().session;
@@ -149,10 +170,10 @@ export function conversationWorker(registration: Registration) {
             !ancestors.every(session => currentObjective(cfg, session)) ||
             (!retry && prior && decision && !currentObjective(cfg, prior.session))) return false;
         const same = (settings: ContinuationSettings) => fingerprint(settings) === fingerprint(route.settings);
-        if (!same(registration.settings) && !(retry && registration.alternatives?.().some(o => same(o.settings))))
+        if (!same(selected.settings) && !(retry && registration.alternatives?.().some(o => same(o.settings))))
           return false;
         if (retry?.transfer && !offer.recovery.release(change, route)) return false;
-        const live = inspect(host.source);
+        const live = inspect(host.source, selected);
         return live?.offer.authority === route.authority && fingerprint(live.subject) === fingerprint(subject) &&
           fingerprint(host.session().item) === fingerprint(subject.item) && host.source.saved()?.text === saved.document.text;
       };
@@ -170,7 +191,7 @@ export function conversationWorker(registration: Registration) {
       return { loop, reference: ref, matches };
     }
     const last = current.saved?.value;
-    let version = current.saved?.version ?? 0;
+    let version = current.saved?.version ?? 0, remaining = last?.remaining;
     let reference = last?.reference, attempt = last?.attempt ?? 0;
     let steps: Update["steps"] = last?.steps.filter(s => s.evidence) ?? [];
     const requests = controls(cfg, id);
@@ -179,11 +200,12 @@ export function conversationWorker(registration: Registration) {
       if (fenced) return "stop";
       const flags = requests.read()?.value;
       if (flags?.stopped || flags?.retry) return "stop";
+      if (registration.draining?.()) return "interrupt";
       const cuts = [...retry?.sources ?? [], ...flags?.cuts ?? []];
       return restricted(offer.recovery, cuts, step) ? "restricted" : "allow";
     }
     function write(value: Update) {
-      const row = { ...value, reference, attempt, session: objective, settings: route.id };
+      const row = { ...value, reference, attempt, session: objective, settings: route.id, remaining };
       if (!journal.append(version, row, source.now())) {
         fenced = true;
         throw Error("Concurrent pickup");
@@ -197,7 +219,8 @@ export function conversationWorker(registration: Registration) {
         ...(labels.length && { source: labels.join("\n") }),
         ...(step.destination && { destination: [step.provider, step.model, step.destination, step.audience].join(" · ") }) };
     }
-    function progress(event: SessionOperation & { stage: "proposed" | "sent" | "confirmed"; evidence?: string }) {
+    function progress(event: SessionOperation & { stage: "proposed" | "sent" | "confirmed"; evidence?: string; remaining?: SessionTask["limits"] }) {
+      remaining = event.remaining ?? remaining;
       const row = summary(event, event.stage, event.evidence);
       steps = [...steps.filter(s => s.evidence), row];
       write({ status: "running", steps });
@@ -205,6 +228,7 @@ export function conversationWorker(registration: Registration) {
     function finish(result: SessionView | undefined, matches: () => boolean) {
       if (!result || !matches()) return write({ status: "uncertain", reason: "uncertain", steps });
       attempt = result.attempts;
+      remaining = result.remaining ?? remaining;
       const reason = result.reason;
       if (result.operations) steps = result.operations.map((op, i) => summary(op, "confirmed", result.steps[i].evidence));
       // A deadline after sending arrives as "uncertain". A plain timeout means that nothing left the host.
@@ -238,7 +262,7 @@ export function conversationWorker(registration: Registration) {
         return write({ status: "ready", steps, reply });
       }
       write({ status: "refused", steps, reason: reason === "unsupported" ? "scope" :
-        ["expired", "budget", "invalid", "permission", "changed"].includes(reason) ? reason : "unavailable" });
+        ["expired", "budget", "invalid", "permission", "changed", "spending", "scanner", "credential-content"].includes(reason) ? reason : "unavailable" });
     }
 
     async function run(review: boolean) {
@@ -252,6 +276,10 @@ export function conversationWorker(registration: Registration) {
       // Exclusive pickup precedes registration, including a new attempt
       // for an explicit, version-bound resume. A refresh cannot win it.
       try { write({ status: "running", steps }); } catch { return; }
+      // A previously unclaimed prompt must not start when the operator
+      // brings a stopped service back. Verified checkpoints are separate.
+      if (!last && registration.pickup && (retry ? retry.pickup : current.pickup) !== registration.pickup)
+        return write({ status: "refused", reason: "changed", steps });
       const controller = new AbortController();
       // A separate admin process can withdraw work while the provider is
       // awaiting a response. The guard also runs synchronously under claim.
@@ -297,15 +325,29 @@ export function conversationWorker(registration: Registration) {
     function desk() {
       if (owner.stopped || owner.changed || current.saved?.value.status !== "review" || !current.saved.value.reference) return;
       const session = resolve(current.saved.value.reference);
-      if ("loop" in session) return session.loop.reviews(session.reference)?.provider;
+      if ("loop" in session) return session.loop.reviews(session.reference);
     }
     return { run, desk, recover };
   }
   const reviews: ReviewProvider = {
-    list: (...args) => active()?.desk()?.list(...args) ?? [],
-    detail: (...args) => active()?.desk()?.detail(...args),
-    submit: (...args) => active()?.desk()?.submit(...args) ?? false,
+    list: (...args) => active()?.desk()?.provider.list(...args) ?? [],
+    detail: (...args) => active()?.desk()?.provider.detail(...args),
+    submit: (...args) => active()?.desk()?.provider.submit(...args) ?? false,
   };
-  return { catalogue, reviews, tick: () => active()?.run(false), processReview: () => active()?.run(true),
+  function describe() {
+    const row = inspect();
+    if (!row) return;
+    const { cfg, subject, saved } = row, offer = offered(row);
+    const prior = followUp(saved.events, saved.turns, offer.authority, saved.document.version);
+    const decision = prior && currentObjective(cfg, prior.session) ? prior.answer : undefined;
+    return { subject, offer, decision };
+  }
+  return { catalogue, describe, reviews, tick: () => active()?.run(false), processReview: () => active()?.run(true),
+    async poll() {
+      const work = active();
+      if (!work) return;
+      if (work.desk()?.submitted()) await work.run(true);
+      else await work.run(false);
+    },
     recover: () => active()?.recover() };
 }

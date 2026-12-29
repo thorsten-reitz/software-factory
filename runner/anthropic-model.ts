@@ -1,6 +1,6 @@
 // Trusted transport only. No SDK environment discovery, redirects, agent
 // pooling, server-side tools, proxy configuration or automatic retries.
-import { request as http } from "node:http";
+import { request as http, type IncomingMessage } from "node:http";
 import { request as https } from "node:https";
 import { parseAnthropicStream } from "./anthropic-stream.ts";
 import { fingerprint } from "./security-action-storage.ts";
@@ -97,7 +97,31 @@ function valid(s: AnthropicSettings) {
     bounded(s.limits.timeoutMs, 120000);
 }
 
-function transport(url: string, key: string, limits: ModelLimits): ModelProvider["send"] {
+// A rate limit, insufficient credit and a confirmed spend cap need different
+// responses. Never retain the remote message, headers or arbitrary error codes.
+async function rejection(response: IncomingMessage, max: number): Promise<"provider" | "spending"> {
+  const status = response.statusCode;
+  if (status !== 400 && status !== 429) return "provider";
+  const chunks: Buffer[] = [];
+  let bytes = 0;
+  for await (const chunk of response) {
+    bytes += chunk.length;
+    if (bytes > Math.min(max, 16384)) return "provider";
+    chunks.push(chunk);
+  }
+  try {
+    const { type, error } = JSON.parse(Buffer.concat(chunks).toString());
+    if (!response.complete || type !== "error") return "provider";
+    if (status === 400 && error.type === "invalid_request_error" && typeof error.message === "string" &&
+        /^You have reached your specified (?:workspace )?API usage limits\b/.test(error.message)) return "spending";
+    if (status === 429 && error.type === "rate_limit_error" &&
+        ["enforced_spend_limit_reached", "contract_spend_limit_reached"].includes(error.details?.error_code))
+      return "spending";
+  } catch { /* No reliable classification. */ }
+  return "provider";
+}
+
+function transport(url: string, key: string, model: string, limits: ModelLimits): ModelProvider["send"] {
   return (body, tools, signal, onText) => new Promise(resolve => {
     const request = url === endpoint ? https : http;
     const req = request(url, {
@@ -106,7 +130,7 @@ function transport(url: string, key: string, limits: ModelLimits): ModelProvider
         accept: "text/event-stream", "anthropic-version": version, "x-api-key": key },
     }, async response => {
       try {
-        if (response.statusCode !== 200) return resolve({ error: "provider" });
+        if (response.statusCode !== 200) return resolve({ error: await rejection(response, limits.maxResponseBytes) });
         if (response.headers["content-type"]?.split(";")[0].trim().toLowerCase() !== "text/event-stream" ||
             response.headers["content-encoding"]) return resolve({ error: "invalid" });
         const result = await parseAnthropicStream(response, { model, tools, onText, ...limits });
@@ -133,6 +157,44 @@ function snapshot(settings: AnthropicSettings | undefined, port?: number): Model
   const key = local ? loopbackKey : process.env[keyName];
   if (!key || !/^[!-~]{1,512}$/.test(key) || digest(key) !== s.credentialDigest || !local && key === loopbackKey) return;
   const revision = fingerprint(["messages/v2", s, url, version, system, cited, live, formats, corrections, tools.map(schema)]);
+  return messages({ deployment, target, provider, model, destination, audience, limits, tools }, url, key, revision);
+}
+
+// The installed pilot never reads an environment key or accepts a URL. The
+// old, opt-in rehearsal entry point above keeps its existing v2 wire format.
+export type MessagesProfile = {
+  model: "claude-haiku-5-5" | typeof model;
+  settings: { maxOutputTokens: number; thinking?: "disabled"; effort?: "low" | "medium" | "high" };
+};
+type Connection = Pick<AnthropicSettings, "deployment" | "target" | "provider" | "audience"> & MessagesProfile;
+
+export function validMessagesKey(key: string, port?: number) {
+  return port === undefined ? /^sk-ant-[a-zA-Z0-9_-]{16,500}$/.test(key) : bounded(port, 65535) && key === loopbackKey;
+}
+
+// Bind the exact adapter, including answer formats and effective limits.
+// Only the synthetic credential can be sent to a controlled receiver.
+export function installedAnthropic(profile: Connection, key: string, port?: number) {
+  const { model: name, settings } = profile;
+  if (!settings || !bounded(settings.maxOutputTokens, 4096)) return;
+  if (name === "claude-haiku-5-5") {
+    if (Object.keys(settings).length !== 3 || settings.thinking !== "disabled" ||
+        !["low", "medium", "high"].includes(settings.effort!)) return;
+  } else if (name !== model || Object.keys(settings).length !== 1) return;
+  if (!validMessagesKey(key, port) || port !== undefined && profile.deployment !== "staging") return;
+  const url = port === undefined ? endpoint : "http://127.0.0.1:" + port + "/v1/messages";
+  const tools: ModelTool[] = ["read", "search"];
+  const limits = { maxRequestBytes: 65536, maxResponseBytes: 65536, maxOutputTokens: settings.maxOutputTokens, timeoutMs: 30000 };
+  const destination = "anthropic-messages";
+  const revision = fingerprint(["messages/v3", profile, url, version, digest(key), limits, destination,
+    system, cited, live, formats, corrections, tools.map(schema)]);
+  return messages({ ...profile, destination, limits, tools }, url, key, revision, settings.effort);
+}
+
+type Encoding = Omit<Connection, "settings"> & Pick<AnthropicSettings, "limits" | "tools" | "destination">;
+function messages(snapshot: Encoding, url: string, key: string, revision: string,
+    effort?: MessagesProfile["settings"]["effort"]): ModelProvider {
+  const { deployment, target, provider, model, destination, audience, tools, limits } = snapshot;
   return {
     registration: { version: 1, deployment, target, provider, model, revision,
       routes: { model: { destination, audience }, source: { destination: "host", audience } } },
@@ -142,12 +204,14 @@ function snapshot(settings: AnthropicSettings | undefined, port?: number): Model
         response ? live[response.lang] + live.common + live[response.action] : "";
       return JSON.stringify({ model, system: system + format,
         stream: true, max_tokens: limits.maxOutputTokens, messages: response ? native(messages) : messages,
-        ...(response && { output_config: { format: { type: "json_schema",
-          schema: formats[response === "cited-answer/v1" ? "cited" : response.action] } } }),
+        ...(effort && { thinking: { type: "disabled" } }),
+        ...((effort || response) && { output_config: { effort,
+          ...(response && { format: { type: "json_schema",
+            schema: formats[response === "cited-answer/v1" ? "cited" : response.action] } }) } }),
         ...(requested.length && { tools: requested.map(schema),
           tool_choice: { type: "auto", disable_parallel_tool_use: true } }) });
     },
-    send: transport(url, key, limits),
+    send: transport(url, key, model, limits),
   };
 }
 

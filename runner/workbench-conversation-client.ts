@@ -6,7 +6,10 @@ import { adminSecret } from "../admin/main.ts";
 import { historyScope, workLinks } from "../admin/workspace-links.ts";
 import { roadDraft, type conversationFixture } from "./workbench-conversation-fixture.ts";
 
-type Host = Pick<ReturnType<typeof conversationFixture>, "f" | "handler" | "row">;
+type Fixture = ReturnType<typeof conversationFixture>;
+type Host = Pick<Fixture, "handler" | "row"> & { f: {
+  cfg: Fixture["f"]["cfg"]; binding: string; item: Pick<Fixture["f"]["item"], "project" | "generation">;
+} };
 
 export function conversationClient({ f, handler, row }: Host, actor = "owner") {
   const { cfg, binding: revision, item: { project, generation } } = f;
