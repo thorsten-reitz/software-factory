@@ -14,6 +14,8 @@ These preferences affect only your account. They grant no access, assign no work
 
 A finding shared by two selected perspectives appears once. Start with the requested judgement, then inspect the change, relevance, source accounts, examples, evidence and uncertainty. A builder's pass can coexist with a failed independent check and successful CI. Check the commit each original actually tested. Missing evidence gives no result, restricted evidence is withheld and stale evidence describes an earlier revision. PRs without a structured report retain their permitted details and GitHub link.
 
+When **Walk through scenario** is available, [compare the captured results and record an observation](guided-acceptance.md). The same example supports both domain and UI review.
+
 ## Links and access
 
 Use the existing scoped work link `/workspace?item=<ref>#review`. The fragments `#review/checks` and `#review/<finding-id>` reopen checks or a finding. Returning to the review preserves your selection. Each entry, drill-down and return resolves the current account, work item and source permissions again. A copied link carries neither access nor the sender's preferences.

@@ -7,7 +7,8 @@ export const NAVIGATION_JS = `
   const navigation = document.querySelectorAll("nav a");
   const sharedUrl = id => location.origin + "/workspace?item=" + encodeURIComponent(id);
   const inWorkbench = () => new URL(location.href).hash === "#workbench";
-  const inPerspectives = () => /^#review(?:\\/(?:checks|[a-f0-9]{64}))?$/.test(new URL(location.href).hash);
+  const scenarioId = () => /^#review\\/scenario\\/([a-f0-9]{64})$/.exec(new URL(location.href).hash)?.[1];
+  const inPerspectives = () => !!scenarioId() || /^#review(?:\\/(?:checks|[a-f0-9]{64}))?$/.test(new URL(location.href).hash);
   const rows = () => [...results.querySelectorAll("li[data-key]")];
   let itemRef, pending, focusHeading, selectedProject, activeProject;
 
@@ -85,6 +86,7 @@ export const NAVIGATION_JS = `
     page.replaceChildren();
   }
   function route() {
+    if (!leaveScenario()) return;
     const leavingItem = itemRef != null;
     const refs = new URL(location.href).searchParams.getAll("item");
     const next = refs.length > 1 ? "" : refs[0] ?? null;
@@ -134,7 +136,8 @@ export const NAVIGATION_JS = `
     else {
       // Return focus through the original entry. Never cache finding text
       // or settings in the URL or the history stack.
-      const returnTo = id ? id === "checks" ? id : "finding-" + id : "perspectives";
+      const returnTo = id?.startsWith("scenario/") ? "scenario-" + id.slice(9) :
+        id ? id === "checks" ? id : "finding-" + id : "perspectives";
       history.replaceState({...history.state, scope, returnTo}, "");
       history.pushState({scope, fromItem:true}, "", url);
     }
@@ -157,6 +160,7 @@ export const NAVIGATION_JS = `
   const controls = {back, perspectives, open:id => navigate(id), switchProject:id => navigate(id, true), url:sharedUrl,
     workbench:id => navigate(id, false, true)};
   function detailMessage(message, retry) {
+    if (!retry) scenarioDraft = undefined;
     if (!retry && history.state?.position) history.replaceState(null, "");
     if (retry) suspendWorkbench();
     else clearWorkbench();

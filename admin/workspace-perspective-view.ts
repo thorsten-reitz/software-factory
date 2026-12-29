@@ -1,7 +1,9 @@
 import { perspectives } from "../runner/review-contract.ts";
 import { PERSPECTIVE_FINDINGS } from "./workspace-perspective-findings.ts";
+import { SCENARIO_CSS, SCENARIO_JS, SCENARIO_DRAFT } from "./workspace-scenario-view.ts";
 
 export const PERSPECTIVE_CSS = `
+${SCENARIO_CSS}
 #work-detail.perspectives { width:min(100%,79rem); container-type:inline-size }
 .item-tools button[data-action=perspectives],.perspective-view button.primary { background:var(--accent); color:var(--accentFg) }
 .item-tools button[data-action=perspectives]:hover,.perspective-view button.primary:hover { text-decoration:underline }
@@ -51,6 +53,7 @@ export const PERSPECTIVE_CSS = `
 `;
 
 export const PERSPECTIVE_JS = `
+  ${SCENARIO_DRAFT}
   function renderPerspectives(root, selection, tools, result, proof, controls) {
     const { item, project, review } = selection;
     const prefs = review.preferences, selected = prefs.selected, x = prLabels[lang];
@@ -139,7 +142,7 @@ export const PERSPECTIVE_JS = `
     if (messages[review.state]) context.append(el("p",messages[review.state],"pv-caution"));
     if (review.state === "unavailable") context.append(button(t.retry,"retry-review",() => load()));
     if (review.state !== "available" || !intent.length || !changes.length) context.append(link(t.source,item.url));
-    card.append(context);
+    if (drill !== "scenario") card.append(context);
 
     async function save(field,value,focus) {
       if (card.dataset.busy || !card.isConnected || sessionGuard.closed) return;
@@ -243,7 +246,9 @@ export const PERSPECTIVE_JS = `
       () => save("defaults",null,"set-default"),"text"));
     panel.append(actions);
     ${PERSPECTIVE_FINDINGS}
-    if (drill === "checks") {
+    if (drill === "scenario") {
+      ${SCENARIO_JS}
+    } else if (drill === "checks") {
       if (proof && proof.e.base === review.base) showPrEvidence(main,item,proof);
       else main.append(note(x.noChecks));
     } else if (drill) {

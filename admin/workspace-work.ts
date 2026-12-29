@@ -281,14 +281,19 @@ export const WORK_JS = `
       const params = new URLSearchParams({revision});
       if (showingDetail) params.set("ref", itemRef);
       if (showingDetail && inWorkbench()) params.set("workbench", "1");
-      const endpoint = showingDetail && inPerspectives() ? "/workspace/perspectives" : "/workspace/work";
+      const finding = showingDetail && scenarioId();
+      if (finding) params.set("finding",finding);
+      const endpoint = finding ? "/workspace/scenario" :
+        showingDetail && inPerspectives() ? "/workspace/perspectives" : "/workspace/work";
       const res = await fetch(endpoint + "?" + params, {
         cache:"no-store", redirect:"manual", signal:AbortSignal.timeout(30000)
       });
       if (current !== generation) return;
       if (res.status === 409) { clearWorkbench(); purge(); return location.reload(); }
       if (res.type === "opaqueredirect" || [401,403].includes(res.status)) return sessionGuard.restart();
-      if (showingDetail && res.status === 404) return detailMessage(t.gone, false);
+      if (showingDetail && res.status === 404) return detailMessage(finding ?
+        lang === "de" ? "Prüfbeispiel nicht mehr verfügbar. Öffne die aktuelle Prüfung." :
+          "This scenario is no longer available. Return to the current review." : t.gone, false);
       if (showingDetail && res.status === 412) return detailMessage(t.evidenceStale, false);
       if (!res.ok) throw new Error("Queue unavailable");
       const body = await res.json();

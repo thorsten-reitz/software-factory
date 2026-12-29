@@ -73,7 +73,7 @@ export function reviewSummary(view:ReviewView):ReviewSummary | undefined {
 
 // Use the registered PR's identities and generation. A matching PR number,
 // branch name or report header cannot select the subject or its grants.
-export function scopedReview(source:PrSource,host:ReviewHost,login:string,target:PrLocator,evidence:PrEvidence) {
+export function scopedReviewContext(source:PrSource,host:ReviewHost,login:string,target:PrLocator,evidence:PrEvidence) {
   const { repo,pr,sourceId,head,revision } = target;
   const change = source.read()?.context.change;
   if (!revision || !change?.pr || change.pr.repo !== repo || change.pr.number !== pr ||
@@ -84,7 +84,7 @@ export function scopedReview(source:PrSource,host:ReviewHost,login:string,target
       change.origin.route !== evidence.route || !source.permitted(login,change)) return;
   const { project,generation } = change.origin, { base,repoId } = change.pr;
   const pin = fingerprint(change);
-  const view = readReview({
+  const reader:ReviewHost = {
     load:() => source.load(), engineering:source,
     current(actor,t) {
       if (host.load().dataDir !== source.load().dataDir) return;
@@ -92,9 +92,15 @@ export function scopedReview(source:PrSource,host:ReviewHost,login:string,target
       if (access?.issue === evidence.issue && access.route === evidence.route) return access;
     },
     rules:t => host.rules(t), sources:(actor,t) => host.sources(actor,t),
-  },login,{ project,generation,revision,subject:{ repo,repoId,pr,sourceId,head,base } });
+  };
+  const scope = { project,generation,revision,subject:{ repo,repoId,pr,sourceId,head,base } };
+  const view = readReview(reader,login,scope);
   const latest = source.read()?.context.change;
-  if (view && latest && fingerprint(latest) === pin && source.permitted(login,latest)) return view;
+  if (view && latest && fingerprint(latest) === pin && source.permitted(login,latest)) return { view,reader,scope };
+}
+
+export function scopedReview(source:PrSource,host:ReviewHost,login:string,target:PrLocator,evidence:PrEvidence) {
+  return scopedReviewContext(source,host,login,target,evidence)?.view;
 }
 
 export function scopedReviewSummary(source:PrSource,host:ReviewHost,login:string,target:PrLocator,evidence:PrEvidence) {

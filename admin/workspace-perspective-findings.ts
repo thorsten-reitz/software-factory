@@ -61,8 +61,14 @@ export const PERSPECTIVE_FINDINGS = String.raw`
       fact(box,risk,unique("uncertainty"));
       const actions = line();
       actions.classList.add("pv-foot");
+      const guided = review.guided && !row.stale &&
+        row.perspectives.some(id => id === "ui-ux" || id === "product-delivery-domain") &&
+        accounts.some(a => a.phase === "acceptance" && a.examples.length && a.criteria.length &&
+          a.evidence.some(e => e.kind === "acceptance" && e.state === "verified"));
+      if (guided) actions.append(button(say("Walk through scenario","Prüfbeispiel öffnen"),"scenario-" + row.id,
+        () => controls.perspectives("scenario/" + row.id),"primary"));
       actions.append(button(say("Examine evidence","Nachweise ansehen"),"finding-" + row.id,
-        () => controls.perspectives(row.id),"primary"),diff(row.base,row.head));
+        () => controls.perspectives(row.id),guided ? "" : "primary"),diff(row.base,row.head));
       box.append(actions);
       main.append(box);
     }

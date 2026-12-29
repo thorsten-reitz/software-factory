@@ -6,7 +6,8 @@ import { readPrEvidence, type PrEvidence, type PrLocator } from "../runner/pr-ev
 import { perspectives, type Perspective } from "../runner/review-contract.ts";
 import type { ReviewView } from "../runner/review-findings.ts";
 import type { Applicability } from "../runner/review-policy.ts";
-import { reviewSummary, scopedReview } from "../runner/review-summary.ts";
+import { reviewSummary, scopedReviewContext } from "../runner/review-summary.ts";
+import { guidedScenario } from "./workspace-scenario.ts";
 import { workspacePrincipal } from "./workspace-access.ts";
 import { registeredPr } from "./workspace-evidence.ts";
 import type { QueueSources } from "./workspace-queue.ts";
@@ -55,11 +56,11 @@ function retained(target:Locator,evidence:PrEvidence) {
   return target.terminal === "merged" ? !!history?.landed : history?.state === "closed" && !history.landed;
 }
 
-export function perspectiveReview(cfg:Config,sources:QueueSources,login:string,target:Locator) {
+export function perspectiveReview(cfg:Config,sources:QueueSources,login:string,target:Locator,finding?:string) {
   const { repo,pr,head,project,revision } = target;
   const empty = (state:State,evidence?:PrEvidence) => ({
     state,head,base:evidence?.base,synthetic:evidence?.route === "recording" || cfg.agentExecution?.deployment === "test",
-    applicability:applicability(),findings:[],evidence,
+    applicability:applicability(),findings:[],evidence,guide:undefined,
   });
   try {
     const current = () => {
@@ -80,7 +81,16 @@ export function perspectiveReview(cfg:Config,sources:QueueSources,login:string,t
     const evidence = read();
     if (!evidence || !retained(target,evidence)) return empty("unavailable");
     const host = evidence.route !== "legacy" && sources.reviewReports?.(repo,pr);
-    const view = host && scopedReview(source,host,login,locator,evidence);
+    const context = host ? scopedReviewContext(source,host,login,locator,evidence) : undefined;
+    const view = context?.view;
+    const guide = finding && context && !target.terminal && !evidence.restricted ?
+      guidedScenario(cfg,sources,login,evidence.issue,context,finding) : undefined;
+    let guided = false;
+    // Advertise host support only. The browser cannot enumerate private
+    // scenarios, sample names or grants from the PR overview.
+    if (!finding && view && !target.terminal && !evidence.restricted) {
+      try { guided = !!sources.scenarios?.(repo,pr); } catch { /* Optional source offline. */ }
+    }
     const latest = read();
     if (!latest || current() !== generation || !retained(target,latest) || latest.base !== evidence.base ||
         latest.route !== evidence.route || latest.issue !== evidence.issue) return empty("unavailable");
@@ -91,6 +101,7 @@ export function perspectiveReview(cfg:Config,sources:QueueSources,login:string,t
     const state:State = latest.restricted ? "restricted" : findings.some(r => !r.stale) ? "available" :
       findings.length ? "stale" : "missing";
     return { state,head,base:view.base,synthetic:view.synthetic,applicability:applicability(view.applicability),findings,
-      evidence:{ ...latest,impacts:reviewSummary(view) } };
+      ...(guided && !latest.restricted && { guided:true }),
+      guide:latest.restricted ? undefined : guide,evidence:{ ...latest,impacts:reviewSummary(view) } };
   } catch { return empty("unavailable"); }
 }
