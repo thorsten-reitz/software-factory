@@ -1,3 +1,5 @@
+import { STAGING_CSS, STAGING_JS } from "./workspace-staging-view.ts";
+
 export const REHEARSAL_CSS = `
 #rehearsals {margin-block:1rem; border-block:1px solid var(--line); padding-bottom:.5rem}
 #rehearsal {width:min(50rem,96vw); max-width:96vw; max-height:94dvh; background:var(--tile); color:var(--fg);
@@ -17,6 +19,7 @@ export const REHEARSAL_CSS = `
 #rehearsal label {display:block; margin-block:.6rem}
 #rehearsal input {display:block; width:10rem; max-width:100%; padding:.25rem; background:var(--ground); color:inherit;
   border:1px solid var(--muted); font:inherit}
+${STAGING_CSS}
 `;
 
 export const REHEARSAL_JS = String.raw`
@@ -160,11 +163,13 @@ export const REHEARSAL_JS = String.raw`
     }
   }
   let currentList;
+${STAGING_JS}
   function inspect(data,send) {
     const {record:r,overview:o,editor,resume,effort} = data;
     const next = o.next, done = r.steps.filter(s => s.state === "verified").length;
     panel(join(o.name,r.version,r.target),r.recording ? recording : l("Private evidence","Private Nachweise"));
     dialog.append(button(refresh,"refresh",() => load(r.run)));
+    if (data.staging) dialog.append(stagingPanel(data.staging,send));
     const box = el("section");
     box.className = "current";
     if (next) box.append(el("strong",join(l("Next","Als Nächstes"),names[next.id],names[next.role],next.actor)),el("p",why[next.reason]));
@@ -185,6 +190,9 @@ export const REHEARSAL_JS = String.raw`
     inventory.append(el("p",join(r.version,r.candidate)),el("p",join(r.previous,r.previousCommit)),
       el("p",join(l("Initiated by","Gestartet von"),r.actor,date(r.startedAt))),
       el("p",join(l("Read access until","Lesezugriff bis"),date(data.accessUntil))));
+    if (data.staging) inventory.append(el("p",l(
+      "The inventory shows the baseline until the upgrade is observed. It then preserves that observation. Check rollback separately.",
+      "Bis zur Prüfung des Upgrades zeigt der Bestand die Ausgangsversion. Danach bleibt der Stand zum Prüfzeitpunkt sichtbar. Die Rückkehr zur Vorversion wird separat geprüft.")));
     for (const i of r.images) inventory.append(el("h3",i.role),
       el("p",join(l("Expected","Soll"),i.expectedProtocol,i.expected)),
       el("p",join(l("Installed","Ist"),i.version,i.commit,i.protocol,i.installed)));
@@ -270,7 +278,7 @@ export const REHEARSAL_JS = String.raw`
     selection = undefined;
     if (!background) {
       remember(run);
-      panel(title,loading);
+      panel(title,update?.action === "stage" ? l("Checking the staging request…","Anfrage für die Testumgebung wird geprüft…") : loading);
     }
     const live = () => seq === sequence && dialog.open && !sessionGuard.closed && !suspended;
     try {
@@ -279,12 +287,33 @@ export const REHEARSAL_JS = String.raw`
       if (data.record.run !== run) throw 404;
       clearTimeout(timer);
       timer = setTimeout(() => load(run),Math.max(100,Math.min(2147483647,data.accessUntil-Date.now())));
+      const send = (action,extra) => load(run,{action,requestId:crypto.randomUUID(),base:data.version,
+        subject:data.overview.version,...extra});
       if (background && current?.version === data.version && current?.overview.version === data.overview.version &&
-          current.editor === data.editor && current.review === data.review) return;
+          current.editor === data.editor && current.review === data.review) {
+        if (current.staging?.revision === data.staging?.revision) return;
+        const old = dialog.querySelector("[data-staging]");
+        const focused = old?.contains(document.activeElement);
+        current = data;
+        // Progress must not replace an open review or unsaved effort corrections.
+        if (!data.staging) old?.remove();
+        else {
+          const updated = stagingPanel(data.staging,send);
+          if (old) {
+            for (const selector of ["[data-staging-plan]","[data-manifests]","[data-receipts]"]) {
+              const details = updated.querySelector(selector);
+              if (details && old.querySelector(selector)?.open) details.open = true;
+            }
+            old.replaceWith(updated);
+          } else dialog.querySelector("[data-run=refresh]").after(updated);
+        }
+        if (focused) (dialog.querySelector("#staging-heading") || dialog.querySelector("#run-heading")).focus();
+        return;
+      }
       current = data;
-      inspect(data,(action,extra) => load(run,{action,requestId:crypto.randomUUID(),base:data.version,
-        subject:data.overview.version,...extra}));
-      if (update) {
+      inspect(data,send);
+      if (update?.action === "stage") dialog.querySelector("#staging-heading")?.focus();
+      else if (update) {
         const selector = update.action === "review" ? "[data-report]" :
           update.action === "checkpoint" ? "[data-step="+update.step+"]" : "[data-effort]";
         const point = dialog.querySelector(selector);
@@ -294,7 +323,8 @@ export const REHEARSAL_JS = String.raw`
     } catch (error) {
       if (!live()) return;
       current = undefined;
-      const msg = [401,403,404].includes(error) ? empty : error === 412 ? why.changed :
+      const msg = update?.action === "stage" ? stagingError(error) :
+        [401,403,404].includes(error) ? empty : error === 412 ? why.changed :
         update ? why.uncertain : l("Evidence unavailable. Refresh to reconnect.","Nachweise nicht verfügbar. Erneut abrufen.");
       panel(title,msg);
       dialog.append(button(refresh,"retry",() => load(run)));

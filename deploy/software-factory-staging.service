@@ -1,0 +1,29 @@
+[Unit]
+Description=Software Factory disposable rehearsal worker
+ConditionPathExists=/etc/software-factory/config.json
+
+[Service]
+Type=simple
+User=software-factory-controller
+Group=software-factory-controller
+SupplementaryGroups=software-factory-staging
+WorkingDirectory=/opt/software-factory
+ExecStart=/usr/bin/node /opt/software-factory/scripts/rehearsal-staging.ts
+UMask=0077
+StateDirectory=software-factory-staging
+StateDirectoryMode=0700
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+CapabilityBoundingSet=
+RestrictAddressFamilies=AF_UNIX
+InaccessiblePaths=-/etc/software-factory/secrets.env -/run/docker.sock
+ReadWritePaths=/var/lib/software-factory /var/lib/software-factory.action-witness
+Restart=on-failure
+RestartSec=10
+TimeoutStopSec=90
+
+[Install]
+WantedBy=multi-user.target
