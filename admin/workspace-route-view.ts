@@ -1,5 +1,26 @@
 // Shared by the Projects and Workbench scripts. Only render known display
 // codes. A capability describes the host, never permission to start work.
+export const assistantHolds = {
+  en: {
+    service: "The assistant service is offline. You can keep editing and use local preview.",
+    credential: "The assistant key is missing or does not match. Ask an operator to check it.",
+    registration: "No approved model is available. Ask an operator to check the model list.",
+    qualification: "The model still needs a successful compatibility check. Contact an operator.",
+    "credential-content": "Possible credentials detected. Remove them from the question or selection. For a source, ask its owner to review it.",
+    scanner: "The credential check is unavailable. Nothing was sent for this step. Contact an operator.",
+    spending: "The provider confirmed that the spending limit was reached. Contact the paying account owner. Your draft is safe and there is no automatic retry.",
+  },
+  de: {
+    service: "Der Assistenzdienst ist offline. Du kannst weiterarbeiten und die lokale Vorschau nutzen.",
+    credential: "Der Schlüssel der Assistenz fehlt oder passt nicht. Bitte den Betrieb, ihn zu prüfen.",
+    registration: "Kein freigegebenes Modell verfügbar. Bitte den Betrieb, die Modellliste zu prüfen.",
+    qualification: "Für das Modell fehlt ein erfolgreicher Kompatibilitätstest. Wende dich an den Betrieb.",
+    "credential-content": "Mögliche Zugangsdaten erkannt. Entferne sie aus der Frage oder Auswahl. Ist eine Quelle betroffen, bitte die Verantwortlichen um Prüfung.",
+    scanner: "Die Prüfung auf Zugangsdaten ist nicht verfügbar. In diesem Schritt wurde nichts gesendet. Wende dich an den Betrieb.",
+    spending: "Laut Anbieter ist das Ausgabenlimit erreicht. Wende dich an die Verantwortlichen des Abrechnungskontos. Der Entwurf bleibt erhalten. Es gibt keinen automatischen Neuversuch.",
+  },
+};
+
 const labels = {
   en: {
     assistance: {
@@ -10,6 +31,7 @@ const labels = {
       legacy: "Engineering · Legacy", held: "Engineering · held", unavailable: "Engineering · unavailable",
     },
     reasons: {
+      ...assistantHolds.en,
       live: "Check the available modes and scope in the Workbench before sending.",
       recording: "Check for a test plan in the Workbench. No live calls.",
       off: "Disabled on this host. Ask an operator about access.",
@@ -38,6 +60,7 @@ const labels = {
       legacy: "Entwicklung · Legacy", held: "Entwicklung · gesperrt", unavailable: "Entwicklung · nicht verfügbar",
     },
     reasons: {
+      ...assistantHolds.de,
       live: "Prüfe vor dem Senden die verfügbaren Modi und den Umfang in der Workbench.",
       recording: "Prüfe in der Workbench, ob ein Testplan vorliegt. Keine Live-Aufrufe.",
       off: "Auf diesem Server deaktiviert. Frag den Betrieb nach der Freischaltung.",

@@ -273,5 +273,7 @@ export function reviewDesk(host: ActionHost, keys: string[], rebuild: (key: stri
       reviewStore(cfg.dataDir).resolve(row.request.id, result);
     }
   }
-  return { provider, process };
+  const submitted = () => store().list().some(row =>
+    index.has(row.request.locator) && row.submission && !row.result);
+  return { provider, process, submitted };
 }

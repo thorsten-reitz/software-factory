@@ -1,5 +1,7 @@
 # Encrypted remote backups
 
+For the optional assistant, also take a [fenced recovery point](workbench-installed.md#back-up-and-verify). Job exports alone cannot recover the protected session history and its independent witness.
+
 Backups are disabled by default. A host timer runs independently of jobs.
 No job needs storage credentials or a mount of the archive directory.
 GitHub exports have no role in backup verification or expiry.

@@ -1,0 +1,172 @@
+// Private operator registry for direct Messages inference. Neither the
+// operator's files nor the credential resolver cross the service boundary.
+import { createHmac } from "node:crypto";
+import { isAbsolute, join } from "node:path";
+import { regular } from "./archive-files.ts";
+import { installedAnthropic, validMessagesKey, type MessagesProfile } from "./anthropic-model.ts";
+import type { ContinuationSettings } from "./execution-scope.ts";
+import { GITHUB_LOGIN } from "./issues.ts";
+import { fingerprint } from "./security-action-storage.ts";
+import { digest } from "./security-manifest.ts";
+import { credentialFree } from "./workbench-credential-check.ts";
+import { modelAdapter, type ModelProvider, type ModelTool } from "./workbench-model.ts";
+
+export type Deployment = MessagesProfile & {
+  deploymentId: string; deployment: "staging" | "production"; target: string;
+  provider: "anthropic"; protocol: "messages"; runtime: "direct"; audience: string;
+  account: string; accountLabel: string; members: string[];
+  credentialRef: "workbench-api-key"; credentialVersion: string;
+};
+type Measurement = { receipt: string; input: number; output: number };
+export type MeasurementReport = {
+  suite: "workbench-live/v1"; candidate: string; testedAt: number; ask: Measurement; edit: Measurement;
+};
+export type Qualification = MeasurementReport & { reviewer: string; expiresAt: number; proof: string };
+export type RegisteredModel = {
+  adapter: ReturnType<typeof modelAdapter>; catalogue: ModelProvider["registration"];
+  deploymentId: string; account: string; accountLabel: string; settings: ContinuationSettings;
+  members: string[]; tools: ModelTool[]; parameters: MessagesProfile["settings"];
+};
+export function registeredSummary(model: RegisteredModel) {
+  const { catalogue, deploymentId, account, accountLabel, settings, tools, parameters } = model;
+  return structuredClone({ catalogue, deploymentId, account, accountLabel, settings, tools, parameters });
+}
+
+type Options = { file: string; credentials?: string; port?: number; now?: () => number };
+type Snapshot = {
+  models: RegisteredModel[]; reason: "ready" | "credential" | "registration" | "qualification"; rejected: number;
+};
+const exact = (v: object, keys: string[]) => v && Object.getPrototypeOf(v) === Object.prototype &&
+  Object.keys(v).length === keys.length && keys.every(k => Object.hasOwn(v, k));
+const id = (s: string) => typeof s === "string" && /^[a-zA-Z0-9][a-zA-Z0-9._:-]{0,99}$/.test(s);
+const login = (s: string) => typeof s === "string" && GITHUB_LOGIN.test(s);
+const hash = (s: string) => typeof s === "string" && /^[a-f0-9]{64}$/.test(s);
+
+function valid(d: Deployment, key: string) {
+  const raw = JSON.stringify(d);
+  if (!credentialFree(Buffer.from(raw)) || raw.includes(key) || raw.includes(digest(key))) return false;
+  return exact(d, ["deploymentId", "deployment", "target", "provider", "protocol", "runtime", "audience", "account",
+    "accountLabel", "members", "credentialRef", "credentialVersion", "model", "settings"]) &&
+    [d.deploymentId, d.target, d.audience, d.account, d.credentialVersion].every(id) &&
+    ["staging", "production"].includes(d.deployment) && d.provider === "anthropic" && d.protocol === "messages" &&
+    d.runtime === "direct" && d.credentialRef === "workbench-api-key" && typeof d.accountLabel === "string" &&
+    /^[\p{L}\p{N}][\p{L}\p{N} ._()-]{0,79}$/u.test(d.accountLabel) &&
+    Array.isArray(d.members) && d.members.length > 0 && d.members.length <= 512 && d.members.every(login) &&
+    new Set(d.members.map(m => m.toLowerCase())).size === d.members.length;
+}
+
+// The measured proof is distinct from the offline preflight fingerprint.
+// Bind the test results to this instance of the credential, without putting
+// its digest in the registry. Review and expiry are operator decisions.
+export function measurementProof({ suite, candidate, testedAt, ask, edit }: MeasurementReport, key: string) {
+  return createHmac("sha256", key).update("workbench-measurement/v1\0")
+    .update(fingerprint([suite, candidate, testedAt, ask, edit])).digest("hex");
+}
+
+// The operator records the independent test of this exact candidate. A
+// change to the key, endpoint, settings, audience or test invalidates approval.
+function qualified(q: Qualification, candidate: string, now: number, key: string) {
+  const measured = (m: Measurement) => exact(m, ["receipt", "input", "output"]) && hash(m.receipt) &&
+    Number.isSafeInteger(m.input) && m.input > 0 && Number.isSafeInteger(m.output) && m.output > 0;
+  return exact(q, ["suite", "candidate", "reviewer", "testedAt", "expiresAt", "ask", "edit", "proof"]) &&
+    q.suite === "workbench-live/v1" && q.candidate === candidate && login(q.reviewer) &&
+    Number.isSafeInteger(q.testedAt) && q.testedAt > 0 && q.testedAt <= now &&
+    Number.isSafeInteger(q.expiresAt) && q.expiresAt > now &&
+    measured(q.ask) && measured(q.edit) && q.ask.receipt !== q.edit.receipt && q.proof === measurementProof(q, key);
+}
+
+function credential(directory = process.env.CREDENTIALS_DIRECTORY) {
+  if (!directory || !isAbsolute(directory)) throw Error("Credential unavailable");
+  const bytes = regular(join(directory, "workbench-api-key"), 512, true).data;
+  return bytes.toString("utf8").replace(/\r?\n$/, "");
+}
+
+function read(file: string) {
+  if (!isAbsolute(file)) throw Error("Registration unavailable");
+  return JSON.parse(regular(file, 256 * 1024, true).data.toString("utf8"));
+}
+
+// Local, offline preflight for one private candidate, within the credential
+// unit. A fingerprint alone is never a qualification or an activation.
+export function candidateRevision(file: string) {
+  return candidateProvider(file)?.registration.revision;
+}
+
+export function measuredCandidate(file: string, report: MeasurementReport) {
+  const key = credential();
+  const provider = candidateProvider(file, key);
+  if (!provider || provider.registration.revision !== report.candidate) throw Error("Candidate changed");
+  return { ...report, proof: measurementProof(report, key) };
+}
+
+function candidateProvider(file: string, key = credential()) {
+  const candidate: Deployment = read(file);
+  if (!valid(candidate, key)) return;
+  const provider = installedAnthropic(candidate, key);
+  if (provider) provider.attribution = { deploymentId: candidate.deploymentId, account: candidate.account };
+  return provider;
+}
+
+// Callable only by the separately invoked synthetic staging measurement.
+// Neither the installed service nor the browser accepts a candidate.
+export function measurementAdapter(file: string, expected: string, target: string) {
+  return modelAdapter(() => {
+    const provider = candidateProvider(file);
+    if (provider?.registration.revision === expected && provider.registration.deployment === "staging" &&
+        provider.registration.target === target && provider.registration.routes.model?.audience === "engine-team") return provider;
+  });
+}
+
+function snapshot({ file, credentials, port, now = Date.now }: Options) {
+  type Row = { provider: ModelProvider; deployment: Deployment };
+  const rows: Row[] = [];
+  const result = (reason: Snapshot["reason"], rejected = 0) => ({ rows, reason, rejected });
+  let entries: (Deployment & { qualification: Qualification })[];
+  try { entries = read(file); } catch { return result("registration"); }
+  if (!Array.isArray(entries) || !entries.length || entries.length > 8) return result("registration");
+  let key: string;
+  try { key = credential(credentials); } catch { return result("credential", entries.length); }
+  if (!validMessagesKey(key, port)) return result("credential", entries.length);
+  const candidates: Row[] = [];
+  let reason: Snapshot["reason"] = "registration";
+  for (const entry of entries) {
+    try {
+      const { qualification, ...deployment } = entry;
+      if (!valid(deployment, key)) continue;
+      const provider = installedAnthropic(deployment, key, port);
+      if (!provider) continue;
+      const candidate = provider.registration.revision;
+      if (!qualified(qualification, candidate, now(), key)) {
+        reason = "qualification";
+        continue;
+      }
+      const { deploymentId, account } = deployment;
+      provider.registration.revision = fingerprint(["installed-messages/v1", candidate, qualification]);
+      provider.attribution = { deploymentId, account };
+      candidates.push({ provider, deployment });
+    } catch { /* A malformed entry cannot break a different deployment. */ }
+  }
+  // Reject ambiguous valid IDs together. A malformed sibling has no vote.
+  const ids = candidates.map(c => c.deployment.deploymentId);
+  rows.push(...candidates.filter((_, i) => ids.indexOf(ids[i]) === ids.lastIndexOf(ids[i])));
+  return result(rows.length ? "ready" : reason, entries.length - rows.length);
+}
+
+export function installedModels(options: Options) {
+  const load = () => snapshot(options);
+  return (): Snapshot => {
+    const { rows, reason, rejected } = load();
+    const models = rows.map(({ provider, deployment }) => {
+      const { deploymentId, account, accountLabel, members, model, settings } = deployment;
+      const { registration: catalogue, tools } = provider;
+      const revision = catalogue.revision;
+      // Reopen the private registry and systemd credential at every use.
+      // An old adapter cannot silently acquire a replacement deployment.
+      const adapter = modelAdapter(() => load().rows.find(row => row.provider.registration.revision === revision)?.provider);
+      return { adapter, catalogue, deploymentId, account, accountLabel, tools, parameters: settings,
+        members: members.map(m => m.toLowerCase()),
+        settings: { provider: catalogue.provider, model, driver: "messages", effort: settings.effort ?? "normal" } };
+    });
+    return { models, reason, rejected };
+  };
+}

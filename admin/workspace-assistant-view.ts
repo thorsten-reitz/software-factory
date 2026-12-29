@@ -149,11 +149,11 @@ export const ASSISTANT_JS = `
     }
     ${RECOVERY_JS}
     ${CONVERSATION_JS}
-    function send(command, conversation = false) {
+    function send(command, conversation = false, offer) {
       if (!permitted()) return;
       const body = {...command, requestId:crypto.randomUUID(), base:data.base, version:data.version};
       if (conversation) submitted = body.requestId;
-      local.pending = {conversation, mode:local.mode, token:conversation ? data.live.token : data.token, body};
+      local.pending = {conversation, offer, mode:local.mode, token:conversation ? data.live.token : data.token, body};
       syncContinuation();
       syncRun();
       request(local.pending, true);
@@ -198,7 +198,8 @@ export const ASSISTANT_JS = `
         const selection = editor.value.slice(start, end);
         if (!prompt.value.trim() || !selection.trim() || end - start > 16000) return;
         if (mode?.enabled() && mode.blocked()) return updateControls();
-        send({action, prompt:prompt.value, start, end, selection, lang}, mode?.enabled());
+        const conversation = mode?.enabled();
+        send({action, prompt:prompt.value, start, end, selection, lang}, conversation, conversation && mode.offer());
       };
       const ask = button("ask", () => submit("ask")), edit = button("edit", () => submit("edit"));
       const discard = button("discard", () => {
@@ -312,7 +313,8 @@ export const ASSISTANT_JS = `
       try {
         const options = {cache:"no-store", redirect:"manual", signal:AbortSignal.timeout(30000)};
         if (change) Object.assign(options, {method:"POST", body:JSON.stringify(change.body),
-          headers:{"content-type":"application/json", "x-csrf-token":change.token}});
+          headers:{"content-type":"application/json", "x-csrf-token":change.token,
+            ...(change.offer && {"x-workbench-offer":change.offer})}});
         const path = change?.conversation ? "/workspace/conversation?" : "/workspace/assistant?";
         const params = new URLSearchParams({revision, ref, scope});
         if (poll) params.set("progress", String(data?.live?.pending?.cursor || 0));
@@ -332,8 +334,10 @@ export const ASSISTANT_JS = `
           throw new Error();
         }
         if (change && [400,422].includes(response.status)) {
+          const code = response.status === 422 ? (await response.json().catch(() => ({})))?.error : undefined;
+          if (!active()) return;
           local.pending = submitted = undefined;
-          return request(null, true, x.invalid);
+          return request(null, true, ["credential-content","scanner"].includes(code) ? explain(code) : x.invalid);
         }
         if (!response.ok && response.status !== 412) throw new Error();
         const next = await response.json();
@@ -372,8 +376,10 @@ export const ASSISTANT_JS = `
             next.base === data.base && next.editable === data.editable && !next.stale && current() &&
             next.live.token === data.live.token && next.turns.length === data.turns.length &&
             JSON.stringify(next.live.sources) === JSON.stringify(data.live.sources)) {
-          if (JSON.stringify(pending) !== JSON.stringify(data.live.pending)) {
+          if (JSON.stringify(pending) !== JSON.stringify(data.live.pending) ||
+              JSON.stringify(next.live.remaining) !== JSON.stringify(data.live.remaining)) {
             data.live.pending = pending;
+            data.live.remaining = next.live.remaining;
             progressView(data.live);
             updateControls();
           }

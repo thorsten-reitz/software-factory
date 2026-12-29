@@ -20,12 +20,14 @@ import { sessionStore } from "./workbench-session-store.ts";
 export type Change = AssistantChange & Message;
 export type Subject = { actor: string; binding: string; item: DocumentIdentity & { sourceRevision: string; revision: string } };
 export type Offer = {
+  pickup?: string;
   recovery: Recovery;
   authority: string; projects: BoundProject[]; mode: "live" | "test"; provider: string; model: string;
   sources: string[]; excluded: string[]; audience: string[]; expires: number; limits: SessionTask["limits"];
 };
 export type ConversationCatalogue = (subject: Subject) => Offer | undefined;
 export type Update = {
+  remaining?: SessionTask["limits"];
   status: "running" | "refused" | "uncertain" | "review" | "ready" | "stale" | "stopped" | "interrupted" | "restricted";
   reason?: string; reference?: string; session?: string; checkpoint?: string; attempt?: number; settings?: string;
   steps: { operation: string; evidence?: string; state?: string; source?: string; destination?: string; reference?: string }[];
@@ -117,7 +119,7 @@ export function conversationInbox(cfg: Config, subject: Subject, offer: Offer, d
       if (!raw) return;
       // Bind the reviewed driver and effort even before the first pickup.
       // Drain old, unbound requests with the version that accepted them.
-      const { change, route } = JSON.parse(raw);
+      const { change, route, pickup } = JSON.parse(raw);
       if (!route || route.authority !== authority || route.id !== fingerprint([route.settings, authority]))
         throw Error("Unbound conversation");
       if (!assistantChange(change) || "turn" in change || change.base !== subject.item.revision)
@@ -126,7 +128,7 @@ export function conversationInbox(cfg: Config, subject: Subject, offer: Offer, d
       seen.set(change.requestId, digest);
       const row = resolve(change, fingerprint([key, index, digest, route.id]), route);
       if (row && closed(row) && index < 15 && slot(index + 1).read()) continue;
-      return row;
+      return row && { ...row, pickup };
     }
   }
   function closed(row: Objective) {
@@ -143,7 +145,7 @@ export function conversationInbox(cfg: Config, subject: Subject, offer: Offer, d
     if (waiting) return conversationSlot(cfg, waiting.id).submit(canonicalJSON(change));
     if (current && !closed(current)) return false;
     const next = current ? index + 1 : index;
-    return next < 16 && slot(next).submit(canonicalJSON({ change, route: recovery.routes[0] }));
+    return next < 16 && slot(next).submit(canonicalJSON({ change, route: recovery.routes[0], pickup: offer.pickup }));
   }
   function pending(offset?: number) {
     if (waiting) return { status: "retry", requestId: waiting.retry.requestId, parent: waiting.retry.parent,

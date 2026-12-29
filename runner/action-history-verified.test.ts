@@ -65,6 +65,20 @@ test("#258 a gate check reads the same few files however long the history is", a
   assert.equal(reads[0], reads[1]);
 });
 
+test("#292 measure a warm Legacy gate at 1,000 witnessed receipts", async t => {
+  const { cfg } = await history(t, 997);
+  assert.equal(historyStatus(cfg).sequence, 1000);
+  const pilot = { ...cfg, securityProfiles: { mode: "foss" as const }, policySources: {}, agentExecution: undefined };
+  const gate = () => legacyGate(pilot, "off-demo/legacy", "plain-session");
+  const expected = gate();
+  assert.equal(expected.reason, "legacy");
+  assert.ok(opened(gate) >= 2, "the measured gate must reach the witness");
+  const start = performance.now();
+  for (let i = 0; i < 100; i++) assert.deepEqual(gate(), expected);
+  t.diagnostic(((performance.now() - start) / 100).toFixed(3) + " ms/check at 1,000 receipts (100 warm gates)");
+  assert.equal(opened(() => hasReceipt(cfg, mark(996))), 2);
+});
+
 test("#258 a receipt from another process counts on the next check, without rereading the others", async t => {
   const { cfg, receipt } = await history(t, 40);
   assert.equal(hasReceipt(cfg, mark(99)), false);

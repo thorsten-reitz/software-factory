@@ -18,10 +18,14 @@ import { issueScope, policyWorkItem } from "./security-work-item.ts";
 import { assistantPlan, type AssistantCatalogue, type AssistantItem } from "./workbench-routing.ts";
 
 export const assistanceRevision = "FOSS-ASSISTANT:1";
+// The installed pilot has an additional owner decision for free questions
+// and selected text. Never reinterpret a v1 approval as this permission.
+export const installedAssistanceRevision = "FOSS-ASSISTANT:2";
 const operations = ["model", "source-read", "tool-read"] as const;
 const service = "workbench-assistant";
 export type FossSession = {
-  revision: typeof assistanceRevision; purpose: "workbench"; service: typeof service;
+  revision: typeof assistanceRevision | typeof installedAssistanceRevision;
+  approval?: string; purpose: "workbench"; service: typeof service;
   actor: string; binding: string; session: string;
   item: Exclude<AssistantItem, { type: "draft" }> & { type: "issue" };
   deployment: "test" | "staging" | "production"; installation: string; registration: string;
@@ -58,7 +62,10 @@ export const fossSessionRevoked = (cfg: Config, session: string) => hasReceipt(c
 function currentScope(cfg: Config, s: FossSession) {
   const { item, actor, binding } = s;
   const root = registration(cfg, sessionKey(s.session));
-  if (s.revision !== assistanceRevision || s.purpose !== "workbench" || s.service !== service ||
+  const version = s.revision === installedAssistanceRevision
+    ? s.deployment !== "test" && typeof s.approval === "string" && /^[a-f0-9]{64}$/.test(s.approval)
+    : s.revision === assistanceRevision && s.approval === undefined;
+  if (!version || s.purpose !== "workbench" || s.service !== service ||
       !root || root.parent || root.owner !== actor || root.repo !== item.repo || root.issue !== item.number ||
       !owns(cfg, root, actor, binding) ||
       item.type !== "issue" || !validSource(item) || !validRevision(item.type, item.sourceRevision) ||
@@ -107,7 +114,7 @@ export function decideFossSession(snapshot: Config, reviewer: string, project: s
     kind: choice === "adopt" ? "approved" : "restricted", reason: choice === "adopt" ? "approved" : "revoked",
     operation: "control", actor, reviewer: actor, service: fingerprint(service), session: root.key,
     request, correlation: request, attempt: request, scope: fingerprint([project, member.revision]),
-    policy: fingerprint(assistanceRevision), evidence: fingerprint([actor, choice, descriptor]), descriptor,
+    policy: fingerprint(s.revision), evidence: fingerprint([actor, choice, descriptor]), descriptor,
   }, request, descriptor);
 }
 
@@ -178,7 +185,7 @@ export function checkAssistance(cfg: Config, host: FossAuthority | undefined, sc
   if (screen !== screeningBinding(s, facts)) denied.add("verification");
   const usage = fossUsage(cfg, s.session, r.request, r.payload.byteLength + (r.args?.byteLength ?? 0), s, now);
   if (!usage.available) denied.add("budget");
-  return { pin: { revision: assistanceRevision, binding }, screen, usage, session: s };
+  return { pin: { revision: s.revision, binding }, screen, usage, session: s };
 }
 
 export function assistanceView(s: FossSession, label: (id: string) => string) {

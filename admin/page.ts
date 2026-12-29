@@ -127,6 +127,7 @@ export function pageHtml(t: AdminText, login: string, csrf: string, lang: string
   <section id="system" class="drill" hidden>
     <div class="tiles">
       <section id="runner" class="tile"><h3>${h(t.runner)}</h3><div class="body"></div></section>
+      <section id="workbench-assistant" class="tile" hidden><h3>${h(t.assistantTitle)}</h3><div class="body"></div></section>
       <section id="capacity" class="tile"><h3>${h(t.capacity)}</h3><div class="body"></div></section>
       <section id="version" class="tile"><h3>${h(t.version)}</h3><div class="body"></div></section>
       <section id="runs" class="tile"><h3>${h(t.runs)}</h3><div class="body"></div></section>
@@ -371,6 +372,8 @@ dialog#drill::backdrop { background: var(--scrim, #1A1F2B73); }
 .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(320px, 1fr)); gap: 1px; }
 .tile { background: var(--tile); padding: 14px; min-width: 0; }
 .tile .banner { padding: 4px 0; }
+#workbench-assistant { overflow-wrap: anywhere; }
+#workbench-assistant .body > section { margin-top: 8px; }
 .repo-tiles { grid-template-columns: minmax(0, 2fr) minmax(320px, 1fr); }
 @media (max-width: 760px) { .repo-tiles { grid-template-columns: minmax(0, 1fr); } }
 .repo-item { padding: 8px 0; }
@@ -492,6 +495,29 @@ function renderRunner(s) {
   );
 }
 const staleTick = (r) => r.health === "running" && r.tickAt && Date.now() - Date.parse(r.tickAt) > Math.max(10 * 60000, 5 * r.pollSeconds * 1000);
+
+// Show only the service's aggregate counters, labels and known reason codes.
+function renderAssistant(a) {
+  const id = "workbench-assistant";
+  document.getElementById(id).hidden = !a;
+  if (!a) return fill(id);
+  const reason = code => T["assistantReason_" + code] ?? T.level_unknown;
+  const count = n => Number.isSafeInteger(n) && n >= 0 ? n.toLocaleString(LANG) : T.level_unknown;
+  fill(id,
+    el("div", {}, el("b", { class: a.enabled ? "ok" : "muted" }, a.enabled ? T.assistantOn : T.assistantOff),
+      !a.enabled && a.reason !== "off" ? " · " + reason(a.reason) : null),
+    a.held != null ? el("div", {}, T.assistantHeld + " · " + count(a.held)) : null,
+    a.rejected ? el("div", { class: "warn" }, T.assistantRejected + " · " + count(a.rejected)) : null,
+    a.lastError ? el("div", { class: "warn" }, T.assistantLast + " · " + reason(a.lastError)) : null,
+    a.models?.length ? el("section", {}, el("b", {}, T.assistantModels),
+      a.models.map(m => el("div", {}, el("code", {}, m.model), " · ", m.accountLabel))) : null,
+    a.usage?.length ? el("section", {}, el("b", {}, T.assistantUsage),
+      a.usage.map(u => el("div", {}, el("code", {}, u.model),
+        u.unknown && !u.input && !u.output ? null :
+          " · " + T.assistantInput + " " + count(u.input) + " · " + T.assistantOutput + " " + count(u.output),
+        u.unknown ? el("div", { class: "warn" }, T.assistantUnknown + " · " + count(u.unknown)) : null))) : null,
+  );
+}
 
 // Notizen der Veröffentlichungen kommen von GitHub und erscheinen nur als Text (textContent), nie als HTML.
 const openReleases = new Set();
@@ -2001,6 +2027,7 @@ function render(s) {
   keepFocus(() => {
     document.getElementById("error").hidden = true;
     renderBoard(s); renderStrips(s);
+    renderAssistant(s.assistant);
     renderCapacity(s); renderRunner(s); renderRepos(s); renderRepoList(s); renderRuns(s); renderVersion(s); renderState(s); renderUnassigned(s.health); renderRepoOptions(s);
     fillStatsControls(s);
   });

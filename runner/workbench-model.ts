@@ -14,7 +14,7 @@ export type ModelTool = "search" | "read";
 type Proposal = { name: "search"; query: string } | { name: "read"; resource: string };
 export type ModelResult = { text: string; proposal?: Proposal; usage?: { input?: number; output?: number } };
 export type ModelLimits = { maxRequestBytes: number; maxResponseBytes: number; maxOutputTokens: number; timeoutMs: number };
-type Failure = ModelRejection | "incomplete";
+type Failure = ModelRejection | "incomplete" | "spending";
 type Completed = { type: "completed"; result: ModelResult; receipt: string; providerRef?: string };
 type Terminal = Completed | { type: "cancelled" | "timeout" | "refused"; uncertain: boolean } |
   { type: "error"; reason: Exclude<Failure, "refused"> | "unavailable" | "denied" | "review" | "claimed"; uncertain: boolean };
@@ -53,6 +53,7 @@ export type ModelHost = Omit<ActionHost, "control" | "lineage" | "receive"> & {
 export type ModelProvider = {
   registration: NonNullable<ReturnType<AssistantCatalogue>>;
   limits: ModelLimits; tools: ModelTool[];
+  attribution?: { deploymentId: string; account: string };
   encode: (messages: Message[], tools: ModelTool[], response?: ModelInput["response"]) => string;
   send: (body: Uint8Array, tools: ModelTool[], signal: AbortSignal, text: (value: string) => void) =>
     Promise<{ result: ModelResult; providerRef?: string } | { error: Failure }>;
@@ -189,7 +190,9 @@ export function modelAdapter(resolve: () => ModelProvider | undefined) {
             received = reply.error === "refused" ? { type: "refused", uncertain } :
               { type: "error", reason: reply.error, uncertain };
             if (reply.error === "incomplete") throw Error("Unconfirmed");
-            return { response: reply.error };
+            // Preserve the v0.6.2 witness vocabulary. The private session
+            // records the actionable cap reason, never a remote error body.
+            return { response: reply.error === "spending" ? "provider" : reply.error };
           }
           const receipt = modelResultRef(record, reply.result, reply.providerRef);
           received = { type: "completed", ...reply, receipt };
@@ -213,5 +216,8 @@ export function modelAdapter(resolve: () => ModelProvider | undefined) {
   function limits() {
     try { return structuredClone(resolve()?.limits); } catch { return; }
   }
-  return { catalogue, limits, prepare, call };
+  function attribution() {
+    return structuredClone(resolve()?.attribution);
+  }
+  return { catalogue, limits, prepare, call, attribution };
 }

@@ -60,7 +60,14 @@ export function workspaceCommand(cfg: Config, args: string[], actor: string, cat
 
 if (import.meta.main) {
   try {
-    const result = workspaceCommand(loadConfig(), process.argv.slice(2), process.env.SUDO_USER || userInfo().username);
+    const cfg = loadConfig();
+    const result = workspaceCommand(cfg, process.argv.slice(2), process.env.SUDO_USER || userInfo().username);
+    if (process.argv[2] === "routes" && assistanceStatus(cfg).reason === "provider") {
+      const { assistantStatus } = await import("./workspace-installed.ts");
+      const status = await assistantStatus(cfg);
+      Object.assign(result, { assistance: status.enabled ? { mode: "live", reason: "live" } :
+        { mode: "unavailable", reason: status.reason } });
+    }
     console.log(JSON.stringify(result, null, 2));
   } catch (error) {
     // A malformed config can put private JSON excerpts in parse errors.

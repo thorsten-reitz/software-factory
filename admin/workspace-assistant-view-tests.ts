@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
+import { pageHtml, PAGE_JS } from "./page.ts";
+import { ADMIN_TEXT } from "./strings.ts";
 import { ASSISTANT_JS } from "./workspace-assistant-view.ts";
 
 // Drive the served script across document saves, panel disclosures and
@@ -243,6 +245,125 @@ const selectMode = (f: ReturnType<typeof fixture>, mode = "test") => {
   select.fire("change");
 };
 
+const choices = [
+  {id:"a".repeat(64),provider:"anthropic",model:"claude-haiku-5-5",destination:"messages",account:"Pilot"},
+  {id:"b".repeat(64),provider:"anthropic",model:"claude-haiku-4-5-20251001",destination:"messages",account:"Lab",
+    audience:["Lab team"], sources:["network/check.ts@abc"], decision:"Measure components",
+    limits:{...offer.limits,tokens:1234}},
+];
+const installed = {...offer, ...choices[0], mode:"live", offers:choices};
+test("#292 the operator sees aggregate reports and unknown usage, never private diagnostics", () => {
+  const script = PAGE_JS.match(/function renderAssistant\(a\) \{[\s\S]+?\n\}/)![0];
+  for (const lang of ["en","de"] as const) {
+    const labels = ADMIN_TEXT[lang], tile = {hidden:true,text:""};
+    const el = (_tag: string, _attrs: object, ...children: unknown[]) => children.flat().join("");
+    const show = new Function("T", "LANG", "document", "el", "fill", script + ";return renderAssistant;")(
+      labels, lang, {getElementById:() => tile}, el, (_id: string, ...children: unknown[]) => { tile.text = children.join(""); });
+    assert.match(pageHtml(labels,"operator","csrf",lang), /id="system"[^]*id="workbench-assistant"/);
+    show({enabled:true,reason:"ready",models:[{model:"test-one",accountLabel:"Pilot",credential:"PRIVATE"}],
+      usage:[{model:"test-one",input:41,output:23,unknown:0},{model:"test-two",input:0,output:0,unknown:1}],
+      held:5,rejected:2,lastError:"spending",prompt:"PRIVATE"});
+    assert.equal(tile.hidden,false);
+    assert.match(tile.text,/test-one.*Pilot.*test-one.*41.*23.*test-two/);
+    for (const text of [labels.assistantReason_spending, labels.assistantHeld + " · 5", labels.assistantRejected + " · 2",
+      labels.assistantUnknown + " · 1"]) assert.ok(tile.text.includes(text));
+    assert.doesNotMatch(tile.text,/PRIVATE|test-two.* 0/);
+    show({enabled:false,reason:"service",lastError:"PRIVATE"});
+    assert.ok(tile.text.includes(labels.assistantReason_service));
+    assert.doesNotMatch(tile.text,/PRIVATE|test-one/);
+    show(undefined);
+    assert.equal(tile.hidden,true);
+    assert.equal(tile.text,"");
+  }
+});
+
+for (const lang of ["en","de"]) {
+  test("#292 disclose only the selected offer and submit its opaque ID once (" + lang + ")", async () => {
+    const f = fixture(lang);
+    await f.show({live:installed});
+    selectMode(f,"live");
+    assert.match(f.get("notice").textContent, lang === "en" ? /customer.*confidential/ : /Kundendaten.*vertraulichen/);
+    f.prompt("Explain the missing check");
+    assert.equal(f.get("ask").disabled,true);
+    const choose = (value: string) => {
+      f.get("offer").value = value;
+      f.get("offer").fire("change");
+    };
+    choose("forged");
+    f.get("ask").fire("click");
+    assert.equal(f.requests.length,0);
+    choose(choices[1].id);
+    assert.equal(f.get("provider").textContent,"anthropic");
+    assert.equal(f.get("model").textContent,choices[1].model);
+    assert.equal(f.get("account").textContent,"Lab");
+    assert.equal(f.get("destination").textContent,"messages");
+    assert.equal(f.get("readers").textContent,"Lab team");
+    assert.equal(f.get("sources").textContent,"network/check.ts@abc");
+    assert.equal(f.get("included").textContent,"Measure components");
+    assert.match(f.get("remaining").textContent,/1234/);
+    assert.ok(f.get("scope").open);
+    choose(choices[0].id);
+    assert.equal(f.panel.find("included"),undefined);
+    assert.equal(f.get("account").textContent,"Pilot");
+    choose(choices[1].id);
+    const ask = f.get("ask");
+    ask.fire("click");
+    const header = () => new Headers(f.requests[0].options.headers).get("x-workbench-offer");
+    assert.equal(header(),choices[1].id);
+    assert.doesNotMatch(String(f.requests[0].options.body),/Lab|claude|messages|anthropic|offer|decision/);
+    // A stale choice cannot survive a changed list, select another route
+    // automatically, or submit the live prompt to the local shared preview.
+    await f.show({conflict:true,live:installed},412);
+    assert.equal(f.get("ask").disabled,true);
+    ask.fire("click");
+    assert.equal(f.requests.length,0);
+    assert.equal(f.get("prompt").value,"Explain the missing check");
+    f.get("refresh").fire("click");
+    await f.show({live:{...installed,offers:[choices[0]]}});
+    assert.equal(f.panel.find("offer"),undefined);
+    assert.equal(f.get("model").textContent,choices[0].model);
+    assert.equal(f.get("ask").disabled,false);
+    f.get("edit").fire("click");
+    assert.equal(header(),choices[0].id);
+    const requestId = f.command().requestId;
+    await f.show({live:{...installed,pending:{status:"ready",requestId,steps}}});
+    assert.deepEqual(f.command(),{action:"collect",requestId});
+    assert.equal(header(),null);
+    await f.show({live:installed,base:"base2"});
+    assert.equal(f.get("offer").value,"");
+    choose(choices[0].id);
+    selectMode(f,"local");
+    f.prompt("Local question");
+    f.get("ask").fire("click");
+    assert.equal(header(),null);
+    assert.match(f.requests[0].url,/^\/workspace\/assistant\?/);
+  });
+
+  test("#292 safe holds, service loss and provider spending limit preserve the draft (" + lang + ")", async () => {
+    const f = fixture(lang);
+    await f.show({live:{...installed,offers:[]}});
+    assert.equal(f.panel.find("mode"),undefined);
+    const engineering = {mode:"legacy",reason:"legacy"};
+    for (const reason of ["credential","service","registration","qualification","PRIVATE_DETAILS"]) {
+      f.get("refresh").fire("click");
+      await f.show({live:{mode:"unavailable",reason},routes:{local:true,engineering,assistance:{mode:"unavailable",reason}}});
+      assert.doesNotMatch(f.get("assistance").textContent,/PRIVATE_DETAILS/);
+      assert.match(f.get("engineering").textContent,/Legacy/);
+      assert.equal(f.panel.find("mode"),undefined);
+      assert.equal(f.editor.value,"roads, roads");
+      if (reason === "service") assert.match(f.get("assistance").textContent,/offline/);
+    }
+    for (const reason of ["scanner","credential-content","spending"]) {
+      f.get("refresh").fire("click");
+      await f.show({live:{...installed,pending:{status:"refused",reason,requestId:"held",steps:[]}}});
+      const warning = f.get("progress").children.at(-1)!.textContent;
+      assert.match(warning,reason === "spending" ? /spending limit|Ausgabenlimit/ : /credential|Credential|Zugangsdaten/);
+      assert.equal(f.editor.value,"roads, roads");
+      assert.equal(f.requests.length,0);
+    }
+  });
+}
+
 for (const lang of ["en", "de"]) {
   test("#231 inspect the selection, stream confirmed progress and collect one complete answer (" + lang + ")", async t => {
     t.mock.timers.enable({apis:["setTimeout"]});
@@ -447,6 +568,69 @@ const interrupted = {
   retry:[{...session.settings, id:"a", context:"Task\n<road> & route",reference:"transfer-a"},
     {...session.settings, id:"b", provider:"example", model:"roads/v2", effort:"high", context:"Task\nroads", reference:"transfer-b"}],
 };
+
+test("#292 a refusal on the second offer needs a fresh user choice and never retries automatically", async t => {
+  t.mock.timers.enable({apis:["setTimeout"]});
+  const f = fixture("en");
+  await f.show({live:installed});
+  selectMode(f,"live");
+  function pick(index: number) {
+    f.get("offer").value = choices[index].id;
+    f.get("offer").fire("change");
+  }
+  pick(1);
+  f.prompt("Check the endpoints");
+  f.get("ask").fire("click");
+  const requestId = f.command().requestId;
+  const chosen = {...installed,...choices[1],offers:undefined};
+  const pending = {...session,requestId,status:"running",canStop:true};
+  await f.show({live:{...chosen,pending}});
+  assert.equal(f.panel.find("offer"),undefined);
+  const stop = f.get("stop");
+  t.mock.timers.tick(1000);
+  await f.show({live:{...chosen,pending,remaining:{...offer.limits,tokens:819}}});
+  assert.match(f.get("remaining").textContent,/819\b/);
+  assert.equal(f.get("stop"),stop);
+  t.mock.timers.tick(1000);
+  await f.show({live:{...chosen,offers:choices,pending:{requestId,status:"refused",reason:"spending",steps}}});
+  assert.match(f.get("progress").children.at(-1)!.textContent,/spending limit/);
+  t.mock.timers.tick(5000);
+  f.prompt("Explain this separate rule");
+  assert.equal(f.get("ask").disabled,true);
+  assert.equal(f.requests.length,0);
+  pick(0);
+  assert.equal(f.get("ask").disabled,false);
+  f.get("ask").fire("click");
+  assert.notEqual(f.command().requestId,requestId);
+  assert.equal(new Headers(f.requests[0].options.headers).get("x-workbench-offer"),choices[0].id);
+});
+
+test("#292 changing an interrupted session discloses the payer and requires an explicit transfer decision", async () => {
+  const f = fixture("en");
+  const pending = {...interrupted,retry:interrupted.retry.map((option,index) => ({...option,...choices[index]}))};
+  const live = {...installed,pending};
+  await f.show({live});
+  selectMode(f,"live");
+  assert.equal(f.panel.find("offer"),undefined);
+  f.get("retrySetup").fire("click");
+  await f.show({live});
+  f.get("settings").value = choices[1].id;
+  f.get("settings").fire("change");
+  assert.match(f.get("settingDetails").textContent,/Destination messages.*Paying account Lab/);
+  assert.equal(f.get("newSession").disabled,true);
+  f.get("omit").fire("click");
+  f.get("newSession").fire("click");
+  assert.equal(new Headers(f.requests[0].options.headers).has("x-workbench-offer"),false);
+  assert.equal(f.command().transfer,false);
+  assert.equal(f.command().settings,choices[1].id);
+  const retry = {...pending,status:"retry",settings:pending.retry[1],retry:undefined};
+  await f.show({live:{...installed,...choices[1],pending:retry}});
+  assert.equal(f.panel.find("offer"),undefined);
+  assert.equal(f.panel.find("included"),undefined);
+  f.prompt("Independent question");
+  f.get("ask").fire("click");
+  assert.equal(new Headers(f.requests[0].options.headers).has("x-workbench-offer"),false);
+});
 
 for (const lang of ["de","en"]) {
   test("#232 withdraw a queued request and distinguish a send from confirmation (" + lang + ")", async t => {

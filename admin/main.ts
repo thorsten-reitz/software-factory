@@ -22,6 +22,7 @@ import { exportFailure, exportGitHub, exportHistory, sessionExport } from "./ses
 import { listPreviews, previewLink } from "../runner/previews.ts";
 import { executionStatus, manualImprovementAllowed } from "../runner/agent-gate.ts";
 import { REPO_NAME, isPaused, loadConfig, type Config } from "../runner/config.ts";
+import { assistantStatus, installedQueue } from "./workspace-installed.ts";
 import { redact } from "../runner/jobfiles.ts";
 import { configureGitHub, run } from "../runner/shell.ts";
 import { textLang } from "../runner/strings.ts";
@@ -870,7 +871,9 @@ export function createHandler(getConfig: (strict?: boolean) => Config, github = 
         (req.method === "GET" && ["/workspace/projects", "/workspace/item", "/workspace/work", "/workspace/action",
         "/workspace/security", "/workspace/history", "/workspace/answer/status"].includes(url.pathname)) ||
         (req.method === "POST" && ["/workspace/answer/preview", "/workspace/answer/confirm", "/workspace/limits", "/workspace/review", "/workspace/stop"].includes(url.pathname))) {
-      const result = await workspaceQuery(() => getConfig(true), req, url, readIssues, adminSecret, queue, loadPolicy);
+      const workspace = queue?.assistance || queue?.conversation || queue?.installed ? queue :
+        { ...await installedQueue(() => getConfig(true), req), ...queue };
+      const result = await workspaceQuery(() => getConfig(true), req, url, readIssues, adminSecret, workspace, loadPolicy);
       return json(result.status, result.body);
     }
     if (url.pathname === "/workspace/adoption") {
@@ -964,7 +967,7 @@ export function createHandler(getConfig: (strict?: boolean) => Config, github = 
           !!member?.memberships.length && rehearsalEnabled(cfg)), "text/html");
         case "/app.js": return text(200, PAGE_JS, "text/javascript");
         case "/app.css": return text(200, PAGE_CSS, "text/css");
-        case "/api/status": return json(200, await status(cfg, login));
+        case "/api/status": return json(200, { ...await status(cfg, login), assistant: await assistantStatus(cfg) });
         case "/api/log": {
           const repo = url.searchParams.get("repo") || undefined;
           if (repo && !cfg.repos.includes(repo)) return json(400, { error: "bad-repo" });

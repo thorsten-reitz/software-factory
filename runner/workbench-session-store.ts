@@ -4,6 +4,8 @@ import { lstatSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { appendReceipt, hasReceipt } from "./action-history.ts";
 import { regular } from "./archive-files.ts";
+import { sessionKey } from "./agent-limits.ts";
+import type { State } from "./workbench-session-plan.ts";
 import type { Config } from "./config.ts";
 import { fingerprint, syncDirectory } from "./security-action-storage.ts";
 import { canonicalJSON } from "./security-catalogue.ts";
@@ -27,7 +29,10 @@ function directory(path: string) {
 
 export function sessionStore<T>(cfg: Config, key: string) {
   check(cfg.dataDir && typeof key === "string" && !!key.trim());
-  const id = fingerprint([service, key]);
+  return byId<T>(cfg, fingerprint([service, key]));
+}
+
+function byId<T>(cfg: Config, id: string) {
   const root = join(cfg.dataDir, "workbench-sessions"), dir = join(root, id);
   const slot = (n: number) => slotKey(id, n);
   const file = (n: number) => join(dir, n + ".json");
@@ -82,4 +87,33 @@ export function sessionStore<T>(cfg: Config, key: string) {
     } catch { return false; }
   }
   return { read, append, slots, limit };
+}
+
+// Operator status only. Count each witnessed session head once, including
+// removed deployments. Do not expose any of its author, content or account.
+// Failure to verify a head makes the report unavailable, never a zero total.
+export function installedUsage(cfg: Config) {
+  const totals = new Map<string, { model: string; input: number; output: number; unknown: number }>();
+  const root = join(cfg.dataDir, "workbench-sessions");
+  for (const id of directory(root) ? readdirSync(root) : []) {
+    check(/^[a-f0-9]{64}$/.test(id));
+    const state = byId<State>(cfg, id).read()?.value;
+    if (!state?.attribution || !state?.session?.session) continue;
+    check(id === fingerprint([service, sessionKey(state.session.session)]));
+    const model = state.session.model;
+    const row = totals.get(model) ?? { model, input: 0, output: 0, unknown: 0 };
+    for (const step of state.steps) {
+      if ("id" in step.result) continue;
+      const usage = step.result.result.usage;
+      if (usage?.input === undefined || !usage.output) row.unknown++;
+      else {
+        row.input += usage.input;
+        row.output += usage.output;
+        check(Number.isSafeInteger(row.input) && Number.isSafeInteger(row.output));
+      }
+    }
+    if (state.pending?.intent.operation === "model" && (state.sent || state.status === "running")) row.unknown++;
+    totals.set(model, row);
+  }
+  return [...totals.values()].sort((a, b) => a.model.localeCompare(b.model));
 }

@@ -29,7 +29,7 @@ const issue = (repo: string, number: number): Issue => ({
   labels: [{ name: "factory" }], url: "https://github.com/" + repo + "/issues/" + number,
 });
 
-function installation(t: TestContext) {
+function installation(t: TestContext, previous: string) {
   const dataDir = mkdtempSync(join(tmpdir(), "sf-upgrade-")), path = join(dataDir, "config.json");
   const original = { dataDir, repos: [engine, profiles, strict], maxParallel: 1,
     admin: { domain, users: [operator], oauthClientId: "synthetic" },
@@ -49,7 +49,7 @@ function installation(t: TestContext) {
   });
 
   const commands: string[][] = [], launches: string[] = [];
-  let images = imageFixture("v0.6.0");
+  let images = imageFixture(previous);
   const empty = { totalCount: 0, nodes: [] };
   let container: { name: string; labels: Record<string, string>; startedAt: string } | undefined;
   (globalThis as any).Bun = {
@@ -88,7 +88,7 @@ function installation(t: TestContext) {
     writeFileSync(join(dataDir, "release.json"), JSON.stringify({ mode: "release", version, previous, commit }));
   };
   // These are fixture version labels. A real image or binary change requires staging.
-  release("v0.6.0");
+  release(previous);
   async function install(kind: "rollout" | "back", from: string, to: string, number: number) {
     const cfg = load();
     const request = await startAction(cfg, kind, operator, Date.now(), to);
@@ -141,8 +141,9 @@ async function pickUp(cfg: Config, number: number, readyAt: string) {
   return complete(cfg);
 }
 
-test("#233 drain, upgrade and compatible rollback preserve Legacy work without enrolling a project", async t => {
-  const { dataDir, configure, load, commands, launches, binding, install, images } = installation(t);
+for (const previous of ["v0.6.0", "v0.6.2"])
+test("#233 #292 drain, upgrade and roll back " + previous + " preserving Legacy without enrolling a project", async t => {
+  const { dataDir, configure, load, commands, launches, binding, install, images } = installation(t, previous);
   const cfg = load(), secret = adminSecret(cfg);
   const before = images();
   assert.equal(supervisedImages(before), undefined);
@@ -202,7 +203,7 @@ test("#233 drain, upgrade and compatible rollback preserve Legacy work without e
     assert.equal(commands.length, count, "No credential lookup, GitHub call or runtime for a mandatory job");
     assert.deepEqual(getState(fresh, strict, 99), {});
   }
-  await install("rollout", "v0.6.0", "v0.7.0", 8);
+  await install("rollout", previous, "v0.7.0", 8);
   assert.ok(supervisedImages(images()));
   assert.notEqual(images().installed.job.digest, before.installed.job.digest);
   await verify("off", 8, queued);
@@ -229,7 +230,7 @@ test("#233 drain, upgrade and compatible rollback preserve Legacy work without e
   assert.equal(legacyDowngrade(load(), strict, before), false);
   configure({ paused: { [strict]: { by: operator } } });
   assert.ok(legacyDowngrade(load(), strict, before));
-  await install("back", "v0.7.0", "v0.6.0", 9);
+  await install("back", "v0.7.0", previous, 9);
   assert.deepEqual(images(), before);
   assert.equal(supervisedImages(images()), undefined);
   assert.ok(legacyDowngrade(load(), strict, images()));

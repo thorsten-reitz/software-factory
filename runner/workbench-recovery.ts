@@ -15,6 +15,7 @@ export type Route = {
   id: string; settings: ContinuationSettings; authority: string; destination: string; audience: string;
 };
 export type Recovery = {
+  pickup?: string;
   resources: { id: string; label: string; identity: string }[]; tools: string[];
   routes: Route[];
   verify: (key: string, row: Update, cuts: string[]) => boolean;
@@ -25,6 +26,7 @@ export type Control = { requestId: string; reference: string } & (
   { action: "stop" | "resume" } | { action: "restrict"; limit: string } |
   { action: "retry"; settings: string; transfer: boolean });
 export type Retry = {
+  pickup?: string;
   route: string; parent: string; requestId: string; transfer: boolean; material?: string; sources: string[];
 };
 type Intent = {
@@ -134,6 +136,7 @@ export function ownerControls(cfg: Config, actor: string, recovery: Recovery, cu
       const option = project().retry.find(r => r.id === command.settings && r.reference === command.reference);
       if (!option || command.transfer && !option.context) return false;
       next.retry = { parent: value!.reference!, route: option.id, transfer: command.transfer,
+        ...(recovery.pickup && { pickup: recovery.pickup }),
         requestId: randomUUID(), sources: restrictions.filter(r => r.kind === "source").map(r => r.id),
         ...(command.transfer && { material: fingerprint(handover(change)) }) };
     } else {
