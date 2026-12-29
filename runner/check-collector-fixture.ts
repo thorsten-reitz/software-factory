@@ -11,7 +11,7 @@ import { actionFixture } from "./check-provider-fixture.ts";
 import { watchId, type CheckWatch } from "./check-scope.ts";
 import { loadConfig, type Config } from "./config.ts";
 
-export function installedFixture(t: TestContext, docs = false) {
+export function installedFixture(t: TestContext, docs = false, release?:string) {
   const f = checkBuildFixture(t,true,true);
   const { publication,origin,first } = f, { repo,repoId } = origin.issue;
   const pr = first.context.change.pr!, actor = "owner";
@@ -21,11 +21,15 @@ export function installedFixture(t: TestContext, docs = false) {
     app:{ appId:801,installationId:802,slug:"feature-review",keyRef:"feature-key" } } } });
   const cfg = loadConfig(path);
   const c = featureContext(cfg,{ actor,project:origin.project,repo })!;
+  const delivery = release ? c.deliveries.save(actor,c.revision,{
+    requestId:randomUUID(),base:0,reopen:false,name:"Road release",owner:actor,kind:"release",target:release,
+    criteria:[{id:randomUUID(),text:"Check the running roads service",human:true}],
+  },() => {}).delivery : f.delivery;
   const draft = randomUUID();
   const form = { ...roadForm,id:"PROJ-" + origin.specification.work,
     ...(docs && { title:"Fix README typo",scope:"Correct the guide" }) };
   const row = c.store.save({ id:draft,at:Date.now(),date:"2026-01-01",path:origin.specification.path,
-    base:pr.base,form,delivery:f.delivery.id },0)!;
+    base:pr.base,form,delivery:delivery.id },0)!;
   const assess = (paths: string[]) => changeRequirements(c,row,
     { repo,repoId,head:pr.base,branch:"main",language:"en",index:"",specs:{},issues:[],label:cfg.label },
     { secret:"synthetic",diff:{ base:pr.base,head:pr.head,complete:true,paths } })!;

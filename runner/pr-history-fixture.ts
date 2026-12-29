@@ -9,8 +9,8 @@ import { reviewFixture } from "./pr-reviews-fixture.ts";
 
 // The very same response map drives the ordinary runner and the existing
 // PR reader. Restart by reopening config and all stores on each operation.
-export function historyFixture(t: TestContext) {
-  const f = installedFixture(t);
+export function historyFixture(t: TestContext, release?:string) {
+  const f = installedFixture(t,false,release);
   const { cfg,id,watch,ci,target,path } = f;
   const { change } = checkScope(cfg,id)!;
   const reviews = reviewFixture(change), merge = mergeFixture(change);

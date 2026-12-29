@@ -4,6 +4,10 @@ import { randomUUID } from "node:crypto";
 import { renameSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { regular } from "./archive-files.ts";
+import { installedPipelineReaders } from "./artefact-channel.ts";
+import type { PipelineReaders } from "./artefact-contract.ts";
+import { observeArtefacts } from "./artefact-observations.ts";
+import { loadArtefacts, saveArtefacts } from "./artefact-store.ts";
 import { withCheckGitHub } from "./check-github.ts";
 import { readActionChecks, type CheckGet } from "./check-provider.ts";
 import { checkScope, registeredChecks, watchId, type CheckScope } from "./check-scope.ts";
@@ -30,14 +34,15 @@ function mark(s: CheckScope, value: object) {
   renameSync(tmp,path);
   syncDirectory(s.cfg.dataDir);
 }
-function fresh(s: CheckScope, version: number, history?: number) {
+function freshUntil(s: CheckScope, version: number, history?: number, artefacts?: number) {
   try {
     const row = JSON.parse(regular(marker(s),1024,true).data.toString("utf8"));
-    const age = Date.now() - row.at;
+    const now = Date.now(), until = row.at + Math.max(120000,3 * s.cfg.pollSeconds * 1000);
     return row.binding === s.binding && row.version === version &&
-      (history === undefined || row.history === history) && Number.isSafeInteger(row.at) &&
-      age >= 0 && age <= Math.max(120000,3 * s.cfg.pollSeconds * 1000);
-  } catch { return false; }
+      (history === undefined || row.history === history) && (artefacts === undefined || row.artefacts === artefacts) &&
+      Number.isSafeInteger(row.at) &&
+      row.at <= now && now < until ? until : 0;
+  } catch { return 0; }
 }
 
 // Keep the provider attempt across policy edits, reordered matrices and
@@ -56,7 +61,7 @@ function pinned(s: CheckScope, previous?: State) {
 function view(s: CheckScope, supplied?: Batch): PrSnapshot {
   const { change, watch:{ execution,origin }, requirements, builder, effect, local } = s;
   const last = supplied ? undefined : store(s).read();
-  const data = supplied ?? (last?.value.binding === s.binding && fresh(s,last.version) ? last.value.batch : undefined);
+  const data = supplied ?? (last?.value.binding === s.binding && freshUntil(s,last.version) ? last.value.batch : undefined);
   const ci = (data?.ci ?? pinned(s,last?.value)).map((item,i) => ({
     name:item.name, check:item.check, type:item.type, id:item.id, steps:s.expected[i].steps,
   }));
@@ -77,13 +82,22 @@ function source(cfg: Config, id: string, scope: CheckScope, supplied?: Batch): P
   }
   return {
     actor, load:() => currentConfig(cfg), decide:() => undefined,
+    artefacts(login) {
+      if (!watch.pipeline || !watch.history || !granted(login)) return;
+      const now = checkScope(cfg,id);
+      if (now?.binding !== binding) return;
+      return loadArtefacts(now,this,login,version => {
+        const current = store(now).read();
+        return current ? freshUntil(now,current.version,undefined,version) : 0;
+      });
+    },
     history(login) {
       if (!watch.history) return;
       const now = checkScope(cfg,id);
       if (now?.binding !== binding || !now.watch.history || !granted(login)) return;
       return loadHistory(now,this,login,version => {
         const current = store(now).read();
-        return !!current && fresh(now,current.version,version);
+        return !!current && !!freshUntil(now,current.version,version);
       });
     },
     read() {
@@ -120,7 +134,7 @@ export function installedTransitionHost(cfg: Config, repoId: string, pr: number)
   } catch { return; }
 }
 
-async function refresh(cfg: Config, id: string) {
+async function refresh(cfg: Config, id: string, readers?:PipelineReaders) {
   const s = checkScope(cfg,id);
   if (!s) return "unavailable";
   const { change, provider, ttlMs, watch:{ origin:{ issue:{ repo,repoId } } } } = s;
@@ -128,8 +142,13 @@ async function refresh(cfg: Config, id: string) {
   const expected = pinned(s,before?.value);
   const current = () => checkScope(cfg,id)?.binding === s.binding;
   const checks = (get: CheckGet) => readActionChecks(change,expected,get,ttlMs);
-  const collect = async (get: CheckGet) => s.watch.history ? observeHistory(s,get,checks) :
-    { batch:await checks(get),history:undefined };
+  const collect = async (get: CheckGet) => {
+    if (!s.watch.history) return { batch:await checks(get),history:undefined,artefacts:undefined };
+    const result = await observeHistory(s,get,checks);
+    const artefacts = s.watch.pipeline && current() ?
+      await observeArtefacts(s,result.history.merge,get,provider === "github-actions" ? installedPipelineReaders() : readers) : undefined;
+    return { ...result,artefacts };
+  };
   mark(s,{});
   let observations: Awaited<ReturnType<typeof collect>>;
   if (provider === "recorded-actions") {
@@ -164,13 +183,16 @@ async function refresh(cfg: Config, id: string) {
   if (result === "held" || !current() || journal.read()?.version !== version) return "unavailable";
   const saved = history && saveHistory(s,receiver,history);
   if (history && (!saved || !current())) return "unavailable";
-  mark(s,{ binding:s.binding,version,history:saved,at:Date.now() });
+  const artefacts = observations.artefacts && saveArtefacts(s,observations.artefacts);
+  if (observations.artefacts && (!artefacts || !current())) return "unavailable";
+  mark(s,{ binding:s.binding,version,history:saved,artefacts,at:Date.now() });
+  if (s.watch.pipeline && (!history || history.merge.state === "merged" && !artefacts)) return "unavailable";
   if (history?.merge.state === "unavailable" || history?.reviews.status === "unavailable") return "unavailable";
   return batch.unavailable.length ? "unavailable" : result;
 }
 
 const active = new Set<string>();
-export async function pollOriginalChecks(cfg: Config) {
+export async function pollOriginalChecks(cfg: Config, readers?:PipelineReaders) {
   if (active.has(cfg.dataDir)) return "busy";
   active.add(cfg.dataDir);
   try {
@@ -179,7 +201,7 @@ export async function pollOriginalChecks(cfg: Config) {
     let status = "ready";
     for (const id of registry.watches.keys()) {
       try {
-        const result = await refresh(cfg,id);
+        const result = await refresh(cfg,id,readers);
         if (result === "unavailable" || result === "conflict") status = result;
       } catch { status = "unavailable"; }
     }

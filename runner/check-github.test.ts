@@ -1,6 +1,8 @@
 import assert from "node:assert/strict";
 import { generateKeyPairSync } from "node:crypto";
 import { test, type TestContext } from "node:test";
+import { readPipeline } from "./artefact-github.ts";
+import { pipelineFixture } from "./artefact-github-fixture.ts";
 import { withCheckGitHub } from "./check-github.ts";
 import { readActionChecks, type CheckGet } from "./check-provider.ts";
 import { actionFixture } from "./check-provider-fixture.ts";
@@ -109,4 +111,23 @@ test("#281 stop consuming oversized responses before decoding or parsing them", 
   await assert.rejects(collect(get => get(path)));
   assert.ok(cancelled);
   assert.equal(state.revoked, 1);
+});
+
+test("#284 only the reviewed repository's pipeline and tag metadata are readable", async t => {
+  const { collect,base,responses,state,target } = fixture(t);
+  const subject = { repo:target.full_name,repoId:target.node_id,commit:"a".repeat(40),branch:"main",
+    mergedAt:Date.now()-2000,workflowId:52,path:".github/workflows/build.yml",name:"roads.zip",tag:"v2",target:"roads" };
+  const f = pipelineFixture(subject);
+  for (const [key,data] of f.responses) responses.set(key,data);
+  const result = await collect(get => readPipeline(get,subject));
+  assert.deepEqual(result,{ build:f.build,release:f.publication });
+  const before = [...state.paths];
+  await collect(async get => {
+    for (const path of ["/actions/artifacts/23/zip","/actions/runs/1/logs","/releases/assets/812",
+        "/releases/tags/../notes","/git/ref/tags/v2?token=1","/releases/2/assets?per_page=100&page=999",
+        "/actions/runs/1/artifacts?per_page=100&page=1&more=1"])
+      await assert.rejects(get(base + path));
+  });
+  assert.deepEqual(state.paths,before);
+  assert.equal(state.tokens,state.revoked);
 });

@@ -10,12 +10,14 @@ import { permittedDecision, prSnapshot, type PrSource } from "./pr-source.ts";
 import { fingerprint } from "./security-action-storage.ts";
 import { engineeringReadable } from "./supervised-pickup.ts";
 import type { WatchCoverage } from "./transition-policy.ts";
+import type { ArtefactView } from "./artefact-contract.ts";
 
 export type PrLocator = {
   repo: string; pr: number; sourceId: string; head: string; issue?: number; project?: string;
   repoId?: string; issueId?: string; generation?: string; revision?: string;
 };
 export type PrEvidence = {
+  artefacts?: ArtefactView;
   coverage?: WatchCoverage;
   history?: ReturnType<typeof historyView>;
   route: "recording" | "legacy" | "supervised"; tested: boolean; review: boolean;
@@ -151,6 +153,13 @@ export function readPrEvidence(source: PrSource, login: string, target: PrLocato
     }
     const history = !restricted && source.history?.(member.login);
     const coverage = !restricted && source.coverage?.(member.login);
+    const artefacts = history && history.confirmed && source.artefacts?.(member.login)?.view;
+    if (coverage && artefacts) {
+      coverage.package = coverage.release = "observation-only";
+      if (artefacts.environments.some(e => e.at)) coverage.deploy = "observation-only";
+      if (artefacts.environments.some(e => e.attempts.some(a => a.operation === "rollback")))
+        coverage.rollback = "observation-only";
+    }
     if (!source.permitted(member.login, change) || history && scope(source,login,target)?.pin !== state.pin) return;
     const root = "https://github.com/" + pr.repo;
     return { route: origin.route, tested, review, next: nextActor(checks, tested, restricted),
@@ -158,7 +167,8 @@ export function readPrEvidence(source: PrSource, login: string, target: PrLocato
       issueUrl: root + "/issues/" + origin.issue.number, prUrl: root + "/pull/" + pr.number,
       specificationUrl: root + "/blob/" + origin.specification.commit + "/" + origin.specification.path,
       ...(change.delivery && { delivery: change.delivery }), checks, gates, restricted,
-      ...(history && { history:historyView(history) }),...(coverage && { coverage }) };
+      ...(history && { history:historyView(history) }),...(coverage && { coverage }),
+      ...(artefacts && { artefacts }) };
   } catch { return; }
 }
 

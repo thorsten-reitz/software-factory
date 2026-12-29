@@ -13,6 +13,8 @@ import { supervisedImages, type ImageSet } from "./supervised-compatibility.ts";
 import { openedRun, privateDirectory, privateJson, releaseStatus, requireRelease, verifiedCalls } from "./workbench-release.ts";
 import { prompts, type PilotReview } from "./workbench-release-pilot.ts";
 
+export { rehearsalArtefacts } from "./artefact-readers.ts";
+
 function turns(calls: ReturnType<typeof verifiedCalls>, reviews: PilotReview[], pins: string[]) {
   requireRelease(pins.length === prompts.length && reviews.length === prompts.length);
   const runs = [...new Set(calls.map(c => c.run))];
