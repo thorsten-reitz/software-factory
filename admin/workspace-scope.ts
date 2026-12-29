@@ -392,11 +392,13 @@ export async function workspaceQuery(currentConfig: () => Config, req: Request, 
         }));
     }
     const project = param("project"), repo = param("repo"), revision = param("revision");
-    if (url.pathname === "/workspace/perspectives") {
+    if (url.pathname === "/workspace/perspectives" || url.pathname === "/workspace/scenario") {
       const ref = param("ref");
-      if (!revision || !ref || url.searchParams.size !== 2) throw new ScopeError("not-found");
+      const guided = url.pathname === "/workspace/scenario", finding = param("finding");
+      if (!revision || !ref || url.searchParams.size !== (guided ? 3 : 2) ||
+          guided && (!finding || !/^[a-f0-9]{64}$/.test(finding))) throw new ScopeError("not-found");
       return await perspectiveRequest(currentConfig,req,secret,queue ?? {},revision,ref,
-        () => reader.work(secret,revision,queue,ref));
+        () => reader.work(secret,revision,queue,ref),finding);
     }
     if (url.pathname === "/workspace/history") {
       const ref = param("ref"), stamp = param("stamp"), scope = param("scope");

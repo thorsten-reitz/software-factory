@@ -110,11 +110,15 @@ function tab(initial = "https://factory.example.org/workspace", saved: unknown =
   const requests: ((r: Response) => void)[] = [];
   const urls: string[] = [];
   const decisions: RequestInit[] = [];
+  const scenarios: RequestInit[] = [];
   const documents: RequestInit[] = [];
   const fetch = (url: string, init: RequestInit = {}) => {
     urls.push(url);
     if (url === "/workspace/session") return Promise.resolve(Response.json(identity));
-    if (url.startsWith("/workspace/perspectives?")) {
+    if (url.startsWith("/workspace/scenario?")) {
+      assert.match(url, /^\/workspace\/scenario\?revision=v1&ref=[a-zA-Z0-9_-]+&finding=[a-f0-9]{64}$/);
+      scenarios.push(init);
+    } else if (url.startsWith("/workspace/perspectives?")) {
       assert.match(url, /^\/workspace\/perspectives\?revision=v1&ref=[a-zA-Z0-9_-]+$/);
     } else if (url.startsWith("/workspace/document?")) {
       assert.match(url, /^\/workspace\/document\?revision=v1&ref=[a-zA-Z0-9_-]+&scope=alice-v1(?:&version=\d+)?$/);
@@ -143,7 +147,7 @@ function tab(initial = "https://factory.example.org/workspace", saved: unknown =
   );
   return {
     get, requests, urls, history, location, projects, decisions, copied: () => clipboard, state: () => ({ active, y, restarts }),
-    back: history.back, preferenceCalls, documents, assigned,
+    back: history.back, preferenceCalls, documents, assigned, scenarios,
     follow(link: Node) {
       const event = new Event("click", {cancelable:true});
       Object.defineProperty(event, "target", { value:link });
@@ -417,6 +421,57 @@ test("#215 a scoped review reloads after an interrupted save and clears the find
   assert.equal(panel.querySelectorAll("a").length,0);
   assert.equal(w.decisions.length,0);
   assert.equal(w.urls.filter(s => s.startsWith("/workspace/perspectives?")).length,5);
+});
+
+test("#216 refresh and interrupted saves reconcile the note only for this exact scenario",async t => {
+  let now = Date.now();
+  t.mock.method(Date,"now",() => now);
+  const url = "https://factory.example.org/workspace?item=" + b.ref + "#review/scenario/" + "9".repeat(64);
+  const w = tab(url), panel = w.get("detail");
+  const control = (key:string) => panel.querySelectorAll("[data-action]").find(n => n.dataset.action === key)!;
+  const head = "a".repeat(40), base = "b".repeat(40);
+  const item = { ...first,type:"pr",url:"https://github.com/org/shared/pull/8",sourceRevision:head };
+  const review = { head,base,state:"available",applicability:[],preferences:{ selected:["ui-ux"],dismissed:[] },findings:[] };
+  const scenario = {
+    id:"crossing",criterion:"AC-2",versions:{input:"one",expected:"two",previous:base,proposed:head},
+    preconditions:["Load sample"],steps:["Compare"],ux:{},binding:"initial",version:"v1",canRecord:true,
+    preview:{state:"expired"},token:"csrf",rows:[{id:"bridge",name:"Bridge",mismatch:true}],
+  };
+  const show = (edits = {}) => w.show([],{selection:{...selection,item,source:"github",review:{
+    ...review,scenario:{...scenario,...edits},
+  }}});
+  await show();
+  const observation = {record:"bridge",result:"mismatch",note:"This is a private draft."};
+  for (const [field,value] of Object.entries(observation)) {
+    const input = control("observation-" + field);
+    input.value = value;
+    input.fire("input");
+  }
+  const refresh = () => { now += 300_000; w.event("validated"); };
+  refresh();
+  await show();
+  assert.equal(control("observation-note").value,observation.note);
+  assert.doesNotMatch(JSON.stringify(w.history.state),/bridge|private draft|csrf/);
+  panel.querySelector("form").fire("submit");
+  const write = w.scenarios.at(-1)!;
+  assert.deepEqual(JSON.parse(String(write.body)),{binding:"initial",observation:{version:"v1",...observation}});
+  await w.fail(503);
+  assert.match(panel.querySelector("h1").textContent,/interrupted/);
+  panel.querySelectorAll("button").find(b => b.textContent === "Try again")!.fire("click");
+  const stored = {...observation,actor:"alice",at:now};
+  await show({observation:stored,version:"v2"});
+  assert.equal(panel.querySelector(".scenario-saved").dataset.result,"mismatch");
+  assert.equal(w.scenarios.filter(s => s.method === "POST").length,1);
+  control("observation-note").value = "A later edit.";
+  control("observation-note").fire("input");
+  refresh();
+  await show({observation:{...stored,note:"New in the other tab"},version:"v3"});
+  assert.equal(control("observation-note").value,"A later edit.");
+  assert.ok(panel.querySelector(".scenario-conflict"));
+  refresh();
+  await show({binding:"different"});
+  assert.equal(control("observation-note").value,"");
+  assert.equal(w.decisions.length,0);
 });
 
 test("#250 PR evidence follows only the current authorised head, preserves focus and leaves no links on expiry", async t => {
