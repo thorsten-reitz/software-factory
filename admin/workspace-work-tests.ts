@@ -460,7 +460,8 @@ test("#282 retained PR history distinguishes the merged commit and preserves dec
       { login:"alice",head,base,verdict:"approved",state:"current",at }],
     renewals:[{ login:"alice",reason:"scope" }],
   };
-  const evidence = { project:"b",route:"supervised",pr:9,head,base,merge,prUrl:url,checks:[],gates:{},history };
+  const evidence = { project:"b",route:"supervised",pr:9,head,base,merge,prUrl:url,
+    checks:[{kind:"effect",control:"publication",result:"success",required:true}],gates:{},history };
   const item = { ...first,key:"org/shared/pr/9",number:9,url,contexts:[b],type:"pr",sourceRevision:head,
     group:"history",reason:"merged",actor:"none" };
   async function show(change = {}, reason = "merged", lang = "en") {
@@ -474,7 +475,7 @@ test("#282 retained PR history distinguishes the merged commit and preserves dec
   assert.equal(p.querySelector(".pr-proof").textContent,"Merged");
   const text = ["p","span","strong","code"].flatMap(s => p.querySelectorAll(s).map(n => n.textContent)).join(" ");
   for (const s of [commit,merge,old,"main","Packaging · Unknown","Deployment · Unknown","Publication · Unknown",
-      "Synthetic merge for CI","Resulting commit","alice · Approved · Dismissed","bob","Review scope changed",
+      "PR publication","Synthetic merge for CI","Resulting commit","alice · Approved · Dismissed","bob","Review scope changed",
       "Policy changed","independent · Rework requested","independent · Accepted"]) assert.ok(text.includes(s),s);
   assert.doesNotMatch(text,/Merge blocked|Release blocked|Review on hold|Review needed|before deciding/);
   assert.equal(p.querySelectorAll("button").length,0);
@@ -486,6 +487,7 @@ test("#282 retained PR history distinguishes the merged commit and preserves dec
   assert.equal(await show({},"closed"),undefined);
   const closed = await show({ landed:undefined,state:"closed" },"closed","de");
   assert.equal(closed.querySelector(".pr-proof").textContent,"Ohne Merge geschlossen");
+  assert.ok(closed.querySelectorAll("span").some(n => n.textContent === "PR-Veröffentlichung"));
   const unavailable = await show({ state:"unavailable",status:"unavailable",landed:{ ...landed,strategy:"linear" } });
   assert.ok(unavailable.querySelectorAll("p").some(n => /Review history unavailable/.test(n.textContent)));
   assert.ok(unavailable.querySelectorAll("p").some(n => /Linear history/.test(n.textContent)));
