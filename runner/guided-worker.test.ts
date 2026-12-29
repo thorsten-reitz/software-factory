@@ -6,6 +6,8 @@ import { test, type TestContext } from "node:test";
 import { guidedFixture } from "./guided-fixture.ts";
 import { guidedEffortScope, guidedPreview, guidedStores, permissions, requestGuided } from "./guided-state.ts";
 import { guidedTick } from "./guided-worker.ts";
+import { readRehearsal, redactedRehearsal, rehearsalReceipt } from "./rehearsal-evidence.ts";
+import { rehearsalFixture } from "./rehearsal-evidence-fixture.ts";
 import { controllerSnapshot, recordRehearsal, visibleRehearsal } from "./rehearsal-record.ts";
 import { stagingLocal } from "./staging-local.ts";
 import { stagingFixture } from "./staging-fixture.ts";
@@ -38,6 +40,42 @@ function setup(t:TestContext) {
   };
   return {f,request,send,guide,stage,start,get run() {return run;},again:() => run = f.again()};
 }
+
+test("#288 historical repeated edit choices stay failed and the diagnosis requires trusted evidence",() => {
+  for (const accepted of [0,2]) {
+    const s = rehearsalFixture();
+    const facts = s.observations.assistant!.facts!;
+    facts.accepted = accepted;
+    facts.rejected = 2-accepted;
+    const refresh = () => {
+      for (const id of ["grants","assistant"] as const) {
+        const row = s.observations[id]!;
+        const {receipt,pin} = rehearsalReceipt(s,id,row.at,row.expiresAt,"observed",row.facts);
+        s.pins[id] = pin;
+        Object.assign(s.observations,{[id]:receipt});
+      }
+    };
+    const assistant = () => readRehearsal(s).steps.find(row => row.id === "assistant")!;
+    refresh();
+    assert.equal(assistant().reason,"failed"); // Unguided #286 record
+    s.guidance = {provider:"synthetic",model:"recording",maxCalls:16,maxCostCents:0,
+      assistant:"recording-assistant",publisher:"recording-publisher",observer:"recording-observer"};
+    refresh();
+    const step = assistant();
+    assert.equal(step.state,"failed");
+    assert.equal(step.reason,"edit-mix");
+    assert.equal(step.reference,s.pins.assistant);
+    assert.equal(step.details,undefined);
+    assert.doesNotMatch(JSON.stringify(redactedRehearsal(readRehearsal(s))),/edit-mix|accepted|rejected/);
+    s.grants[0].allowed = false;
+    assert.equal(assistant().state,"denied");
+    s.grants[0].allowed = true;
+    facts.writes = 1;
+    assert.equal(assistant().state,"unknown");
+    refresh();
+    assert.equal(assistant().reason,"failed");
+  }
+});
 
 test("#288 two consecutive unattended recordings resume with a second identity and retain pending live checks",async t => {
   const test = setup(t), {f,request,send,guide,stage} = test;
@@ -74,10 +112,17 @@ test("#288 two consecutive unattended recordings resume with a second identity a
     assert.equal(existsSync(join(f.root,run,"instance")),false);
     assert.ok(owner.guided.reviews.every((r:{citations:unknown[]}) => r.citations.length));
     assert.equal(owner.guided.reviews.length,4);
-    const choices = ["accept","reject"];
+    const choices = repeat ? ["reject","accept"] : ["accept","reject"];
     await send("decide",{choices},"owner",403);
     await send("choose",{edit:0,choice:choices[0]},"author");
-    assert.equal((await request("author")).guided.draft[0],"accept");
+    await send("choose",{edit:1,choice:choices[0]},"author");
+    const {requests} = guidedStores(f.cfg,run), before = requests.read();
+    await send("decide",{choices:[choices[0],choices[0]]},"author",400);
+    await guide();
+    assert.deepEqual(requests.read(),before);
+    const reopened = await request("author");
+    assert.equal(reopened.guided.status,"review");
+    assert.deepEqual(reopened.guided.draft,{0:choices[0],1:choices[0]});
     await send("choose",{edit:1,choice:choices[1]},"author");
     await send("decide",{choices},"author");
     await guide();

@@ -122,19 +122,33 @@ export function guidedPreview(cfg:Config,v:Rehearsal) {
   if (status === "review" && v.review) operations.push("choose","decide");
   if (["approve","pending","running","uncertain"].includes(status) && !st?.stoppedAt && v.staging.operator)
     operations.push("cancel");
-  const task:StepId = status === "approve" ? "grants" : status === "review" ? "domain" :
+  // An evidence source and the person who can act on the run may differ.
+  // Derive assignments from the current authorised record, never demo logins.
+  const assigned = (id:StepId) => v.record.steps.find(s => s.id === id)!.actor;
+  const actors = {operator:assigned("upgrade"),owner:assigned("grants"),reviewer:assigned("domain"),
+    consultant:assigned("browser")};
+  const roles = [
+    ...v.staging.operator ? ["operator"] : [], ...v.owner ? ["owner"] : [],
+    ...v.review ? ["reviewer"] : [], ...v.editor && actors.consultant.toLowerCase() === v.who ? ["consultant"] : [],
+  ];
+  const task:StepId = status === "approve" ? "grants" : status === "review" ? "assistant" :
     status === "cleanup" ? "recovery" : "upgrade";
-  const actor = v.record.steps.find(s => s.id === task)!.actor;
-  const attention = !["running","pending","complete","cancelled"].includes(status);
-  const tasks = attention && (task === "domain" ? v.review : task === "grants" ? v.owner : v.staging.operator) ? [task] : [];
+  const role = status === "approve" ? "owner" : status === "review" ? "reviewer" : "operator";
+  const actor = actors[role];
+  const failure = v.record.steps.find(s => s.state === "failed");
+  const editMix = failure?.reason === "edit-mix" && status === "failed";
+  const attention = !["running","pending","complete","cancelled"].includes(status) && !editMix;
+  const tasks = attention && roles.includes(role) ? [task] : [];
+  const phase = i?.decision ? "saving" : w?.claim && !w.result ? "exercise" : w?.result ? "retire" : "install";
   const revision = fingerprint([run,v.overview.version,p?.scope,request?.version,status === "running" ? null : work?.version,status,v.who]);
-  return {status,actor,task,tasks,revision,missing,operations,removed,
+  return {status,actor,task,tasks,revision,missing,operations,removed,role,roles,actors,phase,
+    failedCheck:status === "failed" ? failure?.id : undefined,
     confirmation:operations.length ? fingerprint([revision,operations]) : undefined,
     plan:p && {...p.g,repo:p.source.repo,expiresAt:p.expiresAt,limit:p.profile.maxMinutes,
       stagingCost:p.profile.maxCostCents,boundary:p.profile.boundary},
     reviews:status === "review" && w?.result ? reviewDetails(w.result.turns.assistant) : undefined,
     draft:status === "review" && v.review ? i?.draft : undefined,
-    decisions:completed ? i?.decision?.choices : undefined,
+    decisions:completed || editMix ? i?.decision?.choices : undefined,
     legacy:completed && w?.result ? {issue:w.result.turns.issue,pr:w.result.turns.legacy.pr,head:w.result.turns.legacy.head,
       linked:w.result.transfer.handover.issue} : undefined,
   };
@@ -151,7 +165,7 @@ export function requestGuided(cfg:Config,v:Rehearsal,body:Record<string,unknown>
       op === "request" && body.rollback !== true ||
       op === "choose" && (edit !== 0 && edit !== 1 || choice !== "accept" && choice !== "reject") ||
       op === "decide" && (!Array.isArray(choices) || choices.length !== 2 ||
-        !choices.every(c => c === "accept" || c === "reject"))) return 400;
+        !choices.includes("accept") || !choices.includes("reject"))) return 400;
   const preview = guidedPreview(cfg,v), p = guidedPlan(cfg,v);
   if (!p || !preview || !preview.operations.includes(op)) return 403;
   if (confirmation !== preview.confirmation) return 412;

@@ -1,5 +1,5 @@
 import { STAGING_CSS, STAGING_JS } from "./workspace-staging-view.ts";
-import { GUIDED_EFFORT_JS } from "./workspace-guided-effort.ts";
+import { GUIDED_EFFORT_JS, GUIDED_EFFORT_CSS } from "./workspace-guided-effort.ts";
 import { GUIDED_CSS, GUIDED_JS } from "./workspace-guided-view.ts";
 
 export const REHEARSAL_CSS = `
@@ -23,6 +23,7 @@ export const REHEARSAL_CSS = `
   border:1px solid var(--muted); font:inherit}
 ${STAGING_CSS}
 ${GUIDED_CSS}
+${GUIDED_EFFORT_CSS}
 `;
 
 export const REHEARSAL_JS = String.raw`
@@ -49,6 +50,8 @@ export const REHEARSAL_JS = String.raw`
   };
 ${GUIDED_EFFORT_JS}
   const why = {
+    "edit-mix":l("This exercise required one accepted edit and one rejected edit.",
+      "Diese Probe erforderte eine angenommene und eine abgelehnte Änderung."),
     recording:l("Recorded check only","Nur aufgezeichnete Prüfung"), verified:l("Original verified","Original bestätigt"),
     incomplete:l("Await the missing checks.","Fehlende Prüfungen abwarten."),
     denied:l("Check the refusal and obtain fresh authorisation.","Ablehnung prüfen und neue Freigabe einholen."),
@@ -129,9 +132,7 @@ ${GUIDED_EFFORT_JS}
     url.hash = run ? "rehearsal-"+run : "";
     history.replaceState(history.state,"",url);
   }
-  const openRun = row => button(join(row.name,row.target,row.candidate.slice(0,10),row.recording && recording,
-    row.guided && guidedStatus[row.guided],
-    row.guided && !row.tasks.length && !["running","complete","pending","cancelled"].includes(row.guided) && row.actor,
+  const openRun = row => row.guided ? guidedItem(row) : button(join(row.name,row.target,row.candidate.slice(0,10),row.recording && recording,
     row.tasks.length ? l("For you","Für dich")+" · "+row.tasks.map(k => names[k]).join(", ") :
       row.next && join(names[row.next.id],row.next.actor)),"open",() => load(row.run));
   async function directory(project,delivery) {
@@ -171,13 +172,73 @@ ${GUIDED_EFFORT_JS}
   let currentList;
 ${STAGING_JS}
 ${GUIDED_JS}
+  // Keep the task, evidence and personal time separate. All three use the
+  // same authorised snapshot and the same run bookmark.
+  let activePane = "work";
+  function guidedLayout(data,send,evidence) {
+    const {record:r,guided:g,effort} = data;
+    const heading = dialog.querySelector("#run-heading"), closeButton = dialog.querySelector("[data-run=close]");
+    const top = el("header"), identity = el("div"), tabs = el("nav");
+    top.className = "guide-heading";
+    const roles = g.roles.map(k => guideRoles[k]).join(" + ") || l("Read only","Nur lesen");
+    identity.append(heading,el("p",join(r.recording ? l("Local simulation","Lokale Simulation") :
+      l("Private rehearsal","Private Probe"),roles,"@"+login)));
+    top.append(identity,closeButton);
+    dialog.replaceChildren(top,tabs);
+    tabs.className = "guide-tabs";
+    tabs.setAttribute("aria-label",title);
+    const time = renderGuidedEffort(data,send);
+    if (data.staging) {
+      const stage = fold(l("Staging and cleanup","Testumgebung und Abbau"));
+      stage.dataset.stageInfo = "";
+      stage.open = g.status === "cleanup";
+      stage.append(stagingPanel(data.staging,send));
+      evidence.prepend(stage);
+    }
+    if (g.legacy) {
+      const proof = fold(l("Legacy PR and handover","Legacy-PR und Übergabe"));
+      proof.append(el("p",join("Legacy #"+g.legacy.issue,"PR #"+g.legacy.pr,g.legacy.head,
+        names.handover+" #"+g.legacy.linked)),el("p",join(...g.decisions.map(c => c === "accept" ?
+          l("Accepted","Angenommen") : l("Rejected","Abgelehnt")))));
+      evidence.append(proof);
+    }
+    const work = guidedPanel(data,send,show);
+    const panes = {work,effort:time,evidence};
+    const labels = {work:l("Current step","Aktueller Schritt"),
+      effort:join(l("Time","Aufwand"),effort.running && effortName(effort.running)),
+      evidence:l("Evidence","Nachweise")};
+    function show(key,target,focus=true) {
+      activePane = key;
+      for (const [id,pane] of Object.entries(panes)) {
+        pane.hidden = id !== key;
+        tabs.querySelector("[data-run=show-"+id+"]").setAttribute("aria-pressed",String(id === key));
+      }
+      if (key === "effort") time.open = true;
+      const point = target && panes[key].querySelector(target);
+      if (point) point.open = true;
+      if (focus) {
+        dialog.scrollTop = 0;
+        (point?.firstChild || (key === "work" ? work.querySelector("#guide-heading") :
+          key === "effort" ? time.firstChild : tabs.querySelector("[data-run=show-evidence]"))).focus();
+      }
+    }
+    for (const [key,pane] of Object.entries(panes)) {
+      pane.id = "guide-"+key;
+      const link = button(labels[key],"show-"+key,() => show(key));
+      link.setAttribute("aria-controls",pane.id);
+      tabs.append(link);
+      dialog.append(pane);
+    }
+    tabs.append(button(l("Refresh","Aktualisieren"),"refresh",() => load(r.run)));
+    show(activePane,undefined,false);
+  }
   function inspect(data,send) {
     const {record:r,overview:o,editor,resume,effort} = data;
     const next = data.guided ? undefined : o.next, done = r.steps.filter(s => s.state === "verified").length;
     panel(join(o.name,r.version,r.target),r.recording ? recording : l("Private evidence","Private Nachweise"));
     dialog.append(button(refresh,"refresh",() => load(r.run)));
-    if (data.guided) dialog.append(guidedPanel(data,send));
-    if (data.staging) dialog.append(stagingPanel(data.staging,send));
+    const evidence = data.guided ? el("section") : dialog;
+    if (!data.guided && data.staging) dialog.append(stagingPanel(data.staging,send));
     const box = el("section");
     box.className = "current";
     if (next) box.append(el("strong",join(l("Next","Als Nächstes"),names[next.id],names[next.role],next.actor)),el("p",why[next.reason]));
@@ -193,7 +254,7 @@ ${GUIDED_JS}
       point.firstChild.focus();
     }));
     if (data.checkpointChanged) box.append(el("p",why.changed));
-    dialog.append(box);
+    evidence.append(box);
     const inventory = fold(join(l("Versions and access","Versionen und Zugriff"),r.project,r.target));
     inventory.dataset.inventory = "";
     inventory.append(el("p",join(r.version,r.candidate)),el("p",join(r.previous,r.previousCommit)),
@@ -208,16 +269,24 @@ ${GUIDED_JS}
     for (const g of r.grants) inventory.append(el("p",join(names[g.scope],!g.allowed ? names.denied :
       g.expiresAt <= Date.now() ? names.stale : l("Granted until","Erlaubt bis"),date(g.expiresAt))));
     inventory.open = next?.reason === "inventory";
-    dialog.append(inventory,el("h3",l("Private evidence index","Privates Nachweisverzeichnis")));
+    evidence.append(inventory,el("h3",l("Private evidence index","Privates Nachweisverzeichnis")));
     for (const step of r.steps) {
       const {id,milestone,role,actor,details} = step;
-      const d = fold(join(milestone,names[id],names[step.state],actor));
+      const reviewer = data.guided && id === "assistant";
+      const d = fold(join(milestone,names[id],names[step.state],!data.guided && actor));
       d.dataset.step = id;
       d.dataset.state = step.state;
       d.open = id === (resume?.step || next?.id);
-      d.append(el("p",join(names[role],actor,why[step.reason],step.at && date(step.at))));
+      if (reviewer) d.append(el("p",person("reviewer",data.guided.actors.reviewer)));
+      d.append(el("p",join(!data.guided && names[role],!data.guided && actor,why[step.reason],step.at && date(step.at))));
+      if (data.guided && step.reference) {
+        const original = fold(l("Evidence reference","Nachweisreferenz"));
+        original.append(el("p",join(l("Source role","Ursprüngliche Rolle"),names[role],"@"+actor)),
+          el("code","SHA-256 · "+step.reference));
+        d.append(original);
+      }
       if (editor) d.append(button(l("Save our place here","Stelle für alle speichern"),"checkpoint",() => send("checkpoint",{step:id})));
-      if (step.reference) d.append(el("p","SHA-256 · "+step.reference));
+      if (!data.guided && step.reference) d.append(el("p","SHA-256 · "+step.reference));
       if (details?.originals?.length) {
         const originals = fold(l("Original references","Originalbelege"));
         for (const item of details.originals) originals.append(el("p",join(names[item.kind],item.reference)));
@@ -237,7 +306,7 @@ ${GUIDED_JS}
         link.href = details.url; link.target = "_blank"; link.rel = "noopener noreferrer";
         d.append(link);
       }
-      dialog.append(d);
+      evidence.append(d);
     }
     const report = fold(l("Redacted summary","Geschwärzte Zusammenfassung"));
     report.dataset.report = data.reviewed ? "reviewed" : "draft";
@@ -247,13 +316,16 @@ ${GUIDED_JS}
     if (data.reviewed) report.append(el("p",join(l("Reviewed by","Geprüft von"),data.reviewed.actor,date(data.reviewed.at))));
     else if (data.review) report.append(button(l("Mark summary reviewed","Zusammenfassung als geprüft markieren"),"review",() => send("review")));
     else report.append(el("p",l("Waiting for independent review","Unabhängige Prüfung steht aus")));
-    const labelOf = key => effort.report ? effortName(key) : names[key];
+    if (data.guided) {
+      evidence.append(report);
+      return guidedLayout(data,send,evidence);
+    }
+    const labelOf = key => names[key];
     const effortBox = fold(join(l("Effort","Aufwand"),effort.running && labelOf(effort.running)));
     effortBox.dataset.effort = effort.running || "idle";
     const timed = effort.timers || ["setup","coordination","review"];
     effortBox.append(el("p",join(l("Elapsed","Gesamtdauer"),effort.elapsed+" s",l("Machine waits","Wartezeiten"),effort.wait+" s")));
-    if (effort.report) guidedEffort(effortBox,effort);
-    else effortBox.append(el("p",Object.entries(effort.totals).map(([k,v]) => join(names[k],String(v)+(timed.includes(k) ? " s" : ""))).join(" / ")));
+    effortBox.append(el("p",Object.entries(effort.totals).map(([k,v]) => join(names[k],String(v)+(timed.includes(k) ? " s" : ""))).join(" / ")));
     if (editor) {
       effortBox.append(el("h3",l("Your time and counts","Deine Zeiten und Anzahl")),
         el("p",l("Timers continue until you stop them. No activity tracking.","Timer laufen bis zum Stoppen weiter. Keine Aufzeichnung von Aktivitäten.")));
@@ -261,14 +333,7 @@ ${GUIDED_JS}
       else {
         if (!effort.finished) for (const timer of timed)
           effortBox.append(button(join(l("Start","Starten"),labelOf(timer)),"start-"+timer,() => send("start",{timer})));
-        const inputs = effort.report ? fold(l("Check your times and counts","Eigene Zeiten und Anzahlen prüfen")) : effortBox;
-        if (inputs !== effortBox) {
-          inputs.open = effort.finished && !effort.confirmed;
-          effortBox.append(inputs);
-          inputs.append(el("p",l(
-            "Include selection before requesting the run, repeated setup, failed attempts and recovery. Count each second once. Report review switches separately. Only the first run can exclude one-time onboarding.",
-            "Auswahl vor der Anfrage, erneute Einrichtung, Fehlversuche und Wiederherstellung berücksichtigen. Jede Sekunde nur einmal zählen. App-Wechsel zur Prüfung separat erfassen. Nur der erste Lauf kann die einmalige Einrichtung ausnehmen.")));
-        }
+        const inputs = effortBox;
         const fields = {};
         for (const [key,value] of Object.entries(effort.own)) {
           const label = el("label",labelOf(key)+(timed.includes(key) ? " (s)" : ""));
@@ -287,8 +352,7 @@ ${GUIDED_JS}
           send(action,{totals});
         };
         inputs.append(button(l("Save corrections","Korrekturen speichern"),"correct",() => save("correct")));
-        if (effort.finished && effort.report) inputs.append(button(
-          l("Confirm my complete effort","Meinen gesamten Aufwand bestätigen"),"confirmEffort",() => save("confirmEffort")));
+
       }
     }
     dialog.append(report,effortBox);
@@ -310,13 +374,14 @@ ${GUIDED_JS}
       if (data.record.run !== run) throw 404;
       clearTimeout(timer);
       const until = Math.min(data.accessUntil,data.effort.refreshAt ?? Infinity);
-      const follow = ["running","uncertain"].includes(data.guided?.status);
+      const follow = ["running","uncertain","approve","ready","review"].includes(data.guided?.status) &&
+        (!data.guided.tasks.length || data.guided.status === "running");
       timer = setTimeout(() => load(run,undefined,follow),Math.max(100,Math.min(follow ? 3000 : 2147483647,until-Date.now())));
       const send = (action,extra) => load(run,{action,requestId:crypto.randomUUID(),base:data.version,
         subject:data.overview.version,...extra});
       if (background && current?.version === data.version && current?.overview.version === data.overview.version &&
-          (current.guided?.revision === data.guided?.revision ||
-            current.guided?.status === "running" && data.guided?.status === "running") &&
+          current.guided?.revision === data.guided?.revision &&
+          current.guided?.phase === data.guided?.phase &&
           JSON.stringify(current.effort.report?.prior) === JSON.stringify(data.effort.report?.prior) &&
           current.editor === data.editor && current.review === data.review) {
         if (current.staging?.revision === data.staging?.revision) return;
@@ -338,11 +403,18 @@ ${GUIDED_JS}
         if (focused) (dialog.querySelector("#staging-heading") || dialog.querySelector("#run-heading")).focus();
         return;
       }
+      if (data.guided && update) activePane = update.action === "guide" ? "work" :
+        ["review","stage","checkpoint"].includes(update.action) ? "evidence" : "effort";
       current = data;
       inspect(data,send);
       if (update?.action === "guide") {
-        const next = update.operation === "choose" && update.edit === 0 ? "[data-run=guide-accept-1]" :
-          update.operation === "choose" ? "[data-run=guide-decide]:enabled" : "[data-guide] [data-run^=guide-]:not([data-run=guide-cancel]):not([data-run=guide-effort])";
+        const choices = data.guided?.draft;
+        const incomplete = choices && (choices[0] === undefined || choices[1] === undefined);
+        const next = update.operation === "choose" ?
+          incomplete ? "[data-run=guide-accept-"+(choices[0] ? 1 : 0)+"]" :
+          choices?.[0] === choices?.[1] ? "[data-run=guide-"+(update.choice === "accept" ? "reject" : "accept")+"-"+update.edit+"]" :
+          "[data-run=guide-decide]:enabled" :
+          "[data-permission] button";
         (dialog.querySelector(next) || dialog.querySelector("#guide-heading"))?.focus();
       }
       else if (update?.action === "stage") dialog.querySelector("#staging-heading")?.focus();
@@ -370,6 +442,7 @@ ${GUIDED_JS}
     ++sequence;
     clearTimeout(timer);
     current = undefined;
+    activePane = "work";
     loadingRun = false;
     dialog.replaceChildren();
   }

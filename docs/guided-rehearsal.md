@@ -4,19 +4,30 @@ A registered release check opens in **My Work → Release rehearsals** or **Proj
 
 ## Try two recordings
 
-In an isolated checkout with Node 24 and Git, start the local demo once. The optional `lost` mode drops the first successful browser reply. Both modes interrupt the #137 issue response.
+In an isolated checkout with Node 24 and Git, start one local demo. Keep it running for both recordings.
 
 ```sh
-node scripts/workspace-guided-demo.ts 0 lost
+node scripts/workspace-guided-demo.ts
 ```
 
-The three loopback links simulate separate signed-in people on the same controller. These fixed identities exist only in the demo. Keep the demo on loopback. It uses synthetic repositories, in-process receivers and temporary storage. Stopping it removes its data. Restarting this demo starts a fresh controller.
+**Open the first link only.** Choose the rehearsal in **My Work**. **Current step** shows who acts now and who takes over. Follow **Open demo as …** to change views on the same run. If you close the page, the three printed links let you return through My Work.
 
-1. As **operator**, open the candidate and inspect the commit, prior version, installation, recipients and ceilings. Start timing under **Effort** and include the time spent selecting the candidate. Confirm rollback to the displayed baseline and choose **Request rehearsal**. If the reply is lost, **Refresh evidence** reads the saved request.
-2. The **project owner** independently approves model calls, repository access and publication. The demo operator also has this role. Review each scope and its consequences. Do not approve a different target or a higher ceiling by editing the request. Cancel and register a new reviewed plan instead. Stop the coordination timer before leaving.
-3. Close the page. The worker observes the running candidate before exercising it. It collects the answers, Legacy evidence and disposable handover, verifies recovery and retires the installation. The assigned **independent reviewer** returns through My Work. Check the four answers against the citations and choose each edit. A saved choice survives refresh. Confirm both decisions once. This exercise requires one acceptance and one rejection. Different choices are preserved and fail that check.
-4. Reopen the record to inspect the originals and the teardown receipt. The reviewer can mark the redacted summary reviewed. Each participant, including the consultant, confirms their own [effort breakdown](guided-effort.md). Include failed attempts, recurring setup and corrections. The private report omits identifiers and content. Sharing it needs a separate decision.
-5. After completion the demo offers a second fresh run for the same candidate. Use the new request in My Work. Repeat without changing scope. The previous run stays accessible. A recording cannot qualify the live 30-minute target, authorise release or prove live engineering.
+| Demo view | When to use it | What to do |
+| --- | --- | --- |
+| **Operator + project owner** (`owner`) | 1 · Request | Check **Scope, recipients and limits**, including the commit, installation and rollback version. Confirm rollback and choose **Request rehearsal**. |
+| **Same view** | 2 · Approvals | As project owner, review and approve model spend, repository access and publication separately. A changed target or ceiling needs a new plan. |
+| **Automatic** | 3 · Checks | After the final approval the worker verifies the candidate, exercises the assistant and Legacy job, recovers an interrupted #137 handover and checks teardown. Stop your timer. You can open the reviewer link now or leave and return later. |
+| **Independent reviewer** (`author`) | 4 · Review | Compare the four answers with their sources. To exercise both controls, **accept one edit and reject the other**, in either order. Choices survive refresh. You can change either until you choose **Confirm both decisions**. |
+| **All three views** | 5 · Finish | Check the result and teardown. The reviewer can inspect and mark the redacted summary reviewed under **Evidence**. Each person confirms their own time once, even if they have two roles. |
+| **Consultant** (`contributor`) | Time only | There is no approval or edit decision. If you did no work, select **I spent no time on this run** and **Confirm zero effort**. This affects the effort report only. |
+
+Use **Time** to start and stop each activity as you work, or enter seconds and counts under **Check your times and counts**. Include candidate selection, failed attempts, recurring setup and corrections. Stop a timer before changing views. See [how to measure effort](guided-effort.md). The summary and effort report are private. Sharing either requires a separate decision.
+
+Return to **My Work** as operator. Choose the new **Request rehearsal** for the same candidate and repeat without changing scope. The previous run remains available while the demo runs. An older failed recording with two accepts or two rejects stays failed. After verified cleanup, start a fresh request to exercise both choices. If cleanup is uncertain, follow [recovery](#recovery-and-rollback) first.
+
+The three identities and handoff links exist only in this loopback demo. It uses synthetic repositories, local receivers and temporary storage. Stopping it removes the recordings. To practise losing the first successful browser response, start with `node scripts/workspace-guided-demo.ts 0 lost` and choose **Refresh evidence** to read the saved request. Both modes simulate the interrupted #137 response.
+
+On an installed controller, people sign in separately and use **My Work**. The operator and project owner may be different people. Only the assigned owner sees the approvals. A recording cannot qualify the live 30-minute target, authorise release or prove live engineering.
 
 ## What changed since #233
 

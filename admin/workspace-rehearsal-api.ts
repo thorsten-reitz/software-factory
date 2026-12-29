@@ -59,9 +59,10 @@ export async function rehearsalRequest(load: () => Config, req: Request, secret:
       const runs = rehearsalList(cfg,login,v => {
         const g = guidedPreview(cfg,v);
         if (!g) return v.overview;
-        const tasks:string[] = g.tasks.map(k => k === "domain" ? "assistant" : k);
+        const tasks:string[] = [...g.tasks];
         if (effortPending(cfg,v)) tasks.push("effort");
-        return {...v.overview,tasks,next:undefined,guided:g.status,actor:g.actor};
+        return {...v.overview,tasks,next:undefined,guided:g.status,actor:g.actor,role:g.role,
+          startedAt:v.record.startedAt,phase:g.phase};
       });
       return fresh() ? result({runs}) : stale;
     }
@@ -83,7 +84,11 @@ export async function rehearsalRequest(load: () => Config, req: Request, secret:
       // One start and cancellation control for the whole journey. The
       // operator retains #287 reconciliation for uncertain teardown.
       if (guided && staging) staging.operations = staging.operations.filter(k => k === "reconcile");
-      return current() ? result({...privateView(host,view!,stored?.value,stored?.version ?? 0,Date.now()),guided,staging}) : stale;
+      const detail = privateView(host,view!,stored?.value,stored?.version ?? 0,Date.now());
+      if (guided) {
+        detail.overview = {...detail.overview,tasks:guided.tasks,next:undefined};
+      }
+      return current() ? result({...detail,guided,staging}) : stale;
     }
     if (!write) return reopen();
     if (!view.editor) return denied;

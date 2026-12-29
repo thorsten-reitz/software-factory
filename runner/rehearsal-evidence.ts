@@ -21,7 +21,7 @@ type Milestone = typeof plan[StepId][0];
 type GrantScope = "provider" | "repository" | "publication";
 export type RehearsalState = "pending" | "denied" | "failed" | "stale" | "unknown" | "verified";
 type Reason = "verified" | "recording" | "incomplete" | "denied" | "failed" | "unavailable" | "expired" |
-  "changed" | "inventory" | "uncertain" | "review" | "missing";
+  "changed" | "inventory" | "uncertain" | "review" | "missing" | "edit-mix";
 type Review = Pick<PilotReview, "answer" | "citations" | "edits"> & { reference: string };
 type Details = { reviews?: Review[]; expected?: string; actual?: string; url?: string;
   originals?: {kind:string;reference:string}[] };
@@ -221,7 +221,14 @@ function assess(s: RehearsalSource, id: StepId, actor: string, now: number, prio
     case "assistant": {
       const f = row.facts;
       if (f.live !== !s.recording || f.calls.some(c => c.at < s.startedAt || c.at > row.at)) return unknown;
-      if (f.writes !== 0 || f.accepted !== 1 || f.rejected !== 1 || f.disabled !== true) return failed;
+      if (f.writes !== 0 || f.disabled !== true) return failed;
+      // Earlier guided runs allowed two identical choices. Explain those
+      // receipts without exposing answers or reclassifying them as passed.
+      if (s.guidance && (f.accepted === 2 && f.rejected === 0 || f.accepted === 0 && f.rejected === 2)) {
+        reviewDetails(f);
+        return {state:"failed",reason:"edit-mix"};
+      }
+      if (f.accepted !== 1 || f.rejected !== 1) return failed;
       return proven(s,{ reviews:reviewDetails(f), originals:f.calls.map(c => original(c.operation,c.outcome)) });
     }
     case "legacy": {
