@@ -19,7 +19,7 @@ const finish = (stop_reason = "end_turn", output_tokens = 12) =>
 const reply = start + text + finish();
 const call = (name: string, raw: string) => block({ type: "tool_use", id: "toolu_123", name, input: {} }) +
   [raw.slice(0, 3), raw.slice(3)].map(partial_json => delta({ type: "input_json_delta", partial_json })).join("") + close;
-const usage = { input: 7, output: 12 };
+const usage = { input: 7, cacheRead: 2, output: 12 };
 async function* chunks(s: string) { yield Buffer.from(s); }
 const parse = (s: string, patch: Partial<Options> = {}) => parseAnthropicStream(chunks(s), { ...options, ...patch });
 
@@ -40,6 +40,24 @@ test("#229 split UTF-8, CRLF, comments and multiline SSE preserve incremental te
   assert.deepEqual(await parse(reply, { maxResponseBytes: Buffer.byteLength(reply) - 1 }), { error: "limit" });
   assert.deepEqual(await parse(reply, { maxOutputTokens: 11 }), { error: "limit" });
   assert.deepEqual(await parse(start + text + finish("end_turn", -1)), { error: "invalid" });
+});
+
+test("#305 Messages retains cumulative cache reads and writes within the enforced input total", async () => {
+  const update = (usage: object) => event("message_delta", { delta: {}, usage });
+  const observed = async (...rows: object[]) => parse(start + text + rows.map(update).join("") + finish());
+  const extra = { cache_creation_input_tokens: 3, cache_read_input_tokens: 2, private: "OMIT" };
+  const result = await observed(extra, extra, { input_tokens: 5 });
+  assert.ok("usage" in result);
+  assert.deepEqual(result.usage, { input: 10, output: 12, cacheRead: 2, cacheWrite: 3 });
+  const zero = await observed({ cache_creation_input_tokens: 0 });
+  assert.ok("usage" in zero);
+  assert.deepEqual(zero.usage, { ...usage, cacheWrite: 0 });
+  for (const lowered of [{ input_tokens: 4 }, { cache_creation_input_tokens: 1 }, { cache_read_input_tokens: 0 }])
+    assert.deepEqual(await observed(extra, lowered), { error: "invalid" });
+  for (const field of ["cache_creation_input_tokens", "cache_read_input_tokens"]) {
+    for (const value of [-1, 1.5, "7", Number.MAX_SAFE_INTEGER])
+      assert.deepEqual(await observed({ [field]: value }), { error: "invalid" });
+  }
 });
 
 test("#229 only a complete matching client tool request yields a typed proposal", async () => {

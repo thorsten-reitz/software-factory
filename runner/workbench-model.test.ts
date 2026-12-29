@@ -87,6 +87,8 @@ test("#229 the controlled endpoint receives only the exact reviewed POST, once",
   assert.equal(verifiedModelResult(f.host, f.first.record, event), true);
   const altered = { ...event, result: { ...event.result, text: "Different answer" } };
   assert.equal(verifiedModelResult(f.host, f.first.record, altered), false);
+  const forgedUsage = { ...event, result: { ...event.result, usage: { ...event.result.usage, cacheRead: 5 } } };
+  assert.equal(verifiedModelResult(f.host, f.first.record, forgedUsage), false);
   const metadata = JSON.stringify([event.receipt, rows]);
   assert.doesNotMatch(metadata, /req_private_sentinel|Endpoint matches|PRIVATE_DRAFT_SENTINEL/);
   assert.ok(!metadata.includes(fixtureKey));

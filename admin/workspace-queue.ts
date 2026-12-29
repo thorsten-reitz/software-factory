@@ -26,6 +26,7 @@ type Draft = {
   id: string; login: string; repo: string; issue?: number; title: string; updatedAt: string | null; editable: boolean;
 };
 export type QueueSources = {
+  usage?: typeof import("../runner/workbench-bridge.ts").readUsage;
   installed?: import("./workspace-installed.ts").Installed;
   features?: import("./workspace-feature-scope.ts").FeatureServices;
   // Registered, read-only engineering evidence. Never infer a supervised

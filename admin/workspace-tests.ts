@@ -219,13 +219,13 @@ test("proxy admission uses only activated grants and preserves operator and runn
   for (const users of [[], ["*"], ["operator,alice"]]) assert.throws(() => proxyUsers({ ...cfg, admin: { ...admin, users } }));
 });
 
-test("both languages and themes have three navigable destinations and only dual users see console links", async t => {
+test("both languages and themes have four navigable destinations and only dual users see console links", async t => {
   const cfg = fixture(t);
   const handle = createHandler(() => cfg);
-  for (const [lang, titles] of [["en", ["My Work", "Common Context", "Projects"]],
-    ["de", ["Meine Arbeit", "Gemeinsamer Kontext", "Projekte"]]] as const) {
+  for (const [lang, titles] of [["en", ["My Work", "Common Context", "Projects", "My usage"]],
+    ["de", ["Meine Arbeit", "Gemeinsamer Kontext", "Projekte", "Meine Nutzung"]]] as const) {
     for (const theme of ["light", "navy"]) {
-      for (const [i, view] of ["work", "context", "projects"].entries()) {
+      for (const [i, view] of ["work", "context", "projects", "usage"].entries()) {
         const url = "/workspace?lang=" + lang + "&theme=" + theme + "&view=" + view;
         const html = await (await handle(request(url, "alice"))).text();
         assert.ok(html.includes('data-theme="' + theme + '"'));
@@ -235,6 +235,9 @@ test("both languages and themes have three navigable destinations and only dual 
           assert.ok(html.includes(lang === "de" ? "Mitwirkende" : "Contributor"));
           assert.ok(html.includes(activeWorkspace(cfg).revision));
           assert.doesNotMatch(html, /Other scope|sample-b|secret-repo|dual-user|workspace-map|maintainer|REVIEW-1/);
+        } else if (view === "usage") {
+          assert.ok(html.includes('src="/workspace/usage.js"'));
+          assert.match(html, /id="usage-status" role="status"/);
         } else assert.match(html, /<h2>[^<]+<\/h2><p>[^<]+<\/p>/);
         assert.equal(html.match(/aria-current="page"/g)?.length, 1);
         assert.doesNotMatch(html, /href="\/\?lang/);
@@ -242,7 +245,9 @@ test("both languages and themes have three navigable destinations and only dual 
     }
   }
   assert.match(await (await handle(request("/workspace", "dual-user"))).text(), /href="\/\?lang=en"/);
-  for (const path of ["/workspace/session.js", "/workspace/style.css"]) {
+  const audit = await (await handle(request("/workspace?view=usage", "auditor-only"))).text();
+  assert.doesNotMatch(audit, /view=usage|usage\.js|usage-status/);
+  for (const path of ["/workspace/session.js", "/workspace/usage.js", "/workspace/style.css"]) {
     assert.equal((await handle(request(path, "operator-only"))).status, 403);
     assert.equal((await handle(request(path, "alice"))).status, 200);
   }
@@ -275,7 +280,7 @@ test("workspace navigation keeps one authorised project across views, language a
       // and language/theme switches preserve the selected project.
       const urls = [...html.matchAll(/href="(\/workspace\?[^"#]+)"/g)].map(match =>
         new URL(match[1].replaceAll("&amp;", "&"), "https://factory.example.org"));
-      assert.equal(urls.length, 5);
+      assert.equal(urls.length, 6);
       assert.equal((html.match(/data-work-preference/g) ?? []).length, 2);
       for (const url of urls) assert.deepEqual(url.searchParams.getAll("project"), ["sample-b"]);
       if (view === "projects") {

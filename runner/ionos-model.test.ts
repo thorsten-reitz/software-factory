@@ -130,6 +130,19 @@ test("#301 AC-1 native tool history is deterministic and the receiver gets only 
   assert.equal(posts.length, 1);
 });
 
+test("#305 Chat Completions reports measured cache reads within prompt tokens and omits unrelated details", async t => {
+  const { post } = recording(t);
+  const measured = (cached_tokens: unknown) => post({ ...reply(), usage: { ...usage,
+    prompt_tokens_details: { cached_tokens, private: "OMIT" } } });
+  for (const cacheRead of [0, 12, usage.prompt_tokens]) {
+    const response = await measured(cacheRead);
+    assert.ok("result" in response);
+    assert.deepEqual(response.result.usage, { input: 44, output: 14, cacheRead });
+  }
+  for (const invalid of [-1, 3.5, 45, "12"])
+    assert.deepEqual(await measured(invalid), { error: "invalid" });
+});
+
 test("#301 AC-2 exactly one proposed tool, no unrecognised, parallel, duplicate or ambiguous calls", async t => {
   const { post } = recording(t);
   for (const [name, args] of [["read", { resource: "guide" }], ["search", { query: "case study" }]] as const) {

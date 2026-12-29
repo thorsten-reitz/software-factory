@@ -176,6 +176,18 @@ test("#292 witnessed usage survives hot removal and includes only the confirmed 
   assert.ok(!JSON.stringify(record).includes(loopbackKey));
 });
 
+test("#305 witnessed cache counts survive restart without raising token use or operator totals", async t => {
+  const { ref, loop, f, host, task, model } = installed(t);
+  const posts = receiver(t, body => [200, syntheticMessages(body, { cache: true })]);
+  assert.equal((await loop.run(ref))?.status, "confirmed");
+  assert.equal((await workbenchSession(host).run(ref))?.remaining?.tokens, task.limits.tokens - 126);
+  assert.equal(posts.length, 2);
+  const state = sessionStore<State>(f.cfg, sessionKey(f.session.session)).read()!.value;
+  const counts = state.steps.flatMap(({ result }) => "id" in result ? [] : [result.result.usage]);
+  assert.deepEqual(counts, Array(2).fill({ input: 51, output: 12, cacheRead: 8, cacheWrite: 3 }));
+  assert.deepEqual(installedUsage(f.cfg), [{ model: model.catalogue.model, input: 102, output: 24, unknown: 0 }]);
+});
+
 test("#292 a hot replacement after handoff cannot take over a session or send the next model turn", async t => {
   const { ref, loop, replace, first, second, host, load } = installed(t);
   replace(first, second);
