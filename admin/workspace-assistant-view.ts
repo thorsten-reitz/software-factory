@@ -149,7 +149,7 @@ export const ASSISTANT_JS = `
     }
     ${RECOVERY_JS}
     ${CONVERSATION_JS}
-    function send(command, conversation = false, offer) {
+    function send(command, conversation = false, offer, personal = false) {
       if (!permitted()) return;
       const body = {...command, requestId:crypto.randomUUID(), base:data.base, version:data.version};
       if (conversation) {
@@ -159,7 +159,7 @@ export const ASSISTANT_JS = `
       local.pending = {conversation, offer, mode:local.mode, token:conversation ? data.live.token : data.token, body};
       syncContinuation();
       syncRun();
-      request(local.pending, true);
+      request(personal ? {...local.pending, personal:true} : local.pending, true);
     }
     function collectAnswer(source) {
       request({conversation:true, token:source.token, body:{action:"collect",requestId:source.pending.requestId}});
@@ -202,7 +202,8 @@ export const ASSISTANT_JS = `
         if (!prompt.value.trim() || !selection.trim() || end - start > 16000) return;
         if (mode?.enabled() && mode.blocked()) return updateControls();
         const conversation = mode?.enabled();
-        send({action, prompt:prompt.value, start, end, selection, lang}, conversation, conversation && mode.offer());
+        send({action, prompt:prompt.value, start, end, selection, lang}, conversation, conversation && mode.offer(),
+          conversation && mode.personal());
       };
       const ask = button("ask", () => submit("ask")), edit = button("edit", () => submit("edit"));
       const discard = button("discard", () => {
@@ -214,7 +215,9 @@ export const ASSISTANT_JS = `
       if (data.full) content.append(el("p", x.full));
       if (writable && !data.full || Object.values(local.prompts).some(Boolean)) {
         prompt.readOnly = !writable || data.full;
-        content.append(behaviour, label, prompt, range, required, row(ask, edit, discard));
+        content.append(behaviour, label, prompt, range, required);
+        if (mode) content.append(mode.permission);
+        content.append(row(ask, edit, discard));
         prompt.addEventListener("input", () => {
           local.prompts[local.mode] = prompt.value;
           updateControls();
@@ -317,7 +320,8 @@ export const ASSISTANT_JS = `
         const options = {cache:"no-store", redirect:"manual", signal:AbortSignal.timeout(30000)};
         if (change) Object.assign(options, {method:"POST", body:JSON.stringify(change.body),
           headers:{"content-type":"application/json", "x-csrf-token":change.token,
-            ...(change.offer && {"x-workbench-offer":change.offer})}});
+            ...(change.offer && {"x-workbench-offer":change.offer}),
+            ...(change.personal && {"x-workbench-personal":change.body.requestId})}});
         const path = change?.conversation ? "/workspace/conversation?" : "/workspace/assistant?";
         const params = new URLSearchParams({revision, ref, scope});
         if (poll) params.set("progress", String(data?.live?.pending?.cursor || 0));

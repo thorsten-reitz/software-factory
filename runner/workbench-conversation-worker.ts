@@ -15,6 +15,7 @@ import { workbenchSession, type SessionHost, type SessionOperation, type Session
 import { sourcePolicy, type SourceHost } from "./workbench-source-policy.ts";
 
 export type Registration = {
+  billing?: Offer["billing"];
   approval?: string;
   pickup?: string;
   draining?: () => boolean;
@@ -29,7 +30,7 @@ export type Registration = {
   // operation. Refuse missing or independently restricted input at the host.
   policy: () => string | undefined;
   // Resolve the same independently registered objective on recovery.
-  prepare: (subject: Subject, request: string, task: SessionTask, settings: ContinuationSettings, retryOf?: string) =>
+  prepare: (subject: Subject, request: string, task: SessionTask, settings: ContinuationSettings, retryOf?: string, consent?: string) =>
     SessionHost | { reason: "excluded" | "scope" | "permission" | "scanner" | "credential-content" };
   // Read-only lookup for the review desk. It cannot register an objective.
   lookup: (request: string) => SessionHost | undefined;
@@ -58,7 +59,7 @@ export function conversationWorker(registration: Registration) {
       audience, expires, limits, tools, plan.resources, owner.excluded, evidence, pins.map(p => p.evidence),
       ...(owner.approval ? [owner.approval] : [])]);
     const offer = { mode, authority, projects, provider, model, limits, expires, audience: [audience, destination],
-      sources, excluded: registration.excluded };
+      sources, excluded: registration.excluded, ...(owner.billing && { billing: owner.billing }) };
     const resources = plan.resources.map((r, index) => ({ id: r.id, label: sources[index],
       identity: fingerprint([r.repoId, r.kind, r.kind === "issue" ? r.number : r.path]) }));
     return { cfg, subject, offer, saved, resources, owner };
@@ -93,6 +94,8 @@ export function conversationWorker(registration: Registration) {
     // complete registration by route, never by matching the model name.
     for (const peer of registration.peers?.() ?? []) {
       try {
+        // A funded route requires its own reviewed offer and fresh submission.
+        if (peer.billing || registration.billing) continue;
         if (fingerprint([peer.limits, peer.tools]) !== fingerprint([limits, tools])) continue;
         const candidate = inspect(peer.source, peer);
         if (candidate) add(candidate, peer.settings);
@@ -116,6 +119,7 @@ export function conversationWorker(registration: Registration) {
         } catch { return false; }
       },
       release(change, route) {
+        if (registration.billing?.ownerType === "personal") return false;
         const { action, lang, selection, start, end, prompt: instruction } = change;
         if (change.version !== row.saved.document.version || row.saved.document.text.slice(start, end) !== selection)
           return false;
@@ -158,7 +162,8 @@ export function conversationWorker(registration: Registration) {
         return { reason: "stale" };
       if (instruction.length > 4000) return { reason: "budget" };
       const host = reference ? selected.lookup(key) :
-        selected.prepare(structuredClone(subject), key, structuredClone(task), { ...route.settings }, retry?.parent);
+        selected.prepare(structuredClone(subject), key, structuredClone(task), { ...route.settings }, retry?.parent,
+          offer.billing?.ownerType === "personal" ? key : undefined);
       if (!host) return { reason: "unavailable" };
       if ("reason" in host) return host;
       objective = host.session().session;

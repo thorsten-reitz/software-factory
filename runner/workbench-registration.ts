@@ -6,6 +6,7 @@ import { regular } from "./archive-files.ts";
 import { installedAnthropic, validMessagesKey, type MessagesProfile } from "./anthropic-model.ts";
 import type { ContinuationSettings } from "./execution-scope.ts";
 import { GITHUB_LOGIN } from "./issues.ts";
+import type { Funding } from "./inference-funding.ts";
 import { fingerprint } from "./security-action-storage.ts";
 import { digest } from "./security-manifest.ts";
 import { credentialFree } from "./workbench-credential-check.ts";
@@ -23,13 +24,16 @@ export type MeasurementReport = {
 };
 export type Qualification = MeasurementReport & { reviewer: string; expiresAt: number; proof: string };
 export type RegisteredModel = {
+  encoding?: () => Pick<ModelProvider, "limits" | "tools" | "encode"> | undefined;
+  funding?: Funding;
   adapter: ReturnType<typeof modelAdapter>; catalogue: ModelProvider["registration"];
   deploymentId: string; account: string; accountLabel: string; settings: ContinuationSettings;
   members: string[]; tools: ModelTool[]; parameters: MessagesProfile["settings"];
 };
 export function registeredSummary(model: RegisteredModel) {
   const { catalogue, deploymentId, account, accountLabel, settings, tools, parameters } = model;
-  return structuredClone({ catalogue, deploymentId, account, accountLabel, settings, tools, parameters });
+  return structuredClone({ catalogue, deploymentId, account, accountLabel, settings, tools, parameters,
+    ...(model.funding && { funding: model.funding.summary }) });
 }
 
 export type RegistrationOptions = { file: string; credentials?: string; port?: number; now?: () => number };
@@ -187,8 +191,15 @@ export function registeredModels(load: () => {
       const revision = catalogue.revision;
       // Reopen the private registry and systemd credential at every use.
       // An old adapter cannot silently acquire a replacement deployment.
-      const adapter = modelAdapter(() => load().rows.find(row => row.provider.registration.revision === revision)?.provider);
-      return { adapter, catalogue, deploymentId, account, accountLabel, tools, parameters: settings,
+      const resolve = () => load().rows.find(row => row.provider.registration.revision === revision)?.provider;
+      const adapter = modelAdapter(resolve);
+      // Share only the reviewed protocol and limits with a separately
+      // approved account. Never pass along the operator's sender.
+      const encoding = () => {
+        const current = resolve();
+        if (current) return { limits: current.limits, tools: current.tools, encode: current.encode };
+      };
+      return { adapter, encoding, catalogue, deploymentId, account, accountLabel, tools, parameters: settings,
         members: members.map(m => m.toLowerCase()),
         settings: { provider: catalogue.provider, model, driver: "messages", effort: settings.effort ?? "normal" } };
     });

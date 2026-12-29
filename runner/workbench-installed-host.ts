@@ -45,7 +45,7 @@ export function installedHost(options: Host): Registration & { subject: Subject 
     requireApproval(cfg.dataDir === dataDir);
     return cfg;
   };
-  const { binding, limits, item, resources, grantRevision, expiresAt, review } = initial;
+  const { binding, limits, item, resources, grantRevision, review } = initial;
   const { repo, project, number } = item;
   const { approval, owners } = installedApproval(load(), initial, target, now());
   const service = "workbench-assistant";
@@ -91,11 +91,15 @@ export function installedHost(options: Host): Registration & { subject: Subject 
 
   const { saved, policy } = read();
   const subject: Subject = { actor, binding, item: { ...item, revision: saved.base } };
+  const funding = model.funding?.offer({ actor, binding, limits, project, repo, issue: number,
+    itemRevision: fingerprint(subject.item), expiresAt: initial.expiresAt });
+  requireApproval(!model.funding || funding);
+  const expiresAt = funding?.expiresAt ?? initial.expiresAt;
   const document: SavedSelection = { item: subject.item, kind: "saved", text: saved.document.text, contributors: [] };
   function current() {
     try {
       const live = read();
-      return live.policy === policy && live.saved.base === saved.base;
+      return live.policy === policy && live.saved.base === saved.base && (!funding || funding.current());
     } catch { return false; }
   }
   const plan = (session: string): SourcePlan => ({
@@ -138,8 +142,13 @@ export function installedHost(options: Host): Registration & { subject: Subject 
     } catch { return "scanner"; }
   }
 
-  function sessionHost(request: string, task: SessionTask, previous?: FossSession): SessionHost {
+  function sessionHost(request: string, task: SessionTask, previous?: State, consent?: string): SessionHost {
     requireApproval(/^[a-f0-9]{64}$/.test(request));
+    const bound = funding ? funding.bind(request, task, previous?.attribution?.funding?.consent ? request : consent) : adapter;
+    if (funding) {
+      const receipt = bound.attribution();
+      requireApproval(receipt?.funding && (!previous || fingerprint(previous.attribution) === fingerprint(receipt)));
+    }
     const p = plan(request);
     const source = sourceFor(p, task);
     const cfg = load();
@@ -161,7 +170,7 @@ export function installedHost(options: Host): Registration & { subject: Subject 
       maxCalls: limits.turns + limits.tools, maxBytes: limits.bytes, expiresAt,
     };
     requireApproval(current());
-    if (previous) requireApproval(fingerprint(previous) === fingerprint(session));
+    if (previous) requireApproval(fingerprint(previous.session) === fingerprint(session));
     else {
       // Materialise the exact session from the verified, unexpired standing
       // decisions only. A reviewer is never inferred from the initiator.
@@ -178,7 +187,7 @@ export function installedHost(options: Host): Registration & { subject: Subject 
     // and claimed receiver. Do not permit an unguarded fallback.
     const unavailable = (): never => { throw Error("Session operation required"); };
     return {
-      session: () => session, source, adapter, current,
+      session: () => session, source, adapter: bound, current,
       refreshIssue: () => options.refreshIssue({ actor, binding, item }),
       sourceBytes: pin => {
         const resource = resources.find(r => fingerprint(r.pin) === fingerprint(pin));
@@ -215,20 +224,22 @@ export function installedHost(options: Host): Registration & { subject: Subject 
   }
   return {
     subject, approval, mode: "live", limits, tools, settings, excluded,
+    ...(model.funding && { billing: { ownerType: model.funding.summary.ownerType,
+      projects: model.funding.summary.projects, expiresAt } }),
     source: sourceFor(plan(catalogueSession(approval, actor))),
     policy: () => current() ? policy : undefined,
     release: (s, task, chosen) => fingerprint(s) === fingerprint(subject) &&
       fingerprint(chosen) === fingerprint(settings) && !check(task),
-    prepare(s, request, task, chosen) {
+    prepare(s, request, task, chosen, _parent, consent) {
       if (fingerprint(s) !== fingerprint(subject) || fingerprint(chosen) !== fingerprint(settings)) return { reason: "scope" };
       const reason = check(task);
       if (reason) return { reason };
-      try { return sessionHost(request, task); } catch { return { reason: "permission" }; }
+      try { return sessionHost(request, task, undefined, consent); } catch { return { reason: "permission" }; }
     },
     lookup(request) {
       try {
         const state = sessionStore<State>(load(), sessionKey(request)).read()?.value;
-        if (state?.session.session === request && !check(state.task)) return sessionHost(request, state.task, state.session);
+        if (state?.session.session === request && !check(state.task)) return sessionHost(request, state.task, state);
       } catch { /* A damaged or stale checkpoint cannot supply authority. */ }
     },
   };

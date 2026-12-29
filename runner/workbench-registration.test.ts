@@ -87,6 +87,7 @@ test("#292 settings belong to the Messages adapter, a real credential cannot rea
   const synthetic = "sk-ant-" + "x".repeat(24);
   assert.equal(installedAnthropic(candidate, synthetic, port), undefined);
   assert.equal(installedAnthropic(candidate, loopbackKey), undefined);
+  assert.equal(installedAnthropic(candidate, "sk-ant-oat01-" + "x".repeat(24)), undefined);
   const a = installedAnthropic(candidate, synthetic)!.registration;
   const b = installedAnthropic(candidate, synthetic + "y")!.registration;
   assert.notEqual(a.revision, b.revision);

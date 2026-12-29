@@ -187,6 +187,8 @@ export type Config = {
    */
   admin?: {
     domain: string; users: string[]; oauthClientId: string; port?: number;
+    /** Opt-in only. The separate inference credential service owns /credentials/. */
+    inferenceCredentials?: boolean;
     /** Weitere Besitzer (Accounts oder Organisationen), deren Repos die Seite zum Anbinden anbietet (#49) */
     repoOwners?: string[];
     /** Memberships are read exclusively from the reviewed active map on this host. */

@@ -66,6 +66,13 @@ test("#292 the fenced encrypted recovery point contains sessions and witness, ne
   const withPresets = captureSupervisedBackup(host, write);
   const restored = openEnvelope(withPresets.archive, read) as any;
   assert.ok(restored.snapshot.registry.files.some((f: { path: string }) => f.path === "model-presets.json"));
+  const accounts = join(registry, "inference-accounts.json");
+  writeFileSync(accounts, JSON.stringify({ version: 1, accounts: [], personalKeysAllowed: [] }), { mode: 0o600 });
+  const withAccounts = captureSupervisedBackup(host, write);
+  assert.notEqual(withAccounts.reference, withPresets.reference);
+  writeFileSync(accounts, JSON.stringify({ secret: "unexpected" }));
+  assert.throws(() => captureSupervisedBackup(host, write));
+  writeFileSync(accounts, JSON.stringify({ version: 1, accounts: [], personalKeysAllowed: [] }));
   assert.throws(() => restoreSupervisedBackup(host, point.archive, read, point.reference, stage));
   writeFileSync(join(registry, "workbench-api-key"), "unexpected");
   assert.throws(() => captureSupervisedBackup(host, write));

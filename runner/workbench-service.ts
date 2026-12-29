@@ -7,6 +7,7 @@ import { join } from "node:path";
 import { workspacePrincipal } from "../admin/workspace-access.ts";
 import { regular } from "./archive-files.ts";
 import { currentConfig, loadConfig, type Config } from "./config.ts";
+import { fundedModels } from "./inference-funding.ts";
 import { deploymentInbox } from "./model-deployment-inbox.ts";
 import type { DeploymentRegistry } from "./model-deployments.ts";
 import { fingerprint } from "./security-action-storage.ts";
@@ -232,7 +233,8 @@ if (import.meta.main) {
   if (!process.argv[2]) {
     const { deploymentRegistry } = await import("./model-deployments.ts");
     const registry = deploymentRegistry({ load: loadConfig, file: modelsFile });
-    const stop = await serveAssistant(assistantService({ load: loadConfig, models: registry.models, profiles: profilesFile, registry }));
+    const models = fundedModels(loadConfig, registry.models);
+    const stop = await serveAssistant(assistantService({ load: loadConfig, models, profiles: profilesFile, registry }));
     process.once("SIGTERM", stop);
   } else process.exitCode = 1;
 }

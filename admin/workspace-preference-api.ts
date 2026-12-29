@@ -63,13 +63,15 @@ export async function preferenceRequest(current: () => Config, req: Request, par
     const secret = guard.secret(cfg) + "/workspace/preferences/v1";
     if (write && !guard.allowed(cfg, req, secret, login)) return denied;
     const token = guard.token(secret, login);
-    if (!write) return { status: 200, body: { login, revision, token, ...preferenceState(cfg, member, project) } };
+    const links = cfg.admin?.inferenceCredentials === true && member.memberships.some(m => m.role !== "auditor")
+      ? { inferenceCredentials: true } : {};
+    if (!write) return { status: 200, body: { login, revision, token, ...links, ...preferenceState(cfg, member, project) } };
     if (!change) return invalid;
     const { field, value, version } = change;
     const permitted = member.preferences(project, {});
     if (!Object.hasOwn(permitted, field) || (value !== null && !permitted[field].choices.some(v => v === value))) return invalid;
     const { account, conflict } = writePreference(cfg.dataDir, login, field, value, version);
-    return { status: conflict ? 412 : 200, body: { login, revision, token, preferences: member.preferences(project, account) } };
+    return { status: conflict ? 412 : 200, body: { login, revision, token, ...links, preferences: member.preferences(project, account) } };
   } catch {
     return fail(503, "unavailable");
   }

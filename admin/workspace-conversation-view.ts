@@ -5,6 +5,10 @@ import { assistantHolds } from "./workspace-route-view.ts";
 // access to a route, approve an operation or confirm a result.
 export const conversationLabels = {
   en: {
+    payerType: "Account owner", payerProjects: "Projects in scope",
+    payerKinds: { personal: "Personal (you)", project: "Project", organisation: "Organisation" },
+    personalConsent: "Charge my API key for this submission and its approved steps within the limits shown.",
+    payerHelp: "If billing is unavailable, check the key and balance or ask the owner to renew approval. Start a new request after a key change.",
     mode: "Assistant mode", local: "Local preview", live: "Live assistance", test: "Test assistant",
     holds: assistantHolds.en, chooseModel: "Choose a model", sessionModel: "Model for this session only",
     destination: "Destination", account: "Paying account", remaining: "Remaining session limits",
@@ -47,6 +51,10 @@ export const conversationLabels = {
     discardDecision: "Discard reply", promptRequired: "Enter a question or instruction to continue.",
   },
   de: {
+    payerType: "Kontoinhaber", payerProjects: "Betroffene Projekte",
+    payerKinds: { personal: "Persönlich (du)", project: "Projekt", organisation: "Organisation" },
+    personalConsent: "Meinen API-Schlüssel für diese Anfrage und ihre genehmigten Schritte innerhalb der angezeigten Grenzen verwenden.",
+    payerHelp: "Bei Abrechnungsproblemen Schlüssel und Guthaben prüfen oder die Freigabe erneuern lassen. Nach einem Schlüsselwechsel eine neue Anfrage starten.",
     mode: "Assistenzmodus", local: "Lokale Vorschau", live: "Live-Assistenz", test: "Testassistenz",
     holds: assistantHolds.de, chooseModel: "Modell wählen", sessionModel: "Modell nur für diese Sitzung",
     destination: "Ziel", account: "Abrechnungskonto", remaining: "In dieser Sitzung noch verfügbar",
@@ -246,6 +254,20 @@ export const CONVERSATION_JS = `
       details.append(el("summary", x.scopeTitle), list);
       const field = (key, text) => list.append(el("dt", x[key]), el("dd", text, "assistant-" + key));
       const included = el("div");
+      const consent = el("input", null, "assistant-personal");
+      consent.type = "checkbox";
+      consent.autocomplete = "off";
+      const permission = el("label");
+      permission.append(consent, el("span", x.personalConsent));
+      const personal = () => choice?.billing?.ownerType === "personal";
+      const scopeKey = () => JSON.stringify([mode.value, choice?.id, prompt.value, editor.selectionStart,
+        editor.selectionEnd, editor.value.slice(editor.selectionStart, editor.selectionEnd)]);
+      let approved;
+      const clearConsent = () => { consent.checked = false; approved = undefined; };
+      consent.addEventListener("change", () => {
+        approved = consent.checked ? scopeKey() : undefined;
+        updateControls();
+      });
       const limitLabel = source.mode === "live" ? "remaining" : "limits";
       const amounts = el("dd", null, "assistant-" + limitLabel);
       function updateLimits() {
@@ -255,6 +277,8 @@ export const CONVERSATION_JS = `
         if (amounts.textContent !== text) amounts.textContent = text;
       }
       function disclose() {
+        clearConsent();
+        permission.hidden = !personal() || activeRequest(source.pending);
         list.replaceChildren();
         included.replaceChildren();
         details.hidden = !choice;
@@ -264,6 +288,11 @@ export const CONVERSATION_JS = `
         field("model",scope.model);
         if (scope.destination) field("destination",scope.destination);
         if (scope.account) field("account",scope.account);
+        if (choice.billing) {
+          field("payerType", x.payerKinds[choice.billing.ownerType]);
+          field("payerProjects", choice.billing.projects.join("\\n"));
+          included.append(el("p", x.payerHelp));
+        }
         field("sources",scope.sources.join("\\n"));
         field("readers",scope.audience.filter((a,i) => !i || a !== scope.destination).join("\\n"));
         list.append(el("dt", x[limitLabel]), amounts);
@@ -297,6 +326,7 @@ export const CONVERSATION_JS = `
         preview.textContent = !enabled() ? x.preview : choice ? provider({...source,...choice}) : x.chooseModel;
       }
       function switchMode() {
+        clearConsent();
         local.mode = mode.value;
         prompt.value = local.prompts[local.mode] || "";
         info.hidden = !enabled();
@@ -319,10 +349,16 @@ export const CONVERSATION_JS = `
       switchMode();
       return {
         enabled,
+        permission,
+        personal,
         offer: () => choices && choice?.id,
         blocked: () => !choice || choices?.length > 1 && picker.value !== choice.id ||
+          personal() && (!consent.checked || approved !== scopeKey()) ||
           activeRequest(source.pending) || expired() || tooLong(),
         update(selection) {
+          if (approved && approved !== scopeKey()) clearConsent();
+          permission.hidden = !enabled() || !personal() || activeRequest(source.pending);
+          consent.disabled = !selection || !prompt.value.trim() || expired();
           updateLimits();
           warning.hidden = !expired();
           prompt.setAttribute("aria-describedby", [preview.id, audience.id, "assistant-selection",
@@ -339,6 +375,8 @@ export const CONVERSATION_JS = `
     function reviewLiveTurn(article, turn, by, stale, writable, inspect, updates) {
       const source = turn.live, view = data;
       article.append(el("small", provider(source), "assistant-attribution"), el("small", x.private));
+      if (source.account && source.ownerType)
+        article.append(el("small", summary([x.account, source.account, x.payerKinds[source.ownerType]]), "assistant-payer"));
       if (source.steps.length) {
         const history = el("details");
         history.append(el("summary", x.progress), steps(source.steps));

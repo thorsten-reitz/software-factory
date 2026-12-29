@@ -17,7 +17,9 @@ async function main() {
     // Owner review must see the service's actual active revisions, including
     // withdrawals. Never read a client-supplied path or export a draft.
     const { deploymentRegistry } = await import("../runner/model-deployments.ts");
-    return summaries(deploymentRegistry({ load: loadConfig, file: "/etc/software-factory/assistant/models.json" }).models());
+    const { fundedModels } = await import("../runner/inference-funding.ts");
+    const registry = deploymentRegistry({ load: loadConfig, file: "/etc/software-factory/assistant/models.json" });
+    return summaries(fundedModels(loadConfig, registry.models)());
   }
   if (!file || !isAbsolute(file)) throw Error();
   if (mode === "--fingerprint" && candidate === undefined) {

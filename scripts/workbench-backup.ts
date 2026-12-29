@@ -8,6 +8,7 @@ import { readKeys, writeKeys } from "../runner/archive-cli.ts";
 import { maxArchive } from "../runner/archive-envelope.ts";
 import { directory, regular } from "../runner/archive-files.ts";
 import { loadConfig, type Config } from "../runner/config.ts";
+import { readAccounts } from "../runner/inference-accounts.ts";
 import { fingerprint } from "../runner/security-action-storage.ts";
 import { digest } from "../runner/security-manifest.ts";
 import { captureSupervisedBackup, restoreSupervisedBackup } from "../runner/supervised-backup.ts";
@@ -25,12 +26,15 @@ export function offlineHost(load: () => Config, registry: string, stopped: () =>
     const cfg = load();
     if (cfg.agentExecution?.deployment !== "staging" || assistanceStatus(cfg).reason !== "off" || !stopped()) return;
     const names = readdirSync(directory(registry));
-    if (names.some(name => !["models.json", "profiles.json", "owners.json", "candidate.json", "model-presets.json"].includes(name))) return;
+    if (names.some(name => !["models.json", "profiles.json", "owners.json", "candidate.json", "model-presets.json",
+      "inference-accounts.json"].includes(name))) return;
     const bind = (name: string) => digest(regular(join(registry, name), 4 * 1024 * 1024, true).data);
     // These bind public credential versions and reviewed metadata. A
     // recovered model still needs the independently provisioned credential.
     const models = bind("models.json");
-    const credentials = names.includes("model-presets.json") ? fingerprint([models, bind("model-presets.json")]) : models;
+    if (names.includes("inference-accounts.json")) readAccounts(join(registry, "inference-accounts.json"));
+    const presets = names.includes("model-presets.json") ? fingerprint([models, bind("model-presets.json")]) : models;
+    const credentials = names.includes("inference-accounts.json") ? fingerprint([presets, bind("inference-accounts.json")]) : presets;
     return { fenced: true, credentials, grants: bind("profiles.json"),
       policy: fingerprint([cfg.securityProfiles, bind("owners.json")]) };
   } };

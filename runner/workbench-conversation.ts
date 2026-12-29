@@ -20,6 +20,7 @@ import { sessionStore } from "./workbench-session-store.ts";
 export type Change = AssistantChange & Message;
 export type Subject = { actor: string; binding: string; item: DocumentIdentity & { sourceRevision: string; revision: string } };
 export type Offer = {
+  billing?: { ownerType: "personal" | "organisation" | "project"; projects: string[]; expiresAt: number };
   pickup?: string;
   recovery: Recovery;
   authority: string; projects: BoundProject[]; mode: "live" | "test"; provider: string; model: string;
@@ -79,6 +80,11 @@ export function conversationInbox(cfg: Config, subject: Subject, offer: Offer, d
   const key = fingerprint(["workbench-conversation/v1", subject, authority, decision]);
   const slot = (index: number) => conversationSlot(cfg, fingerprint([key, index]));
   const seen = new Map<string, string>();
+  // The offer authority pins the account, credential version and source plan.
+  // Consent belongs to one exact message, including its new request id on retry.
+  const personal = offer.billing?.ownerType === "personal";
+  const consent = (change: Change, retry?: Retry) =>
+    fingerprint(["personal-inference/v1", key, change, offer.billing, offer.limits, retry]);
   let index = 0;
   let waiting: { retry: Retry; id: string } | undefined;
   function resolve(change: Change, id: string, original: Objective["route"], retry?: Retry, ancestors: string[] = []): (Objective & {
@@ -104,7 +110,9 @@ export function conversationInbox(cfg: Config, subject: Subject, offer: Offer, d
       }
       const raw = conversationSlot(cfg, next).read();
       if (!raw) { waiting = { retry: link, id: next }; return; }
-      const fresh = JSON.parse(raw);
+      const entry = JSON.parse(raw);
+      const fresh = personal ? entry.change : entry;
+      if (personal && entry.consent !== consent(fresh, link)) throw Error("Missing personal approval");
       if (!assistantChange(fresh) || "turn" in fresh) throw Error("Invalid retry input");
       return resolve(fresh, next, original, link, lineage);
     }
@@ -119,7 +127,8 @@ export function conversationInbox(cfg: Config, subject: Subject, offer: Offer, d
       if (!raw) return;
       // Bind the reviewed driver and effort even before the first pickup.
       // Drain old, unbound requests with the version that accepted them.
-      const { change, route, pickup } = JSON.parse(raw);
+      const { change, route, pickup, consent: approval } = JSON.parse(raw);
+      if (personal && approval !== consent(change)) throw Error("Missing personal approval");
       if (!route || route.authority !== authority || route.id !== fingerprint([route.settings, authority]))
         throw Error("Unbound conversation");
       if (!assistantChange(change) || "turn" in change || change.base !== subject.item.revision)
@@ -140,12 +149,14 @@ export function conversationInbox(cfg: Config, subject: Subject, offer: Offer, d
   const route = waiting ? recovery.routes.find(r => r.id === waiting!.retry.route) : current?.route;
   if (waiting && !route) throw Error("Retry settings changed");
   const owner = current && ownerControls(cfg, subject.actor, recovery, current);
-  function submit(change: Change) {
+  function submit(change: Change, optIn?: string | null) {
+    if (personal ? optIn !== change.requestId : optIn != null) return false;
     if (seen.has(change.requestId)) return seen.get(change.requestId) === fingerprint(change);
-    if (waiting) return conversationSlot(cfg, waiting.id).submit(canonicalJSON(change));
+    const approval = personal ? { consent: consent(change, waiting?.retry) } : {};
+    if (waiting) return conversationSlot(cfg, waiting.id).submit(canonicalJSON(personal ? { change, ...approval } : change));
     if (current && !closed(current)) return false;
     const next = current ? index + 1 : index;
-    return next < 16 && slot(next).submit(canonicalJSON({ change, route: recovery.routes[0], pickup: offer.pickup }));
+    return next < 16 && slot(next).submit(canonicalJSON({ change, route: recovery.routes[0], pickup: offer.pickup, ...approval }));
   }
   function pending(offset?: number) {
     if (waiting) return { status: "retry", requestId: waiting.retry.requestId, parent: waiting.retry.parent,
