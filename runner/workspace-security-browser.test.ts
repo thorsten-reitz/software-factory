@@ -1183,6 +1183,158 @@ test("#197 revocation during the response clears protected checks and invalidate
     /Topology check|off-demo\/s|shared-pilot|OFF_PRIVATE|off-initiator|off-preparer/);
 });
 
+const heldWork = ".assessment-hold .assessment-next.assessment-item";
+const linkedAssessment = "#work-detail[open] .contributions[open] .contribution-assessment";
+const failedGate = '.assessment-criterion[data-state="failed"] .assessment-check[data-state="failed"]';
+for (const language of ["en", "de"]) for (const theme of ["light", "navy"]) {
+  test("#285 follow a held revision from delivery and My Work at 200% (" + language + ", " + theme + ")", options, async t => {
+    const { url, navigate, evaluate, wait, choose, click, enter, key, insertText, tabTo, clickAndWaitForLoad, reload, back } =
+      await walkthrough(t, "workspace-delivery-demo.ts", "0", "owner", "evidence");
+    const keyboard = theme === "light", select = keyboard ? enter : click, en = language === "en";
+    const mode = "&lang=" + language + "&theme=" + theme;
+    const zoom = async () => assert.equal(await evaluate(
+      'document.documentElement.style.fontSize = "200%", getComputedStyle(document.documentElement).fontSize'), "32px");
+    const original = async () => {
+      await wait(linkedAssessment);
+      assert.match(await evaluate('document.querySelector("#item-title").textContent'), /Repair topology/);
+      assert.equal(await evaluate('document.querySelector("#item-extra code").textContent'), "b".repeat(40));
+      assert.equal(await evaluate('document.querySelector(".item-context select").selectedOptions[0].textContent'),
+        "OFF Road network (road-network)");
+    };
+    await navigate(url + "?view=projects" + mode);
+    await zoom();
+    await wait(serviceRelease);
+    await (keyboard ? tabTo : click)("#project-filter:enabled");
+    await insertText("Road network");
+    await choose("#offering-filter", "publishing");
+    await select(serviceRelease);
+    await select(openAssessment);
+    await wait(heldWork);
+    assert.equal(await evaluate("document.documentElement.lang"), language);
+    assert.equal(await evaluate("document.documentElement.dataset.theme"), theme);
+    const deliveryUrl = await evaluate("location.href");
+    const record = await evaluate("document.querySelector(" + JSON.stringify(failedGate) + ").dataset.record");
+    assert.match(record, /^[a-f0-9]{64}$/);
+    assert.match(await evaluate('document.querySelector(".assessment-hold").innerText'), /Topology check/);
+    assert.match(await evaluate('document.querySelector(".assessment-role").textContent'), en ? /Responsible/ : /Zuständig/);
+    assert.equal(await evaluate('document.querySelectorAll(".assessment-facts dt").length'), 7);
+    await wait('.assessment-deployment[data-state="confirmed"]');
+    await select(failedGate + " .assessment-details > summary");
+    const proof = await evaluate('document.querySelector(".assessment-details[open]").innerText');
+    assert.match(proof, en ? /Monitored only/ : /Nur überwacht/);
+    assert.match(proof, en ? /Recording/ : /Aufzeichnung/);
+    assert.match(proof, /failed/);
+    assert.ok(proof.includes("b".repeat(40)));
+    assert.ok(await evaluate('document.querySelector("#delivery").scrollWidth <= document.querySelector("#delivery").clientWidth + 1'));
+    await clickAndWaitForLoad(heldWork, keyboard);
+    await original();
+    assert.doesNotMatch(await evaluate("location.href"), /off-demo|bbbbbbbbbb|Repair/);
+    await reload();
+    await original();
+    await back();
+    await wait(heldWork);
+    assert.equal(await evaluate("location.href"), deliveryUrl);
+    assert.equal(await evaluate('document.querySelector("#offering-filter").value'), "publishing");
+    assert.equal(await evaluate('document.querySelector("#project-filter").value'), "Road network");
+
+    const row = 'li[data-key="off-demo/s/pr/8"] .work-row';
+    await navigate(url + "?view=work&project=road-network" + mode);
+    await zoom();
+    await wait(row);
+    await (keyboard ? tabTo : click)("#work-search");
+    await insertText("Repair topology");
+    await select(row);
+    await wait("#work-detail[open] .contributions > summary");
+    if (await evaluate('document.querySelector("#work-detail").lang') !== language)
+      await select('#work-detail button[data-action="temporary-language"]');
+    if (await evaluate('document.querySelector("#work-detail").dataset.theme') !== theme)
+      await select('#work-detail button[data-action="temporary-theme"]');
+    await select("#work-detail[open] .contributions > summary");
+    await original();
+    assert.equal(await evaluate('document.querySelector(".contribution-assessment").textContent'),
+      en ? "Open assessment" : "Bewertung öffnen");
+    const itemRef = await evaluate('new URL(location.href).searchParams.get("item")');
+    await clickAndWaitForLoad(linkedAssessment, keyboard);
+    await wait(heldWork);
+    assert.equal(await evaluate("location.href"), deliveryUrl);
+    assert.equal(await evaluate("document.querySelector(" + JSON.stringify(failedGate) + ").dataset.record"), record);
+    await back();
+    await original();
+    // The return entry pins this head without changing ordinary My Work links.
+    assert.notEqual(await evaluate('new URL(location.href).searchParams.get("item")'), itemRef);
+    assert.equal(await evaluate('history.state?.list?.search'), "Repair topology");
+    assert.equal(await evaluate('history.state?.list?.project'), "road-network");
+    if (keyboard && en) {
+      // The toolbar precedes the focused heading. Reach it directly
+      // instead of tabbing through the browser chrome and back.
+      const close = '#work-detail[open] button[data-action="back"]';
+      await tabTo(close, true);
+      await wait(close + ":focus-visible");
+      await key("Enter");
+    } else await key("Escape");
+    await wait(":root:not(:has(#work-detail[open])) #work-results:not([hidden]) " + row);
+    assert.equal(await evaluate('document.querySelector("#work-search").value'), "Repair topology");
+    assert.equal(await evaluate('document.querySelector("#work-project").value'), "road-network");
+    // Check the restored control itself after layout, including keyboard focus.
+    await evaluate("new Promise(resolve => requestAnimationFrame(() => requestAnimationFrame(() => resolve(true))))");
+    const focus = await evaluate(`(() => {
+      const button = document.querySelector(${JSON.stringify(row)}), current = document.activeElement;
+      return { focused:button.matches(":focus"), active:current === button, selected:button.getAttribute("aria-current"),
+        element:current.tagName, id:current.id, documentFocused:document.hasFocus(), index:history.state?.list?.index };
+    })()`);
+    if (!focus.focused) t.diagnostic("My Work return " + JSON.stringify(focus));
+    assert.ok(focus.focused, JSON.stringify(focus));
+  });
+}
+
+test("#285 refuse a replacement head on open and retire stale evidence on return", options, async t => {
+  const { url, navigate, evaluate, wait, click, clickAndWaitForLoad, back } = await walkthrough(
+    t, "workspace-delivery-demo.ts", "0", "owner", "stale-evidence");
+  await navigate(url + "?view=projects");
+  await click(serviceRelease);
+  await click(openAssessment);
+  await clickAndWaitForLoad(heldWork);
+  await wait("#item-title:focus");
+  assert.match(await evaluate('document.querySelector("#item-title").textContent'), /revision changed/);
+  assert.doesNotMatch(await evaluate('document.querySelector("#work-detail").innerText'), /Repair topology|cccccccccc/);
+  await back();
+  await wait(outstanding);
+  await wait('.assessment-criterion[data-state="unknown"]');
+  await wait('.assessment-criterion[data-state="confirmed"] .assessment-check[data-record]');
+  assert.equal(await evaluate('document.querySelectorAll(".assessment-item").length'), 0);
+  assert.doesNotMatch(await evaluate('document.querySelector(".delivery-assessment").innerText'), /Topology check|bbbbbbbbbb/);
+});
+
+for (const scenario of ["empty-evidence", "wrong-evidence", "unavailable-evidence"]) {
+  test("#285 never clear a delivery without matching proof (" + scenario + ")", options, async t => {
+    const { url, navigate, evaluate, wait, click } = await walkthrough(t, "workspace-delivery-demo.ts", "0", "auditor", scenario);
+    await navigate(url + "?view=projects");
+    await click(serviceRelease);
+    await click(openAssessment);
+    await wait(outstanding);
+    await wait('.assessment-criterion[data-state="unknown"]');
+    assert.equal(await evaluate('document.querySelectorAll(".assessment-check[data-record], .assessment-accept, .assessment-reopen").length'), 0);
+    const before = await evaluate("location.href");
+    await click(".assessment-refresh");
+    if (scenario === "unavailable-evidence") await wait(heldWork);
+    else await wait('.assessment-criterion[data-state="unknown"]');
+    assert.equal(await evaluate("location.href"), before);
+  });
+}
+
+test("#285 discard an interrupted assessment after access changes", options, async t => {
+  const { url, navigate, evaluate, wait, click, clickAndWaitForLoad } = await walkthrough(
+    t, "workspace-delivery-demo.ts", "0", "owner", "revoke-evidence");
+  await navigate(url + "?view=projects");
+  await click(serviceRelease);
+  await clickAndWaitForLoad(openAssessment);
+  await click(serviceRelease);
+  await click(openAssessment);
+  await wait(outstanding);
+  assert.doesNotMatch(await evaluate("document.body.innerHTML + JSON.stringify(history.state) + location.href"),
+    /Topology check|off-demo\/s|shared-pilot|Repair topology|bbbbbbbbbb/);
+});
+
 const documentDemo = (t: TestContext, scenario = "workbench", role = "contributor") =>
   walkthrough(t, "workspace-delivery-demo.ts", "0", role, scenario);
 

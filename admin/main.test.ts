@@ -165,6 +165,8 @@ await import("./workspace-delivery-store-tests.ts");
 await import("./workspace-delivery-api-tests.ts");
 await import("./workspace-assessment-store-tests.ts");
 await import("./workspace-assessment-contract-tests.ts");
+await import("./workspace-evidence-tests.ts");
+await import("./workspace-assessment-view-tests.ts");
 await import("./workspace-assessment-api-tests.ts");
 await import("./workspace-document-store-tests.ts");
 await import("./workspace-document-api-tests.ts");

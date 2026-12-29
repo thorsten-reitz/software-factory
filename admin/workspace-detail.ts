@@ -212,7 +212,8 @@ export const DETAIL_JS = `
     if (historical) card.append(el("p", item.reason === "open" ? d.reference : d.readOnly, "item-note"));
     else if (item.reason === "question") card.append(el("p", item.actions.includes("answer") ? t.answer : t.cannotAnswer, "item-note"));
     if (item.delegatedByMe) card.append(el("p", t.myJob, "item-note"));
-    if (selection.source === "github") card.append(contributionPanel(project, null, selection.ref, load));
+    if (selection.source === "github")
+      card.append(contributionPanel(project, null, selection.ref, load, item.type === "pr" && item.sourceRevision));
 
     const details = el("dl", null, "item-facts");
     if (item.since) field(details, historical && item.reason !== "open" ? d.ended : t.since, new Date(item.since).toLocaleString(lang));

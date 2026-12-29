@@ -125,7 +125,9 @@ export const DELIVERY_JS = `
         link.addEventListener("click", e => {
           if (e.button || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey) return;
           e.preventDefault();
-          history.pushState({scope}, "", link.href);
+          // Keep the catalogue filters with this tab's scoped return entry.
+          const catalogue = {search:search.value, offering:offering?.value};
+          history.pushState({scope, catalogue}, "", link.href);
           route();
         });
         const li = el("li");
@@ -211,12 +213,21 @@ export const DELIVERY_JS = `
   function route() {
     clear();
     if (sessionGuard.closed || suspended) return;
-    if (history.state?.scope && history.state.scope !== scope) clearSessionSelection();
+    if (history.state?.scope && history.state.scope !== scope) {
+      clearSessionSelection();
+      history.replaceState(null, "");
+    }
     const params = new URL(location.href).searchParams;
     if (!params.has("delivery")) return;
     const project = params.get("project"), id = params.get("delivery");
     if (params.getAll("project").length !== 1 || params.getAll("delivery").length !== 1 || !byId.has(project) || !id)
       return show("error", x.missing);
+    const catalogue = history.state?.scope === scope && history.state.catalogue;
+    if (catalogue) {
+      search.value = catalogue.search;
+      if (offering) offering.value = catalogue.offering || "";
+      filter();
+    }
     selected = {project, id, grant:projects.get(project)};
     openDetail();
   }

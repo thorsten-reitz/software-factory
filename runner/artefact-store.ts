@@ -18,6 +18,9 @@ import { sessionStore } from "./workbench-session-store.ts";
 export type ArtefactReport = {
   view:ArtefactView; change:Change; deliveryTarget:string; assessment:number;
   original:string; expiresAt:number; publishedAt?:number; subject?:string;
+  // Original publication and rollout identities for delivery decisions.
+  // Each read still requires a fresh independent runtime observation.
+  deliveryProof?:{ release:string; environments:(string | undefined)[] };
   decisions:ArtefactDecision[]; binding:string; synthetic:boolean;
   last:Record<string,number>;
 };

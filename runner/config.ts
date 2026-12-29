@@ -82,6 +82,8 @@ export type Config = {
   agentExecution?: { deployment: "test" | "staging" | "production"; target: string; mandates: AgentMandate[] };
   // Parsed independently by the optional, read-only Actions collector.
   checkEvidence?: unknown;
+  /** Reviewed criterion mappings only. Observations stay in the protected source stores. */
+  deliveryEvidence?: unknown;
   /** Validated only by the Workbench. A broken opt-in must not stop unrelated jobs or local editing. */
   workbenchAssistant?: unknown;
   securityProfiles?: SecurityProfiles;

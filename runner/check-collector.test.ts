@@ -95,6 +95,9 @@ test("#281 pending completes once. A terminal contradiction is held across resta
   const f = installedFixture(t), r = reader(f), { ci,cfg } = f;
   const job = ci.jobs[0], check = ci.checks[0];
   const completed = job.completed_at;
+  // Each matrix job retains its own last observation during an outage.
+  const second = Date.parse(completed!) + 1;
+  ci.jobs[1].completed_at = new Date(second).toISOString();
   const result = (status:string,conclusion:string | null) => {
     Object.assign(job,{ status,conclusion,completed_at:conclusion ? completed : null });
     Object.assign(check,{ status,conclusion });
@@ -117,7 +120,7 @@ test("#281 pending completes once. A terminal contradiction is held across resta
   ci.run.run_attempt++;
   f.record();
   assert.equal(await pollOriginalChecks(cfg),"unavailable");
-  assert.equal(r.ci()[1].observedAt,Date.parse(completed!));
+  assert.equal(r.ci()[1].observedAt,second);
   assert.equal(r.ci()[1].result,"unknown");
   for (const j of ci.jobs) j.run_attempt++;
   ci.responses.set(ci.jobPath.replace("/attempts/2/","/attempts/3/"),ci.responses.get(ci.jobPath));

@@ -7,6 +7,7 @@ import { readAssistant, type OperatorStatus } from "../runner/workbench-bridge.t
 import type { Offer, Subject } from "../runner/workbench-conversation.ts";
 import { assistanceStatus, type AssistantCatalogue } from "../runner/workbench-routing.ts";
 import { workspaceAccess } from "./workspace-access.ts";
+import { installedEvidence } from "./workspace-evidence.ts";
 import type { QueueSources } from "./workspace-queue.ts";
 
 export type Choice = {
@@ -26,6 +27,11 @@ export async function assistantStatus(cfg: Config, socket?: string): Promise<Ope
 }
 
 export async function installedQueue(load: () => Config, req: Request, socket?: string): Promise<QueueSources> {
+  // Engineering evidence is independent of Workbench availability.
+  return { ...installedEvidence(load,req), ...await assistantQueue(load,req,socket) };
+}
+
+async function assistantQueue(load: () => Config, req: Request, socket?: string): Promise<QueueSources> {
   const path = new URL(req.url).pathname;
   const reviews = ["/workspace/work", "/workspace/action", "/workspace/review"].includes(path);
   if (!reviews && !["/workspace/assistant", "/workspace/conversation", "/workspace/projects"].includes(path)) return {};

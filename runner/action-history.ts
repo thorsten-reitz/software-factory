@@ -128,11 +128,15 @@ type Verified = {
   claims: Set<string>; outstanding: Map<string, string>; removed: Set<number>;
   // Exactly what was read and verified, by sequence. Rows leave with their file.
   heads: Map<number, string>; rows: Map<number, Entry>;
+  // References to those same frozen entries, in sequence order. The oldest
+  // time preserves the global retention status even on a single-item read.
+  items: Map<string, Set<Entry>>; oldest: number;
   stamps: Map<string, Stamp>; witness?: Stamp; events?: Stamp;
 };
 const blank = (): Verified => ({
   at: Date.now(), looked: Date.now(), pos: { sequence: 0, head: "" }, lastPrune: { sequence: 0, previous: "" }, refs: new Map(), once: new Map(),
   claims: new Set(), outstanding: new Map(), removed: new Set(), heads: new Map(), rows: new Map(), stamps: new Map(),
+  items: new Map(), oldest: Infinity,
 });
 // Each process keeps what it has verified itself. The files stay the only
 // authority: nothing is written from here, and any doubt starts from nothing.
@@ -184,9 +188,16 @@ function accept(s: Verified, n: number, ref: Reference) {
       for (let i = first; i <= last; i++) {
         ensure(s.refs.has(i) && !s.removed.has(i));
         s.removed.add(i);
+        const row = s.rows.get(i);
+        if (row) {
+          const entries = s.items.get(row.receipt.item)!;
+          entries.delete(row);
+          if (!entries.size) s.items.delete(row.receipt.item);
+        }
       }
     }
     s.lastPrune = { sequence: n, previous: ref.previous };
+    s.oldest = Infinity; // status remains pruned from now on
   }
   s.pos = { sequence: n, head: fingerprint(ref) };
   s.heads.set(n, s.pos.head);
@@ -267,7 +278,17 @@ function verify(cfg: Config, key: string, s: Verified, quick: boolean) {
         throw new Damage(n, last);
       }
       if (s.rows.has(n)) continue;
-      try { restamp(join(dir, name), () => s.rows.set(n, entry(dir, n, ref))); }
+      try { restamp(join(dir, name), () => {
+        const row = entry(dir, n, ref);
+        s.rows.set(n, row);
+        // A restored file awaiting erasure must never re-enter the index.
+        if (s.removed.has(n)) return;
+        const { item, at } = row.receipt;
+        const entries = s.items.get(item) ?? new Set<Entry>();
+        entries.add(row);
+        s.items.set(item, entries);
+        if (!s.removed.size) s.oldest = Math.min(s.oldest, at);
+      }); }
       catch { throw new Damage(n); }
     }
     if (names.size) throw new Damage(sequence + 1, sequence + names.size);
@@ -303,8 +324,14 @@ function scan(cfg: Config, quick = false, patient = false) {
     interrupted = verify(cfg, key, s, false);
   }
   verified.set(key, s);
-  const { pos, once, claims, outstanding, removed } = s, kept = quick ? [] : [...s.rows];
-  return { pos, once, claims, outstanding, removed, interrupted,
+  return { ...s, interrupted };
+}
+
+// Whole-installation status and retention need every row. A scoped read
+// must never materialise this list, even when a full integrity check ran.
+function all(state: ReturnType<typeof scan>) {
+  const kept = [...state.rows], { removed } = state;
+  return { ...state,
     rows: kept.filter(([n]) => !removed.has(n)).map(([, row]) => row),
     purge: kept.filter(([n]) => removed.has(n)).map(([n]) => n) };
 }
@@ -315,6 +342,7 @@ function scan(cfg: Config, quick = false, patient = false) {
 const lockPath = (cfg: Config) => join(cfg.dataDir, ".action-history-lock");
 const pause = (ms: number) => { Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms); };
 function exclusive<T>(cfg: Config, fn: () => T) {
+  ensure(!projection || projection.key !== resolve(cfg.dataDir));
   const lock = lockPath(cfg);
   for (let left = 50; ; left--) {
     try { mkdirSync(lock, { mode: 0o700 }); break; }
@@ -328,15 +356,41 @@ function exclusive<T>(cfg: Config, fn: () => T) {
 // For readers without the lock. A receipt, its commitment and the position are
 // three files: a scan that meets a writer between them is repeated.
 function settledScan(cfg: Config, quick = false) {
+  const batch = projection?.key === resolve(cfg.dataDir) ? projection : undefined;
+  if (batch?.state) return batch.state;
   const until = performance.now() + 500;
   for (let first = true; ; first = false) {
     const before = exists(lockPath(cfg)), late = performance.now() >= until;
-    try { return scan(cfg, quick, first || before && !late); }
-    catch (error) {
+    try {
+      const state = scan(cfg, batch ? false : quick, first || before && !late);
+      if (batch) batch.state = state;
+      return state;
+    } catch (error) {
       if (!first && (late || !before && !exists(lockPath(cfg)))) throw error;
       pause(20);
     }
   }
+}
+
+// A single synchronous, read-only projection can consult multiple original
+// readers. Verify the complete witness on the first lookup, then answer
+// from that exact version. No snapshot escapes into a subsequent request.
+type Projection = { key: string; state?: ReturnType<typeof scan> };
+let projection: Projection | undefined;
+export function withVerifiedHistory<T>(cfg: Config, read: () => T): T {
+  ensure(!projection);
+  const batch: Projection = { key: resolve(cfg.dataDir) };
+  projection = batch;
+  let result: T;
+  try {
+    result = read();
+    ensure(typeof (result as { then?: unknown } | undefined)?.then !== "function");
+  } finally { projection = undefined; }
+  if (batch.state) {
+    const latest = settledScan(cfg, true);
+    ensure(latest.pos.head === batch.state.pos.head && latest.interrupted === batch.state.interrupted);
+  }
+  return result;
 }
 function commit(cfg: Config, ref: Reference) {
   write(join(witnessPath(cfg), slot(ref.sequence)), ref);
@@ -351,7 +405,7 @@ function append(cfg: Config, input: Input, event?: ActionEvent, once?: string, b
   historyDays(cfg.actionHistoryDays);
   return exclusive(cfg, () => {
     const state = scan(cfg);
-    ensure(!state.interrupted && !state.purge.length);
+    ensure(!state.interrupted && state.rows.size === state.refs.size - state.removed.size);
     if (once !== undefined) {
       ensure(hash(once) && (binding === undefined || hash(binding)));
       if (state.once.has(once)) {
@@ -400,9 +454,17 @@ export function appendReceipt(cfg: Config, input: Input, once?: string, binding?
 function current(cfg: Config, now: number) {
   const days = historyDays(currentConfig(cfg).actionHistoryDays);
   ensure(time(now));
-  const state = settledScan(cfg);
+  const state = all(settledScan(cfg));
   const retained = state.rows.filter(({ receipt }) => !expired(receipt.at, now, days));
   return { ...state, days, retained };
+}
+
+function forItem(cfg: Config, item: string, now: number) {
+  const days = historyDays(currentConfig(cfg).actionHistoryDays);
+  ensure(time(now));
+  const state = settledScan(cfg);
+  const retained = [...(state.items.get(item) ?? [])].filter(({ receipt }) => !expired(receipt.at, now, days));
+  return { days, retained, pruned: !!state.removed.size || expired(state.oldest, now, days) };
 }
 
 // Check completeness even when an entire checkpoint directory disappeared.
@@ -420,9 +482,9 @@ export function verifyCheckpoints(cfg: Config, service: string, present: Readonl
 export function inspectHistory(cfg: Config, item: string, now = Date.now()): HistoryView {
   try {
     ensure(hash(item));
-    const state = current(cfg, now);
+    const state = forItem(cfg, item, now);
     const ledger = effectLedger(cfg.dataDir);
-    const rows = state.retained.filter(e => e.receipt.item === item).map(e => {
+    const rows = state.retained.map(e => {
       const r = e.receipt;
       // An action journal write can succeed just before a crash recording
       // the execution outcome. Do not project success across that gap.
@@ -435,7 +497,7 @@ export function inspectHistory(cfg: Config, item: string, now = Date.now()): His
     });
     const until = rows.reduce((n, r) => Math.min(n, r.at + state.days * day), Infinity);
     return {
-      status: state.removed.size || state.rows.length !== state.retained.length ? "pruned" : rows.length ? "verified" : "empty",
+      status: state.pruned ? "pruned" : rows.length ? "verified" : "empty",
       ...(state.days && time(until) ? { expiresAt: until } : {}), rows,
     };
   } catch (e) { return e instanceof Damage ? { status: "damaged", range: e.range, rows: [] } : { status: "unavailable", rows: [] }; }
@@ -459,7 +521,7 @@ export function pruneHistory(cfg: Config, now = Date.now()) {
   ensure(time(now));
   const days = historyDays(currentConfig(cfg).actionHistoryDays);
   return exclusive(cfg, () => {
-    const state = scan(cfg);
+    const state = all(scan(cfg));
     if (state.interrupted) advance(cfg, state.pos);
     const ranges: Range[] = [];
     const purge = [...state.purge];
@@ -500,8 +562,8 @@ export function sweepHistory(cfg: Config, unavailable: () => void) {
 // No separate unpruned index or dashboard snapshot. The verified copy above
 // answers only after the files were checked again.
 export function actionEvents(cfg: Config, item: string, now: number) {
-  return current(cfg, now).retained.flatMap(({ receipt, previous, ...event }) =>
-    receipt.item === item && event.type !== "lifecycle" ? [event as ActionEvent] : []);
+  return forItem(cfg, item, now).retained.flatMap(({ receipt, previous, ...event }) =>
+    event.type !== "lifecycle" ? [event as ActionEvent] : []);
 }
 
 export function verifyIntent(cfg: Config, decision: string, descriptor: string, request: string, now: number) {

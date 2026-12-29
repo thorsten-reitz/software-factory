@@ -6,7 +6,8 @@ import fs, { cpSync, existsSync, readFileSync, readdirSync, renameSync, rmSync, 
 import { syncBuiltinESMExports } from "node:module";
 import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { appendReceipt, hasReceipt, historyStatus, inspectHistory, pruneHistory, sweepHistory, witnessPath } from "./action-history.ts";
+import { actionEvents, appendReceipt, hasReceipt, historyStatus, inspectHistory, pruneHistory, sweepHistory,
+  withVerifiedHistory, witnessPath } from "./action-history.ts";
 import { legacyGate } from "./agent-gate.ts";
 import { actionFixture } from "./security-action-fixture.ts";
 import { fingerprint } from "./security-action-events.ts";
@@ -63,6 +64,58 @@ test("#258 a gate check reads the same few files however long the history is", a
     t.mock.restoreAll();
   }
   assert.equal(reads[0], reads[1]);
+});
+
+test("#285 indexed reads preserve item order, independent expiry and global pruning status", async t => {
+  const { cfg, receipt, now, add } = await history(t, 6);
+  const other = mark(100), empty = mark(101), at = now() + day;
+  appendReceipt(cfg, { ...receipt, item: other, at: at - 100 });
+  add(20);
+  appendReceipt(cfg, { ...receipt, item: other, at: at - 200 });
+  cfg.actionHistoryDays = 1;
+  const initial = inspectHistory(cfg, other, at - 1);
+  assert.equal(initial.status, "verified");
+  assert.equal(initial.expiresAt, at - 200 + day);
+  assert.deepEqual(initial.rows.map(r => r.sequence), [10, 12]);
+  assert.deepEqual(inspectHistory(cfg, empty, at - 1), { status: "empty", rows: [] });
+  assert.deepEqual(inspectHistory(cfg, other, at), { ...initial, status: "pruned" });
+  assert.deepEqual(inspectHistory(cfg, empty, at), { status: "pruned", rows: [] });
+  assert.equal(actionEvents(cfg, item, at - 1).length, 3);
+  assert.deepEqual(actionEvents(cfg, item, at), []);
+  cfg.actionHistoryDays = 0;
+  assert.equal(inspectHistory(cfg, other, at).status, "verified");
+  cfg.actionHistoryDays = 1;
+  assert.equal(pruneHistory(cfg, at), 10);
+  assert.equal(pruneHistory(cfg, initial.expiresAt!), 1);
+  cfg.actionHistoryDays = 0;
+  assert.deepEqual(inspectHistory(cfg, other, at), { status: "pruned", rows: [initial.rows[0]] });
+  assert.deepEqual(inspectHistory(cfg, item, at), { status: "pruned", rows: [] });
+});
+
+test("#285 one synchronous projection reuses a verified version and rejects mixed or damaged reads", async t => {
+  const { cfg, receipt, event, now } = await history(t, 12);
+  const selected = mark(90);
+  appendReceipt(cfg, { ...receipt, item: selected });
+  const read = () => inspectHistory(cfg, selected, now());
+  assert.deepEqual(read().rows.map(r => r.sequence), [16]);
+  const n = opened(() => withVerifiedHistory(cfg, () => {
+    for (let i = 0; i < 10; i++) {
+      assert.ok(hasReceipt(cfg, mark(i)));
+      assert.equal(read().rows.length, 1);
+      assert.deepEqual(actionEvents(cfg, selected, now()), []);
+    }
+  }));
+  assert.equal(n, 4, "origin and position at the start and end of a projection");
+  assert.throws(() => withVerifiedHistory(cfg, () => Promise.resolve()));
+  assert.throws(() => withVerifiedHistory(cfg, () => appendReceipt(cfg, receipt)));
+  assert.throws(() => withVerifiedHistory(cfg, () => {
+    const first = read();
+    elsewhere(cfg, `h.appendReceipt(cfg, ${JSON.stringify({ ...receipt, item: selected })})`);
+    return first;
+  }));
+  assert.deepEqual(read().rows.map(r => r.sequence), [16, 17]);
+  writeFileSync(event(4), "broken");
+  assert.equal(withVerifiedHistory(cfg, read).status, "damaged", "recheck even unrelated receipts on a new projection");
 });
 
 test("#292 measure a warm Legacy gate at 1,000 witnessed receipts", async t => {
