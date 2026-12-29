@@ -43,7 +43,7 @@ test("#166 OFF workspace security by mouse and keyboard at 200% text size", opti
   }
 });
 
-test("#250 inspect a revision and pending human decisions at 200% by keyboard and pointer", options, async t => {
+test("#250 #283 inspect a revision and enforcement coverage at 200% by keyboard and pointer", options, async t => {
   const { url, navigate, evaluate, wait, click, enter, key } = await walkthrough(t, "workspace-security-demo.ts");
   const row = 'li[data-key$="/pr/42"] .work-row';
   for (const language of ["en", "de"]) for (const theme of ["light", "navy"]) {
@@ -68,6 +68,8 @@ test("#250 inspect a revision and pending human decisions at 200% by keyboard an
             revisions:[{head:"c".repeat(40),base,scope:"before"},{head:pr.sourceRevision,base,scope:"after"}],
             attempts:[{phase:"accept",rework:1,result:"accepted",actor:"verifier",head:pr.sourceRevision,at:Date.now()}],
             reviews:[{login:"alice",verdict:"approved",state:"stale",reason:"scope",head:"c".repeat(40),base,at:Date.now()}] },
+          coverage:{ publish:"observation-only", review:"observation-only", tested:"observation-only",
+            merge:"observation-only", package:"unavailable", release:"unavailable", deploy:"unavailable", rollback:"unavailable" },
           gates:{merge:false,release:false}, restricted:false, checks:[
             {kind:"acceptance",control:"roads",result:"success",required:true},
             {kind:"review",control:"release",result:"missing",required:true}
@@ -84,6 +86,9 @@ test("#250 inspect a revision and pending human decisions at 200% by keyboard an
     if (await evaluate('document.querySelector("#work-detail").dataset.theme') !== theme)
       await select('#work-detail button[data-action="temporary-theme"]');
     await wait('#work-detail[lang="' + language + '"][data-theme="' + theme + '"] .pr-evidence');
+    const before = await evaluate('document.querySelector(".pr-evidence").innerText');
+    assert.match(before, en ? /cannot confirm that GitHub/ : /kann nicht bestätigen, dass GitHub/);
+    assert.doesNotMatch(before,/Merge blocked|Release blocked|Merge blockiert|Release blockiert/);
     await select(".pr-evidence summary");
     await wait(".pr-evidence details[open]");
     if (select === enter) await wait(".pr-evidence summary:focus-visible");
@@ -92,7 +97,9 @@ test("#250 inspect a revision and pending human decisions at 200% by keyboard an
     assert.match(text, en ? /Tested commit/ : /Getesteter Commit/);
     assert.match(text, en ? /Independent acceptance/ : /Unabhängige Abnahme/);
     assert.match(text, en ? /Missing/ : /Fehlt/);
-    assert.match(text, en ? /Release blocked/ : /Release blockiert/);
+    assert.equal(await evaluate('document.querySelectorAll(".pr-coverage li").length'),8);
+    assert.match(text, en ? /Merge · Monitored only/ : /Merge · Nur überwacht/);
+    assert.match(text, en ? /Deployment · Unavailable/ : /Deployment · Nicht verfügbar/);
     assert.match(text, en ? /Review needed · alice · Review scope changed/ : /Review erforderlich · alice · Prüfumfang geändert/);
     assert.match(text, en ? /alice · Approved · Out of date/ : /alice · Freigegeben · Veraltet/);
     assert.match(text, en ? /verifier · Accepted/ : /verifier · Abgenommen/);

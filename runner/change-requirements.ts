@@ -113,6 +113,6 @@ export function assessedChecks(c: Context, id: string, ref: string, base: string
   if (policy.holds.length || row.value.delivery && !delivery ||
       state.comparison !== comparisonPin(c,row,delivery ? delivery.revision : undefined,policy.stamp,base,head)) return;
   const plan = operationRequirements(state.latest,"tested");
-  if (plan && c.current()) return { plan, path:row.value.path, work:row.value.form.id,
+  if (plan && c.current()) return { plan, inventory:state.latest, path:row.value.path, work:row.value.form.id,
     ...(delivery && { delivery:{ id:delivery.id,revision:delivery.revision } }) };
 }

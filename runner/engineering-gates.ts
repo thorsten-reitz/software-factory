@@ -20,9 +20,14 @@ function input(host: EngineeringHost, operation: Operation): GateInput | undefin
   const state = engineeringFacts(host);
   if (!state || !operations.includes(operation)) return;
   const { context, facts, revision } = state;
-  const scope = fingerprint([service, operation, revision, context]);
+  const controls = host.controls?.();
+  if (host.controls && (!controls || !/^[a-f0-9]{64}$/.test(controls))) return;
+  const binding = [service, operation, revision, context];
+  const scope = fingerprint(controls ? [...binding, controls] : binding);
   return { operation, context, scope, policy: context.policy, evidence: fingerprint(facts), facts };
 }
+
+export { input as engineeringInput };
 
 function current(d: Decision, q: GateInput) {
   const now = Date.now();

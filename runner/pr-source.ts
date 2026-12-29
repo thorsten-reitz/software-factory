@@ -6,6 +6,7 @@ import { importEngineeringEvidence } from "./engineering-evidence.ts";
 import { engineeringDecision, recordTransition } from "./engineering-gates.ts";
 import type { PrHistory } from "./pr-history.ts";
 import { fingerprint } from "./security-action-storage.ts";
+import type { WatchCoverage } from "./transition-policy.ts";
 
 export type PrSnapshot = {
   context: Context; requirements: string;
@@ -16,6 +17,8 @@ export type PrSnapshot = {
   originals: Map<string, ReturnType<EngineeringHost["original"]>>;
 };
 export type PrSource = Pick<EngineeringHost, "load" | "actor" | "visible" | "decide"> & {
+  controls?: EngineeringHost["controls"];
+  coverage?(login:string): WatchCoverage | undefined;
   // Resolve the registered PR and authorised installation. A retained
   // record alone can never authorise a transition.
   read(): PrSnapshot | undefined;
@@ -83,6 +86,7 @@ export function prSnapshot(source: PrSource) {
   const pin = fingerprint([context, checks.map(c => originals.get(c.control))]);
   const host: EngineeringHost = {
     load: () => source.load(), actor: source.actor, joinCommitChecks: true,
+    controls:source.controls,
     current: () => context, original: check => originals.get(check.control) ?? "missing",
     visible: (login, ref) => source.visible(login, ref),
     decide(input) {

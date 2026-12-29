@@ -11,6 +11,7 @@ import { currentConfig, type Config } from "./config.ts";
 import { loadHistory, observeHistory, saveHistory } from "./pr-history.ts";
 import { importPrCI, type PrSnapshot, type PrSource } from "./pr-source.ts";
 import { fingerprint, syncDirectory } from "./security-action-storage.ts";
+import { monitoredPr, watchHost } from "./transition-watch.ts";
 import { sessionStore } from "./workbench-session-store.ts";
 
 type Batch = Awaited<ReturnType<typeof readActionChecks>>;
@@ -106,7 +107,16 @@ function source(cfg: Config, id: string, scope: CheckScope, supplied?: Batch): P
 export function installedCheckSource(cfg: Config, repoId: string, pr: number): PrSource | undefined {
   try {
     const id = watchId(repoId,pr), scope = checkScope(cfg,id);
-    if (scope) return source(cfg,id,scope);
+    if (scope) return monitoredPr(source(cfg,id,scope),scope);
+  } catch { return; }
+}
+
+// Private resolver for the operation service. Never take the subject,
+// coverage, reviewers or assessment from an HTTP request.
+export function installedTransitionHost(cfg: Config, repoId: string, pr: number) {
+  try {
+    const id = watchId(repoId,pr), scope = checkScope(cfg,id);
+    if (scope) return watchHost(source(cfg,id,scope),scope);
   } catch { return; }
 }
 

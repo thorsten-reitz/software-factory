@@ -43,6 +43,11 @@ const copy = {
     exempt: "Excluded from tested status", ciRevision: "CI commit", run: "Run", attempt: "Attempt",
     started: "Started", observed: "Observed",
     mergeOpen: "Merge checks met", mergeHeld: "Merge blocked", releaseOpen: "Release checks met", releaseHeld: "Release blocked",
+    coverage: "Revision and enforcement details", boundaries: "Enforcement by operation", monitored: "Monitored only",
+    reviewUnknown: "Review eligibility unconfirmed",
+    unverified: "The factory cannot confirm that GitHub or the release pipeline will block an action.",
+    boundary: { publish:"PR publication", review:"Review eligibility", tested:"Tested status", merge:"Merge",
+      package:"Packaging", release:"Release publication", deploy:"Deployment", rollback:"Rollback" },
     human: "Review the change before deciding whether to merge or release it. Deployment requires separate approval.",
     next: { reviewer: "Reviewer", ci: "CI", builder: "Developer", operator: "Operator", owner: "Owner", acceptance: "Independent verifier" },
     kind: { test: "Build test", "secret-scan": "Secret scan", check: "CI", acceptance: "Independent acceptance", review: "Review", effect: "Publication" },
@@ -71,6 +76,11 @@ const copy = {
     exempt: "Für „Getestet“ ausgenommen", ciRevision: "CI-Commit", run: "Lauf", attempt: "Versuch",
     started: "Beginn", observed: "Erfasst",
     mergeOpen: "Merge-Kriterien erfüllt", mergeHeld: "Merge blockiert", releaseOpen: "Release-Kriterien erfüllt", releaseHeld: "Release blockiert",
+    coverage: "Versionsdetails und Durchsetzung", boundaries: "Durchsetzung je Vorgang", monitored: "Nur überwacht",
+    reviewUnknown: "Review-Bereitschaft unbestätigt",
+    unverified: "Die Factory kann nicht bestätigen, dass GitHub oder die Release-Pipeline einen Vorgang blockiert.",
+    boundary: { publish:"PR-Veröffentlichung", review:"Review-Bereitschaft", tested:"Teststatus", merge:"Merge",
+      package:"Paketierung", release:"Release-Veröffentlichung", deploy:"Deployment", rollback:"Rollback" },
     human: "Prüfe die Änderung vor der Entscheidung über Merge oder Release. Das Deployment erfordert eine eigene Freigabe.",
     next: { reviewer: "Reviewer", ci: "CI", builder: "Entwicklung", operator: "Betreiber", owner: "Verantwortliche Person", acceptance: "Unabhängige Prüfung" },
     kind: { test: "Build-Test", "secret-scan": "Geheimnissuche", check: "CI", acceptance: "Unabhängige Abnahme", review: "Review", effect: "Veröffentlichung" },
@@ -108,7 +118,7 @@ export const PR_EVIDENCE_JS = `
     const section = el("section", null, "pr-evidence");
     const heading = el("header");
     heading.append(el("h2", x.title), badge);
-    const review = e.review ? x.ready : x.held;
+    const review = e.review ? x.ready : e.coverage ? x.reviewUnknown : x.held;
     section.append(heading);
     if (!terminal) section.append(el("p", e.route === "supervised" ? x.supervised + " · " + review : review));
     else if (e.route !== "supervised") section.append(el("p",x[terminal]));
@@ -143,7 +153,9 @@ export const PR_EVIDENCE_JS = `
       section.append(note(x.branch,m.branch,m.strategy === "linear" ? x.linear : m.strategy,when(m.mergedAt)),
         revision(x.actual,m.commit),note(...x.stages.map(stage => stage + " · " + x.unknown)));
     }
-    const revisions = el("details"), summary = el("summary", x.revisions);
+    const coverage = !e.restricted && e.coverage;
+    if (coverage) section.append(el("p",x.unverified));
+    const revisions = el("details"), summary = el("summary", coverage ? x.coverage : x.revisions);
     revisions.dataset.head = e.head;
     if (previous?.dataset.head === e.head) revisions.open = previous.open;
     summary.dataset.action = "proof-revisions";
@@ -158,6 +170,14 @@ export const PR_EVIDENCE_JS = `
         if (r.policy !== next.policy || r.scope !== next.scope)
           revisions.append(note(r.policy !== next.policy && x.policy,r.scope !== next.scope && x.scope));
       });
+    }
+    if (coverage) {
+      const points = el("ul",null,"pr-coverage");
+      for (const [key,label] of Object.entries(x.boundary)) {
+        const mode = coverage[key] === "observation-only" ? x.monitored : x.result.unknown;
+        points.append(el("li",label + " · " + mode));
+      }
+      revisions.append(el("h3",x.boundaries),points);
     }
     section.append(revisions);
     if (h) {
@@ -189,7 +209,7 @@ export const PR_EVIDENCE_JS = `
     }
     section.append(el("h3", x.checks));
     if (e.restricted) section.append(el("p", x.restricted, "pr-note"));
-    if (!e.restricted && !e.checks.length) section.append(el("p", h ? x.noChecks : x.none));
+    if (!e.restricted && !e.checks.length) section.append(el("p", h || coverage ? x.noChecks : x.none));
     const list = el("ul");
     for (const check of e.checks) {
       const row = el("li"), label = el("div", null, "pr-check-title");
@@ -212,8 +232,12 @@ export const PR_EVIDENCE_JS = `
       list.append(row);
     }
     section.append(list);
-    if (!terminal) section.append(el("h3", x.decisions), el("p", [e.gates.merge ? x.mergeOpen : x.mergeHeld,
-      e.gates.release ? x.releaseOpen : x.releaseHeld].join(" · ")), el("p", x.human));
+    if (!terminal) {
+      section.append(el("h3", x.decisions));
+      if (!e.coverage) section.append(el("p", [e.gates.merge ? x.mergeOpen : x.mergeHeld,
+        e.gates.release ? x.releaseOpen : x.releaseHeld].join(" · ")));
+      section.append(el("p", x.human));
+    }
     card.append(section);
   }
 `;

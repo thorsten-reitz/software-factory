@@ -445,6 +445,49 @@ test("#250 PR evidence follows only the current authorised head, preserves focus
   assert.equal(w.decisions.length, 0);
 });
 
+test("#283 PR coverage distinguishes monitoring from unavailable enforcement without claiming a block", async t => {
+  let now = Date.now();
+  t.mock.method(Date,"now",() => now);
+  const head = "a".repeat(40), url = "https://github.com/org/shared/pull/9";
+  const coverage = { publish:"observation-only",review:"observation-only",tested:"observation-only",merge:"observation-only",
+    package:"unavailable",release:"unavailable",deploy:"unavailable",rollback:"unavailable" };
+  const evidence = { project:"b",route:"supervised",pr:9,head,base:"b".repeat(40),prUrl:url,checks:[],review:true,
+    gates:{ merge:false,release:false },coverage };
+  for (const lang of ["en","de"]) {
+    const en = lang === "en", w = tab("https://factory.example.org/workspace?item=" + b.ref,null,lang);
+    const show = async (change = {}) => {
+      const item = { ...first,type:"pr",number:9,url,contexts:[b],sourceRevision:head,evidence:{ ...evidence,...change } };
+      await w.show([],{ selection:{ ...selection,source:"github",item } });
+      return w.get("detail").querySelector(".pr-evidence");
+    };
+    const section = await show();
+    const text = section.querySelectorAll("p").map(n => n.textContent).join(" ");
+    assert.match(text,en ? /cannot confirm that GitHub/ : /kann nicht bestätigen, dass GitHub/);
+    assert.doesNotMatch(text,/Merge blocked|Release blocked|Merge blockiert|Release blockiert/);
+    const labels = section.querySelector(".pr-coverage").querySelectorAll("li").map(n => n.textContent);
+    assert.equal(labels.length,8);
+    assert.ok(labels.includes(en ? "Merge · Monitored only" : "Merge · Nur überwacht"));
+    assert.ok(labels.includes(en ? "Deployment · Unavailable" : "Deployment · Nicht verfügbar"));
+    assert.equal(section.querySelectorAll("button").length,0);
+    section.querySelector("details").open = true;
+    section.querySelector("summary").focus();
+    now += 300_000;
+    w.event("validated");
+    const refresh = await show({ review:false,coverage:{ merge:"unexpected",extra:"PRIVATE" } });
+    assert.ok(refresh.querySelectorAll("p").some(n => n.textContent.includes(
+      en ? "Review eligibility unconfirmed" : "Review-Bereitschaft unbestätigt")));
+    assert.ok(refresh.querySelector("details").open);
+    assert.equal(w.state().active,refresh.querySelector("summary"));
+    const points = refresh.querySelector(".pr-coverage").querySelectorAll("li");
+    assert.equal(points.length,8);
+    assert.ok(points.every(n => n.textContent.endsWith(en ? "Unavailable" : "Nicht verfügbar")));
+    now += 300_000;
+    w.event("validated");
+    assert.equal((await show({ restricted:true })).querySelector(".pr-coverage"),undefined);
+    assert.equal(w.decisions.length,0);
+  }
+});
+
 test("#282 retained PR history distinguishes the merged commit and preserves decisions without a new action", async () => {
   const head = "a".repeat(40), base = "b".repeat(40), old = "c".repeat(40), merge = "d".repeat(40), commit = "e".repeat(40);
   const url = "https://github.com/org/shared/pull/9", at = Date.now();
