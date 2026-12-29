@@ -1,6 +1,8 @@
 // Per-request projection. No queue snapshots, actor lists or eligibility decisions
 // survive the request. Only repository-level inputs are read, never item details.
 import type { Config } from "../runner/config.ts";
+import { installedCheckSource } from "../runner/check-collector.ts";
+import { registeredChecks } from "../runner/check-scope.ts";
 import { readPrEvidence, type PrEvidence, type PrLocator } from "../runner/pr-evidence.ts";
 import type { PrSource } from "../runner/pr-source.ts";
 import type { ReviewProvider, ReviewListing } from "../runner/action-reviews.ts";
@@ -73,6 +75,20 @@ export type WorkItem = {
   url: string; blocker?: { repo: string; number: number };
 };
 
+// A historical bookmark is a locator only. Repeat the same scoped read
+// as for a live PR, including the separate retained-record grant.
+export function scopedPrEvidence(cfg: Config, sources: QueueSources, login: string, target: PrLocator) {
+  let source: PrSource | undefined;
+  if (sources.prEvidence) source = sources.prEvidence(target.repo,target.pr);
+  else {
+    const watches = registeredChecks(cfg)?.watches;
+    const match = watches && [...watches.values()].filter(w => w.history &&
+      w.origin.issue.repo === target.repo && w.pr === target.pr);
+    if (match?.length === 1) source = installedCheckSource(cfg,match[0].origin.issue.repoId,target.pr);
+  }
+  if (source && source.load().dataDir === cfg.dataDir) return readPrEvidence(source,login,target);
+}
+
 export async function collectWork(cfg: Config, member: Member, sources: QueueSources, selected?: Repository) {
   // Inspecting one action needs only the already-authorised repository.
   const repos = selected ? [selected.repo] : member.repositories.map(r => r.repo);
@@ -98,12 +114,9 @@ export async function collectWork(cfg: Config, member: Member, sources: QueueSou
     catch { incomplete = true; }
   }
   const draftTarget = reachable(sources.destinations ?? {}, "draft", "draft");
-  const evidence = (login: string, target: PrLocator) => {
-    const source = sources.prEvidence?.(target.repo, target.pr);
-    if (source && source.load().dataDir === cfg.dataDir) return readPrEvidence(source, login, target);
-  };
+  const evidence = (login: string, target: PrLocator) => scopedPrEvidence(cfg,sources,login,target);
   return { facts, incomplete: incomplete || !!read.incomplete, drafts, draftsAvailable: !!sources.drafts, draftTarget,
-    ...(sources.prEvidence && { evidence }),
+    ...((sources.prEvidence || cfg.checkEvidence) && { evidence }),
     reviews: sources.reviews };
 }
 

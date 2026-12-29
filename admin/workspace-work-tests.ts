@@ -445,6 +445,56 @@ test("#250 PR evidence follows only the current authorised head, preserves focus
   assert.equal(w.decisions.length, 0);
 });
 
+test("#282 retained PR history distinguishes the merged commit and preserves decisions without a new action", async () => {
+  const head = "a".repeat(40), base = "b".repeat(40), old = "c".repeat(40), merge = "d".repeat(40), commit = "e".repeat(40);
+  const url = "https://github.com/org/shared/pull/9", at = Date.now();
+  const landed = { head,branch:"main",commit,mergedAt:at,strategy:"squash" };
+  const history = {
+    state:"merged",status:"current",landed,
+    revisions:[{ head:old,base,scope:"old",policy:"before" },{ head,base,scope:"new",policy:"after" }],
+    attempts:[{ phase:"build",actor:"builder",head:old,base,at,result:"built",rework:0 },
+      { phase:"accept",actor:"independent",head:old,base,at,result:"rework",rework:0 },
+      { phase:"build",actor:"builder",head,base,at,result:"built",rework:1 },
+      { phase:"accept",actor:"independent",head,base,at,result:"accepted",rework:1 }],
+    reviews:[{ login:"alice",head:old,base,verdict:"approved",state:"dismissed",at,endedBy:"bob",endedAt:at },
+      { login:"alice",head,base,verdict:"approved",state:"current",at }],
+    renewals:[{ login:"alice",reason:"scope" }],
+  };
+  const evidence = { project:"b",route:"supervised",pr:9,head,base,merge,prUrl:url,
+    checks:[{kind:"effect",control:"publication",result:"success",required:true}],gates:{},history };
+  const item = { ...first,key:"org/shared/pr/9",number:9,url,contexts:[b],type:"pr",sourceRevision:head,
+    group:"history",reason:"merged",actor:"none" };
+  async function show(change = {}, reason = "merged", lang = "en") {
+    const w = tab("https://factory.example.org/workspace?item=" + b.ref,null,lang);
+    const selected = { ...item,reason,evidence:{ ...evidence,history:{ ...history,...change } } };
+    await w.show([],{ selection:{ ...selection,source:"github",item:selected } });
+    assert.doesNotMatch(JSON.stringify(w.history.state),/alice|independent|aaaaaa/);
+    return w.get("detail").querySelector(".pr-evidence");
+  }
+  const p = await show();
+  assert.equal(p.querySelector(".pr-proof").textContent,"Merged");
+  const text = ["p","span","strong","code"].flatMap(s => p.querySelectorAll(s).map(n => n.textContent)).join(" ");
+  for (const s of [commit,merge,old,"main","Packaging · Unknown","Deployment · Unknown","Publication · Unknown",
+      "PR publication","Synthetic merge for CI","Resulting commit","alice · Approved · Dismissed","bob","Review scope changed",
+      "Policy changed","independent · Rework requested","independent · Accepted"]) assert.ok(text.includes(s),s);
+  assert.doesNotMatch(text,/Merge blocked|Release blocked|Review on hold|Review needed|before deciding/);
+  assert.equal(p.querySelectorAll("button").length,0);
+  assert.equal(await show({ landed:undefined }),undefined);
+  assert.equal(await show({ landed:{ ...landed,head:old } }),undefined);
+  assert.equal(await show({ revisions:[{ head:old,base }] }),undefined);
+  assert.equal(await show({ conflict:true }),undefined);
+  assert.equal(await show({ state:"closed" }),undefined);
+  assert.equal(await show({},"closed"),undefined);
+  const closed = await show({ landed:undefined,state:"closed" },"closed","de");
+  assert.equal(closed.querySelector(".pr-proof").textContent,"Ohne Merge geschlossen");
+  assert.ok(closed.querySelectorAll("span").some(n => n.textContent === "PR-Veröffentlichung"));
+  const unavailable = await show({ state:"unavailable",status:"unavailable",landed:{ ...landed,strategy:"linear" } });
+  assert.ok(unavailable.querySelectorAll("p").some(n => /Review history unavailable/.test(n.textContent)));
+  assert.ok(unavailable.querySelectorAll("p").some(n => /Linear history/.test(n.textContent)));
+  assert.ok(unavailable.querySelectorAll("p").some(n => /verified merge/.test(n.textContent)));
+  assert.ok(!unavailable.querySelectorAll("p").some(n => /Merge status unavailable/.test(n.textContent)));
+});
+
 test("#250 recordings and Legacy never display supervised success or unverified evidence links", async () => {
   for (const [route,badge] of [["recording","Simulation"],["legacy","Legacy"],["supervised","Prüfung unvollständig"]]) {
     const head = "a".repeat(40), url = "https://github.com/org/shared/pull/9";

@@ -60,6 +60,8 @@ test("#281 the installed transport uses only scoped reads, never logs, response 
   const seen = [...state.paths];
   const expired = await collect(async get => {
     for (const path of [base + "/actions/jobs/800/logs", base + "/../engine/issues/43", base + "/issues/43?token=1",
+        base + "/git/ref/heads/../notes", base + "/git/ref/heads/main?token=1", base + "/compare/main...issue",
+        base + "/pulls/44/reviews?per_page=100&page=1&other=1",
         "/repos/off-demo/engine/issues/43", "https://example.org"]) await assert.rejects(get(path));
     return get;
   });

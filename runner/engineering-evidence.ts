@@ -248,7 +248,8 @@ export function engineeringFacts(host: EngineeringHost) {
 // #139 / #212 receive references for permitted rows only. A reference is
 // not a download grant. Re-authorise the original at its owning service.
 export function engineeringHistory(host: EngineeringHost, login: string,
-    permitted?: (login: string, change: Change, control: string, original: { check: Check; reference: string }) => boolean) {
+    permitted?: (login: string, change: Change, control: string,
+      original: { check: Check; reference: string; expiresAt: number }) => boolean) {
   try {
     const state = current(host);
     if (!state) return [];
@@ -266,7 +267,7 @@ export function engineeringHistory(host: EngineeringHost, login: string,
           !engineeringReadable(cfg, origin, e, memberships) ||
           host.visible(reader.login, reference) !== true ||
           permitted && !permitted(reader.login, structuredClone(o.change), o.check.control,
-            { check: structuredClone(o.check), reference })) return [];
+            { check: structuredClone(o.check), reference, expiresAt:o.expiresAt })) return [];
       const fact = facts.find(f => f.reference === reference);
       return [{ reference, route: origin.route, handover: origin.handover, specification: origin.specification.pin,
         phase: e.phase, session: sessionKey(e.session), attempt: fingerprint(e.attempt), kind: o.check.kind,

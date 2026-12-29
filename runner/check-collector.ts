@@ -8,6 +8,7 @@ import { withCheckGitHub } from "./check-github.ts";
 import { readActionChecks, type CheckGet } from "./check-provider.ts";
 import { checkScope, registeredChecks, watchId, type CheckScope } from "./check-scope.ts";
 import { currentConfig, type Config } from "./config.ts";
+import { loadHistory, observeHistory, saveHistory } from "./pr-history.ts";
 import { importPrCI, type PrSnapshot, type PrSource } from "./pr-source.ts";
 import { fingerprint, syncDirectory } from "./security-action-storage.ts";
 import { sessionStore } from "./workbench-session-store.ts";
@@ -28,11 +29,12 @@ function mark(s: CheckScope, value: object) {
   renameSync(tmp,path);
   syncDirectory(s.cfg.dataDir);
 }
-function fresh(s: CheckScope, version: number) {
+function fresh(s: CheckScope, version: number, history?: number) {
   try {
     const row = JSON.parse(regular(marker(s),1024,true).data.toString("utf8"));
     const age = Date.now() - row.at;
-    return row.binding === s.binding && row.version === version && Number.isSafeInteger(row.at) &&
+    return row.binding === s.binding && row.version === version &&
+      (history === undefined || row.history === history) && Number.isSafeInteger(row.at) &&
       age >= 0 && age <= Math.max(120000,3 * s.cfg.pollSeconds * 1000);
   } catch { return false; }
 }
@@ -74,6 +76,15 @@ function source(cfg: Config, id: string, scope: CheckScope, supplied?: Batch): P
   }
   return {
     actor, load:() => currentConfig(cfg), decide:() => undefined,
+    history(login) {
+      if (!watch.history) return;
+      const now = checkScope(cfg,id);
+      if (now?.binding !== binding || !now.watch.history || !granted(login)) return;
+      return loadHistory(now,this,login,version => {
+        const current = store(now).read();
+        return !!current && fresh(now,current.version,version);
+      });
+    },
     read() {
       const now = checkScope(cfg,id);
       if (now?.binding === binding) return view(now,supplied);
@@ -106,21 +117,24 @@ async function refresh(cfg: Config, id: string) {
   const journal = store(s), before = journal.read();
   const expected = pinned(s,before?.value);
   const current = () => checkScope(cfg,id)?.binding === s.binding;
-  const collect = (get: CheckGet) => readActionChecks(change,expected,get,ttlMs);
+  const checks = (get: CheckGet) => readActionChecks(change,expected,get,ttlMs);
+  const collect = async (get: CheckGet) => s.watch.history ? observeHistory(s,get,checks) :
+    { batch:await checks(get),history:undefined };
   mark(s,{});
-  let batch: Batch;
+  let observations: Awaited<ReturnType<typeof collect>>;
   if (provider === "recorded-actions") {
     // Only test deployments reach this branch. No credential or transport.
     const bytes = regular(join(s.cfg.dataDir,"recorded-actions-" + id + ".json"),16 * 1024 * 1024,true).data;
     const responses = JSON.parse(bytes.toString("utf8"));
-    batch = await collect(async path => {
+    observations = await collect(async path => {
       if (!Object.hasOwn(responses,path)) throw Error("Unrecorded read");
       return responses[path];
     });
   } else {
-    batch = await withCheckGitHub(s.cfg,repo,current,collect,repoId);
+    observations = await withCheckGitHub(s.cfg,repo,current,collect,repoId);
   }
   if (!current()) return "unavailable";
+  const { batch,history } = observations;
   const pins = { ...before?.value.pins };
   for (const [index,{ check:{ run,attempt },id }] of batch.ci.entries()) {
     if (run !== "pending") pins[jobKey(expected[index])] = {
@@ -135,9 +149,13 @@ async function refresh(cfg: Config, id: string) {
     if (!journal.append(version,next,Date.now())) return "unavailable";
     version++;
   }
-  const result = batch.rows.length ? importPrCI(source(cfg,id,s,batch)) : "empty";
+  const receiver = source(cfg,id,s,batch);
+  const result = batch.rows.length ? importPrCI(receiver) : "empty";
   if (result === "held" || !current() || journal.read()?.version !== version) return "unavailable";
-  mark(s,{ binding:s.binding,version,at:Date.now() });
+  const saved = history && saveHistory(s,receiver,history);
+  if (history && (!saved || !current())) return "unavailable";
+  mark(s,{ binding:s.binding,version,history:saved,at:Date.now() });
+  if (history?.merge.state === "unavailable" || history?.reviews.status === "unavailable") return "unavailable";
   return batch.unavailable.length ? "unavailable" : result;
 }
 

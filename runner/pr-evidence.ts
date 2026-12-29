@@ -5,6 +5,7 @@ import { currentConfig } from "./config.ts";
 import type { Check, Result } from "./engineering-contract.ts";
 import { engineeringFacts, engineeringHistory } from "./engineering-evidence.ts";
 import { engineeringDecision } from "./engineering-gates.ts";
+import type { PrHistory } from "./pr-history.ts";
 import { permittedDecision, prSnapshot, type PrSource } from "./pr-source.ts";
 import { fingerprint } from "./security-action-storage.ts";
 import { engineeringReadable } from "./supervised-pickup.ts";
@@ -14,6 +15,7 @@ export type PrLocator = {
   repoId?: string; issueId?: string; generation?: string; revision?: string;
 };
 export type PrEvidence = {
+  history?: ReturnType<typeof historyView>;
   route: "recording" | "legacy" | "supervised"; tested: boolean; review: boolean;
   next: "reviewer" | "ci" | "builder" | "operator" | "owner" | "acceptance";
   project: string; issue: number; pr: number; head: string; base: string; merge?: string;
@@ -27,6 +29,37 @@ export type PrEvidence = {
   }[];
   gates: { merge: boolean; release: boolean }; restricted: boolean;
 };
+
+// The service keeps node IDs, session keys and original references. A PR
+// panel gets only the permitted actors, exact revisions, times and reasons.
+function historyView(h: PrHistory) {
+  const actual = h.conflict ? undefined : h.confirmed;
+  return {
+    attempts:h.attempts.map(({ phase,rework,actor,head,base,result,at,expiresAt }) =>
+      ({ phase,rework,actor,head,base,result,at,expiresAt })),
+    revisions:h.revisions.map(({ head,base,testedMerge,scope,policy }) => ({ head,base,testedMerge,scope,policy })),
+    reviews:h.reviews.decisions.map(({ login,head,base,verdict,state,reason,at,endedAt,endedBy }) =>
+      ({ login,head,base,verdict,state,reason,at,endedAt,endedBy:endedBy?.login })),
+    status:h.reviews.status, renewals:h.reviews.renewals,
+    state:h.merge.state, conflict:h.conflict,
+    ...(h.merge.state === "stale" && { currentHead:h.merge.currentHead,currentBase:h.merge.currentBase }),
+    ...(actual && { landed:{ commit:actual.commit,branch:actual.branch,head:actual.head,
+      strategy:actual.strategy,mergedAt:actual.mergedAt } }),
+    packaging:h.packaging,publication:h.publication,deployment:h.deployment,
+  };
+}
+
+// #197 resolves this private, indexed view again on every historical
+// link. A saved reference cannot replace current or retained permission.
+export function readPrHistory(source: PrSource, login: string, target: PrLocator) {
+  try {
+    const state = scope(source,login,target);
+    if (!state || !source.history) return;
+    const history = source.history(state.member.login);
+    const latest = scope(source,login,target);
+    if (history && latest?.pin === state.pin && latest.member.revision === state.member.revision) return history;
+  } catch { return; }
+}
 
 function scope(source: PrSource, login: string, target: PrLocator) {
   const cfg = currentConfig(source.load()), member = workspacePrincipal(cfg, login);
@@ -114,13 +147,15 @@ export function readPrEvidence(source: PrSource, login: string, target: PrLocato
         ...(ci && { raw: original.raw, producer: check.producer, url: details.get(control)?.url,
           revision: check.revision, run: check.run, attempt: check.attempt }) });
     }
-    if (!source.permitted(member.login, change)) return;
+    const history = !restricted && source.history?.(member.login);
+    if (!source.permitted(member.login, change) || history && scope(source,login,target)?.pin !== state.pin) return;
     const root = "https://github.com/" + pr.repo;
     return { route: origin.route, tested, review, next: nextActor(checks, tested, restricted),
       project: origin.project, issue: origin.issue.number, pr: pr.number, head: pr.head, base: pr.base, ...(pr.merge && { merge: pr.merge }),
       issueUrl: root + "/issues/" + origin.issue.number, prUrl: root + "/pull/" + pr.number,
       specificationUrl: root + "/blob/" + origin.specification.commit + "/" + origin.specification.path,
-      ...(change.delivery && { delivery: change.delivery }), checks, gates, restricted };
+      ...(change.delivery && { delivery: change.delivery }), checks, gates, restricted,
+      ...(history && { history:historyView(history) }) };
   } catch { return; }
 }
 

@@ -9,12 +9,15 @@ import type { Change, Execution } from "./engineering-contract.ts";
 import { validOrigin, type EngineeringOrigin } from "./engineering-origin.ts";
 import { appFor } from "./github-app.ts";
 import { publicationStore } from "./publication-store.ts";
+import type { Reviewer } from "./pr-reviews.ts";
 import { fingerprint } from "./security-action-storage.ts";
 
 export type CheckWatch = {
   actor: string; readers: string[]; expiresAt: number; origin: EngineeringOrigin;
   draft: string; ref: string; execution: Execution; pr: number; merge?: string;
   jobs: (ActionProfile & { control: string })[];
+  // A distinct grant for retained originals, including earlier revisions.
+  history?: { readers: string[]; reviewers: Reviewer[] };
 };
 type Registration = { provider: "github-actions" | "recorded-actions"; ttlMs: number; watches: CheckWatch[] };
 export const watchId = (repoId: string, pr: number) => fingerprint(["check-watch/v1",repoId,pr]);
@@ -76,7 +79,7 @@ export function checkScope(snapshot: Config, id: string) {
   const key = fingerprint(["original-checks/v1",provider,id,change,execution,publication.reference]);
   const requirements = fingerprint([plan.ref,plan.policy,plan.operation,jobs]);
   const binding = fingerprint([key,requirements,c.revision,watch,ttlMs,appFor(cfg,repo),cfg.agentExecution]);
-  return { cfg, watch, provider, ttlMs, key, binding, requirements, expected, change, local,
+  return { cfg, watch, provider, ttlMs, key, binding, requirements, expected, change, local, publication,
     builder:publication.target.identity, effect:publication.reference!, actor };
 }
 export type CheckScope = NonNullable<ReturnType<typeof checkScope>>;

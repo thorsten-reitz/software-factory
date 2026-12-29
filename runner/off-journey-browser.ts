@@ -83,8 +83,8 @@ export async function offBrowser(t: TestContext, url: string, language: "en" | "
     assert.match(proof, en ? /Release blocked/ : /Release blockiert/);
     const passed = await evaluate('Array.from(document.querySelectorAll(' +
       '".pr-evidence li:has(.pr-check[data-result=success]) .pr-check-title"), el => el.innerText)');
-    for (const label of en ? ["Build test", "Secret scan", "Independent acceptance", "Publication", "CI"] :
-      ["Build-Test", "Geheimnissuche", "Unabhängige Abnahme", "Veröffentlichung", "CI"])
+    for (const label of en ? ["Build test", "Secret scan", "Independent acceptance", "PR publication", "CI"] :
+      ["Build-Test", "Geheimnissuche", "Unabhängige Abnahme", "PR-Veröffentlichung", "CI"])
       assert.ok(passed.some((title: string) => title.startsWith(label)), "Missing successful " + label);
     const ci = '.pr-evidence li:has(a[data-action="proof-check-ci"])';
     assert.equal(await text(ci + " code"), head);

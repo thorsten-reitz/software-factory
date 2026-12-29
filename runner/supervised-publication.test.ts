@@ -5,6 +5,11 @@ import { publicationChecks } from "./check-build.ts";
 import { checkoutTestImage } from "./checkout-sandbox-fixture.ts";
 import { checkoutAuthority } from "./checkout-scope.ts";
 import { canary, recordRoadCI, rehearseHandover } from "./off-journey-engineering-fixture.ts";
+import { acceptanceHistory } from "./pr-acceptance-history.ts";
+import { observeMerge } from "./pr-merge.ts";
+import { mergeFixture } from "./pr-merge-fixture.ts";
+import { readReviews } from "./pr-reviews.ts";
+import { reviewFixture } from "./pr-reviews-fixture.ts";
 import { readPrEvidence } from "./pr-evidence.ts";
 import { recordingPrSource } from "./pr-recording.ts";
 import { publicationPolicyFixture } from "./publication-authority-fixture.ts";
@@ -314,6 +319,35 @@ test("#248 reconcile commit, push, PR creation and #249 independent rework on on
   state.head = updated.pr.head;
   assert.ok(completePickup(f.pickup, independent, "passed", accepted.reference));
   assert.equal(currentAcceptance(f.pickup)?.reference, accepted.reference);
+  const retained = () => acceptanceHistory(f.cfg, updated.observation.change.origin,
+    publicationStore(f.cfg,second.execution).read()!.value, "owner", () => true);
+  const attempts = retained()!;
+  assert.deepEqual(attempts.map(a => [a.actor,a.result,a.head,a.rework]), [
+    ["builder","built",first.pr.head,0], ["assessor","rework",first.pr.head,0],
+    ["builder","built",updated.pr.head,1], ["assessor","accepted",updated.pr.head,1],
+  ]);
+  assert.equal(new Set(attempts.map(a => a.session)).size,4);
+  assert.deepEqual(attempts[1].references,rejected.observations.map(fingerprint));
+  assert.deepEqual(attempts[3].references,accepted.observations.map(fingerprint));
+  assert.doesNotMatch(JSON.stringify(attempts), /PRIVATE_|Count two loops|Two components/);
+  // Continue the same PR through the external decisions. These recorded
+  // API reads must never change the publication or the runner's timeline.
+  const change = updated.observation.change, scope = fingerprint([change,attempts[3].references]);
+  const formal = reviewFixture(change);
+  const firstReview = await readReviews(change,formal.roster,undefined,formal.get,scope);
+  assert.equal(firstReview.decisions[0].head,attempts[3].head);
+  formal.dismiss(formal.reviews[0]);
+  const dismissed = await readReviews(change,formal.roster,firstReview,formal.get,scope);
+  assert.equal(dismissed.renewals[0].reason,"dismissed");
+  formal.reviews.push(formal.review(2,"APPROVED"));
+  const merged = mergeFixture(change);
+  formal.responses.set(formal.path,merged.pull);
+  const finalReview = await readReviews(change,formal.roster,dismissed,formal.get,scope);
+  assert.deepEqual(finalReview.decisions.map(d => d.state),["dismissed","current"]);
+  const landed = await observeMerge(change,updated.baseRef,merged.get);
+  assert.equal(landed.state,"merged");
+  assert.equal(landed.head,finalReview.decisions[1].head);
+  assert.equal(landed.commit,merged.commit);
   const source = recordingPrSource(f.pickup, {
     inventory: () => ({ requirements: fingerprint("pending CI"), ci: [], rows: [] }),
     permitted: () => true, visible: () => true, decide: () => undefined,
@@ -381,6 +415,7 @@ test("#248 reconcile commit, push, PR creation and #249 independent rework on on
   assert.equal(currentAcceptance(f.pickup), undefined);
   f.pickup.handover.resolve()!.head = f.profile.commit;
   f.review("off-portal", "failed");
+  assert.equal(retained(),undefined);
   assert.equal(currentAcceptance(f.pickup), undefined);
   assert.equal(evidence(), undefined);
   assert.equal(ci.evidence(), undefined);

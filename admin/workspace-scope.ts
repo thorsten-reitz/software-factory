@@ -26,7 +26,7 @@ import { assistantRequest } from "./workspace-assistant-api.ts";
 import { contributionRequest, resolveContribution } from "./workspace-contribution-api.ts";
 import { projectGenerations } from "./workspace-store.ts";
 import { historicalFact } from "./workspace-work-facts.ts";
-import { collectWork, historicalItem, projectWork, type QueueSources } from "./workspace-queue.ts";
+import { collectWork, historicalItem, projectWork, scopedPrEvidence, type QueueSources } from "./workspace-queue.ts";
 import { workspaceFacts, type WorkspaceFacts } from "./workspace-facts.ts";
 import { csrfToken, postAllowed } from "./request-protection.ts";
 import { requestLimit } from "../runner/agent-limits.ts";
@@ -217,6 +217,20 @@ export function workspaceReader(currentConfig: () => Config, login: string | nul
       ref: string; project: string; source: "github"; item: ReturnType<typeof historicalItem>; related: never[];
     }, authority: typeof fresh) => {
       const binding = repository(authority.member, lookup);
+      const item = selected.item;
+      if (!inspection && item.group === "history" && item.type === "pr" && item.sourceRevision &&
+          (item.reason === "merged" || item.reason === "closed")) {
+        try {
+          const evidence = scopedPrEvidence(authority.cfg,sources,login,{
+            repo:binding.repo,repoId:reference?.repoId,pr:item.number,sourceId:target.id,
+            head:item.sourceRevision,project:target.project,revision:active,
+          });
+          const history = evidence?.history;
+          if (history && (item.reason === "merged" ? !!history.landed :
+              history.state === "closed" && !history.landed))
+            Object.assign(item,{ evidence });
+        } catch { /* The verified source link remains available without its private history. */ }
+      }
       const trusted = answerReason(authority.cfg, authority.runnerLogin, login, binding, true) === "allowed";
       const destinations = sources.destinations ?? { reply: { reachable: true, accepts: ["issue"] as const } };
       const actions = describeActions(selected, { login, revision: active, contributor: binding.answer, trusted }, destinations);

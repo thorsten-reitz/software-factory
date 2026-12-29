@@ -64,7 +64,11 @@ test("#250 inspect a revision and pending human decisions at 200% by keyboard an
         pr.evidence = { project:"off-engine", route:"supervised", tested:true, review:true, next:"reviewer",
           issue:41, pr:42, head:pr.sourceRevision, base, issueUrl:repo + "issues/41", prUrl:pr.url,
           specificationUrl:repo + "blob/" + base + "/features/PROJ-55-roads/spec.md",
-          gates:{merge:false,release:false}, restricted:true, checks:[
+          history:{ state:"open",status:"current",renewals:[{login:"alice",reason:"scope"}],
+            revisions:[{head:"c".repeat(40),base,scope:"before"},{head:pr.sourceRevision,base,scope:"after"}],
+            attempts:[{phase:"accept",rework:1,result:"accepted",actor:"verifier",head:pr.sourceRevision,at:Date.now()}],
+            reviews:[{login:"alice",verdict:"approved",state:"stale",reason:"scope",head:"c".repeat(40),base,at:Date.now()}] },
+          gates:{merge:false,release:false}, restricted:false, checks:[
             {kind:"acceptance",control:"roads",result:"success",required:true},
             {kind:"review",control:"release",result:"missing",required:true}
           ] };
@@ -89,6 +93,10 @@ test("#250 inspect a revision and pending human decisions at 200% by keyboard an
     assert.match(text, en ? /Independent acceptance/ : /Unabhängige Abnahme/);
     assert.match(text, en ? /Missing/ : /Fehlt/);
     assert.match(text, en ? /Release blocked/ : /Release blockiert/);
+    assert.match(text, en ? /Review needed · alice · Review scope changed/ : /Review erforderlich · alice · Prüfumfang geändert/);
+    assert.match(text, en ? /alice · Approved · Out of date/ : /alice · Freigegeben · Veraltet/);
+    assert.match(text, en ? /verifier · Accepted/ : /verifier · Abgenommen/);
+    assert.ok(text.includes("c".repeat(40)));
     assert.ok(await evaluate('Array.from(document.querySelectorAll(".pr-evidence, .pr-evidence li")).every(p => p.scrollWidth <= p.clientWidth + 1)'));
     assert.equal(await evaluate('document.querySelectorAll(".pr-evidence :is(button, form, input)").length'), 0);
     await key("Escape");
