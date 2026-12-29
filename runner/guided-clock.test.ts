@@ -49,7 +49,7 @@ test("#288 foreground timing pauses during inactivity, blur and Time, and only s
   assert.ok(api.active());
   now += 350;
   assert.deepEqual(saved,[]);
-  window.dispatchEvent(new Event("pagehide"));
+  window.dispatchEvent(new Event("session-leaving"));
   api.leaveTask();
   assert.equal(saved.length,1);
   const [run,body,token] = saved[0] as [string,Record<string,unknown>,string];

@@ -46,7 +46,12 @@ const sessionGuard = (() => {
     document.body.append(link);
     root.hidden = false;
   });
-  window.addEventListener("pagehide", () => clear(true));
+  window.addEventListener("pagehide", () => {
+    // Give the active view a synchronous chance to start a keepalive save
+    // before session-ended removes the private UI. Never do this at sign-out.
+    if (!closed) window.dispatchEvent(new Event("session-leaving"));
+    clear(true);
+  });
   window.addEventListener("pageshow", event => {
     if (!event.persisted) return;
     if (revision) location.reload();

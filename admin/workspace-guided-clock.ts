@@ -81,7 +81,5 @@ export const GUIDED_TIMING_JS = String.raw`
     timing?.clock.pause();
     timing?.display();
   });
-  // Save before the session guard clears this page on navigation. Sign-out
-  // and revoked access still clear the clock without submitting anything.
-  window.addEventListener("pagehide",leaveTask,{capture:true});
+  window.addEventListener("session-leaving",leaveTask);
 `;

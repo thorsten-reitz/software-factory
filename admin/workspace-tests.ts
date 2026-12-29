@@ -408,15 +408,21 @@ test("a change to the active revision clears old scopes even if the login stays 
 
 test("workspace history revalidates the current URL and failed history cleanup cannot prevent logout", () => {
   const restored = tab("v1");
+  const departures:string[] = [];
+  restored.win.addEventListener("session-leaving",() => departures.push(restored.body.text));
   restored.win.dispatchEvent(new Event("pagehide"));
+  assert.deepEqual(departures,["private data"]);
   assert.equal(restored.body.text, "");
   restored.win.dispatchEvent(Object.assign(new Event("pageshow"), { persisted: true }));
   assert.deepEqual(restored.navigations, ["reload"]);
   const current = tab("v1");
+  current.win.addEventListener("session-leaving",() => departures.push("signed out"));
   Object.assign(current.win, { history: {
     state: { scope: "test" }, replaceState() { throw new Error("history blocked"); },
   } });
   current.link.dispatchEvent(new Event("click"));
+  current.win.dispatchEvent(new Event("pagehide"));
+  assert.deepEqual(departures,["private data"]);
   assert.ok(current.root.hidden);
   assert.equal(current.body.text, "");
 });

@@ -37,10 +37,14 @@ for (const [lang,theme] of [["en","light"],["de","navy"]]) {
       await wait("[data-effort][open]");
     };
     await wait("[data-auto-time=approvals]");
-    // Leave without pressing a decision button. Navigation must checkpoint
+    // Inspect the plan and leave without a decision. Navigation must checkpoint
     // the elapsed interval before the session guard clears private content.
+    await use("[data-guided-plan] > summary");
+    await wait("[data-guided-plan][open]");
+    assert.equal(await evaluate("document.hasFocus() && !document.hidden"),true);
     await navigate("about:blank");
-    assert.equal(await firstSave.promise,200);
+    const deadline = setTimeout(() => firstSave.reject(Error("Missing time checkpoint on navigation")),5000);
+    try { assert.equal(await firstSave.promise,200); } finally { clearTimeout(deadline); }
     await navigate(url);
     await wait("[data-auto-time=approvals]");
     assert.ok(await evaluate('document.querySelector("#guide-effort input[name=approvals]").valueAsNumber > 0'));
