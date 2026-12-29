@@ -28,14 +28,16 @@ export type PilotReview = {
 
 // Injected adapters, including an Anthropic protocol loopback, are always
 // recordings. The live path constructs its own pinned HTTPS transport.
-export function releasePilot(input: ReturnType<typeof modelAdapter> | (() => AnthropicSettings)) {
+export function releasePilot(input: ReturnType<typeof modelAdapter> | (() => AnthropicSettings),
+    current = () => true, maxCalls = 16) {
+  check(Number.isSafeInteger(maxCalls) && maxCalls > 0 && maxCalls <= 16);
   const mode = typeof input === "function" ? "live" : "test";
   const adapter = typeof input === "function" ? anthropicModel(input) : input;
   let step = 0;
   let guides: ReturnType<typeof provisionGuides>;
   const approved = new Map<string, string>();
   const eligible = ({ action, input, lang }: SessionTask) =>
-    step < prompts.length && action === (step === 3 ? "edit" : "ask") && lang === "en" &&
+    current() && step < prompts.length && action === (step === 3 ? "edit" : "ask") && lang === "en" &&
     input.instruction === prompts[step] && input.selection === roadDraft && input.start === 0 && input.end === roadDraft.length;
   const host = conversationFixture(undefined, false, {
     adapter, mode, eligible,
@@ -69,7 +71,9 @@ export function releasePilot(input: ReturnType<typeof modelAdapter> | (() => Ant
             passages.some(p => typeof p.text !== "string" || !p.text ||
               !host.example.reviewed.resources.some(pin => host.example.bodies.get(pin.id)!.includes(p.text)))) return false;
       }
-      approved.set(fingerprint(record.request), digest(bytes));
+      const request = fingerprint(record.request);
+      if (!approved.has(request) && approved.size >= maxCalls) return false;
+      approved.set(request, digest(bytes));
       return true;
     },
   });
@@ -92,7 +96,7 @@ export function releasePilot(input: ReturnType<typeof modelAdapter> | (() => Ant
         dispatch: r.sequence, receipt: outcome.sequence, result: outcome.result };
     });
   };
-  async function exercise(review: (step: number, details: PilotReview) => Promise<void>) {
+  async function exercise(review: (step: number, details: PilotReview) => Promise<void>, deferEdits = false) {
     check(step === 0);
     await save(roadDraft);
     const version = (await page()).version;
@@ -135,7 +139,7 @@ export function releasePilot(input: ReturnType<typeof modelAdapter> | (() => Ant
       }));
       await review(step, { instruction: prompts[step], answer: turn.answer, citations: reopened.live.citations,
         edits, receipt: pending.receipt, operations });
-      if (step === 3) {
+      if (step === 3 && !deferEdits) {
         const next = await decide(result, { action: "accept", turn: turn.id, hunk: 0 });
         await decide(next, { action: "reject", turn: turn.id, hunk: 1 });
         const saved = await page();
@@ -150,10 +154,14 @@ export function releasePilot(input: ReturnType<typeof modelAdapter> | (() => Ant
     f.cfg.workbenchAssistant = { enabled: false };
     await host.restart().tick();
     const disabled = await page();
-    check(disabled.editable && disabled.live.mode === "unavailable" && disabled.version === version + 1 &&
+    // A guided run disables the provider with both edits still pending.
+    // The reviewer decides on this same draft after leaving and returning.
+    const changes = deferEdits ? 0 : 1;
+    check(disabled.editable && disabled.live.mode === "unavailable" && disabled.version === version + changes &&
+      (!deferEdits || (await call("document")).document.text === roadDraft) &&
       fingerprint(calls) === fingerprint(receipts()) && guides.unchanged());
     return { mode, policy: assistanceRevision, item, provider: registration.provider, model: registration.model,
-      registration: registration.revision, sources: guides.initial, calls, accepted: 1, rejected: 1,
+      registration: registration.revision, sources: guides.initial, calls, accepted: changes, rejected: changes,
       questions: 3, writes: 0, disabled: true } as const;
   }
   return { exercise, item, dataDir: f.cfg.dataDir, cleanup: f.cleanup };

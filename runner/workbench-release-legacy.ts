@@ -104,13 +104,29 @@ async function requiredRuns(get: (path: string) => Promise<any>, base: string, h
 }
 
 export async function inspectReleaseLegacy(snapshot: Config, target: LegacyTarget) {
+  const token = process.env.SF_WORKBENCH_LEGACY_READ_TOKEN;
+  if (!token || token.trim() !== token) return;
+  const repo = target?.repo;
+  return inspectScopedLegacy(snapshot, target, async path => {
+    const response = await fetch("https://api.github.com/repos/" + repo + "/" + path, {
+      method: "GET", redirect: "error", signal: AbortSignal.timeout(15000),
+      headers: { authorization: "Bearer " + token, accept: "application/vnd.github+json", "user-agent": "factory-release" },
+    });
+    requireProof(response.status === 200 && !response.headers.get("link")?.includes('rel="next"'));
+    return response.json();
+  });
+}
+
+// The guided observer owns its own read-only transport. It can supply
+// complete GitHub responses, never a verdict or a substitute for retained
+// check, build, independent acceptance and CI observations on this host.
+export async function inspectScopedLegacy(snapshot: Config, target: LegacyTarget, read: (path: string) => Promise<any>) {
   try {
     const { repo, issue, pr, head } = target;
     const installation = snapshot.agentExecution?.target;
     requireProof(typeof repo === "string" && REPO_NAME.test(repo) && number(issue) && number(pr) &&
       issue !== pr && typeof head === "string" && /^[a-f0-9]{40}$/.test(head));
-    const token = process.env.SF_WORKBENCH_LEGACY_READ_TOKEN;
-    requireProof(snapshot.agentExecution?.deployment === "staging" && token && token.trim() === token);
+    requireProof(snapshot.agentExecution?.deployment === "staging");
     function staging() {
       const cfg = currentConfig(snapshot);
       requireProof(cfg.agentExecution?.deployment === "staging" && cfg.agentExecution.target === installation &&
@@ -120,12 +136,7 @@ export async function inspectReleaseLegacy(snapshot: Config, target: LegacyTarge
     const local = retained(staging(), target);
     async function get(path: string) {
       staging();
-      const response = await fetch("https://api.github.com/repos/" + repo + "/" + path, {
-        method: "GET", redirect: "error", signal: AbortSignal.timeout(15000),
-        headers: { authorization: "Bearer " + token, accept: "application/vnd.github+json", "user-agent": "factory-release" },
-      });
-      requireProof(response.status === 200 && !response.headers.get("link")?.includes('rel="next"'));
-      return await response.json();
+      return read(path);
     }
     async function pull() {
       const p = await get("pulls/" + pr);

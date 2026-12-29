@@ -2,6 +2,7 @@
 // argv or an HTTP request. Inspect only the controller's witnessed inbox.
 import { setTimeout as delay } from "node:timers/promises";
 import { loadConfig } from "../runner/config.ts";
+import { guidedCycle } from "../runner/guided-worker.ts";
 import { rehearsalEnabled } from "../runner/rehearsal-record.ts";
 import { stagingLocal } from "../runner/staging-local.ts";
 import { stagingPool } from "../runner/staging-pool.ts";
@@ -15,8 +16,15 @@ if (import.meta.main) {
   if (!rehearsalEnabled(initial) || initial.agentExecution?.deployment === "production" ||
       initial.dataDir !== "/var/lib/software-factory") throw Error("Staging controller unavailable");
   let stopping = false;
+  let checking = false;
   for (const signal of ["SIGINT","SIGTERM"]) process.once(signal,() => { stopping = true; });
   while (!stopping) {
+    // A long model or build observation must never starve expiry or cleanup.
+    if (!checking) {
+      checking = true;
+      guidedCycle(load).catch(() => console.error("Inspect the private rehearsal inbox."))
+        .finally(() => { checking = false; });
+    }
     try {
       await stagingCycle(load,p => p.provider === "local" ?
         stagingLocal("/var/lib/software-factory-staging") : stagingPool());

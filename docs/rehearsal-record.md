@@ -1,5 +1,7 @@
 # Resume a release rehearsal
 
+For a registered guided check, follow [Run a guided release rehearsal](guided-rehearsal.md). It adds scoped approvals, independent review and an effort report to this record.
+
 For operator-managed disposable installations, see [Prepare and retire a release rehearsal](staging-controller.md). The independent worker is optional and requires a reviewed profile.
 
 The controller holds one private record per candidate and target. Keep it outside the installation being upgraded or rolled back. Everyone opens the same record, even when the candidate is unavailable.

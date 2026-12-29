@@ -1,4 +1,6 @@
 import { STAGING_CSS, STAGING_JS } from "./workspace-staging-view.ts";
+import { GUIDED_EFFORT_JS } from "./workspace-guided-effort.ts";
+import { GUIDED_CSS, GUIDED_JS } from "./workspace-guided-view.ts";
 
 export const REHEARSAL_CSS = `
 #rehearsals {margin-block:1rem; border-block:1px solid var(--line); padding-bottom:.5rem}
@@ -20,6 +22,7 @@ export const REHEARSAL_CSS = `
 #rehearsal input {display:block; width:10rem; max-width:100%; padding:.25rem; background:var(--ground); color:inherit;
   border:1px solid var(--muted); font:inherit}
 ${STAGING_CSS}
+${GUIDED_CSS}
 `;
 
 export const REHEARSAL_JS = String.raw`
@@ -44,6 +47,7 @@ export const REHEARSAL_JS = String.raw`
     issue:"Issue", witness:l("Witness","Unabhängiger Beleg"), archive:l("Archive","Archiv"),
     model:l("Model","Modell"), "source-read":l("Source read","Quellenabruf")
   };
+${GUIDED_EFFORT_JS}
   const why = {
     recording:l("Recorded check only","Nur aufgezeichnete Prüfung"), verified:l("Original verified","Original bestätigt"),
     incomplete:l("Await the missing checks.","Fehlende Prüfungen abwarten."),
@@ -126,6 +130,8 @@ export const REHEARSAL_JS = String.raw`
     history.replaceState(history.state,"",url);
   }
   const openRun = row => button(join(row.name,row.target,row.candidate.slice(0,10),row.recording && recording,
+    row.guided && guidedStatus[row.guided],
+    row.guided && !row.tasks.length && !["running","complete","pending","cancelled"].includes(row.guided) && row.actor,
     row.tasks.length ? l("For you","Für dich")+" · "+row.tasks.map(k => names[k]).join(", ") :
       row.next && join(names[row.next.id],row.next.actor)),"open",() => load(row.run));
   async function directory(project,delivery) {
@@ -164,19 +170,22 @@ export const REHEARSAL_JS = String.raw`
   }
   let currentList;
 ${STAGING_JS}
+${GUIDED_JS}
   function inspect(data,send) {
     const {record:r,overview:o,editor,resume,effort} = data;
-    const next = o.next, done = r.steps.filter(s => s.state === "verified").length;
+    const next = data.guided ? undefined : o.next, done = r.steps.filter(s => s.state === "verified").length;
     panel(join(o.name,r.version,r.target),r.recording ? recording : l("Private evidence","Private Nachweise"));
     dialog.append(button(refresh,"refresh",() => load(r.run)));
+    if (data.guided) dialog.append(guidedPanel(data,send));
     if (data.staging) dialog.append(stagingPanel(data.staging,send));
     const box = el("section");
     box.className = "current";
     if (next) box.append(el("strong",join(l("Next","Als Nächstes"),names[next.id],names[next.role],next.actor)),el("p",why[next.reason]));
-    else box.append(el("strong",r.recording ? recording : l("Checks complete. Release decision stays separate.","Prüfungen abgeschlossen. Die Release-Entscheidung erfolgt separat.")));
-    box.append(el("p",join(done+"/"+r.steps.length,names.verified,date(o.at))),
-      el("p",join(l("Can continue unattended","Ohne Eingriff möglich"),data.unattended.map(id => names[id]).join(", ") || l("None","Nichts"))),
-      el("p",Object.entries(r.milestones).map(([m,state]) => m+" · "+names[state]).join(" / ")));
+    else if (!data.guided) box.append(el("strong",r.recording ? recording : l("Checks complete. Release decision stays separate.","Prüfungen abgeschlossen. Die Release-Entscheidung erfolgt separat.")));
+    box.append(el("p",join(done+"/"+r.steps.length,names.verified,date(o.at))));
+    if (!data.guided) box.append(el("p",join(l("Can continue unattended","Ohne Eingriff möglich"),
+      data.unattended.map(id => names[id]).join(", ") || l("None","Nichts"))));
+    box.append(el("p",Object.entries(r.milestones).map(([m,state]) => m+" · "+names[state]).join(" / ")));
     if (resume) box.append(el("p",join(l("Saved place","Gespeicherte Stelle"),names[resume.step],resume.actor,date(resume.at))));
     if (next && next.id !== resume?.step) box.append(button(l("Go to next check","Zur nächsten Prüfung"),"next",() => {
       const point = dialog.querySelector("[data-step="+next.id+"]");
@@ -238,34 +247,48 @@ ${STAGING_JS}
     if (data.reviewed) report.append(el("p",join(l("Reviewed by","Geprüft von"),data.reviewed.actor,date(data.reviewed.at))));
     else if (data.review) report.append(button(l("Mark summary reviewed","Zusammenfassung als geprüft markieren"),"review",() => send("review")));
     else report.append(el("p",l("Waiting for independent review","Unabhängige Prüfung steht aus")));
-    const effortBox = fold(join(l("Effort","Aufwand"),effort.running && names[effort.running]));
+    const labelOf = key => effort.report ? effortName(key) : names[key];
+    const effortBox = fold(join(l("Effort","Aufwand"),effort.running && labelOf(effort.running)));
     effortBox.dataset.effort = effort.running || "idle";
-    const timed = ["setup","coordination","review"];
-    effortBox.append(el("p",join(l("Elapsed","Gesamtdauer"),effort.elapsed+" s",l("Machine waits","Wartezeiten"),effort.wait+" s")),
-      el("p",Object.entries(effort.totals).map(([k,v]) => join(names[k],String(v)+(timed.includes(k) ? " s" : ""))).join(" / ")));
+    const timed = effort.timers || ["setup","coordination","review"];
+    effortBox.append(el("p",join(l("Elapsed","Gesamtdauer"),effort.elapsed+" s",l("Machine waits","Wartezeiten"),effort.wait+" s")));
+    if (effort.report) guidedEffort(effortBox,effort);
+    else effortBox.append(el("p",Object.entries(effort.totals).map(([k,v]) => join(names[k],String(v)+(timed.includes(k) ? " s" : ""))).join(" / ")));
     if (editor) {
       effortBox.append(el("h3",l("Your time and counts","Deine Zeiten und Anzahl")),
         el("p",l("Timers continue until you stop them. No activity tracking.","Timer laufen bis zum Stoppen weiter. Keine Aufzeichnung von Aktivitäten.")));
-      if (effort.running) effortBox.append(button(join(l("Stop","Stoppen"),names[effort.running]),"stop",() => send("stop")));
+      if (effort.running) effortBox.append(button(join(l("Stop","Stoppen"),labelOf(effort.running)),"stop",() => send("stop")));
       else {
         if (!effort.finished) for (const timer of timed)
-          effortBox.append(button(join(l("Start","Starten"),names[timer]),"start-"+timer,() => send("start",{timer})));
+          effortBox.append(button(join(l("Start","Starten"),labelOf(timer)),"start-"+timer,() => send("start",{timer})));
+        const inputs = effort.report ? fold(l("Check your times and counts","Eigene Zeiten und Anzahlen prüfen")) : effortBox;
+        if (inputs !== effortBox) {
+          inputs.open = effort.finished && !effort.confirmed;
+          effortBox.append(inputs);
+          inputs.append(el("p",l(
+            "Include selection before requesting the run, repeated setup, failed attempts and recovery. Count each second once. Report review switches separately. Only the first run can exclude one-time onboarding.",
+            "Auswahl vor der Anfrage, erneute Einrichtung, Fehlversuche und Wiederherstellung berücksichtigen. Jede Sekunde nur einmal zählen. App-Wechsel zur Prüfung separat erfassen. Nur der erste Lauf kann die einmalige Einrichtung ausnehmen.")));
+        }
         const fields = {};
         for (const [key,value] of Object.entries(effort.own)) {
-          const label = el("label",names[key]+(timed.includes(key) ? " (s)" : ""));
+          const label = el("label",labelOf(key)+(timed.includes(key) ? " (s)" : ""));
           const input = fields[key] = el("input");
+          input.name = key;
           input.type = "number"; input.min = "0"; input.max = "2678400"; input.required = true; input.value = String(value);
           label.append(input);
-          effortBox.append(label);
+          inputs.append(label);
         }
-        effortBox.append(button(l("Save corrections","Korrekturen speichern"),"correct",() => {
+        const save = action => {
           const totals = {};
           for (const [k,input] of Object.entries(fields)) {
             if (!input.reportValidity()) return;
             totals[k] = input.valueAsNumber;
           }
-          send("correct",{totals});
-        }));
+          send(action,{totals});
+        };
+        inputs.append(button(l("Save corrections","Korrekturen speichern"),"correct",() => save("correct")));
+        if (effort.finished && effort.report) inputs.append(button(
+          l("Confirm my complete effort","Meinen gesamten Aufwand bestätigen"),"confirmEffort",() => save("confirmEffort")));
       }
     }
     dialog.append(report,effortBox);
@@ -286,10 +309,15 @@ ${STAGING_JS}
       if (!live()) return;
       if (data.record.run !== run) throw 404;
       clearTimeout(timer);
-      timer = setTimeout(() => load(run),Math.max(100,Math.min(2147483647,data.accessUntil-Date.now())));
+      const until = Math.min(data.accessUntil,data.effort.refreshAt ?? Infinity);
+      const follow = ["running","uncertain"].includes(data.guided?.status);
+      timer = setTimeout(() => load(run,undefined,follow),Math.max(100,Math.min(follow ? 3000 : 2147483647,until-Date.now())));
       const send = (action,extra) => load(run,{action,requestId:crypto.randomUUID(),base:data.version,
         subject:data.overview.version,...extra});
       if (background && current?.version === data.version && current?.overview.version === data.overview.version &&
+          (current.guided?.revision === data.guided?.revision ||
+            current.guided?.status === "running" && data.guided?.status === "running") &&
+          JSON.stringify(current.effort.report?.prior) === JSON.stringify(data.effort.report?.prior) &&
           current.editor === data.editor && current.review === data.review) {
         if (current.staging?.revision === data.staging?.revision) return;
         const old = dialog.querySelector("[data-staging]");
@@ -312,7 +340,12 @@ ${STAGING_JS}
       }
       current = data;
       inspect(data,send);
-      if (update?.action === "stage") dialog.querySelector("#staging-heading")?.focus();
+      if (update?.action === "guide") {
+        const next = update.operation === "choose" && update.edit === 0 ? "[data-run=guide-accept-1]" :
+          update.operation === "choose" ? "[data-run=guide-decide]:enabled" : "[data-guide] [data-run^=guide-]:not([data-run=guide-cancel]):not([data-run=guide-effort])";
+        (dialog.querySelector(next) || dialog.querySelector("#guide-heading"))?.focus();
+      }
+      else if (update?.action === "stage") dialog.querySelector("#staging-heading")?.focus();
       else if (update) {
         const selector = update.action === "review" ? "[data-report]" :
           update.action === "checkpoint" ? "[data-step="+update.step+"]" : "[data-effort]";
@@ -323,7 +356,7 @@ ${STAGING_JS}
     } catch (error) {
       if (!live()) return;
       current = undefined;
-      const msg = update?.action === "stage" ? stagingError(error) :
+      const msg = update?.action === "stage" || update?.action === "guide" ? stagingError(error) :
         [401,403,404].includes(error) ? empty : error === 412 ? why.changed :
         update ? why.uncertain : l("Evidence unavailable. Refresh to reconnect.","Nachweise nicht verfügbar. Erneut abrufen.");
       panel(title,msg);

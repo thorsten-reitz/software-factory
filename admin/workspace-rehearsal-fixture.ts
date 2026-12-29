@@ -22,7 +22,7 @@ export function controllerFixture(t?: TestContext, configure?:(source:RehearsalU
   const packet: RehearsalUpdate = {source,access:{
     readers:["owner","contributor","author","auditor","partial","operator"], repositories:[repo],
     revision:fingerprint("demo-only"), expiresAt:Date.now()+86400000,
-  }, machineWaitMs:45000, unattended:[]};
+  }, machineWaitMs:source.guidance ? 0 : 45000, unattended:[]};
   let version = recordRehearsal(cfg,packet,0);
   const save = () => version = recordRehearsal(cfg,packet,version);
   const handler = () => createHandler(() => cfg,undefined,async () => [],{

@@ -68,6 +68,9 @@ type Receipt<K extends StepId> = {
 };
 export type RehearsalSource = Identity & {
   format: "rehearsal-source/v1"; actors: Record<Role, string>; images: SupervisedImages;
+  // Registered by the independent collector, never supplied by the page.
+  guidance?: { provider:string; model:string; maxCalls:number; maxCostCents:number;
+    assistant:string; publisher:string; observer:string; legacyRepo?:string };
   // #252 can belong to an outcome on another installation, while the
   // controller presents the release plan which includes that outcome.
   off?: Pick<Identity, "project" | "generation" | "delivery" | "deliveryRevision">;
@@ -109,7 +112,7 @@ function identity(s: RehearsalSource): Identity {
 export function rehearsalBinding(s: RehearsalSource) {
   check(typeof s.repo === "string" && REPO_NAME.test(s.repo));
   if (s.off) check(name(s.off.project) && uuid(s.off.generation) && uuid(s.off.delivery) && positive(s.off.deliveryRevision));
-  return fingerprint([s.format, identity(s), s.repo, s.images.reviewed, s.off]);
+  return fingerprint([s.format, identity(s), s.repo, s.images.reviewed, s.off, ...s.guidance ? [s.guidance] : []]);
 }
 
 const needsGrants = (id: StepId) => !["ci", "upgrade", "rollback", "recovery"].includes(id);
@@ -145,7 +148,7 @@ const proven = (s: RehearsalSource, details?: Details): Finding =>
   ({ state:"verified", reason:s.recording ? "recording" : "verified", ...(details && {details}) });
 const original = (kind: string, reference: string) => ({kind,reference});
 
-function reviewDetails(f: RehearsalFacts["assistant"]) {
+export function reviewDetails(f: Pick<RehearsalFacts["assistant"],"reviews"|"calls">) {
   check(f.reviews.length === 4 && f.calls.length >= 12 && f.calls.length <= 64);
   const runs = [...new Set(f.calls.map(c => c.run))];
   check(runs.length === 4 && runs.every(hash) && new Set(f.calls.map(c => c.request)).size === f.calls.length);
