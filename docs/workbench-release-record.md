@@ -1,5 +1,7 @@
 # Milestone A release record
 
+On a separate rehearsal controller, use the [shared release check](rehearsal-record.md) to review the four turns and the independent Legacy run. Keep the original receipts. Use this template for evidence the controller does not yet collect.
+
 Copy into private operator storage for each [rehearsal](workbench-release.md). Record UTC times, results and immutable, access-controlled references. Keep unredacted evidence private. Do not paste keys, payloads, model replies, project identities or raw job output into the release PR.
 
 | Evidence | Initial status | Result and private reference |

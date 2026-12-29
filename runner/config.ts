@@ -71,6 +71,8 @@ export function historyDays(value: unknown): number {
 }
 
 export type Config = {
+  /** Optional independent controller for private release rehearsal records. */
+  rehearsalController?: string;
   /** Optional, limited project registration authority. Checked at the setup boundary. */
   projectSetup?: import("./project-setup-types.ts").ProjectSetup;
   /** Private protected action receipts only. Zero means keep indefinitely. */

@@ -49,7 +49,7 @@ const SEARCH_ICON = `<svg aria-hidden="true" width="14" height="14" viewBox="0 0
 const DRILLS = [["stats", "stats", "drill_stats"], ["system", "drill_system", "drill_systemSub"], ["watched", "repos", "drill_reposSub"],
   ["log", "log", "drill_logSub"]] as const;
 
-export function pageHtml(t: AdminText, login: string, csrf: string, lang: string, workspace = false): string {
+export function pageHtml(t: AdminText, login: string, csrf: string, lang: string, workspace = false, rehearsals = false): string {
   const h = escapeHtml;
   const other = lang === "en" ? "de" : "en";
   return `<!doctype html>
@@ -73,6 +73,7 @@ export function pageHtml(t: AdminText, login: string, csrf: string, lang: string
     <button type="button" id="theme" aria-label="${h(t.themeToggle)}" data-k="theme"></button>
     <button type="button" id="lang" data-lang="${h(other)}" aria-label="${h(t.langToggle)}" data-k="lang"><span${lang === "de" ? ' class="on"' : ""}>DE</span> · <span${lang === "en" ? ' class="on"' : ""}>EN</span></button>
     ${workspace ? `<a href="/workspace">${lang === "de" ? "Arbeitsbereich" : "Workspace"}</a>` : ""}
+    ${rehearsals ? `<a href="/workspace?view=work&amp;lang=${lang}#rehearsals">${lang === "de" ? "Release-Proben" : "Release rehearsals"}</a>` : ""}
     <span class="s muted who">${h(login)} · <a href="/oauth2/sign_out">${h(t.logout)}</a></span>
   </div>
 </header>
