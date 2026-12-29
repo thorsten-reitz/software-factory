@@ -1,12 +1,13 @@
 // Nothing supplied by the browser is a hunk, a provider or an authority.
 // Rebuild the current document, source set and decision on each request.
 import type { Config } from "../runner/config.ts";
+import { conversationSlot } from "../runner/execution-scope.ts";
 import { sameRevision } from "../runner/issue-revision.ts";
 import { fingerprint } from "../runner/security-action-storage.ts";
 import type { ProvenanceRecord } from "../runner/security-provenance.ts";
 import { policyWorkItem } from "../runner/security-work-item.ts";
 import { conversationBase, conversationInbox, currentObjective, followUp } from "../runner/workbench-conversation.ts";
-import { controlCommand, type Control } from "../runner/workbench-recovery.ts";
+import { controlCommand, controls, type Control } from "../runner/workbench-recovery.ts";
 import { credentialFree } from "../runner/workbench-credential-check.ts";
 import { assistantPlan, assistanceStatus, itemEngineering } from "../runner/workbench-routing.ts";
 import { csrfToken, postAllowed, readWorkspaceJson } from "./request-protection.ts";
@@ -121,6 +122,8 @@ export async function assistantRequest(current: Current, req: Request, params: U
     const events = state.events as AssistantEvent[];
     const { version, sourceRevision } = state.document;
     const known = sameRevision(type, sourceRevision, root.sourceRevision);
+    // The pre-0.6.1 timestamp compatibility rule is for local editing only.
+    const changedIssue = sources.installed && sourceRevision !== root.sourceRevision;
     const stale = changed || !known;
     const editable = !root.terminal && !stale && allowed(decision) && check([...snapshot.projects, ...state.projects], pins);
     // Check the union once, even if many turns cite the same pins.
@@ -133,7 +136,7 @@ export async function assistantRequest(current: Current, req: Request, params: U
     const turns = reviews(events);
     const subject = { actor: login.toLowerCase(), binding: revision, item: { ...item, sourceRevision, revision: base } };
     function capabilities() {
-      if (!writable || type !== "issue") return [];
+      if (!writable || type !== "issue" || changedIssue) return [];
       try {
         const installed = sources.installed;
         const ordinary = !installed && sources.conversation?.(subject);
@@ -157,18 +160,23 @@ export async function assistantRequest(current: Current, req: Request, params: U
     const requested = req.headers.get("x-workbench-offer");
     // A new question selects one opaque, actor- and base-bound option.
     // Once queued, the authoritative journal chooses the registration.
+    // A poll has no selected offer. Show the latest witnessed refusal or
+    // withdrawal across deployments, even if the operator reordered the list.
+    let closed: typeof choices[number] | undefined, last = -1;
     const active = sources.installed && choices.find(choice => {
       try {
         const channel = choice.inbox();
-        return !channel.newQuestion && !!(channel.current || channel.retry);
+        if (!channel.newQuestion) return !!(channel.current || channel.retry);
+        const row = channel.current!;
+        const at = row.saved ? row.journal.updatedAt() : controls(cfg, row.id).read()?.value.at;
+        if (at !== undefined && at > last) { closed = choice; last = at; }
+        return false;
       } catch { return false; }
     });
     const chosen = active ?? choices.find(c => c.id === requested) ??
       choices.find(c => c.offer.recovery.routes.some(r => r.authority ===
         (input && "turn" in input ? turns.get(input.turn)?.live?.authority : undefined))) ??
-      (choices.length > 1 ? choices.find(c => {
-        try { return c.inbox().newQuestion; } catch { return false; }
-      }) : undefined) ?? choices[0];
+      closed ?? choices[0];
     const offer = chosen?.offer;
     const visible = (turn: Review) => !turn.live || (choices.some(c => c.offer.recovery.routes.some(r => r.authority === turn.live!.authority)) &&
       turn.author.toLowerCase() === subject.actor && currentObjective(cfg, turn.live.session));
@@ -214,7 +222,7 @@ export async function assistantRequest(current: Current, req: Request, params: U
       const { cfg: fresh, member } = current(revision);
       // Resolve against this verified item, never against browser-supplied scope.
       const assistance = fresh.agentExecution?.deployment === "test" ? assistanceStatus(fresh) :
-        !writable ? { mode: "held", reason: stale ? "stale" : !allowed(decision) ? "policy" : "access" } :
+        !writable || changedIssue ? { mode: "held", reason: stale || changedIssue ? "stale" : !allowed(decision) ? "policy" : "access" } :
         assistantPlan({
           load: () => fresh, catalogue: chosen ? () => chosen.catalogue : sources.assistance, actor: login, project, binding: revision,
           resolve: () => ({ ...item, sourceRevision, revision: base }),
@@ -325,7 +333,14 @@ export async function assistantRequest(current: Current, req: Request, params: U
       if (conversation && !reply) {
         if (doc.text.slice(input.start, input.end) !== input.selection) return response(true);
         beforeCommit(original);
-        return response(!thread.inbox()?.submit(input));
+        const channel = thread.inbox()!;
+        if (channel.current && !channel.newQuestion && channel.current.change.requestId !== input.requestId)
+          return response(true);
+        // Per-model inboxes cannot detect the same request ID used on another
+        // deployment after a lost reply. Bind it once before queuing any text.
+        if (sources.installed && !conversationSlot(cfg, fingerprint(["workbench-offer/v1", id]))
+          .submit(fingerprint([request, thread.offer!.authority, channel.retry]))) return response(true);
+        return response(!channel.submit(input));
       }
       event = { ...receipt, projects: original, message: proposal(item, pins, doc, input, id, reply),
         ...(run?.evidence && { execution: run.evidence }) };

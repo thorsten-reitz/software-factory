@@ -2,7 +2,7 @@
 // the independent action witness. Only digests enter the shared history.
 import { lstatSync, mkdirSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
-import { appendReceipt, hasReceipt } from "./action-history.ts";
+import { appendReceipt, hasReceipt, verifyCheckpoints } from "./action-history.ts";
 import { regular } from "./archive-files.ts";
 import { sessionKey } from "./agent-limits.ts";
 import type { State } from "./workbench-session-plan.ts";
@@ -86,7 +86,7 @@ function byId<T>(cfg: Config, id: string) {
       }, request, head);
     } catch { return false; }
   }
-  return { read, append, slots, limit };
+  return { read, append, slots, limit, updatedAt: () => latest().at };
 }
 
 // Operator status only. Count each witnessed session head once, including
@@ -95,7 +95,16 @@ function byId<T>(cfg: Config, id: string) {
 export function installedUsage(cfg: Config) {
   const totals = new Map<string, { model: string; input: number; output: number; unknown: number }>();
   const root = join(cfg.dataDir, "workbench-sessions");
-  for (const id of directory(root) ? readdirSync(root) : []) {
+  const ids = new Set(directory(root) ? readdirSync(root) : []);
+  const { pruned } = verifyCheckpoints(cfg, service, ids);
+  if (pruned) {
+    // After retention, the witness keeps one-way slot keys only. Check all
+    // registered sessions, including models no longer in the active list.
+    const registrations = join(cfg.dataDir, "agent-limits");
+    for (const key of directory(registrations) ? readdirSync(registrations) : [])
+      check(ids.has(fingerprint([service, key])) || !supervisedSession(cfg, key));
+  }
+  for (const id of ids) {
     check(/^[a-f0-9]{64}$/.test(id));
     const state = byId<State>(cfg, id).read()?.value;
     if (!state?.attribution || !state?.session?.session) continue;

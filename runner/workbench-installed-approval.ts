@@ -5,6 +5,7 @@ import { workspacePrincipal } from "../admin/workspace-access.ts";
 import { activeWorkspace, projectGenerations } from "../admin/workspace-store.ts";
 import { appendReceipt, hasReceipt, inspectHistory } from "./action-history.ts";
 import { registerSession } from "./agent-limits.ts";
+import { blobOf } from "./archive-files.ts";
 import { currentConfig, type Config } from "./config.ts";
 import { recordFossAccess } from "./foss-access.ts";
 import { fossReady, installedAssistanceRevision } from "./foss-assistance.ts";
@@ -70,7 +71,8 @@ function validate(profile: InstalledProfile) {
       validHandling(pin.handling) && pin.handling.categories.length && !pin.handling.obligations.length &&
       pin.handling.categories.every(c => c === "public" || c === "synthetic") &&
       Array.isArray(pin.uses) && ["read", "search", "cite", "model"].every(k => pin.uses.some(use => use === k)) &&
-      typeof text === "string" && text.isWellFormed() && sourceContent(sourceDocument(pin, text)).digest === pin.digest);
+      typeof text === "string" && text.isWellFormed() && sourceContent(sourceDocument(pin, text)).digest === pin.digest &&
+      (pin.kind !== "file" || pin.sourceId === blobOf(Buffer.from(text))));
     identities.add(identity);
   }
 }

@@ -1,13 +1,14 @@
 // The installed assistant has no runner loop, GitHub client, job environment
 // or command RPC. Only its own poller may consume the existing inbox.
 import { randomUUID } from "node:crypto";
+import { lstatSync } from "node:fs";
 import { createServer } from "node:net";
 import { join } from "node:path";
 import { workspacePrincipal } from "../admin/workspace-access.ts";
 import { regular } from "./archive-files.ts";
 import { currentConfig, loadConfig, type Config } from "./config.ts";
 import { fingerprint } from "./security-action-storage.ts";
-import { socketPath, type Available, type Metadata, type OperatorStatus, type Query } from "./workbench-bridge.ts";
+import { checkIssue, issueSocket, socketPath, type Available, type Metadata, type OperatorStatus, type Query } from "./workbench-bridge.ts";
 import { conversationInbox } from "./workbench-conversation.ts";
 import { conversationWorker, type Registration } from "./workbench-conversation-worker.ts";
 import { installedHost, type InstalledProfile } from "./workbench-installed-host.ts";
@@ -20,14 +21,14 @@ const profilesFile = join(directory, "profiles.json");
 const modelsFile = join(directory, "models.json");
 type Worker = ReturnType<typeof conversationWorker>;
 type Options = {
-  load: () => Config; models: ReturnType<typeof installedModels>; profiles: string;
+  load: () => Config; models: ReturnType<typeof installedModels>; profiles: string; reader?: string;
 };
 type Entry = { worker: Worker; model: RegisteredModel; repo: string; actor: string };
 
 function profiles(path: string): InstalledProfile[] {
   const list = JSON.parse(regular(path, 4 * 1024 * 1024, true).data.toString("utf8"));
   if (!Array.isArray(list) || list.length > 32) throw Error("Invalid profiles");
-  const ids = list.map(profile => fingerprint(profile.item));
+  const ids = list.map(({ item }) => fingerprint([item.repo.toLowerCase(), item.number]));
   if (ids.length !== new Set(ids).size) throw Error("Ambiguous profile");
   return list;
 }
@@ -71,6 +72,10 @@ export function assistantService(options: Options) {
     if (initial.reason !== "provider") return result(initial.reason);
     const { models: registry, rejected, reason } = models();
     if (!registry.length) return result(reason, rejected);
+    // On the installed host the reader lives in admin's private systemd
+    // runtime directory. A socket is necessary, never sufficient to send.
+    if (process.platform !== "win32" && !lstatSync(options.reader ?? issueSocket, { throwIfNoEntry: false })?.isSocket())
+      return result("service", rejected);
     let plans: InstalledProfile[];
     try { plans = profiles(options.profiles); } catch { return result("policy", rejected); }
     for (const plan of plans) {
@@ -88,7 +93,8 @@ export function assistantService(options: Options) {
             const generation = generations.get(key) ?? randomUUID();
             const current = () => generations.get(key) === generation && !!model.adapter.catalogue();
             generations.set(key, generation);
-            const host: Registration = installedHost({ load, model, profile, actor, current });
+            const host: Registration = installedHost({ load, model, profile, actor, current,
+              refreshIssue: query => checkIssue(query, options.reader) });
             host.pickup = generation;
             host.draining = () => draining;
             host.peers = () => hosts.filter(h => h !== host);
@@ -164,7 +170,7 @@ export function assistantService(options: Options) {
           if (state && ["uncertain", "refused", "restricted", "review", "interrupted"].includes(state.status)) {
             const reason = state.reason ?? "unavailable";
             pending.add(after!.id);
-            if (!held.has(after!.id) && state.status !== "review") lastError = reason;
+            if (held.get(after!.id) !== reason && state.status !== "review") lastError = reason;
             held.set(after!.id, reason);
           } else if (after) held.delete(after.id);
         } catch { lastError = "unavailable"; }

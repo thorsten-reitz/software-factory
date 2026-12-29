@@ -302,6 +302,11 @@ for (const lang of ["en","de"]) {
     assert.equal(f.get("included").textContent,"Measure components");
     assert.match(f.get("remaining").textContent,/1234/);
     assert.ok(f.get("scope").open);
+    f.get("refresh").fire("click");
+    await f.show({live:installed});
+    assert.equal(f.get("offer").value,choices[1].id);
+    assert.equal(f.get("prompt").value,"Explain the missing check");
+    assert.equal(f.get("ask").disabled,false);
     choose(choices[0].id);
     assert.equal(f.panel.find("included"),undefined);
     assert.equal(f.get("account").textContent,"Pilot");
@@ -594,6 +599,10 @@ test("#292 a refusal on the second offer needs a fresh user choice and never ret
   t.mock.timers.tick(1000);
   await f.show({live:{...chosen,offers:choices,pending:{requestId,status:"refused",reason:"spending",steps}}});
   assert.match(f.get("progress").children.at(-1)!.textContent,/spending limit/);
+  assert.equal(f.get("prompt").value,"Check the endpoints");
+  selectMode(f,"local");
+  assert.equal(f.get("prompt").value,"");
+  selectMode(f,"live");
   t.mock.timers.tick(5000);
   f.prompt("Explain this separate rule");
   assert.equal(f.get("ask").disabled,true);
@@ -601,8 +610,15 @@ test("#292 a refusal on the second offer needs a fresh user choice and never ret
   pick(0);
   assert.equal(f.get("ask").disabled,false);
   f.get("ask").fire("click");
-  assert.notEqual(f.command().requestId,requestId);
+  const second = f.command().requestId;
+  assert.notEqual(second,requestId);
   assert.equal(new Headers(f.requests[0].options.headers).get("x-workbench-offer"),choices[0].id);
+  await f.show({live:{...installed,pending:{...pending,requestId:second}}});
+  f.prompt("Keep this follow-up");
+  t.mock.timers.tick(1000);
+  await f.show({live:{...installed,pending:{requestId:second,status:"refused",reason:"scanner",steps}}});
+  assert.equal(f.get("prompt").value,"Keep this follow-up");
+  assert.equal(f.requests.length,0);
 });
 
 test("#292 changing an interrupted session discloses the payer and requires an explicit transfer decision", async () => {

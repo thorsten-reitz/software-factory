@@ -6,8 +6,9 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { promisify } from "node:util";
 import { initializeHistory, pruneHistory, witnessPath } from "./action-history.ts";
+import { registerSession, sessionKey } from "./agent-limits.ts";
 import type { Config } from "./config.ts";
-import { sessionStore } from "./workbench-session-store.ts";
+import { installedUsage, sessionStore } from "./workbench-session-store.ts";
 
 const key = "private-OFF-session", state = { status: "pending", result: "PRIVATE_SENTINEL" };
 function fixture(t: TestContext) {
@@ -87,3 +88,29 @@ test("#230 an interrupted witness write cannot authorise a later operation", t =
   assert.throws(store.read, /checkpoint unavailable/);
   assert.equal(store.append(1, state, 1), false);
 });
+
+for (const prune of [false, true]) {
+  test("#292 usage cannot silently lose a whole session " + (prune ? "after pruning" : "with retained receipts"), t => {
+    const { cfg, root } = fixture(t);
+    assert.deepEqual(installedUsage(cfg), []);
+    const now = Date.now();
+    function record(session: string) {
+      registerSession(cfg, { session, repo: "off-demo/engine", issue: 42, owner: "owner" });
+      const store = sessionStore(cfg, sessionKey(session));
+      assert.ok(store.append(0, {
+        attribution: { deploymentId: "staging", account: "pilot" }, session: { session, model: "example" },
+        steps: [{ result: { result: { usage: { input: 20, output: 5 } } } }],
+      }, now));
+    }
+    record("first");
+    const first = join(root, readdirSync(root)[0]);
+    record("second");
+    if (prune) assert.equal(pruneHistory(cfg, now + 86400000), 2);
+    assert.deepEqual(installedUsage(cfg), [{ model: "example", input: 40, output: 10, unknown: 0 }]);
+    if (!prune) rmSync(join(cfg.dataDir, "agent-limits"), { recursive: true });
+    rmSync(first, { recursive: true });
+    assert.throws(() => installedUsage(cfg), /unavailable/);
+    rmSync(root, { recursive: true });
+    assert.throws(() => installedUsage(cfg), /unavailable/);
+  });
+}

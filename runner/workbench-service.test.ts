@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
 import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { test } from "node:test";
@@ -141,6 +142,44 @@ test("#292 only one listening worker, stop, spending cap and lost response all f
   assert.deepEqual(lost.live.pending.retry, []);
   assert.equal(lost.live.pending.canResume, false);
   assert.equal(sends.length, 2);
+});
+
+test("#292 the issue must match exactly and a lost reply cannot move a request to a second registration", { timeout: 120000 }, async t => {
+  const x = await installation(t);
+  const { page, ask, control, chat, request, sends, row } = x;
+  const start = await page();
+  row.sourceRevision = "2026-12-01T00:00:00.000Z";
+  const stale = await page();
+  assert.ok(stale.editable, "older issue timestamps still allow local editing");
+  assert.equal(stale.live.reason, "stale");
+  await ask(start, "stale", 0, 412);
+  row.sourceRevision = x.item.sourceRevision;
+  Object.assign(row, { terminal: true });
+  assert.equal((await page()).live.offers, undefined);
+  await ask(start, "closed", 0, 412);
+  Object.assign(row, { terminal: false });
+  const command = { action: "ask", lang: "en", selection: x.text, start: 0, end: x.text.length,
+    requestId: randomUUID(), version: start.version, base: start.base, prompt: "Check these endpoints" };
+  const [first, second] = start.live.offers;
+  const queued = await request("conversation", command, start.live.token, first.id);
+  await control(queued, "stop");
+  await x.restartAdmin();
+  await request("conversation", command, start.live.token, second.id, 412);
+  await chat().call();
+  assert.equal(sends.length, 0);
+
+  x.respond((_, res) => res.writeHead(400).end(JSON.stringify({
+    type: "error", error: { type: "invalid_request_error", message: "You have reached your specified API usage limits." },
+  })));
+  const next = await ask(await page(), "A separate question", 1);
+  await chat().call();
+  for (const entries of [[x.primary, x.other], [x.other, x.primary]]) {
+    x.setModels(...entries);
+    const current = await page();
+    assert.equal(current.live.pending.requestId, next.live.pending.requestId);
+    assert.equal(current.live.pending.reason, "spending");
+  }
+  assert.equal(sends.length, 1);
 });
 
 test("#292 disable or revoke access between submission and claim across service restarts", { timeout: 120000 }, async t => {

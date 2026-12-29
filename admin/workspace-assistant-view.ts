@@ -113,7 +113,7 @@ export const ASSISTANT_JS = `
       }
     });
     panel.append(first, content, status, progress, recovery, thread);
-    let sequence = 0, busy = false, version, data, updateControls, refreshNeeded = false, timer, submitted;
+    let sequence = 0, busy = false, version, data, updateControls, refreshNeeded = false, timer, submitted, inFlight, picked;
     const visible = () => live() && panel.open && documentState()?.assistant;
     const current = () => data && data.version === documentState()?.document.version &&
       data.sourceRevision === documentState()?.sourceRevision;
@@ -152,7 +152,10 @@ export const ASSISTANT_JS = `
     function send(command, conversation = false, offer) {
       if (!permitted()) return;
       const body = {...command, requestId:crypto.randomUUID(), base:data.base, version:data.version};
-      if (conversation) submitted = body.requestId;
+      if (conversation) {
+        submitted = body.requestId;
+        picked = undefined;
+      }
       local.pending = {conversation, offer, mode:local.mode, token:conversation ? data.live.token : data.token, body};
       syncContinuation();
       syncRun();
@@ -327,7 +330,7 @@ export const ASSISTANT_JS = `
         if (response.status === 404) {
           // A missing source can make the conversation unavailable without
           // revoking access to the draft. Only the document check can tell.
-          local.pending = submitted = undefined;
+          local.pending = submitted = inFlight = undefined;
           local.prompts = {};
           local.replies = {};
           await reconcile(active);
@@ -357,8 +360,19 @@ export const ASSISTANT_JS = `
         // keeps it editable and a newly typed follow-up is never cleared.
         const sent = local.pending;
         if (sent?.conversation && !next.conflict && pending?.requestId === sent.body.requestId &&
-            ["queued","running","review","ready"].includes(pending.status) && sent.body.prompt === local.prompts[sent.mode])
+            ["queued","running","review","ready"].includes(pending.status) && sent.body.prompt === local.prompts[sent.mode]) {
+          inFlight = sent;
           delete local.prompts[sent.mode];
+        }
+        if (inFlight) {
+          const {mode, body} = inFlight;
+          // A queued send can fail later. Restore only its own words into
+          // the private field, never over an edited or discarded follow-up.
+          const same = pending?.requestId === body.requestId && next.base === body.base && next.live.mode === mode;
+          if (same && pending.status === "refused" && !Object.hasOwn(local.prompts, mode))
+            local.prompts[mode] = body.prompt;
+          if (!same || !["queued","running","review"].includes(pending.status)) inFlight = undefined;
+        }
         // A progress read can only finish a request explicitly made in this
         // instance. A restored tab can inspect it and choose to collect.
         if (pending?.status === "ready" && next.live.token && submitted && submitted === pending.requestId &&

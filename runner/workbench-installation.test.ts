@@ -16,6 +16,11 @@ test("#292 opt-in service is independent of install, restart, engineering secret
   const assistant = read("deploy/software-factory-assistant.service");
   assert.match(assistant, /^LoadCredentialEncrypted=workbench-api-key$/m);
   assert.match(assistant, /^RuntimeDirectoryMode=0700$/m);
+  assert.match(assistant, /^InaccessiblePaths=.*run-tokens$/m);
+  const dropIn = read("deploy/workbench-issue-reader.conf");
+  assert.match(dropIn, /^RuntimeDirectory=software-factory-admin$/m);
+  assert.match(dropIn, /^RuntimeDirectoryMode=0700$/m);
+  assert.doesNotMatch(dropIn, /Credential|Environment|ExecStart/);
   assert.match(assistant, /^ExecStart=.*workbench-service.ts$/m);
   assert.doesNotMatch(assistant, /^(EnvironmentFile|Requires|PartOf|WantedBy)=/m);
   for (const path of ["software-factory", "software-factory-admin", "software-factory-backup"])

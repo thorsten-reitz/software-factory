@@ -4,6 +4,7 @@ import { randomUUID } from "node:crypto";
 import type { TestContext } from "node:test";
 import { documentStore } from "../admin/workspace-document-store.ts";
 import { workspaceSecurity } from "../admin/workspace-security.ts";
+import { blobOf } from "./archive-files.ts";
 import type { Config } from "./config.ts";
 import { installedAssistanceRevision } from "./foss-assistance.ts";
 import { fingerprint } from "./security-action-storage.ts";
@@ -41,7 +42,7 @@ export function installedExample(t: TestContext, model: RegisteredModel, others:
     registrations: [model, ...others].map(registeredSummary),
     resources: [{ text: content, pin: {
       kind: "file", id: "coverage", repo, project, generation: binding, repoId: "OFF", root: "checks",
-      path: "checks/coverage.md", mode: "100644", sourceId: "blob-coverage", revision: "a".repeat(40),
+      path: "checks/coverage.md", mode: "100644", sourceId: blobOf(Buffer.from(content)), revision: "a".repeat(40),
       digest: digest(content), uses: ["read", "model", "search", "cite"],
       handling: { categories: ["synthetic"], obligations: [], destinations: [destination], audiences: [audience] },
     } }],

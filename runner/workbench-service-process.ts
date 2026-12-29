@@ -3,6 +3,8 @@ import assert from "node:assert/strict";
 import http from "node:http";
 import { syncBuiltinESMExports } from "node:module";
 import { join } from "node:path";
+import { readFileSync } from "node:fs";
+import { serveIssueChecks } from "../admin/workspace-issue-check.ts";
 import { loadConfig } from "./config.ts";
 import { legacyIssueGate } from "./agent-gate.ts";
 import { createHandler } from "../admin/main.ts";
@@ -27,7 +29,7 @@ if (role === "assistant") {
   const { installedModels } = await import("./workbench-registration.ts");
   assert.ok(Number(port) > 0);
   const models = installedModels({ file: join(directory, "models.json"), port: Number(port) });
-  const service = assistantService({ load, models, profiles: join(directory, "profiles.json") });
+  const service = assistantService({ load, models, profiles: join(directory, "profiles.json"), reader: path + ".reader" });
   const close = await serveAssistant(service, path, 600000);
   respond = async ({ drain }) => { if (drain) { service.drain(); return "draining"; } await service.tick(); return true; };
   process.on("disconnect", close);
@@ -38,14 +40,18 @@ if (role === "assistant") {
     respond = async () => legacyIssueGate(load(), "off-demo/engine", 7, "ordinary-job");
   } else {
     assert.equal(role, "admin");
-    respond = async ({ url, init, row, review, refuse }) => {
+    const reader = await serveIssueChecks(load, path + ".reader",
+      async () => JSON.parse(readFileSync(join(directory, "current-issue.json"), "utf8")));
+    process.on("disconnect", () => reader.close());
+    respond = async ({ url, init, row, review, refuse, approve }) => {
       if (review) {
         const req = new Request("https://factory.example.org/workspace/work", { headers: { "x-forwarded-user": review } });
         const desk = (await installedQueue(load, req, path)).reviews!;
         const [task] = desk.list(review, row.repo);
         if (!task) return null;
         const view = desk.detail(review, row.repo, task.issue, task.id)!;
-        return refuse ? desk.submit(review, row.repo, task.issue, task.id, view.reference!, "refuse") : view;
+        return refuse || approve ? desk.submit(review, row.repo, task.issue, task.id, view.reference!,
+          approve ? "approve" : "refuse") : view;
       }
       if (!url) return assistantStatus(load(), path);
       const req = new Request(url, init);
