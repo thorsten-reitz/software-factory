@@ -4,7 +4,7 @@ import { Readable } from "node:stream";
 import { test } from "node:test";
 import { guidedViews } from "../scripts/workspace-guided-demo.ts";
 import { guidedFixture } from "./guided-fixture.ts";
-import { guidedPreview, permissions, requestGuided } from "./guided-state.ts";
+import { guidedPreview, guidedStores, permissions, requestGuided } from "./guided-state.ts";
 import { visibleRehearsal } from "./rehearsal-record.ts";
 import { stagingFixture } from "./staging-fixture.ts";
 
@@ -34,7 +34,9 @@ test("#288 demo links preserve one run across fixed loopback identities without 
     headers:{"x-forwarded-user":"owner"},
   }));
   assert.equal(installed.status,200);
-  assert.equal((await installed.json()).demoPorts,undefined);
+  const real = await installed.json();
+  assert.equal(real.demoPorts,undefined);
+  assert.equal(real.demoPending,undefined);
   assert.equal(new Set(ports).size,3);
   for (const [login,port] of Object.entries({owner,author,contributor})) {
     const response = await call(port);
@@ -56,6 +58,16 @@ test("#288 demo links preserve one run across fixed loopback identities without 
   const handoff = await (await call(author)).json();
   assert.equal(handoff.guided.status,"approve");
   assert.deepEqual(handoff.guided.operations,[]);
+  assert.equal(handoff.demoPending,undefined);
+  const now = Date.now();
+  assert.ok(guidedStores(f.cfg,f.source.run).work.append(0,{startedAt:now,finishedAt:now,stopped:"failed"},now));
+  const timing = await (await call(contributor)).json();
+  assert.deepEqual(timing.demoPending,["owner","author","contributor"]);
+  const confirmed = await call(contributor,{action:"confirmEffort",requestId:randomUUID(),
+    base:timing.version,subject:timing.overview.version,totals:timing.effort.own},timing.token);
+  assert.equal(confirmed.status,200);
+  assert.deepEqual((await confirmed.json()).demoPending,["owner","author"]);
+  assert.deepEqual((await (await call(author)).json()).demoPending,["owner","author"]);
 });
 
 test("#288 a separate operator hands the request to the assigned project owner",t => {

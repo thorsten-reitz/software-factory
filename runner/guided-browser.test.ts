@@ -10,6 +10,13 @@ for (const [language,theme,mode] of [["en","light","normal"],["de","navy","lost"
     const open = "#rehearsals [data-run=open]";
     const zoom = 'document.documentElement.style.fontSize="200%",getComputedStyle(document.documentElement).fontSize';
     const fits = 'document.querySelector("#rehearsal").scrollWidth <= document.querySelector("#rehearsal").clientWidth+1';
+    const reviewer = await owner.anotherBrowser(), use = reviewControl(reviewer,keyboard);
+    // One current handoff, even when the next two roles share an identity.
+    await reviewer.navigate(owner.otherUrl+suffix);
+    await use(open);
+    await reviewer.wait("[data-guide=ready] [data-demo=owner]");
+    assert.equal(await reviewer.evaluate('document.querySelectorAll("[data-demo]").length'),1);
+    await reviewer.navigate("about:blank");
     await owner.navigate(owner.url+suffix);
     assert.equal(await owner.evaluate(zoom),"32px");
     assert.deepEqual(await owner.evaluate('[document.documentElement.lang,document.documentElement.dataset.theme]'),[language,theme]);
@@ -40,7 +47,6 @@ for (const [language,theme,mode] of [["en","light","normal"],["de","navy","lost"
     await owner.key("Escape");
     await owner.navigate("about:blank");
 
-    const reviewer = await owner.anotherBrowser(), use = reviewControl(reviewer,keyboard);
     await reviewer.navigate(keyboard ? owner.otherUrl+suffix : handoff.href);
     assert.equal(await reviewer.evaluate(zoom),"32px");
     if (keyboard) await use(open);
@@ -78,6 +84,8 @@ for (const [language,theme,mode] of [["en","light","normal"],["de","navy","lost"
     } else await reviewer.click("[data-effort-zero]");
     await use("[data-run=confirmEffort]:enabled");
     await reviewer.wait("[data-effort][data-confirmed=true][open]");
+    await reviewer.wait("#guide-effort [data-demo=owner]");
+    assert.equal(await reviewer.evaluate('document.querySelectorAll("#guide-effort [data-demo]").length'),2);
     assert.ok(await reviewer.evaluate(fits));
     await reviewer.evaluate('window.dispatchEvent(new Event("session-unavailable"))');
     assert.equal(await reviewer.evaluate('document.querySelector("#rehearsal").textContent'),"");

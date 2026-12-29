@@ -188,6 +188,13 @@ ${GUIDED_JS}
     tabs.className = "guide-tabs";
     tabs.setAttribute("aria-label",title);
     const time = renderGuidedEffort(data,send);
+    if (effort.confirmed && data.demoPending?.length) {
+      const next = el("footer");
+      next.className = "guide-next";
+      next.append(el("strong",l("Still to confirm","Noch zu bestätigen")));
+      demoTimeLinks(data,next);
+      time.append(next);
+    }
     if (data.staging) {
       const stage = fold(l("Staging and cleanup","Testumgebung und Abbau"));
       stage.dataset.stageInfo = "";
@@ -231,6 +238,7 @@ ${GUIDED_JS}
     }
     tabs.append(button(l("Refresh","Aktualisieren"),"refresh",() => load(r.run)));
     show(activePane,undefined,false);
+    heading.focus({preventScroll:true});
   }
   function inspect(data,send) {
     const {record:r,overview:o,editor,resume,effort} = data;
@@ -352,7 +360,6 @@ ${GUIDED_JS}
           send(action,{totals});
         };
         inputs.append(button(l("Save corrections","Korrekturen speichern"),"correct",() => save("correct")));
-
       }
     }
     dialog.append(report,effortBox);
@@ -381,10 +388,16 @@ ${GUIDED_JS}
         subject:data.overview.version,...extra});
       if (background && current?.version === data.version && current?.overview.version === data.overview.version &&
           current.guided?.revision === data.guided?.revision &&
-          current.guided?.phase === data.guided?.phase &&
           JSON.stringify(current.effort.report?.prior) === JSON.stringify(data.effort.report?.prior) &&
           current.editor === data.editor && current.review === data.review) {
-        if (current.staging?.revision === data.staging?.revision) return;
+        // Within one running revision only the phase label changes. Keep
+        // keyboard focus, expanded details and in-progress time edits.
+        if (data.guided?.status === "running" && current.guided.phase !== data.guided.phase)
+          dialog.querySelector("#guide-heading").textContent = guidePhases[data.guided.phase];
+        if (current.staging?.revision === data.staging?.revision) {
+          current = data;
+          return;
+        }
         const old = dialog.querySelector("[data-staging]");
         const focused = old?.contains(document.activeElement);
         current = data;

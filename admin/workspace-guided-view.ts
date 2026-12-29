@@ -72,6 +72,12 @@ export const GUIDED_JS = String.raw`
     uncertain:l("Verify the original result","Ursprüngliches Ergebnis prüfen")
   };
   const guideTime = l("Confirm your time","Zeit bestätigen");
+  const guidePhases = {
+    install:l("Preparing the test installation","Testumgebung wird vorbereitet"),
+    exercise:l("Checking answers and handover","Antworten und Übergabe werden geprüft"),
+    retire:l("Verifying recovery and cleanup","Wiederherstellung und Abbau werden geprüft"),
+    saving:l("Saving the rehearsal record","Protokoll wird gespeichert")
+  };
   const person = (role,actor) => guideRoles[role]+" (@"+actor+")";
   function guidedItem(row) {
     const task = row.tasks[0], state = guidedStatus[row.guided];
@@ -106,6 +112,13 @@ export const GUIDED_JS = String.raw`
     link.href = url.href;
     link.rel = "noreferrer";
     return link;
+  }
+
+  function demoTimeLinks(data,container) {
+    for (const person of data.demoPending || []) {
+      const link = demoLink(data,person);
+      if (link) container.append(el("br"),link);
+    }
   }
 
   function guideScope(g,r,ask) {
@@ -221,6 +234,7 @@ export const GUIDED_JS = String.raw`
     const ask = (operation,extra={}) => send("guide",{operation,confirmation:g.confirmation,...extra});
     const actor = role => person(role,g.actors[role]);
     const mine = g.roles.includes(g.role), canReview = ops.includes("choose");
+    const waiting = ["ready","approve","review"].includes(status) && !mine;
     const section = el("section"), h = el("h3");
     section.dataset.guide = status;
     h.id = "guide-heading";
@@ -257,13 +271,14 @@ export const GUIDED_JS = String.raw`
     const handoff = (role,text) => {
       const own = g.roles.includes(role);
       next.append(el("strong",join(l("Up next","Als Nächstes"),actor(role),own && l("You","Du"))),el("p",text));
-      const link = demoLink(data,g.actors[role]);
+      // While waiting, link only to the person whose turn it is now.
+      const link = !waiting && demoLink(data,g.actors[role]);
       if (link) next.append(link);
     };
     const scope = () => { if (g.plan) section.append(guideScope(g,r,ask)); };
     const whoNext = () => handoff("reviewer",l("Check the answers and decide on the edits after the automated checks.",
       "Nach dem Prüflauf die Antworten prüfen und über die Änderungen entscheiden."));
-    if (["ready","approve","review"].includes(status) && !mine) {
+    if (waiting) {
       h.textContent = l("No action needed from you","Du musst gerade nichts tun");
       section.append(el("p",join(actor(g.role),guidedStatus[status])));
       if (g.roles.includes("consultant")) section.append(el("p",l(
@@ -301,10 +316,8 @@ export const GUIDED_JS = String.raw`
       else next.append(el("p",l("After the last approval the checks start automatically. The reviewer takes over when they finish.",
         "Nach der letzten Freigabe beginnt der Prüflauf automatisch. Danach übernimmt die unabhängige Prüfung.")+" "+actor("reviewer")));
     } else if (status === "running") {
-      h.textContent = {install:l("Preparing the test installation","Testumgebung wird vorbereitet"),
-        exercise:l("Checking answers and handover","Antworten und Übergabe werden geprüft"),
-        retire:l("Verifying recovery and cleanup","Wiederherstellung und Abbau werden geprüft"),
-        saving:l("Saving the rehearsal record","Protokoll wird gespeichert")}[g.phase];
+      h.textContent = guidePhases[g.phase];
+      h.setAttribute("aria-live","polite");
       const info = el("p",l("You can close this window. My Work will show the next task automatically.",
         "Du kannst das Fenster schließen. Die nächste Aufgabe erscheint automatisch in Meine Arbeit."));
       info.setAttribute("role","status");
@@ -353,7 +366,7 @@ export const GUIDED_JS = String.raw`
       const needed = !effort.confirmed && g.roles.length;
       const line = el("div");
       line.className = "guide-callout";
-      line.append(el("strong",needed ? guideTime : effort.confirmed ? l("Your time is confirmed","Deine Zeit ist bestätigt") :
+      line.append(el("strong",effort.confirmed ? l("Your time is confirmed","Deine Zeit ist bestätigt") :
         l("Team time","Zeitaufwand im Team")));
       line.append(el("p",join(l("Confirmations outstanding","Offene Bestätigungen"),String(effort.outstanding))));
       if (needed) {
@@ -362,12 +375,9 @@ export const GUIDED_JS = String.raw`
         line.append(main(guideTime,"guide-effort",() => show("effort")));
       }
       section.append(line);
-      if (status === "complete") {
+      if (status === "complete" && effort.outstanding) {
         next.append(el("strong",l("Each participant confirms their own time","Alle bestätigen ihren eigenen Aufwand")));
-        if (effort.outstanding) for (const user of ["owner","author","contributor"]) {
-          const link = demoLink(data,user);
-          if (link) next.append(el("br"),link);
-        }
+        demoTimeLinks(data,next);
       }
     }
     if (status !== "ready" && status !== "approve" && g.plan) scope();

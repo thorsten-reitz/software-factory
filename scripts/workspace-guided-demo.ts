@@ -1,9 +1,11 @@
 // Three fixed loopback identities sharing one disposable controller.
 // Only the recording uses an in-process scheduler. HTTP never drives work.
 import { once } from "node:events";
+import { effortPending } from "../runner/guided-effort.ts";
 import { guidedFixture } from "../runner/guided-fixture.ts";
 import { guidedEffortScope, guidedStores } from "../runner/guided-state.ts";
 import { guidedCycle } from "../runner/guided-worker.ts";
+import { visibleRehearsal } from "../runner/rehearsal-record.ts";
 import { stagingLocal } from "../runner/staging-local.ts";
 import { stagingStores } from "../runner/staging-requests.ts";
 import { stagingCycle } from "../runner/staging-worker.ts";
@@ -29,7 +31,12 @@ export async function guidedViews(f:Fixture,port:number,mode:string) {
       if (!res.ok || !demoPorts || url.pathname !== path || !url.searchParams.has("run")) return res;
       const body = await res.json();
       if (!body.record?.recording || !body.guided) throw Error("Expected a guided recording");
-      return Response.json({...body,demoPorts},{status:res.status,headers:res.headers});
+      // Offer only outstanding time handoffs, never another person's entries.
+      const demoPending = body.effort.finished ? logins.filter(person => {
+        const view = visibleRehearsal(f.cfg,person,body.record.run);
+        return view && effortPending(f.cfg,view);
+      }) : undefined;
+      return Response.json({...body,demoPorts,demoPending},{status:res.status,headers:res.headers});
     }));
   try {
     const ports = await Promise.all(servers.map(async (server,i) => {
