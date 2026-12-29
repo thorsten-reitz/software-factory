@@ -280,6 +280,43 @@ test("#292 the operator sees aggregate reports and unknown usage, never private 
 });
 
 for (const lang of ["en","de"]) {
+  test("#301 IONOS exposes only cited Ask and keeps the separate local editor (" + lang + ")", async () => {
+    const f = fixture(lang);
+    const ionos = { ...choices[0], provider:"ionos", model:"mistral-small-24b",
+      destination:"ionos-chat", actions:["ask"] };
+    const live = { ...offer, ...ionos, mode:"live", offers:[ionos] };
+    await f.show({ live });
+    f.prompt("Local suggestion");
+    selectMode(f,"live");
+    assert.equal(f.get("edit").hidden,true);
+    assert.equal(f.get("prompt").value,"");
+    f.prompt("Which source?");
+    assert.equal(f.get("ask").disabled,true);
+    f.get("offer").value = ionos.id;
+    f.get("offer").fire("change");
+    assert.equal(f.get("destination").textContent,ionos.destination);
+    assert.equal(f.get("allowedActions").textContent,lang === "en" ? "Ask" : "Fragen");
+    assert.match(f.get("behaviour").textContent,lang === "en" ? /Only questions/ : /nur Fragen/);
+    assert.equal(f.get("ask").disabled,false);
+    assert.equal(f.get("edit").hidden,true);
+    assert.equal(f.get("edit").disabled,true);
+    f.get("edit").fire("click");
+    assert.equal(f.requests.length,0);
+    f.get("ask").fire("click");
+    assert.match(f.requests[0].url,/^\/workspace\/conversation\?/);
+    assert.equal(new Headers(f.requests[0].options.headers).get("x-workbench-offer"),ionos.id);
+    assert.equal(f.command().action,"ask");
+    await f.show({ live });
+    selectMode(f,"local");
+    assert.equal(f.get("prompt").value,"Local suggestion");
+    assert.equal(f.get("edit").hidden,false);
+    assert.equal(f.get("edit").disabled,false);
+    f.get("edit").fire("click");
+    assert.match(f.requests[0].url,/^\/workspace\/assistant\?/);
+    assert.equal(f.command().action,"edit");
+    assert.equal(new Headers(f.requests[0].options.headers).has("x-workbench-offer"),false);
+  });
+
   test("#302 restrict each selected offer and keep the local preview independent (" + lang + ")", async () => {
     const f = fixture(lang);
     const offers = choices.map((o,i) => ({...o,actions:[i ? "edit" : "ask"]}));

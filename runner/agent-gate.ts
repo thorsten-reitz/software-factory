@@ -18,6 +18,10 @@ import { resolveMandate, validExecution, type AgentJob } from "./agent-mandates.
 /** `would`: only observed. The reason a policy would hold this repository if it were enforced here (enforcePolicies) */
 export type Gate = { allowed: boolean; reason: string; would?: "policy" | "unavailable" };
 const hold = (reason: string): Gate => ({ allowed: false, reason });
+// A runner started without Claude must not admit jobs on a config reload.
+// Only a restart can perform the engineering credential preflight again.
+let legacyOff = false;
+export function disableLegacyForProcess() { legacyOff = true; }
 const present = (cfg: Config, name: string) =>
   !!lstatSync(join(cfg.dataDir, name), { throwIfNoEntry: false });
 
@@ -38,6 +42,8 @@ function evaluate(snapshot: Config, repo: string, session?: string, recovery?: "
     if (snapshot.repos?.includes(repo) && !cfg.repos.includes(repo)) return hold("detached");
     if (cfg.agentExecution !== undefined && !validExecution(cfg.agentExecution)) return hold("unavailable");
     if (cfg.agentExecution?.deployment === "test") return hold("recording-only");
+    if (legacyOff || cfg.legacyEngineering !== undefined && cfg.legacyEngineering !== true)
+      return hold("engineering-off");
     // Legacy cannot attest its model, account, tools or onward services.
     if (!unrestrictedRepository(cfg, repo)) return hold("policy");
     const settings = securitySettings(cfg.securityProfiles), enforced = enforcedIn(cfg, repo);
@@ -88,6 +94,7 @@ export function engineeringRoute(snapshot: Config, repo: string, session?: strin
     const cfg = currentConfig(snapshot);
     if (!cfg.repos.includes(repo)) return { mode: "held", reason: "detached" } as const;
     const gate = evaluate(cfg, repo, session, undefined, proposed);
+    if (gate.reason === "engineering-off") return { mode: "unavailable", reason: gate.reason } as const;
     if (!gate.allowed) return { mode: gate.reason === "unavailable" ? "unavailable" : "held", reason: gate.reason } as const;
     if (isPaused(cfg, repo)) return { mode: "held", reason: "paused" } as const;
     return { mode: "legacy", reason: gate.reason } as const;

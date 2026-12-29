@@ -2,7 +2,9 @@
 
 [#292](https://github.com/thorsten-reitz/software-factory/issues/292) connects the [routing gate](workbench-routing.md), [FOSS decisions](foss-assistance.md), [pinned sources](workbench-sources.md), [model adapter](workbench-model.md), [conversation inbox](workbench-conversation.md) and [recovery](workbench-recovery.md). Start with assistance off. No installation, upgrade, reboot or ordinary factory restart opts in a project. The following procedures are for an independently approved, isolated staging installation.
 
-The [admin](../admin/workspace-installed.ts) reads actor-scoped capabilities and reviewer tasks over a private Unix socket. It writes requests to the existing protected inbox. The [assistant service](../runner/workbench-service.ts) alone claims work and can send to Anthropic. It rechecks the actual bytes and records outcomes. The engineering runner has no dependency on the assistant. A conversation cannot create an issue, write to GitHub, build or publish. Keep independently submitted Legacy work on its existing gate.
+The [admin](../admin/workspace-installed.ts) reads actor-scoped capabilities and reviewer tasks over a private Unix socket. It writes requests to the existing protected inbox. The [assistant service](../runner/workbench-service.ts) alone claims work and can send to the approved provider. It rechecks the actual bytes and records outcomes. The engineering runner has no dependency on the assistant. A conversation cannot create an issue, write to GitHub, build or publish. Keep independently submitted Legacy work on its existing gate.
+
+The setup below describes the original Anthropic pilot. For the separate [IONOS cited Ask pilot](ionos-workbench.md), use the same disabled installation and follow its own credential, qualification, shared payer and owner review steps. Live IONOS qualification remains pending.
 
 ## Install disabled
 

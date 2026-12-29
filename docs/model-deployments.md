@@ -42,7 +42,7 @@ For Strict EU, Self-hosted and scope-specific allowlists, follow the [deployment
 
 The template maps the external provider name to a reviewed [catalogue identifier](security-catalogue.md#restrict-a-model). The template's `provider` and exact `model` form the policy pair. The adapter pins the actual receiver, protocol, options, encoding and limits. A URL in the file or browser is invalid. Use a distinct, informative account label for each payer. Metadata such as `unspecified` makes no claim about data residency. #302 owns those restrictions.
 
-The only installed transport in this release is direct Anthropic Messages with the existing operator credential. Other protocols require their own trusted adapter, capability checks and reviewed deployment facts. #300 owns additional accounts and #301 owns IONOS. Adding a name or discovering an endpoint cannot enable it.
+The example above and the four-turn test below use direct Anthropic Messages. For the separate IONOS Chat Completions pilot follow [Qualify cited Ask on IONOS](ionos-workbench.md). It uses a three-question test, a shared account and no edit capability. Live IONOS evidence is pending. Adding a name or discovering an endpoint cannot enable it.
 
 ## Review and activate
 

@@ -178,7 +178,9 @@ systemctl enable software-factory >/dev/null 2>&1
 
 # Was fehlt noch?
 MISSING=()
-grep -qE '^(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY)=.' "$CONF_DIR/secrets.env" || MISSING+=("Claude-Login: Token in $CONF_DIR/secrets.env (siehe Anleitung)")
+if ! jq -e '.legacyEngineering == false' "$CONF_DIR/config.json" >/dev/null; then
+  grep -qE '^(CLAUDE_CODE_OAUTH_TOKEN|ANTHROPIC_API_KEY)=.' "$CONF_DIR/secrets.env" || MISSING+=("Claude-Login: Token in $CONF_DIR/secrets.env (siehe Anleitung)")
+fi
 if ! jq -e '(.githubApps // {} | length) > 0' "$CONF_DIR/config.json" >/dev/null; then
   gh auth status >/dev/null 2>&1 || MISSING+=("GitHub-Login: GitHub App einrichten oder gh auth login")
 fi

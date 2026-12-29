@@ -3,16 +3,18 @@
 import { lstatSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { regular } from "./archive-files.ts";
+import { ionosModel } from "./ionos-model.ts";
 import { deploymentId as id, type Preset, type Selection } from "./model-deployment-contract.ts";
 import { fingerprint } from "./security-action-storage.ts";
 import { credentialFree } from "./workbench-credential-check.ts";
-import { legacySnapshot, reviewedMessages, type Deployment, type RegistrationOptions } from "./workbench-registration.ts";
+import { legacySnapshot, reviewedMessages, reviewedIonos, type Deployment, type IonosDeployment,
+  type DirectDeployment, type RegistrationOptions } from "./workbench-registration.ts";
 
 // External names can contain slashes. The reviewed template supplies the
 // short policy ID. Never split a wire name or derive a permissive alias.
 export type Definition = {
   id: string; providerName: string; operator: string; modelRevision: string; locations: string[];
-  expiresAt: number; template: Omit<Deployment, "deploymentId">;
+  expiresAt: number; template: Omit<Deployment, "deploymentId"> | Omit<IonosDeployment, "deploymentId">;
 };
 export type CatalogueOptions = RegistrationOptions & {
   // Test harness only. No file, API or environment option supplies a port.
@@ -36,7 +38,7 @@ export function summary(d: Definition, destination: string): Preset {
   const { model, provider, protocol, runtime, audience, accountLabel, settings } = template;
   return { id, model, modelRevision, operator, locations, provider, protocol, runtime, audience, accountLabel,
     target: template.target, deployment: template.deployment,
-    destination, maxOutputTokens: settings.maxOutputTokens, effort: !!settings.effort };
+    destination, maxOutputTokens: settings.maxOutputTokens, effort: "effort" in settings && !!settings.effort };
 }
 
 function parse(d: Definition, at: number) {
@@ -65,18 +67,29 @@ export function deploymentCatalogue(options: CatalogueOptions, at: number) {
   const port = (key: string) => options.receivers && !key.startsWith("installed:")
     ? options.receivers.get(key) ?? 0 : options.port;
 
+  function bind(d: Definition, deployment: DirectDeployment) {
+    const receiver = port(d.id);
+    if (deployment.provider === "ionos") {
+      // Never infer operator or country from the API format. This pilot
+      // has a single pinned wire model and a separately reviewed preset.
+      if (d.providerName !== ionosModel || d.operator !== "ionos" ||
+          d.locations.length !== 1 || d.locations[0] !== "DE") return;
+      return reviewedIonos(deployment, options.credentials, receiver, d);
+    }
+    return reviewedMessages(deployment, options.credentials, receiver, d);
+  }
+
   function resolve(deploymentId: string, selection: Selection) {
     try {
       const definition = definitions.get(selection.preset);
       if (!definition) return;
       const { template } = definition;
       const { maxOutputTokens, effort } = selection;
-      if (maxOutputTokens > template.settings.maxOutputTokens || !!template.settings.effort !== !!effort) return;
+      const supportsEffort = "effort" in template.settings && !!template.settings.effort;
+      if (maxOutputTokens > template.settings.maxOutputTokens || supportsEffort !== !!effort) return;
       const settings = { maxOutputTokens, ...(effort && { thinking: "disabled" as const, effort }) };
       const deployment = { ...template, deploymentId, settings };
-      // Only the Messages adapter currently has a reviewed transport and
-      // measurement suite. Unknown protocols and runtimes cannot bind.
-      const binding = reviewedMessages(deployment, options.credentials, port(definition.id));
+      const binding = bind(definition, deployment);
       if (!binding) return;
       const { registration } = binding.provider;
       const accountRevision = fingerprint([template.account, template.credentialRef, template.credentialVersion]);
@@ -89,7 +102,7 @@ export function deploymentCatalogue(options: CatalogueOptions, at: number) {
   function include(d: Definition) {
     // Check the complete template first, including unknown or unsupported
     // settings. An edit must not silently discard a bad option.
-    const binding = reviewedMessages({ ...d.template, deploymentId: "preflight" }, options.credentials, port(d.id), d);
+    const binding = bind(d, { ...d.template, deploymentId: "preflight" });
     if (!binding) { rejected++; return; }
     definitions.set(d.id, d);
     presets.push(summary(d, binding.provider.registration.routes.model!.destination));

@@ -285,6 +285,7 @@ export const ASSISTANT_JS = `
         const disabled = !!data.full || !allowed || !selected || !prompt.value.trim();
         ask.disabled = disabled || !!(mode?.enabled() && mode.blocked("ask"));
         edit.disabled = disabled || !!(mode?.enabled() && mode.blocked("edit"));
+        edit.hidden = !!mode?.hideEdits();
         discard.hidden = !prompt.value;
         for (const control of decisions) control.disabled = !allowed;
         for (const update of updates) update();

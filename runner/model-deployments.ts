@@ -4,13 +4,14 @@ import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import { currentConfig, type Config } from "./config.ts";
 import { GITHUB_LOGIN } from "./issues.ts";
+import { isLiveIonos } from "./ionos-model.ts";
 import { deploymentCatalogue, selectionOf, type CatalogueOptions } from "./model-deployment-catalogue.ts";
 import { parseDeploymentRequest, type DeploymentRequest, type DeploymentView, type Revision } from "./model-deployment-contract.ts";
 import { measurementPreview, measureDeployment } from "./model-deployment-measure.ts";
 import { deploymentStore, type Activation, type Draft, type Row } from "./model-deployment-store.ts";
 import { fingerprint } from "./security-action-storage.ts";
 import { modelAdapter } from "./workbench-model.ts";
-import { registeredModels, type Qualification } from "./workbench-registration.ts";
+import { registeredModels, type ReviewedTest } from "./workbench-registration.ts";
 import { assistanceStatus } from "./workbench-routing.ts";
 
 type Options = CatalogueOptions & { load: () => Config; measure?: typeof measureDeployment };
@@ -22,6 +23,7 @@ type Status = NonNullable<DeploymentView["result"]>["status"];
 type Stamp = { actor: string; at: number };
 const stamp = ({ actor, at }: Stamp) => ({ actor, at });
 const preview = measurementPreview();
+const askPreview = measurementPreview(true);
 const revision = (d: Activation) => fingerprint(["activation/v1", d.candidate, d.test, d.activated]);
 const activeId = (row: Legacy) => row.provider.registration.revision;
 const operator = (cfg: Config, actor: string) => typeof actor === "string" && GITHUB_LOGIN.test(actor) &&
@@ -65,10 +67,15 @@ function currentRows(state: Store, catalogue: Catalogue) {
 function describe(d: Draft, status: Revision["status"], consent?: string): Revision {
   const { selection, summary, saved, test } = d;
   const q = test?.measurement;
+  const askOnly = summary.provider === "ionos";
   const capability = status === "active" ? "tested" : status === "testing" ? "declared" : status;
   return { selection, summary, saved: stamp(saved), revision: d.candidate, status,
-    ask: capability, edit: capability, consent, tested: test && stamp(test),
-    testRef: test && fingerprint([test.requestId, q?.ask.receipt, q?.edit.receipt]), expiresAt: q?.expiresAt };
+    ask: capability, edit: askOnly ? "unavailable" : capability, consent, tested: test && stamp(test),
+    ...(askOnly && { preview: askPreview }),
+    ...(q?.suite === "ionos-ask/v1" && { evidenceMode: q.mode,
+      askUsage: { calls: q.calls, input: q.ask.input, output: q.ask.output, testedAt: q.testedAt } }),
+    testRef: test && (q?.suite === "ionos-ask/v1" ? fingerprint([test.requestId, q]) :
+      fingerprint([test.requestId, q?.ask.receipt, q?.edit.receipt])), expiresAt: q?.expiresAt };
 }
 
 export function deploymentRegistry(options: Options) {
@@ -109,7 +116,8 @@ export function deploymentRegistry(options: Options) {
     const binding = !conflict && resolve(catalogue, row.deploymentId, d);
     if (!binding) return describe(d, "unavailable");
     if (d.test && running.has(d.test.requestId)) return describe(d, "testing");
-    const consent = canTest(cfg, binding) ? fingerprint(["test/v1", expected, d.candidate, preview,
+    const payload = binding.deployment.provider === "ionos" ? askPreview : preview;
+    const consent = canTest(cfg, binding) ? fingerprint(["test/v1", expected, d.candidate, payload,
       binding.provider.limits, binding.accountRevision, cfg.workbenchAssistant]) : undefined;
     if (approved(d, binding, at)) return describe(d, "tested", consent);
     return describe(d, d.test ? "failed" : "declared", consent);
@@ -209,13 +217,20 @@ export function deploymentRegistry(options: Options) {
           !live.cfg.workbenchAssistant || fingerprint(live.cfg.workbenchAssistant) !== scope) return;
       const current = resolve(live.catalogue, deploymentId, candidate);
       if (!current || !canTest(live.cfg, current)) return;
-      current.provider.registration.revision = d.candidate;
       return { ...live, current, candidate };
     };
-    let q: Qualification | undefined;
+    let q: ReviewedTest | undefined;
     try {
-      const adapter = modelAdapter(() => check()?.current.provider);
-      const report = await (options.measure ?? measureDeployment)(adapter, d.candidate, () => !!check());
+      const resolveProvider = () => check()?.current.provider;
+      const adapter = modelAdapter(() => {
+        const provider = resolveProvider();
+        return provider && { ...provider, registration: { ...provider.registration, revision: d.candidate } };
+      });
+      // A test harness can inject a simulated measurement only for its own
+      // loopback preset. A live IONOS test must run the real bound pilot.
+      const measure = isLiveIonos(binding.provider)
+        ? measureDeployment : options.measure ?? measureDeployment;
+      const report = await measure(adapter, d.candidate, () => !!check(), resolveProvider);
       const result = { ...report, reviewer: actor, expiresAt: binding.expiresAt, proof: binding.sign(report) };
       if (report.testedAt >= at && binding.verify(result, d.candidate, now())) q = result;
     } catch { /* A partial, interrupted or refused exercise never qualifies the draft. */ }

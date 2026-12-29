@@ -10,14 +10,15 @@ export class EligibilityHold extends Error {}
 type Action = "ask" | "edit";
 type Target = DeploymentTarget & { operation: Action };
 
-// The only currently installed protocol is direct Messages. The registration
-// covers the exact activated preset, settings, credential binding and payer.
+// Qualification limits the candidate set before policy narrows it. No
+// account, rule or reused Messages approval can enable edits on IONOS.
 export function workbenchTargets(model: RegisteredModel): Target[] {
   const { catalogue, deploymentId, account, funding } = model;
   const { provider, model: name, revision: registration } = catalogue;
   const { destination, audience } = catalogue.routes.model!;
   const accountRevision = funding?.summary.version ?? model.accountRevision ?? "";
-  return (["ask", "edit"] as const).map(operation => ({
+  const actions: Action[] = provider === "ionos" ? ["ask"] : ["ask", "edit"];
+  return actions.map(operation => ({
     deploymentId, registration, account, accountRevision, provider, model: name,
     destination, audience, runtime: "direct", tools: [...model.tools].sort(), operation, ...model.placement,
   }));
@@ -29,18 +30,24 @@ export function workbenchEligibility(cfg: Config, profile: InstalledProfile, mod
     now: number): { revision?: string; actions?: Action[] } {
   const { item, resources } = profile;
   const rules = resources.flatMap(({ pin }) => pin.handling.deploymentRules ?? []);
-  if (cfg.deploymentEligibility === undefined && !rules.length) return {};
+  const ionos = model.catalogue.provider === "ionos";
+  if (ionos && (!model.funding || model.funding.summary.ownerType === "personal" ||
+      model.settings.driver !== "chat-completions" || model.placement?.operator !== "ionos")) throw new EligibilityHold();
+  if (!ionos && cfg.deploymentEligibility === undefined && !rules.length) return {};
   const { map, revision } = activeWorkspace(cfg);
   const issue = issueScope(map, revision, item.repo, item.number);
   const scopes = [issue, ...resources.map(({ pin }) => ({
     ...issue, workItem: policyWorkItem(pin.repo, pin.kind, pin.kind === "issue" ? pin.number : pin.sourceId),
   }))];
-  const passing = workbenchTargets(model).flatMap(target => {
+  const targets = workbenchTargets(model);
+  const passing = targets.flatMap(target => {
     const decision = deploymentEligibility(cfg, scopes, target, now, rules);
     return decision.allowed ? [{ operation: target.operation, revision: decision.revision }] : [];
   });
   if (!passing.length) throw new EligibilityHold("Deployment unavailable");
-  if (passing.every(row => !row.revision) && passing.length === 2) return {};
+  if (passing.every(row => !row.revision) && passing.length === targets.length) {
+    return ionos ? { revision: fingerprint(["ionos-ask/v1", targets]), actions: ["ask"] } : {};
+  }
   if (passing.some(row => !row.revision)) throw new EligibilityHold("Deployment unavailable");
   return { revision: fingerprint(["workbench-eligibility/v1", passing]), actions: passing.map(p => p.operation) };
 }

@@ -147,7 +147,8 @@ export async function assistantRequest(current: Current, req: Request, params: U
           [{ offer: ordinary, catalogue: sources.assistance?.(), account: undefined }] : [];
         return available.flatMap(({ offer, catalogue, account }) => {
           const { actions } = offer;
-          if (actions !== undefined && (!Array.isArray(actions) || !actions.length ||
+          if (offer.provider === "ionos" && (!Array.isArray(actions) || actions.length !== 1 || actions[0] !== "ask") ||
+              actions !== undefined && (!Array.isArray(actions) || !actions.length ||
               new Set(actions).size !== actions.length || !actions.every(a => a === "ask" || a === "edit"))) {
             eligibilityHeld = true;
             return [];

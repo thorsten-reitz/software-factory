@@ -86,6 +86,10 @@ function approvedService(s: DeploymentService, facts: DeploymentFacts, profiles:
   if (s.kind === "model" && facts.target.operator !== undefined &&
       (operator.id !== facts.target.operator || s.processing.value.length !== facts.target.locations!.length ||
        !facts.target.locations!.every(country => s.processing.value.includes(country)))) return false;
+  // The pinned Model Hub receiver is operated by IONOS. A contradictory
+  // review cannot convert this endpoint into a self-hosted deployment.
+  if (s.id === facts.target.destination && facts.target.provider === "ionos" &&
+      s.id === "ionos-chat" && s.hosting.value !== "hosted") return false;
   if (profiles.includes("strict-eu/v1") && ![operator.country, ...s.processing.value, ...s.storage.value,
     ...s.jurisdiction.value, ...s.access.value].every(country => eu.has(country))) return false;
   if (profiles.includes("self-hosted/v1") && (s.hosting.value !== "self" || operator.id !== facts.selfOperator))

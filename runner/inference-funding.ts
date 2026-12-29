@@ -1,4 +1,4 @@
-// Payer variants of a qualified Messages deployment. An owner must separately
+// Payer variants of a qualified deployment. An owner must separately
 // approve each exact registration, including the billing grant and version.
 import { accountSender } from "./anthropic-model.ts";
 import type { Config } from "./config.ts";
@@ -36,9 +36,12 @@ function variant(load: () => Config, base: RegisteredModel, account: InferenceAc
   if (Object.entries(receiver).some(([key, value]) => account[key as keyof AccountTarget] !== value)) return;
   const { id, label, version, projects, expiresAt } = account;
   const ownerType = account.owner.kind;
+  const ionos = provider === "ionos";
+  if (ionos && (!base.ionosSender || id !== base.account || version !== base.accountRevision ||
+      ownerType === "personal" || label !== base.accountLabel)) return;
   const members = base.members.filter(actor => account.members.includes(actor));
   if (!members.length || account.revoked || account.exhausted || now() < account.validFrom || now() >= expiresAt) return;
-  const revision = fingerprint(["funded-messages/v1", account]);
+  const revision = fingerprint([ionos ? "funded-ionos/v1" : "funded-messages/v1", account]);
   const catalogue = { ...base.catalogue, revision };
   const summary = { ownerType, version, projects, expiresAt, registration };
   const adapter = (billing?: () => Pick<ModelProvider, "acquire" | "attribution"> | undefined) => modelAdapter(() => {
@@ -59,13 +62,14 @@ function variant(load: () => Config, base: RegisteredModel, account: InferenceAc
         expiresAt: approved.expiresAt,
         current: () => check()?.revision === approved.revision,
         bind(session, task, consent) {
+          if (ionos && task.action !== "ask") throw Error("Operation unavailable");
           const optIn = ownerType === "personal" && consent === session;
           const submission = accountSubmission(approved.revision, session, fingerprint([session, task]), optIn);
           const grant = { id, scope, submission };
           const authority = () => resolveAccount(load(), readAccounts(file), scope, id, submission, now());
           const selected = authority();
           if (!selected) throw Error("Account approval unavailable");
-          // The version includes the vault resource identity. Fence all
+          // The version pins the service credential or vault identity. Fence all
           // grants using it, even if the service misses the notification.
           const hold = sessionStore(load(), fingerprint(["inference-exhausted/v1", version]));
           return adapter(() => {
@@ -75,7 +79,8 @@ function variant(load: () => Config, base: RegisteredModel, account: InferenceAc
                 reference: selected.reference, version, ownerType, expiresAt: approved.expiresAt, consent: optIn,
               } },
               async acquire(signal) {
-                if (hold.read()) return;
+                if (signal.aborted || hold.read()) return;
+                if (ionos) return base.ionosSender!();
                 const key = await channel(grant, "resolve", signal);
                 if (signal.aborted || typeof key !== "string" || hold.read() ||
                     authority()?.reference !== selected.reference) return;
@@ -105,16 +110,26 @@ export function fundedModels(load: () => Config, models: ReturnType<typeof insta
     options: Options = {}): ReturnType<typeof installedModels> {
   return () => {
     const snapshot = models();
-    if (load().admin?.inferenceCredentials !== true) return snapshot;
+    const vault = load().admin?.inferenceCredentials === true;
+    // IONOS has no implicit operator offer. A missing or revoked shared
+    // account must never fall back to the qualification credential.
+    const direct = snapshot.models.filter(m => m.catalogue.provider !== "ionos");
+    const requiresAccount = direct.length !== snapshot.models.length;
+    if (!vault && !requiresAccount) return snapshot;
     try {
       const { accounts } = readAccounts(options.file ?? accountsFile);
       const funded: RegisteredModel[] = [];
       for (const account of accounts) {
+        if (!vault && account.provider !== "ionos") continue;
         const base = snapshot.models.find(m => m.catalogue.revision === account.registration);
         const choice = base && variant(load, base, account, options);
         if (choice) funded.push(choice);
       }
-      return { ...snapshot, models: [...snapshot.models, ...funded] };
-    } catch { return { ...snapshot, rejected: snapshot.rejected + 1 }; }
+      const models = [...direct, ...funded];
+      return { ...snapshot, models, reason: !models.length && requiresAccount ? "policy" : snapshot.reason };
+    } catch {
+      return { ...snapshot, models: direct, rejected: snapshot.rejected + 1,
+        reason: !direct.length && requiresAccount ? "policy" : snapshot.reason };
+    }
   };
 }

@@ -1,4 +1,4 @@
-import { legacyEffects, legacyGate, legacyIssueGate } from "./agent-gate.ts";
+import { disableLegacyForProcess, legacyEffects, legacyGate, legacyIssueGate } from "./agent-gate.ts";
 import { handoverFilter } from "./handover-store.ts";
 import type { PickupHost } from "./pickup-scope.ts";
 import { pickupOccupancy, schedulePickups, stopPickups } from "./supervised-pickup.ts";
@@ -916,18 +916,28 @@ export function nextConfig(last: Config, efforts: string[], load = loadConfig): 
 
 const VERSION_CHECK_MS = 24 * 60 * 60_000;
 
+// Workbench runs in another unit. Its model and credentials have no bearing
+// on whether this process can launch Claude Code.
+export function checkLegacyLogin(cfg: Config, env = process.env) {
+  if (cfg.legacyEngineering === false) {
+    disableLegacyForProcess();
+    return;
+  }
+  if (!(env.CLAUDE_CODE_OAUTH_TOKEN || env.ANTHROPIC_API_KEY)?.trim()) {
+    throw new ConfigError("Weder CLAUDE_CODE_OAUTH_TOKEN noch ANTHROPIC_API_KEY gesetzt", "/etc/software-factory/secrets.env ergänzen");
+  }
+  if (env.CLAUDE_CODE_OAUTH_TOKEN && env.ANTHROPIC_API_KEY) {
+    log("config:warning", { warning: "Beide Login-Arten gesetzt. Es wird nur CLAUDE_CODE_OAUTH_TOKEN an die Jobs gegeben." });
+  }
+}
+
 async function main() {
   const once = process.argv.includes("--once");
   let cfg: Config;
   try { cfg = loadConfig(); } catch (e) {
     throw new ConfigError(`Konfiguration ${CONFIG_PATH} nicht lesbar: ${e instanceof Error ? e.message : String(e)}`);
   }
-  if (!process.env.CLAUDE_CODE_OAUTH_TOKEN && !process.env.ANTHROPIC_API_KEY) {
-    throw new ConfigError("Weder CLAUDE_CODE_OAUTH_TOKEN noch ANTHROPIC_API_KEY gesetzt", "/etc/software-factory/secrets.env ergänzen");
-  }
-  if (process.env.CLAUDE_CODE_OAUTH_TOKEN && process.env.ANTHROPIC_API_KEY) {
-    log("config:warning", { warning: "Beide Login-Arten gesetzt. Es wird nur CLAUDE_CODE_OAUTH_TOKEN an die Jobs gegeben." });
-  }
+  checkLegacyLogin(cfg);
   const image = await inspectJobImage(cfg);
   setContainerUid(image.uid);
   const efforts = await checkModelConfig(cfg);

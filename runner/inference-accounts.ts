@@ -45,7 +45,9 @@ function valid(a: InferenceAccount) {
     "mandates", "validFrom", "expiresAt", "revoked", "exhausted"]) &&
     [a.id, a.deploymentId, a.model, a.target, a.audience].every(id) && digest(a.registration) &&
     (a.deployment === "staging" || a.deployment === "production") &&
-    a.provider === "anthropic" && a.destination === "anthropic-messages" &&
+    (a.provider === "anthropic" && a.destination === "anthropic-messages" ||
+      a.provider === "ionos" && a.model === "mistral-small-24b" && a.destination === "ionos-chat" &&
+      a.owner?.kind !== "personal" && a.mandates?.length === 0) &&
     typeof a.label === "string" && /^[\p{L}\p{N}][\p{L}\p{N} ._()-]{0,79}$/u.test(a.label) &&
     digest(a.version) && typeof a.repo === "string" && REPO_NAME.test(a.repo) &&
     list(a.projects, project) && a.projects.length > 0 && list(a.members, login) && list(a.mandates, digest) &&
@@ -77,7 +79,10 @@ export function readAccounts(file: string): AccountPolicy {
 export function accountOffer(snapshot: Config, policy: AccountPolicy, scope: AccountScope, accountId: string, now: number) {
   try {
     const cfg = currentConfig(snapshot), env = cfg.agentExecution;
-    if (cfg.admin?.inferenceCredentials !== true || cfg.admin.workspace?.enabled !== true ||
+    // The IONOS pilot uses a bound shared service credential. It does not
+    // require or enable the optional personal Anthropic vault service.
+    const ionos = scope.provider === "ionos";
+    if ((!ionos && cfg.admin?.inferenceCredentials !== true) || cfg.admin?.workspace?.enabled !== true ||
         !validPolicy(policy) || !time(now) || !time(scope.expiresAt) || now >= scope.expiresAt ||
         !exact(scope, [...targetKeys, "binding", "repo", "project", "issue", "itemRevision", "limits",
           "expiresAt", "actor", ...(scope.job ? ["job"] : [])]) ||
@@ -88,6 +93,8 @@ export function accountOffer(snapshot: Config, policy: AccountPolicy, scope: Acc
         account.repo !== scope.repo || !cfg.repos.includes(scope.repo) || targetKeys.some(k => account[k] !== scope[k])) return;
     const { map, revision } = activeWorkspace(cfg);
     const projects = repositoryProjects(map, scope.repo);
+    if (ionos && (scope.job || (account.owner.kind === "organisation" ?
+      account.owner.id !== map.organisation.id : !projects.includes(account.owner.id)))) return;
     if (revision !== scope.binding || !projects.includes(scope.project) ||
         account.projects.length !== projects.length || !projects.every(p => account.projects.includes(p))) return;
 

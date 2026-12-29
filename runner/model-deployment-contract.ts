@@ -21,6 +21,8 @@ export type Revision = {
   ask: "declared" | "tested" | "failed" | "unavailable";
   edit: "declared" | "tested" | "failed" | "unavailable";
   testRef?: string; expiresAt?: number; consent?: string;
+  preview?: string[]; evidenceMode?: "live" | "test";
+  askUsage?: { input: number; output: number; testedAt: number; calls: number };
   saved?: { actor: string; at: number }; tested?: { actor: string; at: number };
   activated?: { actor: string; at: number };
 };
