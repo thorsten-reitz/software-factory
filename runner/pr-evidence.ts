@@ -9,12 +9,14 @@ import type { PrHistory } from "./pr-history.ts";
 import { permittedDecision, prSnapshot, type PrSource } from "./pr-source.ts";
 import { fingerprint } from "./security-action-storage.ts";
 import { engineeringReadable } from "./supervised-pickup.ts";
+import type { WatchCoverage } from "./transition-policy.ts";
 
 export type PrLocator = {
   repo: string; pr: number; sourceId: string; head: string; issue?: number; project?: string;
   repoId?: string; issueId?: string; generation?: string; revision?: string;
 };
 export type PrEvidence = {
+  coverage?: WatchCoverage;
   history?: ReturnType<typeof historyView>;
   route: "recording" | "legacy" | "supervised"; tested: boolean; review: boolean;
   next: "reviewer" | "ci" | "builder" | "operator" | "owner" | "acceptance";
@@ -148,6 +150,7 @@ export function readPrEvidence(source: PrSource, login: string, target: PrLocato
           revision: check.revision, run: check.run, attempt: check.attempt }) });
     }
     const history = !restricted && source.history?.(member.login);
+    const coverage = !restricted && source.coverage?.(member.login);
     if (!source.permitted(member.login, change) || history && scope(source,login,target)?.pin !== state.pin) return;
     const root = "https://github.com/" + pr.repo;
     return { route: origin.route, tested, review, next: nextActor(checks, tested, restricted),
@@ -155,7 +158,7 @@ export function readPrEvidence(source: PrSource, login: string, target: PrLocato
       issueUrl: root + "/issues/" + origin.issue.number, prUrl: root + "/pull/" + pr.number,
       specificationUrl: root + "/blob/" + origin.specification.commit + "/" + origin.specification.path,
       ...(change.delivery && { delivery: change.delivery }), checks, gates, restricted,
-      ...(history && { history:historyView(history) }) };
+      ...(history && { history:historyView(history) }),...(coverage && { coverage }) };
   } catch { return; }
 }
 

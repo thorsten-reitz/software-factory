@@ -80,6 +80,7 @@ export function checkScope(snapshot: Config, id: string) {
   const requirements = fingerprint([plan.ref,plan.policy,plan.operation,jobs]);
   const binding = fingerprint([key,requirements,c.revision,watch,ttlMs,appFor(cfg,repo),cfg.agentExecution]);
   return { cfg, watch, provider, ttlMs, key, binding, requirements, expected, change, local, publication,
+    inventory:assessment.inventory,
     builder:publication.target.identity, effect:publication.reference!, actor };
 }
 export type CheckScope = NonNullable<ReturnType<typeof checkScope>>;

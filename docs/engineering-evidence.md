@@ -2,6 +2,8 @@
 
 [PROJ-56 / #243](https://github.com/thorsten-reitz/software-factory/issues/243) defines the exchange between the supervised runner (#225) and delivery controls (#138). It works without a browser or UI service. The supplied receivers and gate resolver use synthetic OFF data. No live jobs, GitHub operations, merges or deployments are enabled.
 
+For the installed decision resolver, direct rejection test and enforcement coverage, see [Decisions at the point of execution](transition-enforcement.md). The offline exchange below remains available as a simulation.
+
 ## Follow one revision
 
 1. Resolve the [handover](supervised-handover.md) with [engineeringOrigin](../runner/engineering-origin.ts). It checks the archived specification, typed issue, project lifetime, shared projects, original installation and retained #183 receipt. #242 currently yields a **recording**. A matching commit on Legacy or a recording cannot prove a supervised run.

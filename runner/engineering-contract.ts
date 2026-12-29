@@ -52,6 +52,9 @@ export type Decision = Binding & {
 // producers/runs independently of any report or previous decision.
 export type EngineeringHost = {
   load(): Config; actor: string;
+  // An installed resolver pins the current requirements and enforcing
+  // boundaries independently of the observations and proposed effect.
+  controls?(): string | undefined;
   // For PR inspection only. Original commit checks precede PR creation.
   // Allow the reader to join those exact receipts without reissuing them.
   joinCommitChecks?: true;
