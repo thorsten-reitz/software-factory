@@ -1,12 +1,15 @@
 // Host inputs only. A polling response, webhook or retry is a wake-up,
 // never a source of identity, execution authority or a new attempt.
 import { specificationPin } from "../admin/workspace-handover.ts";
+import { activeWorkspace } from "../admin/workspace-store.ts";
 import { currentConfig, type Config, type Phase } from "./config.ts";
 import type { Execution } from "./engineering-contract.ts";
+import { engineeringEligibility } from "./engineering-eligibility.ts";
 import { engineeringOrigin, type EngineeringOrigin } from "./engineering-origin.ts";
 import { reservation } from "./handover-store.ts";
 import type { PublicationReceiver } from "./publication-receiver.ts";
 import { fingerprint } from "./security-action-storage.ts";
+import { issueScope } from "./security-work-item.ts";
 import { previewHandover, type HandoverHost } from "./supervised-handover.ts";
 
 export type PickupPlan = {
@@ -15,7 +18,7 @@ export type PickupPlan = {
   // An explicit, reviewed phase decision. A changed dependency graph,
   // worker or predecessor cannot silently replace a pending decision.
   decision: {
-    handover: string; policy: string; dependencies: string; worker: string;
+    handover: string; policy: string; dependencies: string; worker: string; eligibility?: string;
     phase: Phase; validUntil: number; previous?: string; rework?: true;
   };
 };
@@ -75,6 +78,11 @@ export function selection(host: PickupHost): Selection | undefined {
   if (!worker || worker.kind !== "recording" || worker.revision !== decision.worker ||
       worker.target !== origin.installation.target || worker.deployment !== origin.installation.deployment ||
       origin.route !== "recording") return hold("runtime");
+  // The issue can acquire its own restrictions after publication. Reopen
+  // that decision as well as the original specification on every claim.
+  const { map, revision } = activeWorkspace(cfg), { repo, number } = origin.issue;
+  const placement = engineeringEligibility(cfg, issueScope(map, revision, repo, number), handover.registry?.(repo));
+  if (!placement.allowed || placement.revision !== decision.eligibility) return hold("policy");
   const preview = previewHandover({ ...handover, load: () => cfg, resolve: () => plan });
   switch (preview.reason) {
     case "confirmed": return hold();

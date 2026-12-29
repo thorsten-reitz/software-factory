@@ -72,7 +72,8 @@ export const RECOVERY_JS = `
     const confirmed = step => step.evidence && (!step.state || step.state === "confirmed");
     const operation = step => summary([x.operations[step.operation], step.source, step.destination]);
     const settings = option => summary(["provider","model","destination","account","driver","effort"]
-      .filter(k => option[k] != null).map(k => x[k] + " " + option[k]));
+      .filter(k => option[k] != null).map(k => x[k] + " " + option[k])
+      .concat((option.actions ?? []).map(action => x[action])));
     function sessionDetails(pending) {
       if (pending.attempt == null && !pending.receipt && !pending.checkpoint && !pending.restrictions?.length &&
           !pending.settings && !pending.parent) return;

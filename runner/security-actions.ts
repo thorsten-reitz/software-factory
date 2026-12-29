@@ -10,6 +10,7 @@ import { permittedRepositories } from "../admin/workspace-map.ts";
 import { activeWorkspace } from "../admin/workspace-store.ts";
 import { currentConfig, type Config } from "./config.ts";
 import { readRunnerState } from "./control.ts";
+import { deploymentEligibility, withSourceScopes } from "./deployment-eligibility.ts";
 import { trustedByRunner } from "./issues.ts";
 import { resolveProvenance, type ProvenanceRecord, type ProvenanceRequest, type SourceRef } from "./security-provenance.ts";
 import { assistanceView, checkAssistance, fossReady, type FossAuthority } from "./foss-assistance.ts";
@@ -72,6 +73,9 @@ export type ActionHost = {
   };
   review?: ReviewAuthority;
   assistance?: FossAuthority;
+  // Trusted checkout adapter only. Reopen the reviewed worker and complete
+  // inventory, including dependencies outside this single tool invocation.
+  checkoutEligible?: (rules: string[]) => boolean;
   lookup: (key: string) => ActionFacts;
   lineage: (request: ActionRecord) => Pick<ProvenanceRequest, "lookup" | "current" | "review">;
   visible: (reader: string, ref: SourceRef) => boolean;
@@ -186,6 +190,12 @@ function assess(host: ActionHost, key: string, dispatching = false) {
     }), ...(sends && { audience, destination }),
   });
   if (sessionDenial(cfg, r, sources.refs)) denied.add("session-limit");
+  if (!workbench && scope) {
+    const rules = sources.handling.deploymentRules ?? [];
+    if (!(host.checkoutEligible ? host.checkoutEligible(rules) :
+      deploymentEligibility(cfg, withSourceScopes(scope, sources.refs), undefined, now, rules).allowed))
+      denied.add("authority");
+  }
   const assistance = workbench && scope ? checkAssistance(cfg, host.assistance, scope, facts, sources, rows, now, denied) : undefined;
   if (assistance) cut(assistance.session.expiresAt);
   if (dispatching && assistance?.session.deployment === "test" && !isRecordingReceiver(host.receive))

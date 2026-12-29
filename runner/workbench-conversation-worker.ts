@@ -15,6 +15,7 @@ import { workbenchSession, type SessionHost, type SessionOperation, type Session
 import { sourcePolicy, type SourceHost } from "./workbench-source-policy.ts";
 
 export type Registration = {
+  actions?: Offer["actions"];
   billing?: Offer["billing"];
   approval?: string;
   pickup?: string;
@@ -59,6 +60,7 @@ export function conversationWorker(registration: Registration) {
       audience, expires, limits, tools, plan.resources, owner.excluded, evidence, pins.map(p => p.evidence),
       ...(owner.approval ? [owner.approval] : [])]);
     const offer = { mode, authority, projects, provider, model, limits, expires, audience: [audience, destination],
+      ...(owner.actions && { actions: owner.actions }),
       sources, excluded: registration.excluded, ...(owner.billing && { billing: owner.billing }) };
     const resources = plan.resources.map((r, index) => ({ id: r.id, label: sources[index],
       identity: fingerprint([r.repoId, r.kind, r.kind === "issue" ? r.number : r.path]) }));
@@ -84,6 +86,8 @@ export function conversationWorker(registration: Registration) {
     }
     add(row, registration.settings);
     if (!routes.length) throw Error("Registration unavailable");
+    // Changing a restricted route requires a new, explicit selection.
+    if (registration.actions) return { routes, owners };
     for (const option of registration.alternatives?.().slice(0, 8) ?? []) {
       try {
         const candidate = inspect(option.source);
@@ -95,7 +99,7 @@ export function conversationWorker(registration: Registration) {
     for (const peer of registration.peers?.() ?? []) {
       try {
         // A funded route requires its own reviewed offer and fresh submission.
-        if (peer.billing || registration.billing) continue;
+        if (peer.actions || peer.billing || registration.billing) continue;
         if (fingerprint([peer.limits, peer.tools]) !== fingerprint([limits, tools])) continue;
         const candidate = inspect(peer.source, peer);
         if (candidate) add(candidate, peer.settings);
@@ -119,6 +123,7 @@ export function conversationWorker(registration: Registration) {
         } catch { return false; }
       },
       release(change, route) {
+        if (registration.actions && !registration.actions.includes(change.action)) return false;
         if (registration.billing?.ownerType === "personal") return false;
         const { action, lang, selection, start, end, prompt: instruction } = change;
         if (change.version !== row.saved.document.version || row.saved.document.text.slice(start, end) !== selection)

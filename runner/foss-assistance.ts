@@ -7,6 +7,7 @@ import { appendReceipt, hasReceipt } from "./action-history.ts";
 import { owns, registration, sessionKey } from "./agent-limits.ts";
 import { validExecution } from "./agent-mandates.ts";
 import { currentConfig, type Config } from "./config.ts";
+import { deploymentEligibility, withSourceScopes } from "./deployment-eligibility.ts";
 import { fossUsage } from "./foss-usage.ts";
 import type { ActionFacts, ActionRecord } from "./security-actions.ts";
 import { fingerprint } from "./security-action-storage.ts";
@@ -24,6 +25,7 @@ export const installedAssistanceRevision = "FOSS-ASSISTANT:2";
 const operations = ["model", "source-read", "tool-read"] as const;
 const service = "workbench-assistant";
 export type FossSession = {
+  eligibility?: string; eligibleAction?: "ask" | "edit";
   revision: typeof assistanceRevision | typeof installedAssistanceRevision;
   approval?: string; purpose: "workbench"; service: typeof service;
   actor: string; binding: string; session: string;
@@ -39,6 +41,7 @@ export type FossSession = {
 // checker records a binding only after inspecting the actual composed bytes.
 // No boolean, approval or evidence supplied with an action replaces it.
 export type FossAuthority = {
+  eligible?: (revision: string | undefined, sourceRules: string[]) => boolean;
   session: (record: ActionRecord) => FossSession | undefined;
   resolve: () => AssistantItem | undefined;
   grantRevision: (repo: string) => string | undefined;
@@ -66,6 +69,8 @@ function currentScope(cfg: Config, s: FossSession) {
     ? s.deployment !== "test" && typeof s.approval === "string" && /^[a-f0-9]{64}$/.test(s.approval)
     : s.revision === assistanceRevision && s.approval === undefined;
   if (!version || s.purpose !== "workbench" || s.service !== service ||
+      (s.eligibility !== undefined && (!/^[a-f0-9]{64}$/.test(s.eligibility) ||
+        (s.eligibleAction !== "ask" && s.eligibleAction !== "edit"))) ||
       !root || root.parent || root.owner !== actor || root.repo !== item.repo || root.issue !== item.number ||
       !owns(cfg, root, actor, binding) ||
       item.type !== "issue" || !validSource(item) || !validRevision(item.type, item.sourceRevision) ||
@@ -159,6 +164,13 @@ export function checkAssistance(cfg: Config, host: FossAuthority | undefined, sc
         s.destination !== r.destination || s.audience !== r.audience) ||
       r.operation === "tool-read" && (r.tool !== "read-issue" || facts.root.id !== s.item.sourceId || !r.args ||
         !Buffer.from(r.args).equals(Buffer.from(JSON.stringify({ number: s.item.number }))))) {
+    denied.add("assistance-scope");
+    return;
+  }
+  const rules = sources.handling.deploymentRules ?? [];
+  const eligible = host.eligible ? host.eligible(s.eligibility, rules) :
+    !s.eligibility && deploymentEligibility(cfg, withSourceScopes(scope, sources.refs), undefined, now, rules).allowed;
+  if (!eligible) {
     denied.add("assistance-scope");
     return;
   }

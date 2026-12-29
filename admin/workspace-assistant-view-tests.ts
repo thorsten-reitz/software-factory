@@ -271,6 +271,8 @@ test("#292 the operator sees aggregate reports and unknown usage, never private 
     show({enabled:false,reason:"service",lastError:"PRIVATE"});
     assert.ok(tile.text.includes(labels.assistantReason_service));
     assert.doesNotMatch(tile.text,/PRIVATE|test-one/);
+    show({enabled:false,reason:"eligibility"});
+    assert.ok(tile.text.includes(labels.assistantReason_eligibility));
     show(undefined);
     assert.equal(tile.hidden,true);
     assert.equal(tile.text,"");
@@ -278,6 +280,56 @@ test("#292 the operator sees aggregate reports and unknown usage, never private 
 });
 
 for (const lang of ["en","de"]) {
+  test("#302 restrict each selected offer and keep the local preview independent (" + lang + ")", async () => {
+    const f = fixture(lang);
+    const offers = choices.map((o,i) => ({...o,actions:[i ? "edit" : "ask"]}));
+    await f.show({live:{...installed,offers}});
+    selectMode(f,"live");
+    f.prompt("Review the selected text");
+    const choose = (i: number) => {
+      f.get("offer").value = offers[i].id;
+      f.get("offer").fire("change");
+    };
+    choose(0);
+    assert.equal(f.get("allowedActions").textContent,lang === "en" ? "Ask" : "Fragen");
+    assert.match(f.get("behaviour").textContent,lang === "en" ? /Only questions.*local preview/ : /nur Fragen.*lokale Vorschau/);
+    assert.equal(f.get("ask").disabled,false);
+    assert.equal(f.get("edit").disabled,true);
+    f.get("edit").fire("click");
+    choose(1);
+    assert.equal(f.get("allowedActions").textContent,lang === "en" ? "Suggest edits" : "Änderungen vorschlagen");
+    assert.match(f.get("behaviour").textContent,lang === "en" ? /Only edit suggestions/ : /nur Änderungsvorschläge/);
+    assert.equal(f.get("edit").disabled,false);
+    assert.equal(f.get("ask").disabled,true);
+    f.get("ask").fire("click");
+    assert.equal(f.requests.length,0);
+    selectMode(f,"local");
+    f.prompt("Local draft");
+    assert.equal(f.get("ask").disabled,false);
+    assert.equal(f.get("edit").disabled,false);
+    selectMode(f,"live");
+    f.get("refresh").fire("click");
+    await f.show({live:{...installed,offers:[offers[0]]}});
+    assert.equal(f.get("prompt").value,"Review the selected text");
+    assert.equal(f.get("offer").value,"");
+    assert.equal(f.panel.find("account"),undefined);
+    assert.equal(f.panel.find("included"),undefined);
+    assert.equal(f.get("ask").disabled,true);
+    assert.equal(f.get("edit").disabled,true);
+    f.get("refresh").fire("click");
+    await f.show({live:{...installed,offers:[choices[0]]}});
+    assert.equal(f.get("offer").value,"");
+    assert.equal(f.get("ask").disabled,true);
+    choose(0);
+    f.get("ask").fire("click");
+    assert.equal(new Headers(f.requests[0].options.headers).get("x-workbench-offer"),offers[0].id);
+    await f.show({conflict:true,live:{mode:"unavailable",reason:"eligibility"}},412);
+    assert.equal(f.panel.find("offer"),undefined);
+    assert.equal(f.panel.find("account"),undefined);
+    assert.equal(f.get("prompt").value,"Local draft");
+    assert.equal(f.requests.length,0);
+  });
+
   test("#292 disclose only the selected offer and submit its opaque ID once (" + lang + ")", async () => {
     const f = fixture(lang);
     await f.show({live:installed});
@@ -349,7 +401,7 @@ for (const lang of ["en","de"]) {
     await f.show({live:{...installed,offers:[]}});
     assert.equal(f.panel.find("mode"),undefined);
     const engineering = {mode:"legacy",reason:"legacy"};
-    for (const reason of ["credential","service","registration","qualification","PRIVATE_DETAILS"]) {
+    for (const reason of ["credential","service","registration","qualification","eligibility","PRIVATE_DETAILS"]) {
       f.get("refresh").fire("click");
       await f.show({live:{mode:"unavailable",reason},routes:{local:true,engineering,assistance:{mode:"unavailable",reason}}});
       assert.doesNotMatch(f.get("assistance").textContent,/PRIVATE_DETAILS/);
@@ -357,6 +409,8 @@ for (const lang of ["en","de"]) {
       assert.equal(f.panel.find("mode"),undefined);
       assert.equal(f.editor.value,"roads, roads");
       if (reason === "service") assert.match(f.get("assistance").textContent,/offline/);
+      if (reason === "eligibility") assert.match(f.get("assistance").textContent,
+        lang === "en" ? /local preview.*project owner/ : /lokale Vorschau.*Projektleitung/);
     }
     for (const reason of ["scanner","credential-content","spending"]) {
       f.get("refresh").fire("click");
@@ -621,9 +675,10 @@ test("#292 a refusal on the second offer needs a fresh user choice and never ret
   assert.equal(f.requests.length,0);
 });
 
-test("#292 changing an interrupted session discloses the payer and requires an explicit transfer decision", async () => {
+test("#292 #302 changing an interrupted session discloses the payer and allowed actions before a transfer", async () => {
   const f = fixture("en");
-  const pending = {...interrupted,retry:interrupted.retry.map((option,index) => ({...option,...choices[index]}))};
+  const pending = {...interrupted,retry:interrupted.retry.map((option,index) =>
+    ({...option,...choices[index],actions:[index ? "ask" : "edit"]}))};
   const live = {...installed,pending};
   await f.show({live});
   selectMode(f,"live");
@@ -632,7 +687,7 @@ test("#292 changing an interrupted session discloses the payer and requires an e
   await f.show({live});
   f.get("settings").value = choices[1].id;
   f.get("settings").fire("change");
-  assert.match(f.get("settingDetails").textContent,/Destination messages.*Paying account Lab/);
+  assert.match(f.get("settingDetails").textContent,/Destination messages.*Paying account Lab.*Ask/);
   assert.equal(f.get("newSession").disabled,true);
   f.get("omit").fire("click");
   f.get("newSession").fire("click");
@@ -640,10 +695,13 @@ test("#292 changing an interrupted session discloses the payer and requires an e
   assert.equal(f.command().transfer,false);
   assert.equal(f.command().settings,choices[1].id);
   const retry = {...pending,status:"retry",settings:pending.retry[1],retry:undefined};
-  await f.show({live:{...installed,...choices[1],pending:retry}});
+  await f.show({live:{...installed,...choices[1],actions:["ask"],pending:retry}});
   assert.equal(f.panel.find("offer"),undefined);
   assert.equal(f.panel.find("included"),undefined);
   f.prompt("Independent question");
+  assert.equal(f.get("edit").disabled,true);
+  f.get("edit").fire("click");
+  assert.equal(f.requests.length,0);
   f.get("ask").fire("click");
   assert.equal(new Headers(f.requests[0].options.headers).has("x-workbench-offer"),false);
 });

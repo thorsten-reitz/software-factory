@@ -9,7 +9,7 @@ import { fingerprint } from "./security-action-storage.ts";
 import { digest } from "./security-manifest.ts";
 import { sourceRecord, type Handling } from "./security-provenance.ts";
 import { policyWorkItem } from "./security-work-item.ts";
-import { pickupFixture, type BeforeHandover } from "./supervised-pickup-fixture.ts";
+import { pickupFixture, type BeforeHandover, type ReviewEngineering } from "./supervised-pickup-fixture.ts";
 import { signalPickup, claimPickup, completePickup, startPickup } from "./supervised-pickup.ts";
 
 export const spec = "features/PROJ-55-roads/spec.md", code = "src/roads.cjs", check = "tests/roads.test.cjs";
@@ -27,12 +27,13 @@ const files = {
 };
 
 export async function checkoutFixture(t: TestContext, phase: Phase = "build",
-    configure?: (profile: CheckoutProfile) => void, source = files, setup?: string, beforeHandover?: BeforeHandover) {
+    configure?: (profile: CheckoutProfile) => void, source = files, setup?: string, beforeHandover?: BeforeHandover,
+    review?: ReviewEngineering) {
   const { repository, commit } = checkoutRepository(t, { ...source, ...(setup && { ".factory/setup.json": setup }),
     "private/scenarios.txt": "PRIVATE_SCENARIO",
     "other/roads.cjs": "OTHER_PROJECT", ".env": "PRIVATE_CREDENTIAL" });
   const grantRevision = fingerprint("reviewed-acl");
-  const f = await pickupFixture(t, commit, grantRevision, source[spec], beforeHandover);
+  const f = await pickupFixture(t, commit, grantRevision, source[spec], beforeHandover, review);
   const { cfg, pickup, issue, revision, planPickup, worker } = f;
   const { repo, repoId, number } = issue, projects = ["off-engine", "off-portal"];
   const registration = { provider: "off-example", model: "engineer", destination: "off-recording",

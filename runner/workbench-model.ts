@@ -139,6 +139,8 @@ export function modelAdapter(resolve: () => ModelProvider | undefined) {
               r.destination !== receiver.destination || r.audience !== receiver.audience ||
               !session?.catalogueDigest || !host.sources.matchesSession(session)) return { reason: "unsupported" };
           const input = structuredClone(host.input(k));
+          if (session.eligibility && (typeof input.response !== "object" ||
+              input.response?.action !== session.eligibleAction)) return { reason: "unsupported" };
           const actual = prepare(host.sources, input);
           if (!actual || pin !== fingerprint(catalogue() ?? null) ||
               fingerprint(actual.root) !== fingerprint(facts.root) || !actual.payload.equals(r.payload))

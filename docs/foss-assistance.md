@@ -2,7 +2,7 @@
 
 A project owner can authorise routine questions and follow-ups for one saved issue and a reviewed set of sources. Open **My Work → issue → Security → Assistance session limits** to check the provider, model, recipient, allowed operations, source count, classifications, expiry, limits and exclusions. The host shows this detail only to readers who can see the contributing sources.
 
-This is an opt-in [action service](security-actions.md) contract with a recording example. [Authorised sources](workbench-sources.md) can prepare input for a private pre-issue draft. This issue-based dispatch contract still requires a real issue. The [live model adapter](workbench-model.md) has a separate staging check. The session grants no write, handover or engineering permission. Legacy eligibility stays unchanged.
+This is an opt-in [action service](security-actions.md) contract with a recording example. [Authorised sources](workbench-sources.md) can prepare input for a private pre-issue draft. This issue-based dispatch contract still requires a real issue. The [live model adapter](workbench-model.md) has a separate staging check. The session grants no write, handover or engineering permission. Optional [deployment restrictions](deployment-eligibility.md) narrow the available routes and hold Legacy where it cannot establish eligibility.
 
 ## Set up the session on the trusted host
 

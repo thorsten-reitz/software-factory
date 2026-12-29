@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import type { DeploymentTarget } from "./deployment-facts.ts";
 import { securitySettings, type SecurityProfiles } from "./config.ts";
 import { publicCheck } from "./security-foss.ts";
 import { canonicalJSON, choiceSets, type Level, type Measure, type Parameters, type Pin } from "./security-catalogue.ts";
@@ -24,6 +25,21 @@ const order = (a: Origin, b: Origin) => levels.indexOf(a.level) - levels.indexOf
 const pin = ({ id, revision }: Pin) => ({ id, revision });
 
 type SendOperation = { usesModel: boolean; usesTool: boolean };
+
+// The deployment resolver consumes the same inherited send constraints as
+// dispatch. A positive result is a candidate filter only. The exact payload,
+// evidence and any human decision still have to pass the action service.
+export function deploymentPolicy(scope: PolicyScope, data: PolicyInputs, host: SecurityProfiles | undefined,
+    target: DeploymentTarget) {
+  const policy = resolvePolicy(scope, "send", data, host, false, { usesModel: true, usesTool: !!target.tools.length });
+  if (!policy.policyReady && !(policy.mode === "off" && !policy.reasons.length)) return;
+  const { allowedModels, allowedProviders, allowedDestinations, allowedTools } = policy.constraints;
+  if (allowedModels && !allowedModels.includes(target.provider + "/" + target.model) ||
+      allowedProviders && !allowedProviders.includes(target.provider) ||
+      allowedDestinations && !allowedDestinations.includes(target.destination) ||
+      allowedTools && target.tools.some(tool => !allowedTools.includes(tool))) return;
+  return policy.policyRevision;
+}
 
 function combine(rows: Selections, action: PolicyAction, publicTransfers: Set<string>, operation?: SendOperation) {
   const requirements = new Map<string, Requirement>();

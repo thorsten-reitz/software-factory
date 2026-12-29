@@ -10,6 +10,8 @@ import { test, type TestContext } from "node:test";
 import { initializeHistory, witnessPath } from "./action-history.ts";
 import { loopbackKey } from "./anthropic-model.ts";
 import type { Config } from "./config.ts";
+import { validDeploymentTarget } from "./deployment-facts.ts";
+import { workbenchTargets } from "./workbench-eligibility.ts";
 import type { Definition } from "./model-deployment-catalogue.ts";
 import type { DeploymentRequest } from "./model-deployment-contract.ts";
 import { deploymentRegistry } from "./model-deployments.ts";
@@ -81,6 +83,25 @@ function fixture(t: TestContext) {
     restart() { registry = deploymentRegistry(options); }, registry: () => registry,
     time(at: number) { clock = at; }, failure(v: boolean) { fail = v; }, pause(p: Promise<void>) { hold = p; } };
 }
+
+test("#302 AC-1/2 the active preset pins operator, processing and credential revision on both targets", async t => {
+  const x = fixture(t);
+  x.presets({ ...x.east, operator: "example-ops", locations: ["DE", "FR"] }, x.west);
+  await x.activate("east");
+  await x.activate("west");
+  const targets = x.models().flatMap(workbenchTargets);
+  for (const target of targets) {
+    const id = target.deploymentId;
+    assert.equal(target.registration, x.row(id)?.active?.revision);
+    assert.equal(target.accountRevision, fingerprint([id, "workbench-api-key", "v1"]));
+    if (id === "east") {
+      assert.equal(target.operator, "example-ops");
+      assert.deepEqual(target.locations, ["DE", "FR"]);
+    }
+    assert.equal(validDeploymentTarget(target), id === "east", "unspecified location cannot qualify");
+  }
+  assert.equal(targets.length, 4);
+});
 
 test("#299 explicitly activate only the tested revision, reconcile an unacknowledged activation after restart", async t => {
   const x = fixture(t);

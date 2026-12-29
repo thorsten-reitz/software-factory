@@ -177,7 +177,8 @@ export const ASSISTANT_JS = `
       const audience = el("p", x.scope);
       preview.id = "assistant-preview";
       audience.id = "assistant-audience";
-      const behaviour = el("p", x.behaviour);
+      const behaviour = el("p", x.behaviour, "assistant-behaviour");
+      behaviour.id = "assistant-behaviour";
       const prompt = el("textarea", null, "assistant-prompt");
       const mode = modeControls(data.live, preview, audience, behaviour, prompt);
       if (!mode) {
@@ -194,13 +195,13 @@ export const ASSISTANT_JS = `
       prompt.value = local.prompts[local.mode] || "";
       const range = el("small", null, "assistant-selection");
       range.id = "assistant-selection";
-      prompt.setAttribute("aria-describedby", [preview.id, audience.id, range.id].join(" "));
+      prompt.setAttribute("aria-describedby", [preview.id, audience.id, behaviour.id, range.id].join(" "));
       const submit = action => {
         if (data !== view) return;
         const start = editor.selectionStart, end = editor.selectionEnd;
         const selection = editor.value.slice(start, end);
         if (!prompt.value.trim() || !selection.trim() || end - start > 16000) return;
-        if (mode?.enabled() && mode.blocked()) return updateControls();
+        if (mode?.enabled() && mode.blocked(action)) return updateControls();
         const conversation = mode?.enabled();
         send({action, prompt:prompt.value, start, end, selection, lang}, conversation, conversation && mode.offer(),
           conversation && mode.personal());
@@ -281,8 +282,9 @@ export const ASSISTANT_JS = `
         if (range.textContent !== hint) range.textContent = hint;
         blocked.hidden = !writable || clean();
         required.hidden = !!prompt.value.trim();
-        ask.disabled = edit.disabled = !!data.full || !allowed || !selected || !prompt.value.trim() ||
-          !!(mode?.enabled() && mode.blocked());
+        const disabled = !!data.full || !allowed || !selected || !prompt.value.trim();
+        ask.disabled = disabled || !!(mode?.enabled() && mode.blocked("ask"));
+        edit.disabled = disabled || !!(mode?.enabled() && mode.blocked("edit"));
         discard.hidden = !prompt.value;
         for (const control of decisions) control.disabled = !allowed;
         for (const update of updates) update();

@@ -103,6 +103,7 @@ export async function dispatchTool(authority: Authority, execution: Execution, t
   const host = { load: () => cfg, now: Date.now };
   const service = actionService({
     ...host, lookup: () => structuredClone(facts), visible: () => false,
+    checkoutEligible: rules => rules.every(id => handling.deploymentRules?.includes(id)) && current(),
     lineage: () => ({
       lookup: ref => derivatives.get(ref.id) ?? lineage.lookup(ref),
       current: row => derivatives.has(row.id) ? { ...row, access: true } : lineage.current(row),

@@ -39,7 +39,8 @@ export function supervisedDispatch(host: PickupHost) {
     const item = identity(host);
     if (!item || !host.worker) return false;
     const q = queue(item.cfg), job = q.latest(item.request);
-    return !!job?.started && !job.confirmed && !pause(item.cfg, job) &&
+    const current = selection(host);
+    return !!job?.started && !job.confirmed && !!current && !current.reason && same(job, current) && !pause(item.cfg, job) &&
       supervisionMode(item.cfg, host.handover, item.plan, q, host.worker) === "enabled";
   } catch { return false; }
 }

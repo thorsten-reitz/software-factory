@@ -8,10 +8,12 @@ import { handoverFixture } from "./supervised-handover-fixture.ts";
 
 export type BeforeHandover = (f: ReturnType<typeof handoverFixture>,
   confirmation: NonNullable<ReturnType<typeof previewHandover>["confirmation"]>) => Promise<void>;
+export type ReviewEngineering = (f: ReturnType<typeof handoverFixture>) => string | undefined;
 
 export async function pickupFixture(t: TestContext, head?: string, grantRevision?: string, spec?: string,
-    beforeHandover?: BeforeHandover) {
-  const f = handoverFixture(t, head, grantRevision, spec);
+    beforeHandover?: BeforeHandover, review?: ReviewEngineering) {
+  const f = handoverFixture(t, head, grantRevision, spec, !review);
+  const eligibility = review?.(f);
   const preview = previewHandover(f.host);
   if (preview.confirmation) await beforeHandover?.(f, preview.confirmation);
   if (!preview.confirmation || !preview.policyRevision ||
@@ -25,7 +27,7 @@ export async function pickupFixture(t: TestContext, head?: string, grantRevision
   const planPickup: PickupPlan = {
     issue: { ...f.issue }, open: true, labelled: true, dependencies,
     decision: { handover: preview.confirmation.request, policy: preview.policyRevision, dependencies,
-      worker: worker.revision, phase: "check", validUntil: Date.now() + 3600000 },
+      worker: worker.revision, phase: "check", validUntil: Date.now() + 3600000, ...(eligibility && { eligibility }) },
   };
   const pickup: PickupHost = { handover: f.host, inspect: () => planPickup, worker,
     visible: () => f.access.source && f.access.history };

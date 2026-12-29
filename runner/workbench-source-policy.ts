@@ -7,6 +7,7 @@ import { activeWorkspace, projectGenerations } from "../admin/workspace-store.ts
 import { validExecution } from "./agent-mandates.ts";
 import { owns, registration, sessionKey, sessionLimited } from "./agent-limits.ts";
 import { currentConfig, REPO_NAME } from "./config.ts";
+import { deploymentEligibility } from "./deployment-eligibility.ts";
 import { currentWatchFile } from "./context-watch-passage.ts";
 import { readFossAccess } from "./foss-access.ts";
 import { assistanceRevision, fossReady, fossSessionRevoked, type FossSession } from "./foss-assistance.ts";
@@ -31,10 +32,11 @@ export type SourcePin = {
 // The adapter supplies only approved tree entries or exact issue versions.
 export type SourcePlan = Pick<FossSession, "actor" | "session" | "binding" | "service" | "deployment" |
   "installation" | "catalogueDigest" | "provider" | "model" | "destination" | "audience" | "expiresAt"> & {
-  version: 1; item: AssistantItem; resources: SourcePin[]; complete: boolean;
+  version: 1; item: AssistantItem; resources: SourcePin[]; complete: boolean; eligibility?: string;
 };
 export type Release = { binding: string; handling: Handling; expiresAt: number };
 export type SourceHost = {
+  eligible?: (revision: string | undefined, sourceRules: string[]) => boolean;
   target: AssistantHost; now: () => number;
   // Reopen authenticated decisions, not the user's current attachment list.
   reviewed: () => SourcePlan | undefined;
@@ -102,6 +104,10 @@ export function sourcePolicy(host: SourceHost, plan: SourcePlan, pin?: SourcePin
   // Resolve both policies independently. Adding a watched or contributing
   // resource to this transient policy scope never alters workspace bindings.
   const decisions: string[] = [];
+  const rules = pin?.handling.deploymentRules ?? [];
+  if (host.eligible) requireSource(host.eligible(plan.eligibility, rules));
+  else requireSource(!plan.eligibility && !rules.length);
+  if (plan.eligibility) decisions.push(plan.eligibility);
   function check(repo: string, projects: string[], workItem: string, watch?: SourcePin) {
     const grantRevision = host.grantRevision(repo);
     requireSource(projects.length && grantRevision && sha(grantRevision));
@@ -111,6 +117,7 @@ export function sourcePolicy(host: SourceHost, plan: SourcePlan, pin?: SourcePin
         return { id: p.id, offerings: p.offerings, repositories: watch ? [...p.repositories, repo] : p.repositories,
           owners: map.memberships.filter(m => m.project === p.id && m.role === "owner").map(m => m.login) };
       }) };
+    if (!host.eligible) requireSource(deploymentEligibility(cfg, [scope], undefined, now).allowed);
     const data = localPolicy(cfg, { now: () => now })(scope, "review-access");
     const evidence = watch ? host.watchEvidence?.(structuredClone(watch), structuredClone(scope)) ?? [] :
       readFossAccess(cfg, scope, grantRevision, now);
@@ -124,6 +131,7 @@ export function sourcePolicy(host: SourceHost, plan: SourcePlan, pin?: SourcePin
   let scope: SourceScope;
   const root = registration(cfg, sessionKey(plan.session));
   if (item.type === "draft") {
+    requireSource(cfg.deploymentEligibility === undefined);
     requireSource(!root && item.owner.toLowerCase() === actor.toLowerCase());
     scope = { draft: fingerprint(item), projects: [item.project] };
     // A draft has no GitHub ACL. Check the project's current policy sources,

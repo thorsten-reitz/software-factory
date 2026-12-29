@@ -31,6 +31,8 @@ import type { workspaceSecurity } from "./workspace-security.ts";
 const invalid = { status: 400, body: { error: "invalid" } };
 const hidden = (): never => { throw new ScopeError("not-found"); };
 const denied = (): never => { throw new ScopeError("denied"); };
+const serviceReasons = new Set(["access", "credential", "eligibility", "invalid", "off", "policy",
+  "qualification", "registration", "service", "stale", "unsupported"]);
 
 export async function assistantRequest(current: Current, req: Request, params: URLSearchParams,
     secret: (cfg: Config) => string, security: ReturnType<typeof workspaceSecurity>, sources: QueueSources = {}) {
@@ -135,6 +137,7 @@ export async function assistantRequest(current: Current, req: Request, params: U
     const base = conversationBase(state.snapshot, contextVersion, policy, known ? sourceRevision : root.sourceRevision);
     const turns = reviews(events);
     const subject = { actor: login.toLowerCase(), binding: revision, item: { ...item, sourceRevision, revision: base } };
+    let eligibilityHeld = false;
     function capabilities() {
       if (!writable || type !== "issue" || changedIssue) return [];
       try {
@@ -143,6 +146,12 @@ export async function assistantRequest(current: Current, req: Request, params: U
         const available = installed ? installed.choices(subject) : ordinary ?
           [{ offer: ordinary, catalogue: sources.assistance?.(), account: undefined }] : [];
         return available.flatMap(({ offer, catalogue, account }) => {
+          const { actions } = offer;
+          if (actions !== undefined && (!Array.isArray(actions) || !actions.length ||
+              new Set(actions).size !== actions.length || !actions.every(a => a === "ask" || a === "edit"))) {
+            eligibilityHeld = true;
+            return [];
+          }
           const plan = assistantPlan({ load: () => current(revision).cfg, catalogue: () => catalogue,
             actor: login, project, binding: revision, resolve: () => subject.item }, "model").scope;
           if (!plan || offer.provider !== plan.provider || offer.model !== plan.model ||
@@ -150,13 +159,15 @@ export async function assistantRequest(current: Current, req: Request, params: U
           const prior = followUp(events, turns, offer.authority, version);
           const answer = prior && currentObjective(cfg, prior.session) ? prior.answer : undefined;
           const inbox = () => conversationInbox(cfg, subject, offer, answer);
-          const id = fingerprint([subject, offer.authority, offer.pickup, offer.recovery.routes[0].id, answer]);
+          const id = fingerprint([subject, offer.authority, offer.pickup, offer.recovery.routes[0].id, answer,
+            ...(actions ? [actions] : [])]);
           return [{ id, offer, inbox, answer, account, catalogue }];
         });
       } catch { /* A disconnected runner must not disable the editor. */ }
       return [];
     }
     const choices = capabilities();
+    const routeChoice = (id: string) => choices.find(c => c.offer.recovery.routes[0].id === id);
     const requested = req.headers.get("x-workbench-offer");
     // A new question selects one opaque, actor- and base-bound option.
     // Once queued, the authoritative journal chooses the registration.
@@ -178,7 +189,13 @@ export async function assistantRequest(current: Current, req: Request, params: U
         (input && "turn" in input ? turns.get(input.turn)?.live?.authority : undefined))) ??
       closed ?? choices[0];
     const offer = chosen?.offer;
-    const visible = (turn: Review) => !turn.live || (choices.some(c => c.offer.recovery.routes.some(r => r.authority === turn.live!.authority)) &&
+    const allowedAction = (action: "ask" | "edit" | undefined, routeId?: string) => {
+      const selected = sources.installed && routeId ? routeChoice(routeId) : chosen;
+      return !!selected && (!action || !selected.offer.actions || selected.offer.actions.includes(action));
+    };
+    const visible = (turn: Review) => !turn.live || (choices.some(c =>
+      (!c.offer.actions || c.offer.actions.includes(turn.action)) &&
+      c.offer.recovery.routes.some(r => r.authority === turn.live!.authority)) &&
       turn.author.toLowerCase() === subject.actor && currentObjective(cfg, turn.live.session));
     const currentTurn = (turn: Review) =>
       visible(turn) && !stale && allowed(decision) && turn.head === version && turn.pins === pinSet &&
@@ -192,24 +209,34 @@ export async function assistantRequest(current: Current, req: Request, params: U
         !requested : !!requested && requested === chosen?.id;
     function projection(reason: string) {
       if (offer) try {
-        const { authority, projects, recovery, pickup, ...details } = offer;
+        const { mode, provider, model, audience, limits, expires, excluded, billing, recovery } = offer;
         const channel = inbox()!, { route, retry } = channel;
+        const selected = sources.installed && route ? routeChoice(route.id) : chosen;
+        if (!selected) return { mode: "unavailable", reason: "changed" };
+        const permitted = allowedAction(channel.current?.change.action, route?.id);
+        if (!permitted && channel.current?.saved?.value.status === "ready")
+          return { mode: "unavailable", reason: "eligibility" };
         const pending = channel.pending(offset === null ? undefined : Number(offset));
         const blocked = !channel.newQuestion && pending && "restrictions" in pending ? pending.restrictions : [];
-        const account = (routeId?: string) => choices.find(c => c.offer.recovery.routes[0].id === routeId)?.account;
         if (sources.installed && pending && "retry" in pending) {
-          for (const option of pending.retry) Object.assign(option, { account: account(option.id),
-            destination: recovery.routes.find(r => r.id === option.id)?.destination });
+          if (!permitted) pending.canResume = false;
+          pending.retry = pending.retry.flatMap(option => {
+            const next = routeChoice(option.id);
+            return next ? [{ ...option, account: next.account, actions: next.offer.actions,
+              context: allowedAction(channel.current?.change.action, option.id) ? option.context : undefined,
+              destination: recovery.routes.find(r => r.id === option.id)?.destination }] : [];
+          });
         }
         const installed = sources.installed && {
-          account: account(route?.id) ?? chosen.account, destination: route?.destination ?? offer.audience[1],
+          account: selected.account, destination: route?.destination ?? offer.audience[1],
           remaining: channel.current?.saved?.value.remaining,
           ...((!pending || channel.newQuestion) && { offers: choices.map(({ id, offer: o, answer, account }) => ({
-            id, provider: o.provider, model: o.model, destination: o.audience[1], audience: o.audience,
+            id, actions: o.actions, provider: o.provider, model: o.model, destination: o.audience[1], audience: o.audience,
             limits: o.limits, expires: o.expires, sources: o.sources, decision: answer, account, billing: o.billing,
           })) }),
         };
-        return { ...details, ...installed, private: true, token: csrfToken(liveKey(), login),
+        return { mode, provider, model, audience, limits, expires, excluded, billing, actions: selected.offer.actions,
+          ...installed, private: true, token: csrfToken(liveKey(), login),
           ...(route && { provider: route.settings.provider, model: route.settings.model,
             audience: [route.audience, route.destination] }),
           sources: offer.sources.filter(s => !blocked?.includes(s)),
@@ -229,14 +256,17 @@ export async function assistantRequest(current: Current, req: Request, params: U
         }, "model").assistance;
       const engineering = itemEngineering(fresh, access.repo, item, member.memberships.map(p => p.id));
       const unavailable = sources.installed && !offer && ["provider", "live"].includes(assistance.reason) ?
-        { mode: "unavailable", reason: sources.installed.reason === "ready" ? "policy" : sources.installed.reason } : assistance;
+        { mode: "unavailable", reason: eligibilityHeld ? "eligibility" :
+          serviceReasons.has(sources.installed.reason) ? sources.installed.reason : "policy" } : assistance;
+      const live = projection(unavailable.reason);
       const routes = { local: writable, assistance: offer?.mode === "test" ?
-        { mode: "recording", reason: "recording" } : unavailable, engineering };
+        { mode: "recording", reason: "recording" } :
+        "reason" in live && live.reason === "eligibility" ? live : unavailable, engineering };
       return { status: conflict ? 412 : 200, body: {
         login, revision, project, ref, version, sourceRevision: known ? root.sourceRevision : sourceRevision,
         base, stale, editable: writable, routes,
         full: conversationFull(turns.size, state.bytes),
-        live: projection(unavailable.reason),
+        live,
         ...(writable && { token: csrfToken(key + "/workspace/assistant" + binding, login) }),
         ...(conflict && { conflict: true }), ...(replayed && { replayed: true }),
         turns: [...turns.values()].filter(visible).map(turn => {
@@ -252,7 +282,7 @@ export async function assistantRequest(current: Current, req: Request, params: U
         }),
       } };
     }
-    return { state, events, turns, currentTurn, writable, stale, base, response, offer, inbox, liveKey, selectionValid,
+    return { state, events, turns, currentTurn, writable, stale, base, response, offer, inbox, liveKey, selectionValid, allowedAction,
       verify: (session?: string) => {
         const fresh = capabilities().find(c => c.id === chosen?.id)?.offer;
         if (!offer || fresh?.authority !== offer.authority ||
@@ -276,13 +306,16 @@ export async function assistantRequest(current: Current, req: Request, params: U
       const channel = thread.inbox()!;
       const { owner, current } = channel;
       if (!owner || !current) return response(true);
+      if (control.action === "retry" && !thread.allowedAction(control.transfer ? current.change.action : undefined, control.settings) ||
+          control.action === "resume" && !thread.allowedAction(current.change.action, current.route.id)) return response(true);
       beforeCommit(original);
       if (current.saved?.value.session && !currentObjective(cfg, current.saved.value.session)) return denied();
       return response(!owner.request(control));
     }
     if (collect) {
       const pending = thread.inbox()?.current;
-      if (!pending || pending.change.requestId !== collect || thread.inbox()?.pending()?.status !== "ready" ||
+      if (!pending || !thread.allowedAction(pending.change.action, pending.route.id) ||
+          pending.change.requestId !== collect || thread.inbox()?.pending()?.status !== "ready" ||
           pending.saved?.value.status !== "ready" ||
           pending.saved.value.reply?.authority !== pending.route.authority ||
           !currentObjective(cfg, pending.saved.value.reply.session)) return response(true);
@@ -338,6 +371,7 @@ export async function assistantRequest(current: Current, req: Request, params: U
         if (doc.text.slice(input.start, input.end) !== input.selection) return response(true);
         beforeCommit(original);
         const channel = thread.inbox()!;
+        if (!thread.allowedAction(input.action, channel.route?.id)) return response(true);
         const optIn = req.headers.get("x-workbench-personal");
         if (thread.offer?.billing?.ownerType === "personal" ? optIn !== input.requestId : optIn !== null)
           return denied();

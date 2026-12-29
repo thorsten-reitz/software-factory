@@ -5,6 +5,7 @@ import { owns, registration, sessionKey, sessionLimited } from "./agent-limits.t
 import { scan } from "./archive-files.ts";
 import type { TestCommand } from "./checkout-sandbox.ts";
 import type { Execution } from "./engineering-contract.ts";
+import { engineeringEligibility, fossEngineeringInputs, type RecordingRegistration } from "./engineering-eligibility.ts";
 import { readFossAccess } from "./foss-access.ts";
 import type { Lease, PickupHost } from "./pickup-scope.ts";
 import { fingerprint } from "./security-action-storage.ts";
@@ -14,9 +15,9 @@ import { resolveProvenance, sourceRef, type CurrentSource, type ProvenanceRecord
 import { issueScope } from "./security-work-item.ts";
 import { runningPickup } from "./supervised-pickup.ts";
 
-type Registration = { provider: string; model: string; destination: string; audience: string; revision: string };
 export type CheckoutProfile = {
   repo: string; repoId: string; commit: string; phase: Execution["phase"]; grantRevision: string;
+  eligibility?: string;
   files: { path: string; source: ProvenanceRecord }[];
   edits: string[]; test?: TestCommand;
   acceptance?: { identity: string; publication: string; checked: string; image: string; timeoutMs: number };
@@ -24,7 +25,7 @@ export type CheckoutProfile = {
     brief: string; setup: string; scanner: string; image: string; timeoutMs: number;
     checks: { name: string; path: string }[];
   };
-  model?: { registration: Registration; path: string; disclosure: Evidence[] };
+  model?: { registration: RecordingRegistration; path: string; disclosure: Evidence[] };
   maxCalls: number; maxBytes: number;
 };
 export type CheckoutHost = {
@@ -38,9 +39,9 @@ export const fileId = (repoId: string, path: string) => fingerprint(["engineerin
 
 // Closed recording transport. Even a host object with the same registration
 // and an added send() method cannot substitute an external provider.
-type Recording = { registration: Registration; receipts(): { request: string; bytes: number; digest: string }[] };
+type Recording = { registration: RecordingRegistration; receipts(): { request: string; bytes: number; digest: string }[] };
 const recordings = new WeakMap<Recording, (request: string, payload: Uint8Array) => string>();
-export function recordingModel(registration: Registration, answer: string): Recording {
+export function recordingModel(registration: RecordingRegistration, answer: string): Recording {
   const receipts: ReturnType<Recording["receipts"]> = [];
   if (!answer || !answer.isWellFormed() || Buffer.byteLength(answer) > 65536) throw Error("Invalid recording");
   scan(Buffer.from(answer));
@@ -106,9 +107,14 @@ export function checkoutAuthority(host: CheckoutHost, lease: Lease, registered =
   };
   const provenance = resolveProvenance({ ...lineage, refs: files.map(f => sourceRef(f.source)),
     target: phase, scope: { repo, issue: issue.number, projects } });
-  if (provenance.status !== "allow" || !provenance.handling.categories.length ||
-      provenance.handling.categories.some(c => c !== "public" && c !== "synthetic") ||
-      provenance.handling.obligations.length) return;
+  if (provenance.status !== "allow" || !fossEngineeringInputs(provenance.handling)) return;
+  // The immutable worker revision binds this wider review, including the
+  // exact files. Never substitute a different recording on the same host.
+  const installation = host.pickup.handover.registry?.(repo);
+  if (model && installation?.coding &&
+      fingerprint(installation.coding.recording) !== fingerprint(model.registration)) return;
+  const placement = engineeringEligibility(cfg, scope, installation, provenance.refs, provenance.handling.deploymentRules);
+  if (!placement.allowed || placement.revision !== profile.eligibility) return;
   return { cfg, origin, worker, profile, repository, receiver, record, actor, revision, access, until,
     prior: run.prior, dependencies: run.dependencies,
     lineage, handling: provenance.handling };
