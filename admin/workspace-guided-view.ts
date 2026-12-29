@@ -263,7 +263,7 @@ export const GUIDED_JS = String.raw`
     prompt.className = "guide-caption";
     prompt.textContent = join(step !== undefined && l("Step ","Schritt ")+(step+1)+"/5",
       ["ready","approve","review"].includes(status) ?
-        (mine ? l("Your turn","Du bist dran") : l("Waiting for","Warten auf"))+" · "+actor(g.role) :
+        (mine ? join(l("Your turn","Du bist dran"),actor(g.role)) : l("Waiting for ","Warten auf ")+actor(g.role)) :
       status === "running" ? l("Automatic","Automatisch") : guidedStatus[status]);
     section.append(prompt,h);
     const next = el("footer");
@@ -276,18 +276,29 @@ export const GUIDED_JS = String.raw`
       if (link) next.append(link);
     };
     const scope = () => { if (g.plan) section.append(guideScope(g,r,ask)); };
-    const whoNext = () => handoff("reviewer",l("Check the answers and decide on the edits after the automated checks.",
-      "Nach dem Prüflauf die Antworten prüfen und über die Änderungen entscheiden."));
+    const handover = text => {
+      const info = el("p",text);
+      info.dataset.guideHandover = "";
+      info.id = "guide-handover";
+      info.setAttribute("role","status");
+      h.setAttribute("aria-describedby",info.id);
+      section.append(info);
+    };
     if (waiting) {
       h.textContent = l("No action needed from you","Du musst gerade nichts tun");
-      section.append(el("p",join(actor(g.role),guidedStatus[status])));
+      if (status === "ready") handover(l("The operator reviews the plan and requests the rehearsal.",
+        "Der Betrieb prüft den Plan und fordert die Probe an."));
+      if (status === "approve") handover(l("Request saved. The project owner has approved ","Anfrage gespeichert. Die Projektleitung hat ")+
+        (3-g.missing.length)+l(" of 3 permissions. Checks start automatically after the last approval.",
+          " von 3 Berechtigungen freigegeben. Nach der letzten Freigabe startet der Prüflauf automatisch."));
+      if (status === "review") handover(l("The four answers are ready. The independent reviewer checks their sources and decides on the two edits.",
+        "Die vier Antworten liegen vor. Die prüfende Person gleicht sie mit den Quellen ab und entscheidet über die beiden Änderungen."));
       if (g.roles.includes("consultant")) section.append(el("p",l(
         "As consultant, confirm your own time at the end, including zero if you did no work. This does not block the checks.",
         "Als Beratung bestätigst du am Ende deinen eigenen Aufwand, bei keiner Mitarbeit auch null. Der Prüflauf wartet darauf nicht.")));
       const link = demoLink(data,g.actor);
       if (link) section.append(link);
       if (status === "ready") handoff("owner",l("Approve the three permissions.","Die drei Berechtigungen freigeben."));
-      if (status === "approve") whoNext();
       if (status === "review") next.append(el("p",l("After review, everyone confirms their time.","Nach der Prüfung bestätigen alle ihren Aufwand.")));
     } else if (status === "ready" || status === "approve") {
       h.textContent = status === "ready" ? l("Check the plan and request a run","Plan prüfen und Probe anfordern") :
@@ -318,11 +329,15 @@ export const GUIDED_JS = String.raw`
     } else if (status === "running") {
       h.textContent = guidePhases[g.phase];
       h.setAttribute("aria-live","polite");
-      const info = el("p",l("You can close this window. My Work will show the next task automatically.",
-        "Du kannst das Fenster schließen. Die nächste Aufgabe erscheint automatisch in Meine Arbeit."));
-      info.setAttribute("role","status");
-      section.append(info);
-      if (g.phase !== "saving") whoNext();
+      const saving = g.phase === "saving";
+      handover((saving ? l("The reviewer confirmed both decisions.","Beide Entscheidungen sind bestätigt.") :
+        l("All three permissions are approved.","Alle drei Freigaben liegen vor."))+" "+
+        l("You can close this window. My Work will show any tasks assigned to you.",
+          "Du kannst dieses Fenster schließen. Neue Aufgaben für dich erscheinen in „Meine Arbeit“."));
+      if (saving) next.append(el("p",l("Once the record is saved, everyone confirms their own time.",
+        "Sobald das Protokoll gespeichert ist, bestätigen alle ihren eigenen Aufwand.")));
+      else handoff("reviewer",l("Check the answers and decide on the edits after the automated checks.",
+        "Nach dem Prüflauf die Antworten prüfen und über die Änderungen entscheiden."));
     } else if (status === "review" && canReview) {
       h.textContent = l("Review four answers and two edits","Vier Antworten und zwei Änderungen prüfen");
       section.append(guideReview(g,ask));

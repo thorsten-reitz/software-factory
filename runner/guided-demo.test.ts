@@ -8,9 +8,10 @@ import { guidedPreview, guidedStores, permissions, requestGuided } from "./guide
 import { visibleRehearsal } from "./rehearsal-record.ts";
 import { stagingFixture } from "./staging-fixture.ts";
 
-test("#288 demo links preserve one run across fixed loopback identities without transferring permissions",async t => {
+for (const mode of ["normal","lost"])
+test("#288 demo links preserve one run and keep request confirmation private · "+mode,async t => {
   const f = guidedFixture(t);
-  const {servers,ports} = await guidedViews(f,0,"normal");
+  const {servers,ports} = await guidedViews(f,0,mode);
   t.after(() => { servers.forEach(s => s.close()); });
   const [owner,author,contributor] = ports;
   const path = "/workspace/rehearsals?run="+f.source.run;
@@ -51,11 +52,17 @@ test("#288 demo links preserve one run across fixed loopback identities without 
     assert.equal((await call(port,undefined,undefined,"&demoPorts=1")).status,400);
   }
   const initial = await (await call(owner)).json();
-  const requested = await call(owner,{action:"guide",operation:"request",rollback:true,requestId:randomUUID(),
+  const requestId = randomUUID();
+  const requested = await call(owner,{action:"guide",operation:"request",rollback:true,requestId,
     base:initial.version,subject:initial.overview.version,confirmation:initial.guided.confirmation},initial.token);
-  assert.equal(requested.status,200);
-  assert.deepEqual((await requested.json()).demoPorts,{owner,author,contributor});
+  assert.equal(requested.status,mode === "lost" ? 503 : 200);
+  const saved = await (await call(owner)).json();
+  assert.deepEqual(saved.demoPorts,{owner,author,contributor});
+  assert.equal(saved.guided.ownRequestId,requestId);
+  assert.deepEqual(saved.guided.missing,permissions);
+  assert.equal(guidedStores(f.cfg,f.source.run).requests.read()?.version,1);
   const handoff = await (await call(author)).json();
+  assert.equal(handoff.guided.ownRequestId,undefined);
   assert.equal(handoff.guided.status,"approve");
   assert.deepEqual(handoff.guided.operations,[]);
   assert.equal(handoff.demoPending,undefined);
@@ -85,10 +92,14 @@ test("#288 a separate operator hands the request to the assigned project owner",
       ...operation === "request" ? {rollback:true} : {}},()=>true);
   assert.deepEqual(preview("contributor").roles,["operator"]);
   assert.equal(send("contributor","request"),200);
+  const id = preview("contributor").ownRequestId;
+  assert.ok(id);
+  assert.equal(preview("owner").ownRequestId,undefined);
   assert.equal(preview("contributor").actor,"owner");
   assert.deepEqual(preview("contributor").tasks,[]);
   assert.equal(send("contributor","provider"),403);
   assert.deepEqual(preview("owner").tasks,["grants"]);
   assert.deepEqual(preview("owner").operations,permissions);
   assert.equal(send("owner","provider"),200);
+  assert.equal(preview("contributor").ownRequestId,id);
 });

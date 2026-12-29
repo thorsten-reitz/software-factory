@@ -148,6 +148,9 @@ export function guidedPreview(cfg:Config,v:Rehearsal) {
   const phase = i?.decision ? "saving" : w?.claim && !w.result ? "exercise" : w?.result ? "retire" : "install";
   const revision = fingerprint([run,v.overview.version,p?.scope,request?.version,status === "running" ? null : work?.version,status,v.who]);
   return {status,actor,task,tasks,revision,missing,operations,removed,role,roles,actors,phase,activity,
+    // Only the initiating operator can match a lost acknowledgement to this
+    // run. Keep the private request ID out of listings and other roles' views.
+    ownRequestId:v.staging.operator && i?.operator === v.who ? i.requestId : undefined,
     failedCheck:status === "failed" ? failure?.id : undefined,
     confirmation:operations.length ? fingerprint([revision,operations]) : undefined,
     plan:p && {...p.g,repo:p.source.repo,expiresAt:p.expiresAt,limit:p.profile.maxMinutes,

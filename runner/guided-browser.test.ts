@@ -2,6 +2,87 @@ import assert from "node:assert/strict";
 import { test } from "node:test";
 import { browserState, options, reviewControl, walkthrough } from "./workspace-browser-fixture.ts";
 
+test("#288 a second interruption keeps the original request until a read confirms it",options,async t => {
+  const page = await walkthrough(t,"workspace-guided-demo.ts","0","lost");
+  const {navigate,url,evaluate,wait,click} = page;
+  await navigate(url+"?view=work&lang=en#rehearsals");
+  await click("#rehearsals [data-run=open]");
+  await click("[data-guide=ready] input[type=checkbox]");
+  // Drop the first read after the demo drops the POST response. A later
+  // read races a handover, then returns the original operator's record.
+  await evaluate(`(() => {
+    const send = window.fetch.bind(window);
+    window.requests = 0;
+    const errors = [503,412];
+    window.fetch = async (url,options) => {
+      if (String(url).startsWith("/workspace/rehearsals?run=")) {
+        if (options?.method === "POST") {
+          if (JSON.parse(options.body).operation === "request") window.requests++;
+        } else if (window.requests && errors.length) return new Response(null,{status:errors.shift()});
+      }
+      return send(url,options);
+    };
+  })()`);
+  await click("[data-run=guide-request]:enabled");
+  await wait("[data-run=retry]");
+  assert.match(await evaluate('document.querySelector("#rehearsal").innerText'),/still cannot confirm/);
+  await evaluate('window.dispatchEvent(new Event("session-validated"))');
+  await click("[data-run=retry]");
+  await wait("[data-recovery=confirmed]");
+  assert.match(await evaluate('document.querySelector("[data-recovery]").innerText'),/Checks have not started/);
+  assert.equal(await evaluate('document.querySelectorAll("[data-permission] button").length'),3);
+  assert.equal(await evaluate("window.requests"),1);
+  assert.doesNotMatch(await evaluate(browserState),/ownRequestId|requestId|confirmation/);
+});
+
+test("#288 a read failure during handover is distinct from restricted access and missing evidence",options,async t => {
+  const page = await walkthrough(t,"workspace-guided-demo.ts","0","normal");
+  const {navigate,otherUrl,evaluate,wait,click} = page;
+  await navigate(otherUrl+"?view=work&lang=en#rehearsals");
+  await click("#rehearsals [data-run=open]");
+  await wait("[data-guide-handover]");
+  await evaluate(`(() => {
+    const send = window.fetch.bind(window);
+    const errors = [503,403];
+    window.fetch = (url,options) => String(url).startsWith("/workspace/rehearsals?run=") && errors.length
+      ? Promise.resolve(new Response(null,{status:errors.shift()})) : send(url,options);
+  })()`);
+  await click("#rehearsal [data-run=refresh]");
+  await wait("[data-run=retry]");
+  const text = () => evaluate('document.querySelector("#rehearsal").innerText');
+  assert.match(await text(),/Could not load the current status/);
+  await click("[data-run=retry]");
+  await wait("[data-run=retry]");
+  assert.match(await text(),/access is restricted/);
+  assert.doesNotMatch(await text(),/evidence is missing|off-demo|@owner/i);
+  await click("[data-run=retry]");
+  await wait("[data-guide-handover]");
+  assert.match(await text(),/No action needed from you/);
+});
+
+test("#288 an approval screen alone cannot confirm a lost request",options,async t => {
+  const page = await walkthrough(t,"workspace-guided-demo.ts","0","lost");
+  const {navigate,url,evaluate,click,wait} = page;
+  await navigate(url+"?view=work&lang=en#rehearsals");
+  await click("#rehearsals [data-run=open]");
+  await click("[data-guide=ready] input[type=checkbox]");
+  await evaluate(`(() => {
+    const send = window.fetch.bind(window);
+    window.fetch = async (url,options) => {
+      const response = await send(url,options);
+      if (!String(url).startsWith("/workspace/rehearsals?run=") || options?.method === "POST" || !response.ok)
+        return response;
+      const data = await response.json();
+      data.guided.ownRequestId = crypto.randomUUID();
+      return Response.json(data);
+    };
+  })()`);
+  await click("[data-run=guide-request]:enabled");
+  await wait("[data-guide=approve]");
+  await wait("[data-recovery=unconfirmed]");
+  assert.doesNotMatch(await evaluate('document.querySelector("#rehearsal").innerText'),/Request recovered/);
+});
+
 for (const [language,theme,mode] of [["en","light","normal"],["de","navy","lost"]]) {
   test("#288 browser · leave the build and resume as the assigned reviewer at 200% · "+language,options,async t => {
     const owner = await walkthrough(t,"workspace-guided-demo.ts","0",mode);
@@ -18,6 +99,8 @@ for (const [language,theme,mode] of [["en","light","normal"],["de","navy","lost"
     await reviewer.navigate(owner.otherUrl+suffix);
     await use(open);
     await reviewer.wait("[data-guide=ready] [data-demo=owner]");
+    assert.match(await reviewer.evaluate('document.querySelector("[data-guide-handover]").innerText'),
+      keyboard ? /Der Betrieb/ : /The operator/);
     assert.equal(await reviewer.evaluate(timing),undefined);
     assert.equal(await reviewer.evaluate('document.querySelectorAll("[data-demo]").length'),1);
     await reviewer.navigate("about:blank");
@@ -40,10 +123,18 @@ for (const [language,theme,mode] of [["en","light","normal"],["de","navy","lost"
       await owner.key("Space");
     } else await owner.click(consent);
     await operator("[data-run=guide-request]:enabled");
-    if (mode === "lost") await operator("[data-run=retry]");
     await owner.wait("[data-auto-time=approvals]");
+    if (mode === "lost") {
+      await owner.wait("[data-recovery=confirmed][role=status]");
+      assert.match(await owner.evaluate('document.querySelector("[data-recovery]").innerText'),/Antwort ging verloren/);
+      assert.match(await owner.evaluate('document.querySelector("#guide-heading").innerText'),/0\/3/);
+      assert.ok(await owner.evaluate(fits));
+    } else assert.equal(await owner.evaluate('document.querySelectorAll("[data-recovery]").length'),0);
     for (const k of ["provider","repository","publication"]) await operator("[data-run=guide-"+k+"]");
     await owner.wait("[data-guide=running]");
+    assert.match(await owner.evaluate('document.querySelector("[data-guide-handover]").innerText'),
+      keyboard ? /Alle drei Freigaben liegen vor/ : /All three permissions are approved/);
+    assert.equal(await owner.evaluate('document.querySelectorAll("[data-recovery]").length'),0);
     assert.equal(await owner.evaluate(timing),undefined);
     const operatorTime = await owner.evaluate(own);
     assert.ok(operatorTime.selection > 0 && operatorTime.approvals > 0);
