@@ -15,6 +15,9 @@ export type SourceScope = { projects: string[] } & (
   { repo: string; issue: number; draft?: never } | { draft: string; repo?: never; issue?: never }
 );
 export type Handling = {
+  // Host-assigned deployment restrictions survive every transformation,
+  // including a reviewed redaction. Never project these identifiers.
+  deploymentRules?: string[];
   categories: DataClass[]; // empty means unclassified, never public
   obligations: string[];
   audiences: string[];
@@ -73,7 +76,8 @@ const validScope = (s: SourceScope) => s && list(s.projects) && s.projects.lengt
       Number.isSafeInteger(s.issue) && s.issue > 0);
 export const validRef = (r: SourceRef) => fields(r, ["id", "revision", "fingerprint", "recordDigest"])
   && token(r.id) && token(r.revision) && hash(r.fingerprint) && hash(r.recordDigest);
-export const validHandling = (h: Handling) => fields(h, ["categories", "obligations", "destinations", "audiences"])
+export const validHandling = (h: Handling) => fields(h, ["categories", "obligations", "destinations", "audiences", "deploymentRules"])
+  && (h.deploymentRules === undefined || list(h.deploymentRules))
   && list(h.categories) && h.categories.every(c => classes.includes(c))
   && list(h.obligations) && list(h.destinations) && list(h.audiences);
 const validSelection = (s?: Selection) => s && fields(s, ["start", "end"])
@@ -133,7 +137,9 @@ export function derivativeRecord(input: Derivative) {
 const union = <T extends string>(a: T[], b: T[]) => [...new Set([...a, ...b])].sort();
 const intersect = (a: string[], b: string[]) => a.filter(x => b.includes(x)).sort();
 function combine(a: Handling, b: Handling): Handling {
+  const rules = union(a.deploymentRules ?? [], b.deploymentRules ?? []);
   return {
+    ...(rules.length && { deploymentRules: rules }),
     categories: union(a.categories, b.categories), obligations: union(a.obligations, b.obligations),
     audiences: intersect(a.audiences, b.audiences), destinations: intersect(a.destinations, b.destinations),
   };
@@ -215,7 +221,7 @@ export function resolveProvenance(request: ProvenanceRequest) {
         // Classification only adds restrictions. A separately reviewed new
         // redaction may replace its inherited limits, never its own, and it
         // cannot override revoked access or the phase rules on the ancestry.
-        const basis = unknown ? handling : own;
+        const basis = unknown ? handling : { ...own, deploymentRules: handling.deploymentRules };
         handling = combine(basis, decision.handling);
         own = combine(own, decision.handling);
       } else if (unknown) {

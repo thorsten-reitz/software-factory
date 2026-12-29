@@ -95,7 +95,8 @@ export function deploymentRegistry(options: Options) {
       if (!row.active) continue;
       if (!binding || !approved(row.active, binding, at)) { rejected++; continue; }
       binding.provider.registration.revision = revision(row.active);
-      rows.push({ provider: binding.provider, deployment: binding.deployment });
+      const { operator, locations } = binding.summary;
+      rows.push({ provider: binding.provider, deployment: binding.deployment, placement: { operator, locations } });
     }
     return { rows, rejected, reason: rows.length ? "ready" :
       catalogue.legacy.reason === "credential" ? "credential" : rejected ? "qualification" : "registration" };

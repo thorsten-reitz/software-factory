@@ -24,6 +24,8 @@ export type MeasurementReport = {
 };
 export type Qualification = MeasurementReport & { reviewer: string; expiresAt: number; proof: string };
 export type RegisteredModel = {
+  placement?: { operator: string; locations: string[] };
+  accountRevision?: string;
   encoding?: () => Pick<ModelProvider, "limits" | "tools" | "encode"> | undefined;
   funding?: Funding;
   adapter: ReturnType<typeof modelAdapter>; catalogue: ModelProvider["registration"];
@@ -181,11 +183,12 @@ export function installedModels(options: RegistrationOptions) {
 }
 
 export function registeredModels(load: () => {
-  rows: { provider: ModelProvider; deployment: Deployment }[]; reason: Snapshot["reason"]; rejected: number;
+  rows: { provider: ModelProvider; deployment: Deployment; placement?: RegisteredModel["placement"] }[];
+  reason: Snapshot["reason"]; rejected: number;
 }) {
   return (): Snapshot => {
     const { rows, reason, rejected } = load();
-    const models = rows.map(({ provider, deployment }) => {
+    const models = rows.map(({ provider, deployment, placement }) => {
       const { deploymentId, account, accountLabel, members, model, settings } = deployment;
       const { registration: catalogue, tools } = provider;
       const revision = catalogue.revision;
@@ -200,6 +203,7 @@ export function registeredModels(load: () => {
         if (current) return { limits: current.limits, tools: current.tools, encode: current.encode };
       };
       return { adapter, encoding, catalogue, deploymentId, account, accountLabel, tools, parameters: settings,
+        ...(placement && { placement }), accountRevision: fingerprint([account, deployment.credentialRef, deployment.credentialVersion]),
         members: members.map(m => m.toLowerCase()),
         settings: { provider: catalogue.provider, model, driver: "messages", effort: settings.effort ?? "normal" } };
     });

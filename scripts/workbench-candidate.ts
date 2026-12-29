@@ -13,13 +13,19 @@ function summaries({ models, reason, rejected }: ReturnType<ReturnType<typeof in
 
 async function main() {
   const [mode, file, candidate, marker, ...extra] = process.argv.slice(2);
-  if (mode === "--active" && file === undefined) {
+  if ((mode === "--active" || mode === "--eligibility") && file === undefined) {
     // Owner review must see the service's actual active revisions, including
     // withdrawals. Never read a client-supplied path or export a draft.
     const { deploymentRegistry } = await import("../runner/model-deployments.ts");
     const { fundedModels } = await import("../runner/inference-funding.ts");
     const registry = deploymentRegistry({ load: loadConfig, file: "/etc/software-factory/assistant/models.json" });
-    return summaries(fundedModels(loadConfig, registry.models)());
+    const snapshot = fundedModels(loadConfig, registry.models)();
+    if (mode === "--eligibility") {
+      const { workbenchTargets } = await import("../runner/workbench-eligibility.ts");
+      const { reason, rejected } = summaries(snapshot);
+      return { reason, rejected, targets: snapshot.models.flatMap(workbenchTargets) };
+    }
+    return summaries(snapshot);
   }
   if (!file || !isAbsolute(file)) throw Error();
   if (mode === "--fingerprint" && candidate === undefined) {

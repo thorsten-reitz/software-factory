@@ -6,6 +6,8 @@ import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { createHandler } from "../admin/main.ts";
 import { sessionKey } from "./agent-limits.ts";
+import { syntheticFacts } from "./deployment-facts-fixture.ts";
+import { EligibilityHold, workbenchTargets } from "./workbench-eligibility.ts";
 import { accountSender, installedAnthropic, loopbackKey } from "./anthropic-model.ts";
 import type { AccountPolicy, InferenceAccount } from "./inference-accounts.ts";
 import { inferenceChannel, serveInferenceChannel, type DispatchGrant } from "./inference-channel.ts";
@@ -130,6 +132,36 @@ async function fixture(t: TestContext, kind: "personal" | "project" = "personal"
   };
   return { ...x, choices, host, worker, grants, inbox, queue, stop, options, client, headers, scan, vault, sent, account, save };
 }
+
+test("#302 AC-2/3 approved payer evidence is rechecked after credential acquisition with no operator fallback", async t => {
+  const x = await fixture(t);
+  const [operator, personal] = x.choices().models;
+  const file = join(x.workspace.root, "eligibility.json");
+  const rules = [{ level: "project", id: x.project, profiles: ["strict-eu/v1"], allowedAccounts: [x.account.id] }];
+  const [ask] = workbenchTargets(personal);
+  assert.equal(ask.accountRevision, x.account.version);
+  const facts = [syntheticFacts(workbenchTargets(operator)[0], Date.now())];
+  const save = () => writeFileSync(file, JSON.stringify({ version: 1, rules, facts }), { mode: 0o600 });
+  x.cfg.deploymentEligibility = { version: 1, file };
+  save();
+  assert.throws(() => x.host(), EligibilityHold);
+  facts.push(syntheticFacts(ask, Date.now()));
+  save();
+  const worker = x.worker();
+  const offer = worker.catalogue(x.subject)!;
+  assert.deepEqual(offer.actions, ["ask"]);
+  const requestId = randomUUID();
+  assert.ok(conversationInbox(x.cfg, x.subject, offer).submit({
+    action: "ask", requestId, version: 1, base: x.subject.item.revision, lang: "en",
+    prompt: "Check this example", start: 0, end: x.text.length, selection: x.text,
+  }, requestId));
+  x.vault.afterRead = () => { facts[1].services[0].access.approved = false; save(); };
+  await worker.tick();
+  assert.equal(x.vault.reads, 1);
+  assert.throws(() => x.host(), EligibilityHold);
+  assert.deepEqual(x.sent, []);
+  x.scan(offer);
+});
 
 test("#300 opt-in is specific to one authenticated request, survives review and pins the receipt on restart", async t => {
   const x = await fixture(t);

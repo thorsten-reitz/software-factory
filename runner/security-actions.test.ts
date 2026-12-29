@@ -25,6 +25,19 @@ async function panel(f: Fixture, model: string, login = "owner", extra = "") {
   return { status: res.status, data: await res.json() };
 }
 
+test("#302 AC-3 a generic receiver cannot bypass a protected checkout through the action service", async t => {
+  const f = await actionFixture(t);
+  assert.equal(f.service.inspect(key).status, "allow");
+  const file = join(f.root, "eligibility.json");
+  f.cfg.deploymentEligibility = { version: 1, file };
+  writeFileSync(file, JSON.stringify({ version: 1, rules: [
+    { level: "project", id: a, profiles: ["strict-eu/v1"] },
+  ], facts: [] }), { mode: 0o600 });
+  assert.equal(f.service.inspect(key).status, "deny");
+  assert.equal((await f.service.dispatch(key)).status, "deny");
+  assert.equal(f.received.length, 0);
+});
+
 test("#178 active panel, scoped API and runner agree without logging reads or queuing routine reviews", async t => {
   const f = await actionFixture(t);
   const cases = [[key, "allow", "allowed"], ["review-model", "review", "approval"],

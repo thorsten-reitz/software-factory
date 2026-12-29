@@ -2,6 +2,8 @@
 
 For organisation, project and personal API keys, use the optional [inference account rollout](inference-rollout.md). The Admin editor continues to manage deployment revisions without access to these keys.
 
+For Strict EU, Self-hosted and scope-specific allowlists, follow the [deployment eligibility procedure](deployment-eligibility.md). Activation alone cannot satisfy a deployment restriction.
+
 [PROJ-76 / #299](https://github.com/thorsten-reitz/software-factory/issues/299) extends the [installed assistant](workbench-installed.md). Use **Admin → Models** to change a deployment while other sessions keep working. The deployment ID stays stable. Every saved draft has its own revision. A model name alone never selects a destination or paying account.
 
 ## Prepare the host

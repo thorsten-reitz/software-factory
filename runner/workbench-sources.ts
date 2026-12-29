@@ -71,6 +71,8 @@ export function workbenchSources(host: SourceHost, { session = false } = {}) {
     const result = resolveProvenance({ scope, refs, ...lineage(use),
       destination: plan.destination, audience: plan.audience });
     requireSource(result.status === "allow" && permits(result.handling, plan));
+    if (result.handling.deploymentRules?.length)
+      requireSource(host.eligible?.(plan.eligibility, result.handling.deploymentRules));
     return result;
   }
 
@@ -397,7 +399,7 @@ export function workbenchSources(host: SourceHost, { session = false } = {}) {
     });
   }
   const matchesSession = (s: FossSession) =>
-    plan.session === s.session && plan.actor === s.actor && plan.binding === s.binding &&
+    plan.eligibility === s.eligibility && plan.session === s.session && plan.actor === s.actor && plan.binding === s.binding &&
     plan.deployment === s.deployment && plan.installation === s.installation &&
     plan.catalogueDigest === s.catalogueDigest && plan.provider === s.provider && plan.model === s.model &&
     plan.destination === s.destination && plan.audience === s.audience && fingerprint(plan.item) === fingerprint(s.item);

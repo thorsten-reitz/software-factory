@@ -12,6 +12,7 @@ import { appendReceipt, hasReceipt, inspectHistory } from "./action-history.ts";
 import { validExecution } from "./agent-mandates.ts";
 import { currentConfig, isPaused, type Config } from "./config.ts";
 import { readRunnerState } from "./control.ts";
+import { engineeringEligibility, fossEngineeringInputs } from "./engineering-eligibility.ts";
 import { abortUnsent, handoverSpecHeld, reservation, reserveHandover, settleHandover } from "./handover-store.ts";
 import { trustedByRunner } from "./issues.ts";
 import { fingerprint } from "./security-action-storage.ts";
@@ -110,15 +111,20 @@ function resolve(host: HandoverHost, beforeDispatch = false) {
   const { map, revision } = activeWorkspace(cfg);
   if (revision !== member.revision) return { preview: held("stale") };
   const policyScope = { ...issueScope(map, revision, repo, work), workItem: policyWorkItem(repo, "specification", work) };
+  const placement = engineeringEligibility(cfg, policyScope, mode === "supervised" ? host.registry?.(repo) : undefined,
+    provenance.refs, provenance.handling.deploymentRules);
+  if (!placement.allowed) return { preview: held("policy") };
   const inputs = { operation: "handover", sourceRevision: head, payloadDigest: payload,
     destination: "github-issues", audience, resource: repo, grantRevision };
   const data = { ...localPolicy(cfg)(policyScope, "send"), author: actor, inputs, evidence: plan.evidence };
   const decisions = (["send", "review-access"] as const).map(action =>
     resolvePolicy(policyScope, action, data, cfg.securityProfiles, false, { usesModel: false, usesTool: false }));
+  if (decisions.some(d => d.projects.some(p => p.mode === "foss")) && !fossEngineeringInputs(provenance.handling))
+    return { preview: held("source") };
   const approvals = decisions.flatMap(d => d.checks.map(c => ({
     action: d.action, measure: c.measure.id, verified: c.verified,
   })));
-  const policy = fingerprint(decisions.map(d => d.policyRevision));
+  const policy = fingerprint([...decisions.map(d => d.policyRevision), ...(placement.revision ? [placement.revision] : [])]);
   const preview: Preview = { ...held("unavailable"), pending: [...plan.pending], approvals,
     policyRevision: policy, scope: fingerprint([project, generation, projects, pin, delivery?.id]) };
   if (plan.pending.length) return { preview: { ...preview, reason: "prerequisite" as const } };

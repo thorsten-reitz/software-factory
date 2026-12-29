@@ -14,6 +14,7 @@ import { fingerprint } from "./security-action-storage.ts";
 import { checkIssue, issueSocket, socketPath, type Available, type Metadata, type OperatorStatus, type Query } from "./workbench-bridge.ts";
 import { conversationInbox } from "./workbench-conversation.ts";
 import { conversationWorker, type Registration } from "./workbench-conversation-worker.ts";
+import { EligibilityHold } from "./workbench-eligibility.ts";
 import { installedHost, type InstalledProfile } from "./workbench-installed-host.ts";
 import type { installedModels, RegisteredModel } from "./workbench-registration.ts";
 import { assistanceStatus } from "./workbench-routing.ts";
@@ -72,6 +73,7 @@ export function assistantService(options: Options) {
   function inventory(reader?: string) {
     const cfg = currentConfig(load());
     const entries: Entry[] = [];
+    let restricted = false;
     const initial = assistanceStatus(cfg);
     const result = (reason: string, rejected = 0) => ({ cfg, entries, reason, rejected });
     if (initial.reason !== "provider") return result(initial.reason);
@@ -105,11 +107,11 @@ export function assistantService(options: Options) {
             host.peers = () => hosts.filter(h => h !== host);
             hosts.push(host);
             entries.push({ worker: conversationWorker(host), model, repo: plan.item.repo, actor });
-          } catch { /* Hold a withdrawn scope independently. */ }
+          } catch (error) { if (error instanceof EligibilityHold) restricted = true; }
         }
       }
     }
-    return result(entries.length ? "ready" : "policy", rejected);
+    return result(entries.length ? "ready" : restricted ? "eligibility" : "policy", rejected);
   }
   function response(query: Query) {
     if (query.kind === "deployments") {

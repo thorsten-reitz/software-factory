@@ -1,10 +1,15 @@
 import assert from "node:assert/strict";
 import { randomUUID } from "node:crypto";
+import { writeFileSync } from "node:fs";
+import { join } from "node:path";
 import { test, type TestContext } from "node:test";
 import { createHandler } from "../admin/main.ts";
 import { documentStore } from "../admin/workspace-document-store.ts";
 import { ownerCommand } from "../scripts/workbench-owner.ts";
 import { historyStatus, inspectHistory } from "./action-history.ts";
+import { syntheticFacts } from "./deployment-facts-fixture.ts";
+import { workbenchTargets, EligibilityHold } from "./workbench-eligibility.ts";
+import { workbenchSession } from "./workbench-session.ts";
 import { installedAssistanceRevision } from "./foss-assistance.ts";
 import { fingerprint } from "./security-action-storage.ts";
 import { b, repo as shared } from "./security-adoption-fixture.ts";
@@ -42,6 +47,7 @@ function setup(t: TestContext, options: Parameters<typeof installedExample>[3] =
   };
   const model: RegisteredModel = {
     catalogue: provider.registration, adapter: modelAdapter(() => provider),
+    accountRevision: fingerprint("synthetic credential version"),
     deploymentId: "test-haiku", account: "off-account", accountLabel: "OFF pilot", members: ["owner", "author", "contributor"],
     parameters: { maxOutputTokens: 2048, thinking: "disabled", effort: "low" }, tools: provider.tools,
     settings: { model: provider.registration.model, driver: "messages", effort: "low", provider: "anthropic" },
@@ -64,6 +70,114 @@ function setup(t: TestContext, options: Parameters<typeof installedExample>[3] =
   }
   return { ...x, sends, register, queue, provider, model };
 }
+
+function restrictedExample(t: TestContext) {
+  const x = setup(t, { adopt: false });
+  const pin = x.profile.resources[0].pin;
+  pin.handling.deploymentRules = ["private-source-restriction"];
+  x.approve("pass-access");
+  x.approve("adopt");
+  const file = join(x.workspace.root, "private-eligibility.json");
+  x.cfg.deploymentEligibility = { version: 1, file };
+  const facts = workbenchTargets(x.model).map(target => syntheticFacts(target, Date.now()));
+  const rules = [
+    { level: "project", id: x.project, profiles: ["strict-eu/v1"] },
+    { level: "source", id: pin.handling.deploymentRules[0], profiles: ["self-hosted/v1"], selfOperator: "factory-ops" },
+  ];
+  // Only Ask has a self-operated runtime.
+  facts[1].services[1].hosting.value = "hosted";
+  const save = () => writeFileSync(file, JSON.stringify({ version: 1, facts, rules }), { mode: 0o600 });
+  save();
+  const task = { action: "ask" as const, lang: "en" as const, limits: x.profile.limits, tools: x.model.tools,
+    input: { selection: x.text, start: 0, end: x.text.length, instruction: "Why might these tests differ?" } };
+  function start() {
+    const reg = x.register(), key = fingerprint(randomUUID());
+    const host = reg.prepare(x.subject, key, task, reg.settings);
+    assert.ok(!("reason" in host));
+    return { host, key };
+  }
+  return { ...x, task, start, facts, save };
+}
+
+test("#302 AC-2/3 only the exact operation is offered, submitted and dispatched, even with a forged task", async t => {
+  const x = restrictedExample(t);
+  const reg = x.register(), offer = conversationWorker(reg).catalogue(x.subject)!;
+  assert.deepEqual(offer.actions, ["ask"]);
+  assert.equal(offer.recovery.routes.length, 1);
+  assert.doesNotMatch(JSON.stringify(offer), /private-source-restriction|factory-ops|strict-eu|reviewer/);
+  assert.equal(conversationInbox(x.cfg, x.subject, offer).submit({
+    action: "edit", requestId: randomUUID(), version: 1, base: x.subject.item.revision, lang: "en",
+    prompt: "Edit", start: 0, end: x.text.length, selection: x.text,
+  }), false);
+  const forged = { ...x.task, action: "edit" as const };
+  assert.deepEqual(reg.prepare(x.subject, fingerprint("forged"), forged, reg.settings), { reason: "permission" });
+  assert.equal(workbenchSession(x.start().host).register(forged), undefined);
+  assert.deepEqual(x.sends, []);
+  const { worker, inbox } = x.queue();
+  await worker.tick();
+  assert.equal(inbox().current?.saved?.value.status, "ready");
+  assert.equal(x.sends.length, 2);
+  const key = inbox().current!.key;
+  assert.equal(x.register().lookup(key)?.session().eligibleAction, "ask");
+  x.facts[0].services[0].retentionDays.revision++;
+  x.save();
+  assert.equal(x.register().lookup(key), undefined);
+  assert.notEqual(conversationWorker(x.register()).catalogue(x.subject)?.authority, offer.authority);
+  x.facts[0].services[0].operator.value.country = "US";
+  x.save();
+  assert.throws(() => x.register(), EligibilityHold);
+});
+
+test("#302 AC-3 even a valid replacement review after the durable claim stops delivery", async t => {
+  const x = restrictedExample(t);
+  const { host } = x.start();
+  const item = fingerprint(policyWorkItem(x.repo, "issue", x.item.number));
+  const history = () => inspectHistory(x.cfg, item).rows;
+  const policy = host.policy;
+  let replaced = false;
+  host.policy = record => {
+    if (!replaced && history().some(r => r.kind === "dispatch")) {
+      x.facts[0].services[0].processing.revision++;
+      x.save();
+      replaced = true;
+    }
+    return policy(record);
+  };
+  const loop = workbenchSession(host);
+  await loop.run(loop.register(x.task)!.reference);
+  assert.ok(replaced);
+  assert.deepEqual(x.sends, []);
+  assert.equal(history().some(r => r.kind === "observed"), false);
+});
+
+test("#302 AC-3 interrupted sessions require unchanged evidence, including after worker restart", async t => {
+  const x = restrictedExample(t);
+  const { host, key } = x.start();
+  host.guard = () => "interrupt";
+  const loop = workbenchSession(host), { reference } = loop.register(x.task)!;
+  const partial = await loop.run(reference);
+  assert.ok(partial?.checkpoint);
+  host.guard = () => "allow";
+  assert.ok(loop.canResume(reference, partial.checkpoint));
+  assert.ok(x.register().lookup(key));
+  x.facts[0].services[1].access.revision++;
+  x.save();
+  assert.equal(loop.canResume(reference, partial.checkpoint), false);
+  assert.equal(await loop.resume(reference, undefined, partial.checkpoint), undefined);
+  assert.equal(x.register().lookup(key), undefined);
+  assert.deepEqual(x.sends, []);
+});
+
+test("#302 AC-5 eligible evidence cannot approve internal, customer or unclassified sources", t => {
+  const x = restrictedExample(t);
+  assert.ok(x.register());
+  for (const category of ["internal", "customer", undefined] as const) {
+    x.profile.resources[0].pin.handling.categories = category ? [category] : [];
+    assert.throws(() => x.approve("adopt"));
+    assert.throws(() => x.register());
+  }
+  assert.deepEqual(x.sends, []);
+});
 
 test("#292 AC-4/5 authenticated adoption, free question and claimed source read survive worker replacement", async t => {
   const x = setup(t, { adopt: false });

@@ -20,6 +20,7 @@ import { sessionStore } from "./workbench-session-store.ts";
 export type Change = AssistantChange & Message;
 export type Subject = { actor: string; binding: string; item: DocumentIdentity & { sourceRevision: string; revision: string } };
 export type Offer = {
+  actions?: ("ask" | "edit")[];
   billing?: { ownerType: "personal" | "organisation" | "project"; projects: string[]; expiresAt: number };
   pickup?: string;
   recovery: Recovery;
@@ -150,6 +151,7 @@ export function conversationInbox(cfg: Config, subject: Subject, offer: Offer, d
   if (waiting && !route) throw Error("Retry settings changed");
   const owner = current && ownerControls(cfg, subject.actor, recovery, current);
   function submit(change: Change, optIn?: string | null) {
+    if (offer.actions && !offer.actions.includes(change.action)) return false;
     if (personal ? optIn !== change.requestId : optIn != null) return false;
     if (seen.has(change.requestId)) return seen.get(change.requestId) === fingerprint(change);
     const approval = personal ? { consent: consent(change, waiting?.retry) } : {};

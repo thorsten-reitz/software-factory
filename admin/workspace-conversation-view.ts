@@ -21,6 +21,9 @@ export const conversationLabels = {
     privacy: "Your private experiments stay separate. Only explicit promotion changes the shared document.",
     restricted: "Leave withheld material out. Choose an independent, permitted input and ask again.",
     intended: "Ask sends your question and selected text to the model. Suggest edits sends the instruction and selection for proposed changes. You decide which edits to accept.",
+    allowedActions: "Approved actions",
+    askOnly: "Only questions are approved for this model. Ask sends your question and selection. Use local preview for suggested edits.",
+    editOnly: "Only edit suggestions are approved for this model. Suggest edits sends your instruction and selection. Use local preview for questions.",
     boundary: "Repositories are read-only. This assistant cannot publish, open issues or start engineering.",
     private: "Only your account can see this conversation. Accepted edits become part of the shared document.",
     shared: "Authorised readers of this work item can see the conversation.",
@@ -67,6 +70,9 @@ export const conversationLabels = {
     privacy: "Deine privaten Experimente bleiben getrennt. Nur die ausdrückliche Übernahme ändert das gemeinsame Dokument.",
     restricted: "Lass zurückgehaltenes Material weg. Wähle eine unabhängige, zulässige Eingabe und frage erneut.",
     intended: "„Fragen“ sendet deine Frage und den markierten Text an das Modell. „Änderungen vorschlagen“ sendet Anweisung und Auswahl für Vorschläge. Du entscheidest über jede Änderung.",
+    allowedActions: "Freigegebene Aktionen",
+    askOnly: "Für dieses Modell sind nur Fragen freigegeben. „Fragen“ sendet deine Frage und Auswahl. Nutze die lokale Vorschau für Änderungsvorschläge.",
+    editOnly: "Für dieses Modell sind nur Änderungsvorschläge freigegeben. „Änderungen vorschlagen“ sendet Anweisung und Auswahl. Nutze die lokale Vorschau für Fragen.",
     boundary: "Repositorys sind schreibgeschützt. Die Assistenz kann nichts veröffentlichen, keine Issues anlegen und keine Entwicklung starten.",
     private: "Nur dein Konto sieht diese Unterhaltung. Angenommene Änderungen werden Teil des gemeinsamen Dokuments.",
     shared: "Wer diese Aufgabe lesen darf, sieht auch die Unterhaltung.",
@@ -207,6 +213,7 @@ export const CONVERSATION_JS = `
         });
       }
     }
+    let requireChoice = false;
     function modeControls(source, preview, audience, behaviour, prompt) {
       // Keep an unsent choice through a refresh only while that exact
       // actor, version and registered deployment are still offered.
@@ -235,21 +242,26 @@ export const CONVERSATION_JS = `
         return;
       }
       const picker = el("select", null, "assistant-offer");
-      if (choices?.length > 1) {
+      // Never automatically choose a replacement after a restricted offer
+      // disappears, even if the remaining deployment has no restrictions.
+      if (choices?.some(o => o.actions !== undefined)) requireChoice = true;
+      const choose = choices && (choices.length > 1 || requireChoice);
+      if (choose) {
         const label = el("label", x.sessionModel);
         picker.id = label.htmlFor = "assistant-offer";
         const empty = el("option", x.chooseModel);
         empty.value = "";
         picker.append(empty);
         for (const choice of choices) {
-          const option = el("option", summary([choice.provider, choice.model, choice.account, choice.destination]));
+          const option = el("option", summary([choice.provider, choice.model, choice.account, choice.destination,
+            ...(choice.actions ?? []).map(action => x[action])]));
           option.value = choice.id;
           picker.append(option);
         }
         info.append(label, picker);
       }
-      let choice = !choices ? source : choices.length === 1 ? choices[0] : choices.find(o => o.id === picked);
-      if (choices?.length > 1 && choice) picker.value = choice.id;
+      let choice = !choices ? source : !choose ? choices[0] : choices.find(o => o.id === picked);
+      if (choose && choice) picker.value = choice.id;
       const details = el("details", null, "assistant-scope"), list = el("dl");
       details.append(el("summary", x.scopeTitle), list);
       const field = (key, text) => list.append(el("dt", x[key]), el("dd", text, "assistant-" + key));
@@ -286,6 +298,7 @@ export const CONVERSATION_JS = `
         const scope = {...source, ...choice};
         field("provider",scope.provider);
         field("model",scope.model);
+        if (choice.actions) field("allowedActions", summary(choice.actions.map(action => x[action])));
         if (scope.destination) field("destination",scope.destination);
         if (scope.account) field("account",scope.account);
         if (choice.billing) {
@@ -324,6 +337,8 @@ export const CONVERSATION_JS = `
       const enabled = () => mode.value === source.mode;
       function previewChoice() {
         preview.textContent = !enabled() ? x.preview : choice ? provider({...source,...choice}) : x.chooseModel;
+        behaviour.textContent = !enabled() ? x.behaviour : choice?.actions?.length === 1 ?
+          choice.actions[0] === "ask" ? x.askOnly : x.editOnly : x.intended;
       }
       function switchMode() {
         clearConsent();
@@ -332,7 +347,6 @@ export const CONVERSATION_JS = `
         info.hidden = !enabled();
         previewChoice();
         audience.textContent = enabled() ? source.private ? x.private : x.shared : x.scope;
-        behaviour.textContent = enabled() ? x.intended : x.behaviour;
       }
       const tooLong = () => !retry && choice?.decision &&
         JSON.stringify({instruction:prompt.value,decision:choice.decision}).length > 4000;
@@ -352,7 +366,8 @@ export const CONVERSATION_JS = `
         permission,
         personal,
         offer: () => choices && choice?.id,
-        blocked: () => !choice || choices?.length > 1 && picker.value !== choice.id ||
+        blocked: action => !choice || choose && picker.value !== choice.id ||
+          choice.actions && !choice.actions.includes(action) ||
           personal() && (!consent.checked || approved !== scopeKey()) ||
           activeRequest(source.pending) || expired() || tooLong(),
         update(selection) {

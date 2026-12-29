@@ -165,7 +165,7 @@ export function workbenchSession(host: SessionHost) {
     };
     if (input) {
       const call = adapter.call({ ...common, sources: context.sources, input: () => input,
-        beforeSend: host.guard && allowed, sent }, request);
+        beforeSend: host.guard || state.session.eligibility ? allowed : undefined, sent }, request);
       return {
         inspect: call.inspect, reviews: call.reviews,
         async dispatch(signal: AbortSignal) {

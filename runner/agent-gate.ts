@@ -4,6 +4,7 @@ import { lstatSync } from "node:fs";
 import { join } from "node:path";
 import { activeWorkspace, recordedWorkspace } from "../admin/workspace-store.ts";
 import { currentConfig, enforcedIn, enforcePolicies, isPaused, REPO_NAME, securitySettings, type Config } from "./config.ts";
+import { unrestrictedRepository } from "./deployment-eligibility.ts";
 import type { Bindings } from "./security-payload.ts";
 import { managedAssignments } from "./security-experiments.ts";
 import { readJournal } from "./security-history.ts";
@@ -37,6 +38,8 @@ function evaluate(snapshot: Config, repo: string, session?: string, recovery?: "
     if (snapshot.repos?.includes(repo) && !cfg.repos.includes(repo)) return hold("detached");
     if (cfg.agentExecution !== undefined && !validExecution(cfg.agentExecution)) return hold("unavailable");
     if (cfg.agentExecution?.deployment === "test") return hold("recording-only");
+    // Legacy cannot attest its model, account, tools or onward services.
+    if (!unrestrictedRepository(cfg, repo)) return hold("policy");
     const settings = securitySettings(cfg.securityProfiles), enforced = enforcedIn(cfg, repo);
     const required = (r: string) => Object.hasOwn(settings.requiredSources ?? {}, r.split("/")[0].toLowerCase());
     let would: Gate["would"] = settings.mode === "managed" || required(repo) ? "policy" : undefined;
@@ -146,7 +149,8 @@ export function manualImprovementAllowed(snapshot: Config) {
     const cfg = currentConfig(snapshot);
     const scope = enforcePolicies(cfg.enforcePolicies);
     const observing = Array.isArray(scope) ? !scope.length : !scope;
-    return !!cfg.factoryRepo && !cfg.agentExecution &&
+    // The archive also includes runs from repositories since detached.
+    return !!cfg.factoryRepo && !cfg.agentExecution && cfg.deploymentEligibility === undefined &&
       (observing || !Object.keys(cfg.policySources ?? {}).length && !Object.keys(cfg.securityProfiles?.requiredSources ?? {}).length &&
         !["policy-adoption", "policy-cache"].some(name => present(cfg, name))) &&
       !["agent-limits", "execution-runs", "execution-effects"].some(name => present(cfg, name)) &&

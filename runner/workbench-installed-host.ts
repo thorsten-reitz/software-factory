@@ -14,6 +14,7 @@ import { policyWorkItem } from "./security-work-item.ts";
 import { currentObjective, savedConversation, type Subject } from "./workbench-conversation.ts";
 import type { IssueCheck } from "./workbench-bridge.ts";
 import type { Registration } from "./workbench-conversation-worker.ts";
+import { workbenchEligibility } from "./workbench-eligibility.ts";
 import { catalogueSession, installedApproval, requireApproval, sourceDocument,
   type InstalledProfile } from "./workbench-installed-approval.ts";
 import { registeredSummary, type RegisteredModel } from "./workbench-registration.ts";
@@ -48,6 +49,14 @@ export function installedHost(options: Host): Registration & { subject: Subject 
   const { binding, limits, item, resources, grantRevision, review } = initial;
   const { repo, project, number } = item;
   const { approval, owners } = installedApproval(load(), initial, target, now());
+  requireApproval(initial.members.includes(actor) && model.members.includes(actor));
+  const decision = workbenchEligibility(load(), initial, model, now());
+  const eligibility = decision.revision;
+  const rules = new Set(resources.flatMap(r => r.pin.handling.deploymentRules ?? []));
+  function eligible(revision: string | undefined, sourceRules: string[]) {
+    return revision === eligibility && sourceRules.every(id => rules.has(id)) &&
+      workbenchEligibility(load(), initial!, model, now()).revision === eligibility;
+  }
   const service = "workbench-assistant";
   const excluded = ["customer", "experiments"];
   function authorised() {
@@ -55,7 +64,7 @@ export function installedHost(options: Host): Registration & { subject: Subject 
     requireApproval(profile && profile.members.includes(actor) && model.members.includes(actor) &&
       (!options.current || options.current()) &&
       fingerprint(adapter.catalogue() ?? null) === fingerprint(catalogue) &&
-      installedApproval(load(), profile, target, now()).approval === approval);
+      installedApproval(load(), profile, target, now()).approval === approval && eligible(eligibility, []));
   }
 
   // This pilot permits only the contributor's own draft with no unknown,
@@ -84,7 +93,8 @@ export function installedHost(options: Host): Registration & { subject: Subject 
       if (!turn.live || !turn.hunks.some(h => h.state === "accepted")) continue;
       const original = sessionStore<State>(cfg, sessionKey(turn.live.session)).read()?.value;
       requireApproval(original?.status === "confirmed" && original.session.actor === actor &&
-        original.session.approval === approval && currentObjective(cfg, turn.live.session));
+        original.session.approval === approval && original.session.eligibility === eligibility &&
+        currentObjective(cfg, turn.live.session));
     }
     return { saved, policy: policy.policyRevision };
   }
@@ -104,6 +114,7 @@ export function installedHost(options: Host): Registration & { subject: Subject 
   }
   const plan = (session: string): SourcePlan => ({
     version: 1, session, actor, binding, service, item: subject.item,
+    ...(eligibility && { eligibility }),
     deployment: catalogue.deployment, installation: catalogue.target, catalogueDigest: fingerprint(catalogue),
     provider: catalogue.provider, model: catalogue.model, destination, audience, expiresAt,
     resources: resources.map(r => r.pin), complete: true,
@@ -117,7 +128,7 @@ export function installedHost(options: Host): Registration & { subject: Subject 
     }
     return {
       target: { load, actor, project, binding, catalogue: adapter.catalogue, resolve: () => p.item },
-      now, reviewed: () => p, grantRevision: name => name === repo ? grantRevision : undefined,
+      now, eligible, reviewed: () => p, grantRevision: name => name === repo ? grantRevision : undefined,
       current: (id, reader, caller) => reader === actor && caller === service ? p.resources.find(r => r.id === id) : undefined,
       load(pin) {
         const entry = resources.find(r => fingerprint(r.pin) === fingerprint(pin));
@@ -132,6 +143,7 @@ export function installedHost(options: Host): Registration & { subject: Subject 
   }
 
   function check(task: SessionTask) {
+    if (decision.actions && (!task.action || !decision.actions.includes(task.action))) return "permission";
     if (!current() || fingerprint(task.limits) !== fingerprint(limits) || fingerprint(task.tools) !== fingerprint(tools))
       return "permission";
     try {
@@ -159,6 +171,7 @@ export function installedHost(options: Host): Registration & { subject: Subject 
     requireApproval(input);
     const session: FossSession = {
       revision: initial.rule, approval, purpose: "workbench", service, session: request, actor, binding,
+      ...(eligibility && { eligibility, eligibleAction: task.action }),
       item: { ...item, revision: subject.item.revision }, deployment: p.deployment,
       installation: p.installation, provider: p.provider, model: p.model, registration: catalogue.revision,
       catalogueDigest: p.catalogueDigest, destination, audience, operations: ["model", "source-read"],
@@ -200,7 +213,7 @@ export function installedHost(options: Host): Registration & { subject: Subject 
             disclosures: [{ id: "FOSS-DISCLOSURE", revision: 1 }], ...(review === "exact" && { require: "exact" as const }) }),
           inspect: visible,
         },
-        assistance: { session: () => session, resolve: source.target.resolve, catalogue: adapter.catalogue,
+        assistance: { eligible, session: () => session, resolve: source.target.resolve, catalogue: adapter.catalogue,
           grantRevision: source.grantRevision, screened: request => screened.get(request) },
       },
       policy(record) {
@@ -224,6 +237,7 @@ export function installedHost(options: Host): Registration & { subject: Subject 
   }
   return {
     subject, approval, mode: "live", limits, tools, settings, excluded,
+    ...(decision.actions && { actions: [...decision.actions] }),
     ...(model.funding && { billing: { ownerType: model.funding.summary.ownerType,
       projects: model.funding.summary.projects, expiresAt } }),
     source: sourceFor(plan(catalogueSession(approval, actor))),

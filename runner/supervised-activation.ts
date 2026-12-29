@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { activeWorkspace, projectGenerations } from "../admin/workspace-store.ts";
 import { validExecution } from "./agent-mandates.ts";
 import { type Config, REPO_NAME } from "./config.ts";
+import type { CodingRegistration } from "./engineering-eligibility.ts";
 import type { PickupHost } from "./pickup-scope.ts";
 import { fingerprint } from "./security-action-storage.ts";
 import { localPolicy } from "./security-local.ts";
@@ -17,6 +18,7 @@ import type { queue } from "./supervised-queue.ts";
 const services = ["handover", "worker", "checkout", "verification", "reports", "publication", "acceptance", "ci"] as const;
 export type Registration = {
   repo: string; repoId: string; deployment: "test" | "staging"; target: string;
+  coding?: CodingRegistration;
   projects: { id: string; generation: string }[];
   capabilities: Record<typeof services[number], string>;
   credentials: { repoId: string; target: string; grantRevision: string; version: string; expiresAt: number };

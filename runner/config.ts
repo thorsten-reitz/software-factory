@@ -85,6 +85,8 @@ export type Config = {
   /** Validated only by the Workbench. A broken opt-in must not stop unrelated jobs or local editing. */
   workbenchAssistant?: unknown;
   securityProfiles?: SecurityProfiles;
+  /** Host-only deployment restrictions and reviewed infrastructure facts. */
+  deploymentEligibility?: { version: 1; file: string };
   enforcePolicies?: EnforcePolicies;
   policySources?: Record<string, PolicySource>;
   /** Independent read-only catalogue. Validate at the watch boundary so an invalid

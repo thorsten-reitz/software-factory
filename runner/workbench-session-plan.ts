@@ -149,6 +149,7 @@ function parseAnswer(task: SessionTask, text: string): SessionAnswer {
 export function transcript(host: SessionHost, state: State) {
   const { task, session, reference, expires } = state, { item } = session, { limits } = task;
   const plan = structuredClone(host.source.reviewed());
+  requireStep(!session.eligibility || task.action === session.eligibleAction, "permission");
   requireStep(plan && state.sources === fingerprint(plan) && fingerprint(host.session()) === fingerprint(session) &&
     fingerprint(host.adapter.catalogue() ?? null) === session.catalogueDigest, "changed");
   const sources = workbenchSources(host.source, { session: true });

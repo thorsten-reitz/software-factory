@@ -30,6 +30,7 @@ async function fixture(t: TestContext) {
       const expires = Date.now() + 120000;
       const offers = ["personal", "project"].map((ownerType, i) => ({
         id: (i ? "b" : "a").repeat(64), account: i ? "OFF team" : "My OFF key",
+        actions: [i ? "edit" : "ask"],
         provider, model, limits, audience, destination: audience[1], sources, expires,
         billing: { ownerType, projects: ["off-engine", "off-portal"], expiresAt: expires },
       }));
@@ -51,11 +52,11 @@ async function fixture(t: TestContext) {
   return { page, requests };
 }
 
-for (const [lang, theme] of [["en", "light"], ["de", "navy"]] as const) {
-  test("#300 approve only the selected personal submission at 200% (" + lang + ", " + theme + ")", options, async t => {
+for (const [lang, theme] of [["en", "light"], ["de", "navy"], ["en", "navy"], ["de", "light"]] as const) {
+  test("#300 #302 approve only the selected personal action at 200% (" + lang + ", " + theme + ")", options, async t => {
     const { page, requests } = await fixture(t);
     const { evaluate, wait, tabTo, click, choose, insertText } = page;
-    const labels = conversationLabels[lang], keyboard = lang === "de";
+    const labels = conversationLabels[lang], keyboard = theme === "navy";
     const focus = keyboard ? tabTo : click, activate = reviewControl(page, keyboard);
     const text = (selector: string) => evaluate("document.querySelector(" + JSON.stringify(selector) + ").textContent");
     const personal = "a".repeat(64), shared = "b".repeat(64);
@@ -67,6 +68,8 @@ for (const [lang, theme] of [["en", "light"], ["de", "navy"]] as const) {
       if (keyboard) await page.key("Space");
       await wait(".assistant-personal:checked");
       await wait(".assistant-ask:enabled");
+      await wait(".assistant-edit:disabled");
+      assert.equal(await text(".assistant-behaviour"), labels.askOnly);
     };
     await openWorkbench(page, "engine/issue/42", lang, theme, keyboard, "off-engine");
     await wait(documentState("saved"));
@@ -96,6 +99,9 @@ for (const [lang, theme] of [["en", "light"], ["de", "navy"]] as const) {
     await tabTo(".assistant-offer", true);
     await choose(".assistant-offer", shared);
     await wait("label[hidden] > .assistant-personal:not(:checked)");
+    await wait(".assistant-ask:disabled");
+    await wait(".assistant-edit:enabled");
+    assert.equal(await text(".assistant-behaviour"), labels.editOnly);
     assert.equal(await text(".assistant-payerType"), labels.payerKinds.project);
     await choose(".assistant-offer", personal);
     await approve();
