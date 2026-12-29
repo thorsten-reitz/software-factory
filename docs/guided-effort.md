@@ -1,6 +1,6 @@
 # Measure release rehearsal effort
 
-Open **Effort** in the [private rehearsal record](rehearsal-record.md). Measure the whole run, starting with candidate selection and ending when the worker records the result after teardown. Each participant reports their own work. The controller records elapsed time and the staging worker's wait interval independently.
+Open **Time** in the [private rehearsal record](rehearsal-record.md). Measure the whole run, starting with candidate selection and ending when the worker records the result after teardown. Each participant reports their own work. The controller records elapsed time and the staging worker's wait interval independently.
 
 ## During a run
 
@@ -8,7 +8,7 @@ Open **Effort** in the [private rehearsal record](rehearsal-record.md). Measure 
 2. Time each activity once. **Setup** includes recurring server and configuration work. Record approvals, coordination, recovery including failed attempts, manual corrections and evidence collection even when another person does the work.
 3. Stop your timer when leaving to do other work. It continues across closing the page, sign-out and reconnects until you stop it or the run ends. There is no activity tracking. If you left a timer running, correct the value before confirming.
 4. Time substantive review and formal GitHub review separately. Count app switches for those reviews separately too. A switch to recover a stuck job or to collect evidence counts as routine coordination.
-5. When **My Work** requests your time, return to **Effort → Check your times and counts**. Include interruptions, repeated entries, failed attempts and all manual steps. Enter counts only, never the pasted content. Select **Confirm my complete effort**. Corrections require fresh confirmation. Your entry cannot approve a release.
+5. When **My Work** requests your time, return to **Time → Check your times and counts**. Include interruptions, repeated entries, failed attempts and all manual steps. Enter counts only, never the pasted content. Select **Confirm my complete effort**. If you did no work, explicitly tick the zero-time box and choose **Confirm zero effort**. Corrections require fresh confirmation. Your entry cannot approve a release.
 
 Only the first guided run on the controller can exclude one-time onboarding. Report that time even if it took place before candidate selection. The report counts any subsequent onboarding entry as recurring setup. Include time spent resolving failures even if the retry worked. Preserve separate failed runs in the controller history.
 
