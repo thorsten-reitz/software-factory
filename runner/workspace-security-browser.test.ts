@@ -1262,10 +1262,14 @@ for (const language of ["en", "de"]) for (const theme of ["light", "navy"]) {
     await original();
     // The return entry pins this head without changing ordinary My Work links.
     assert.notEqual(await evaluate('new URL(location.href).searchParams.get("item")'), itemRef);
-    await key("Escape");
-    await wait(row + ":focus");
+    assert.equal(await evaluate('history.state?.list?.search'), "Repair topology");
+    assert.equal(await evaluate('history.state?.list?.project'), "road-network");
+    if (keyboard) await enter('#work-detail[open] button[data-action="back"]');
+    else await key("Escape");
+    await wait(":root:not(:has(#work-detail[open])) #work-results:not([hidden]) " + row);
     assert.equal(await evaluate('document.querySelector("#work-search").value'), "Repair topology");
     assert.equal(await evaluate('document.querySelector("#work-project").value'), "road-network");
+    await wait(row + ":focus");
   });
 }
 
