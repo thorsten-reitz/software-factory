@@ -11,6 +11,7 @@ export type PrSnapshot = {
   // The complete reviewed check inventory is in context.checks. CI pins
   // supply the corresponding GitHub identity, independently of results.
   ci: ExpectedCI[]; rows: ObservedCI[] | "unavailable" | "withdrawn";
+  unavailable?: string[]; stale?: string[];
   originals: Map<string, ReturnType<EngineeringHost["original"]>>;
 };
 export type PrSource = Pick<EngineeringHost, "load" | "actor" | "visible" | "decide"> & {
@@ -18,7 +19,8 @@ export type PrSource = Pick<EngineeringHost, "load" | "actor" | "visible" | "dec
   read(): PrSnapshot | undefined;
   // Check the original issue, PR, specification and optional delivery,
   // then each requested control, including missing or restricted results.
-  permitted(login: string, change: Context["change"], control?: string): boolean;
+  permitted(login: string, change: Context["change"], control?: string,
+    original?: { check: Check; reference: string }): boolean;
 };
 
 const same = (a: unknown, b: unknown) => fingerprint([a]) === fingerprint([b]);
@@ -64,12 +66,15 @@ export function prSnapshot(source: PrSource) {
       new Set(ci.map(c => c.type + "/" + c.id)).size !== ci.length) return;
   const details = new Map<string, { name: string; url?: string }>();
   for (const expected of ci) {
-    const { check, original, url } = resolveCI(change, expected, rows);
+    const control = expected.check.control;
+    const input = snapshot.unavailable?.includes(control) ? "unavailable" :
+      snapshot.stale?.includes(control) ? "withdrawn" : rows;
+    const { check, original, url, step } = resolveCI(change, expected, input);
     if (check.kind !== "check" || !same(check, checks.find(c => c.control === check.control))) return;
     originals.set(check.control, original);
     if (typeof expected.name !== "string" || !expected.name.trim() || expected.name.length > 512 ||
         /[\x00-\x1f\x7f]/.test(expected.name)) return;
-    details.set(check.control, { name: expected.name, url });
+    details.set(check.control, { name: step ? expected.name + " · " + step : expected.name, url });
   }
   context.effect = fingerprint(["pr-evidence/v1", context.effect, requirements, ci]);
   const pin = fingerprint([context, checks.map(c => originals.get(c.control))]);

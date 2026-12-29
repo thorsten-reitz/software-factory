@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import { test, type TestContext } from "node:test";
 import { acceptanceFeedback, acceptanceStore } from "./acceptance-store.ts";
+import { publicationChecks } from "./check-build.ts";
 import { checkoutTestImage } from "./checkout-sandbox-fixture.ts";
 import { checkoutAuthority } from "./checkout-scope.ts";
 import { canary, recordRoadCI, rehearseHandover } from "./off-journey-engineering-fixture.ts";
@@ -191,6 +192,8 @@ test("#248 reconcile commit, push, PR creation and #249 independent rework on on
   assert.equal(first.observation.change.pr?.head, pending.head);
   assert.equal(first.observation.check.control, "publication");
   assert.equal(first.observation.change.origin.route, "recording");
+  assert.deepEqual(publicationChecks(f.cfg, first.observation.change.origin, store.read()!.value),
+    [first.observation, ...boundCandidate(checkout, build, first.pr.head)!.checks]);
   assert.deepEqual(first.receipts.map(r => r.reference), [pending.head, ...state.writes.map(w => w.reference)]);
   assert.deepEqual(await replay(), first);
   assert.equal(commits, 1);

@@ -8,6 +8,8 @@ import { processLimits } from "./agent-limits.ts";
 import { pollContextSources } from "./context-watch-access.ts";
 import { pollContextProposals } from "./context-proposal.ts";
 import { pollFeatureReviews } from "./feature-repository.ts";
+import { pollOriginalChecks } from "./check-collector.ts";
+import { registeredChecks } from "./check-scope.ts";
 import { tickProjectSetup } from "./project-setup-worker.ts";
 import { appFor } from "./github-app.ts";
 // Software Factory – Runner
@@ -606,6 +608,11 @@ async function tick(cfg: Config, pickups: readonly PickupHost[] = []) {
     return;
   }
   activating.delete(scratch);
+  if (cfg.checkEvidence !== undefined && !draining(cfg, false)) {
+    void pollOriginalChecks(cfg).then(status => {
+      if (status !== "ready" && status !== "busy") log("checks:" + status);
+    });
+  }
   if (cfg.projectSetup && !draining(cfg, false))
     void tickProjectSetup(cfg).catch(() => log("workspace:setup-unavailable"));
   // Slow GitHub reviews and watch polls must not delay each other or
@@ -937,6 +944,7 @@ async function main() {
   // login: der Login der Factory, dem der Runner wie allowedUsers vertraut (die Admin-Seite zeigt ihm die Triage, #79)
   updateRunnerState(cfg, { pid: process.pid, version, startedAt: new Date().toISOString(), tickAt: undefined, login: FACTORY_LOGIN });
   log("runner:started", {
+    checkEvidence: registeredChecks(cfg)?.provider ?? "unavailable",
     version, image: { name: cfg.image, created: image.created },
     login: FACTORY_LOGIN, allowedUsers: cfg.allowedUsers ?? [],
     preview: cfg.preview ? previewLink(cfg, 1).replace(/:4001$/, ":4001…") : "aus",
