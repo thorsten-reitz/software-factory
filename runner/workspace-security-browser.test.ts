@@ -1264,8 +1264,14 @@ for (const language of ["en", "de"]) for (const theme of ["light", "navy"]) {
     assert.notEqual(await evaluate('new URL(location.href).searchParams.get("item")'), itemRef);
     assert.equal(await evaluate('history.state?.list?.search'), "Repair topology");
     assert.equal(await evaluate('history.state?.list?.project'), "road-network");
-    if (keyboard && en) await enter('#work-detail[open] button[data-action="back"]');
-    else await key("Escape");
+    if (keyboard && en) {
+      // The toolbar precedes the focused heading. Reach it directly
+      // instead of tabbing through the browser chrome and back.
+      const close = '#work-detail[open] button[data-action="back"]';
+      await tabTo(close, true);
+      await wait(close + ":focus-visible");
+      await key("Enter");
+    } else await key("Escape");
     await wait(":root:not(:has(#work-detail[open])) #work-results:not([hidden]) " + row);
     assert.equal(await evaluate('document.querySelector("#work-search").value'), "Repair topology");
     assert.equal(await evaluate('document.querySelector("#work-project").value'), "road-network");
@@ -1276,6 +1282,7 @@ for (const language of ["en", "de"]) for (const theme of ["light", "navy"]) {
       return { focused:button.matches(":focus"), active:current === button, selected:button.getAttribute("aria-current"),
         element:current.tagName, id:current.id, documentFocused:document.hasFocus(), index:history.state?.list?.index };
     })()`);
+    if (!focus.focused) t.diagnostic("My Work return " + JSON.stringify(focus));
     assert.ok(focus.focused, JSON.stringify(focus));
   });
 }

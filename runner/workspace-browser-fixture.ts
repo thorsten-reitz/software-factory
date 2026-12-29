@@ -144,7 +144,7 @@ async function browser(executable: string, home: string, children: ChildProcess[
     await loaded;
     // Keyboard traversal can leave focus in the browser chrome. Activate
     // the restored tab without selecting a control inside its document.
-    if (!await evaluate("document.hasFocus()")) await send("Page.bringToFront");
+    await send("Page.bringToFront");
   }
   return { navigate, reload, evaluate, wait, click, enter, key, tabTo, choose, insertText, saveShortcut, clickAndWaitForLoad, back };
 }
