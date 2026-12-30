@@ -131,7 +131,18 @@ export function askChat(model: string, max_tokens: number, tools: ModelTool[]) {
       const { prompt_tokens: input, completion_tokens: output, total_tokens: total } = data.usage;
       check(count(input) && count(output) && count(total) && total === input + output);
       if (output > max_tokens) return { error: "limit" };
-      const usage = { input, output }, providerRef = digest(data.id);
+      const usage: NonNullable<ModelResult["usage"]> = { input, output }, providerRef = digest(data.id);
+      // Chat Completions includes cached reads in prompt_tokens. Only
+      // retain the measured subset, never arbitrary provider metadata.
+      const details = data.usage.prompt_tokens_details;
+      if (details != null) {
+        check(object(details));
+        const cached = details.cached_tokens;
+        if (cached != null) {
+          check((cached === 0 || count(cached)) && cached <= input);
+          usage.cacheRead = cached;
+        }
+      }
       if (choice.finish_reason === "tool_calls") {
         check(content == null || content === "");
         return { result: { text: "", proposal: proposed(tool_calls, requested), usage }, providerRef };

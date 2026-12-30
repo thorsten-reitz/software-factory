@@ -12,6 +12,7 @@ import { accountSender, installedAnthropic, loopbackKey } from "./anthropic-mode
 import type { AccountPolicy, InferenceAccount } from "./inference-accounts.ts";
 import { inferenceChannel, serveInferenceChannel, type DispatchGrant } from "./inference-channel.ts";
 import { fundedModels } from "./inference-funding.ts";
+import { usageEvidence } from "./usage-evidence.ts";
 import { fingerprint } from "./security-action-storage.ts";
 import { localPolicy } from "./security-local.ts";
 import { conversationInbox } from "./workbench-conversation.ts";
@@ -192,6 +193,11 @@ test("#300 opt-in is specific to one authenticated request, survives review and 
   assert.equal(receipt.account, account.id);
   assert.equal(receipt.funding?.version, account.version);
   assert.equal(receipt.funding?.consent, true);
+  const { rows } = usageEvidence(x.cfg);
+  assert.deepEqual(rows.map(r => r.payer), ["personal", "personal"]);
+  assert.ok(rows.every(r => r.session === objective.key && !r.charge));
+  assert.ok(!JSON.stringify(rows).includes(receipt.funding!.version));
+  assert.ok(!JSON.stringify(rows).includes(receipt.funding!.reference));
   assert.match(receipt.funding!.reference, /^[a-f0-9]{64}$/);
   assert.deepEqual(x.host().lookup(objective.key)?.adapter.attribution(), receipt);
   await worker().tick();

@@ -29,17 +29,35 @@ function message(options: Options) {
   const result: ModelResult = { text: "" };
   let started = false, index = 0, ending = false, stop: string | undefined, done = false;
   let block: "text" | "tool_use" | undefined, tool: ModelTool | undefined, input = "";
+  let uncached: number | undefined;
 
   // Usage in message_delta is cumulative, not an increment. Initial output
   // counts alone cannot tell us how many tokens the final message consumed.
   function usage(row: unknown, final: boolean) {
     if (row === undefined) return;
     if (!object(row)) return invalid;
-    const { input_tokens: n, output_tokens: out, cache_creation_input_tokens: created = 0, cache_read_input_tokens: read = 0 } = row;
-    if (!count(created) || !count(read)) return invalid;
-    if (n !== undefined) {
-      if (!count(n) || !count(n + created + read)) return invalid;
-      result.usage = { ...result.usage, input: n + created + read };
+    const { input_tokens: n, output_tokens: out, cache_creation_input_tokens: created, cache_read_input_tokens: read } = row;
+    // Messages reports uncached input separately. Deltas may repeat or omit
+    // any counter, so retain each observation and never add two snapshots.
+    if (n !== undefined || created !== undefined || read !== undefined) {
+      const counts: NonNullable<ModelResult["usage"]> = result.usage ?? {};
+      if (n !== undefined) {
+        if (!count(n) || n < (uncached ?? 0)) return invalid;
+        uncached = n;
+      }
+      if (created !== undefined) {
+        if (!count(created) || created < (counts.cacheWrite ?? 0)) return invalid;
+        counts.cacheWrite = created;
+      }
+      if (read !== undefined) {
+        if (!count(read) || read < (counts.cacheRead ?? 0)) return invalid;
+        counts.cacheRead = read;
+      }
+      if (uncached !== undefined) {
+        counts.input = uncached + (counts.cacheWrite ?? 0) + (counts.cacheRead ?? 0);
+        if (!count(counts.input)) return invalid;
+      }
+      result.usage = counts;
     }
     if (out !== undefined) {
       if (!count(out) || out < (result.usage?.output ?? 0)) return invalid;

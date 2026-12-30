@@ -6,6 +6,8 @@ The [admin](../admin/workspace-installed.ts) reads actor-scoped capabilities and
 
 The setup below describes the original Anthropic pilot. For the separate [IONOS cited Ask pilot](ionos-workbench.md), use the same disabled installation and follow its own credential, qualification, shared payer and owner review steps. Live IONOS qualification remains pending.
 
+For personal request history, monthly project and offering totals and offline statement reconciliation, see [Model usage and direct costs](workbench-usage.md).
+
 ## Install disabled
 
 1. Confirm that `workbenchAssistant` is absent or has `"enabled": false` in `/etc/software-factory/config.json`. Record `sudo factory-admin workspace routes` and the previously installed release. Preserve the workspace map, policy settings, mandates and engineering credentials. A `test` deployment is recording-only and holds Legacy across the host.

@@ -8,6 +8,7 @@ import type { Placement, ProjectChoices } from "./workbench-choice.ts";
 import type { AssistantCatalogue } from "./workbench-routing.ts";
 import type { Recovery } from "./workbench-recovery.ts";
 import type { InstalledProfile } from "./workbench-installed-approval.ts";
+import type { UsageReport, UsageSelection } from "./usage-contract.ts";
 
 export const socketPath = "/run/software-factory-assistant/workbench.sock";
 export const issueSocket = "/run/software-factory-admin/workbench-issue.sock";
@@ -30,7 +31,12 @@ export type OperatorStatus = {
 type DeploymentQuery = { kind: "deployments"; actor: string; requestId?: string };
 type AssistantQuery = { kind: "status" } | { kind: "offers" | "reviews"; actor: string };
 type ChoiceQuery = { kind: "project-choice"; actor: string; project: string; requestId?: string };
-export type Query = AssistantQuery | DeploymentQuery | ChoiceQuery;
+export type UsageQuery = { kind: "usage"; actor: string; revision: string; selection: UsageSelection };
+export type Query = AssistantQuery | DeploymentQuery | ChoiceQuery | UsageQuery;
+
+export function readUsage(query: UsageQuery, path = socketPath) {
+  return exchange<UsageReport & { login: string; revision: string }>(query, path, 4000, 4 * 1024 * 1024);
+}
 
 // Only the installed service binds this private socket. A connection failure
 // cannot fall back to a cached offer or block the local editor indefinitely.

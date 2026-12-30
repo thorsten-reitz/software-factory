@@ -22,6 +22,7 @@ import { installedHost, type InstalledProfile } from "./workbench-installed-host
 import { registeredSummary, type installedModels, type RegisteredModel } from "./workbench-registration.ts";
 import { assistanceStatus } from "./workbench-routing.ts";
 import { installedUsage } from "./workbench-session-store.ts";
+import { usageReport } from "./usage-report.ts";
 
 const directory = "/etc/software-factory/assistant";
 const profilesFile = join(directory, "profiles.json");
@@ -177,6 +178,7 @@ export function assistantService(options: Options) {
   }
 
   function response(query: Query) {
+    if (query.kind === "usage") return usageReport(load, query);
     if (query.kind === "project-choice") {
       if (Object.keys(query).some(k => !["kind", "actor", "project", "requestId"].includes(k))) return;
       return preference(query);
@@ -283,7 +285,7 @@ export async function serveAssistant(service: ReturnType<typeof assistantService
       socket.removeAllListeners("data");
       try {
         const query = JSON.parse(line);
-        if (!["status", "offers", "reviews", "deployments", "project-choice"].includes(query.kind)) return socket.destroy();
+        if (!["status", "offers", "reviews", "deployments", "project-choice", "usage"].includes(query.kind)) return socket.destroy();
         const out = JSON.stringify(service.response(query));
         if (out && Buffer.byteLength(out) < 4 * 1024 * 1024) return socket.end(out + "\n");
       } catch { /* Neither transport errors nor operator input enter logs. */ }

@@ -22,7 +22,7 @@ export function loopbackRegistration(port: number, overrides: Partial<Deployment
 }
 
 // A local Messages receiver. Cite only handles present in the actual request.
-export function syntheticMessages(body: Buffer, options?: { missingUsage?: boolean }) {
+export function syntheticMessages(body: Buffer, options?: { missingUsage?: boolean; cache?: boolean }) {
   const { model, messages, output_config } = JSON.parse(body.toString());
   const { content } = messages.at(-1);
   const { passages } = JSON.parse(typeof content === "string" ? content : content[0].content);
@@ -38,7 +38,9 @@ export function syntheticMessages(body: Buffer, options?: { missingUsage?: boole
   const delta = tool ? { type: "input_json_delta", partial_json: JSON.stringify({ resource: "coverage" }) } :
     { type: "text_delta", text: JSON.stringify(answer) };
   const frame = (type: string, fields = {}) => "data: " + JSON.stringify({ type, ...fields }) + "\n\n";
-  return frame("message_start", { message: { model, role: "assistant", content: [], usage: { input_tokens: 51 } } }) +
+  const usage = options?.cache ? { input_tokens: 40, cache_read_input_tokens: 8, cache_creation_input_tokens: 3 } :
+    { input_tokens: 51 };
+  return frame("message_start", { message: { model, role: "assistant", content: [], usage } }) +
     frame("content_block_start", { index: 0, content_block }) + frame("content_block_delta", { index: 0, delta }) +
     frame("content_block_stop", { index: 0 }) +
     frame("message_delta", { delta: { stop_reason: tool ? "tool_use" : "end_turn" },

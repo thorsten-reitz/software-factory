@@ -10,6 +10,7 @@ import { NOTEBOOK_ASK_CSS } from "./workspace-notebook-ask-view.ts";
 import { FEATURE_CSS } from "./workspace-feature-view.ts";
 import { REHEARSAL_CSS } from "./workspace-rehearsal-view.ts";
 import { SETUP_CSS } from "./workspace-setup-view.ts";
+import { USAGE_CSS, usageHtml } from "./workspace-usage-view.ts";
 import { workHtml, WORK_CSS } from "./workspace-work.ts";
 import { PREFERENCES_CSS, preferenceLabels } from "./workspace-preference-view.ts";
 import type { preferenceState } from "./workspace-preference-api.ts";
@@ -29,7 +30,7 @@ const copy = {
     offerings: "Linked offerings", primary: "Primary for defaults", noOffering: "No linked offering",
     language: "Default language", theme: "Default theme", en: "English", de: "German",
     source: "Set by", thisProject: "this project", organisation: "the organisation",
-    work: ["My Work"],
+    work: ["My Work"], usage: ["My usage"],
     context: ["Common Context", "No shared context is available yet.", "Contact a source maintainer to connect documents or check your access.", "Checking source access."],
     projects: ["Projects"], activeProject: "Selected project",
   },
@@ -46,7 +47,7 @@ const copy = {
     offerings: "Verknüpfte Angebote", primary: "Primär für Voreinstellungen", noOffering: "Kein Angebot verknüpft",
     language: "Standardsprache", theme: "Standarddesign", en: "Englisch", de: "Deutsch",
     source: "Vorgabe durch", thisProject: "dieses Projekt", organisation: "die Organisation",
-    work: ["Meine Arbeit"],
+    work: ["Meine Arbeit"], usage: ["Meine Nutzung"],
     context: ["Gemeinsamer Kontext", "Es gibt noch keinen gemeinsamen Kontext.", "Wer die Quellen verwaltet, kann Dokumente verknüpfen oder deinen Zugriff prüfen.", "Zugriff auf Quellen wird geprüft."],
     projects: ["Projekte"], activeProject: "Ausgewähltes Projekt",
   },
@@ -63,12 +64,13 @@ export function deniedHtml(lang: Language, unavailable = false): string {
 <a href="/oauth2/sign_out">${ADMIN_TEXT[lang].logout}</a></main></html>`;
 }
 
-const sections = ["work", "context", "projects"] as const;
+const sections = ["work", "context", "projects", "usage"] as const;
 type Section = typeof sections[number];
 const paths = {
   work: "M3 6h3m4 0h11M3 12h3m4 0h11M3 18h3m4 0h6",
   context: "M12 6Q8 3 2 5v14q6-2 10 1 4-3 10-1V5q-6-2-10 1v14",
   projects: "M3 5h7l2 3h9v11H3z",
+  usage: "M3 3v18h18M8 16v-4m5 4V5m5 11V9",
 };
 const icon = (section: Section) => `<svg aria-hidden="true" viewBox="0 0 24 24"><path d="${paths[section]}"/></svg>`;
 
@@ -142,7 +144,8 @@ export function workspaceHtml(login: string, operator: boolean, params: URLSearc
   const theme = (mode === "navy" || mode === "light") && prefs.theme.choices.includes(mode) ? mode : prefs.theme.value;
   const t = copy[lang], labels = preferenceLabels[lang];
   const ignored = Object.values(prefs).some(p => p.ignored) || !!(asked && lang !== asked || mode && theme !== mode);
-  const section = sections.find(s => params.get("view") === s) ??
+  const visible = sections.filter(s => s !== "usage" || access.memberships.some(p => p.role !== "auditor"));
+  const section = visible.find(s => params.get("view") === s) ??
     (params.has("item") ? "work" : params.has("delivery") ? "projects" : access.memberships.length ? prefs.view.value : setup ? "projects" : "context");
   const otherTheme = theme === "light" ? "navy" : "light";
   const otherLang = lang === "de" ? "en" : "de";
@@ -153,7 +156,8 @@ export function workspaceHtml(login: string, operator: boolean, params: URLSearc
     .filter(p => section === "projects" && p.role === "owner" && managed.includes(p.id)).map(p => p.id));
   const hasWork = section === "work" && access.memberships.length > 0;
   const content = section === "work" ? (hasWork ? workHtml(lang, label, prefs.order) : `<h1>${label}</h1><p>${t.noGrants}</p>`) :
-    `<h1>${label}</h1>` + (section === "projects" ? projectsHtml(lang, access, reviews, setup, features, active) :
+    `<h1>${label}</h1>` + (section === "usage" ? usageHtml(lang) :
+      section === "projects" ? projectsHtml(lang, access, reviews, setup, features, active) :
       (active ? `<p class="context-project"><strong class="active-project">${t.activeProject}</strong> ${h(active.name)} <code>${h(active.id)}</code></p>` : "") +
       `<div id="watches">
         <section id="notebook" hidden></section>
@@ -180,6 +184,7 @@ ${setup && (section === "projects" || createProject) ? '<script src="/workspace/
 ${hasWork || section === "projects" ? '<script src="/workspace/security.js" defer></script>' : ""}
 ${reviews.size ? '<script src="/workspace/adoption.js" defer></script>' : ""}
 ${hasWork ? '<script src="/workspace/work.js" defer></script>' : ""}
+${section === "usage" ? '<script src="/workspace/usage.js" defer></script>' : ""}
 ${section === "context" ? '<script src="/workspace/watches.js" defer></script>' : ""}
 ${section === "projects" && access.memberships.length ? '<script src="/workspace/projects.js" defer></script>' : ""}
 </head>
@@ -199,7 +204,7 @@ ${section === "projects" && access.memberships.length ? '<script src="/workspace
 </div></header>
 <div class="wrap layout">
   <nav aria-label="${t.title}"><div class="caption">${t.title}</div>
-    ${sections.map(s => `<a href="${link(s)}"${section === s ? ' aria-current="page"' : ""}>${icon(s)}${t[s][0]}</a>`).join("\n    ")}
+    ${visible.map(s => `<a href="${link(s)}"${section === s ? ' aria-current="page"' : ""}>${icon(s)}${t[s][0]}</a>`).join("\n    ")}
   </nav>
   <main id="content" tabindex="-1">
     ${preferencesUnavailable || ignored ? `<p class="settings-warning" role="status">${preferencesUnavailable ? labels.unavailable : labels.ignored}</p>` : ""}
@@ -282,6 +287,7 @@ ${NOTEBOOK_ASK_CSS}
 ${FEATURE_CSS}
 ${REHEARSAL_CSS}
 ${SETUP_CSS}
+${USAGE_CSS}
 @media (max-width:48rem) {
   .layout { grid-template-columns:minmax(0,1fr) }
   nav { display:flex; flex-wrap:wrap; gap:.5rem }

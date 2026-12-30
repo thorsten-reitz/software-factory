@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { usageEvidence } from "./usage-evidence.ts";
 import { randomUUID } from "node:crypto";
 import { writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -222,6 +223,10 @@ test("#301 AC-1/2/3 funded Ask posts only screened bytes and refuses forged edit
   await worker().tick();
   assert.equal(inbox().current?.saved?.value.status, "ready");
   assert.equal(posts.length, 2);
+  const { rows } = usageEvidence(cfg);
+  assert.equal(rows.length, 2);
+  assert.ok(rows.every(r => r.operation === "ask" && r.payer === "project" &&
+    r.revision === model.catalogue.revision && r.units && !r.charge));
   const history = inspectHistory(cfg, fingerprint(policyWorkItem(repo, "issue", item.number)), Date.now());
   assert.equal(history.status, "verified");
   assert.deepEqual(history.rows.filter(r => r.kind === "dispatch" && r.operation === "model").map(r => r.payload),

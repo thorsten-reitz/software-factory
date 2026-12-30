@@ -89,11 +89,9 @@ function byId<T>(cfg: Config, id: string) {
   return { read, append, slots, limit, updatedAt: () => latest().at };
 }
 
-// Operator status only. Count each witnessed session head once, including
-// removed deployments. Do not expose any of its author, content or account.
+// Assistant process only. Both projections include withdrawn deployments.
 // Failure to verify a head makes the report unavailable, never a zero total.
-export function installedUsage(cfg: Config) {
-  const totals = new Map<string, { model: string; input: number; output: number; unknown: number }>();
+export function* attributedSessions(cfg: Config) {
   const root = join(cfg.dataDir, "workbench-sessions");
   const ids = new Set(directory(root) ? readdirSync(root) : []);
   const { pruned } = verifyCheckpoints(cfg, service, ids);
@@ -109,6 +107,14 @@ export function installedUsage(cfg: Config) {
     const state = byId<State>(cfg, id).read()?.value;
     if (!state?.attribution || !state?.session?.session) continue;
     check(id === fingerprint([service, sessionKey(state.session.session)]));
+    yield state;
+  }
+}
+
+// Operator status only. Do not expose any author, content or account.
+export function installedUsage(cfg: Config) {
+  const totals = new Map<string, { model: string; input: number; output: number; unknown: number }>();
+  for (const state of attributedSessions(cfg)) {
     const model = state.session.model;
     const row = totals.get(model) ?? { model, input: 0, output: 0, unknown: 0 };
     for (const step of state.steps) {

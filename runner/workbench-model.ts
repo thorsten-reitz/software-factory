@@ -12,7 +12,12 @@ import type { workbenchSources } from "./workbench-sources.ts";
 
 export type ModelTool = "search" | "read";
 type Proposal = { name: "search"; query: string } | { name: "read"; resource: string };
-export type ModelResult = { text: string; proposal?: Proposal; usage?: { input?: number; output?: number } };
+// Token limits and operator totals use all input. Cache counters, when
+// reported, describe subsets of that total and must never be added again.
+export type ModelResult = {
+  text: string; proposal?: Proposal;
+  usage?: { input?: number; output?: number; cacheRead?: number; cacheWrite?: number };
+};
 export type ModelLimits = { maxRequestBytes: number; maxResponseBytes: number; maxOutputTokens: number; timeoutMs: number };
 type Failure = ModelRejection | "incomplete" | "spending";
 type Completed = { type: "completed"; result: ModelResult; receipt: string; providerRef?: string };
