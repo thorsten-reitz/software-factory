@@ -111,11 +111,15 @@ function tab(initial = "https://factory.example.org/workspace", saved: unknown =
   const urls: string[] = [];
   const decisions: RequestInit[] = [];
   const scenarios: RequestInit[] = [];
+  const specialists: RequestInit[] = [];
   const documents: RequestInit[] = [];
   const fetch = (url: string, init: RequestInit = {}) => {
     urls.push(url);
     if (url === "/workspace/session") return Promise.resolve(Response.json(identity));
-    if (url.startsWith("/workspace/scenario?")) {
+    if (url.startsWith("/workspace/specialists?")) {
+      assert.match(url, /^\/workspace\/specialists\?revision=v1&ref=[a-zA-Z0-9_-]+&finding=[a-f0-9]{64}$/);
+      specialists.push(init);
+    } else if (url.startsWith("/workspace/scenario?")) {
       assert.match(url, /^\/workspace\/scenario\?revision=v1&ref=[a-zA-Z0-9_-]+&finding=[a-f0-9]{64}$/);
       scenarios.push(init);
     } else if (url.startsWith("/workspace/perspectives?")) {
@@ -147,7 +151,7 @@ function tab(initial = "https://factory.example.org/workspace", saved: unknown =
   );
   return {
     get, requests, urls, history, location, projects, decisions, copied: () => clipboard, state: () => ({ active, y, restarts }),
-    back: history.back, preferenceCalls, documents, assigned, scenarios,
+    back: history.back, preferenceCalls, documents, assigned, scenarios, specialists,
     follow(link: Node) {
       const event = new Event("click", {cancelable:true});
       Object.defineProperty(event, "target", { value:link });
@@ -421,6 +425,72 @@ test("#215 a scoped review reloads after an interrupted save and clears the find
   assert.equal(panel.querySelectorAll("a").length,0);
   assert.equal(w.decisions.length,0);
   assert.equal(w.urls.filter(s => s.startsWith("/workspace/perspectives?")).length,5);
+});
+
+test("#218 keep a draft through refresh and reconcile an interrupted request with the authorised timeline",async t => {
+  let now = Date.now();
+  t.mock.method(Date,"now",() => now);
+  const finding = "9".repeat(64), perspective = "ui-ux", head = "a".repeat(40), base = "b".repeat(40);
+  const url = "https://factory.example.org/workspace?item=" + b.ref + "#review/specialists/" + finding;
+  const w = tab(url), panel = w.get("detail");
+  const control = (id:string) => panel.querySelectorAll("[data-action]").find(n => n.dataset.action === "specialist-" + id)!;
+  const item = { ...first,type:"pr",url:"https://github.com/org/shared/pull/8",sourceRevision:head };
+  const topic = { perspective,required:false,state:"optional",policyRevision:"rule",reviewers:["bob"],
+    canRequest:true,canAssess:false,evidence:["tests"],due:[],events:[] };
+  const show = (version:string,changes = {}) => w.show([],{selection:{...selection,item,source:"github",review:{
+    head,base,state:"available",applicability:[],preferences:{selected:[perspective],dismissed:[]},
+    findings:[{ id:finding,base,head,perspectives:[perspective],accounts:[{phase:"build",change:"New field"}] }],
+    specialists:{ finding,version,token:"csrf",topics:[{...topic,...changes}] }
+  }}});
+  const enter = (name:string,value:string) => {
+    const field = control(name);
+    field.value = value;
+    field.fire(name === "kind" ? "change" : "input");
+  };
+  const posts = () => w.specialists.filter(r => r.method === "POST");
+  const refresh = () => { now += 300_000; w.event("validated"); };
+  const retry = () => panel.querySelectorAll("button").find(n => n.textContent === "Try again")!.fire("click");
+  const submit = () => panel.querySelector("form").fire("submit");
+  const text = "Can a keyboard user reach this field?";
+  await show("v1");
+  enter("kind","investigate");
+  enter("to","bob");
+  enter("text",text);
+  refresh();
+  await show("v1");
+  assert.equal(control("text").value,text);
+  assert.doesNotMatch(JSON.stringify(w.history.state),/keyboard user|bob|csrf/);
+  submit();
+  submit();
+  const action = {version:"v1",perspective,kind:"investigate",to:"bob",text};
+  assert.equal(posts().length,1);
+  assert.deepEqual(JSON.parse(String(posts()[0].body)),action);
+  await w.fail(503);
+  retry();
+  await show("v1");
+  assert.equal(posts().length,1);
+  submit();
+  assert.equal(posts()[1].body,posts()[0].body);
+  await w.fail(503);
+  retry();
+  const saved = { ...action,actor:"alice",status:"open",at:now,id:"saved" };
+  await show("v2",{events:[saved]});
+  assert.ok(panel.querySelector(".specialist-event"));
+  assert.equal(panel.querySelector("textarea"),undefined);
+  assert.equal(posts().length,2);
+  enter("kind","advice");
+  enter("to","bob");
+  enter("text","Ask for clarification.");
+  submit();
+  await w.fail(412);
+  await show("v3");
+  assert.equal(control("text").value,"Ask for clarification.");
+  assert.ok(panel.querySelector(".pv-caution"));
+  refresh();
+  await show("v4",{reviewers:[]});
+  assert.equal(panel.querySelector("textarea"),undefined);
+  assert.equal(posts().length,3);
+  assert.equal(w.copied(),"");
 });
 
 test("#216 refresh and interrupted saves reconcile the note only for this exact scenario",async t => {

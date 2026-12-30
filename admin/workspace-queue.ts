@@ -5,7 +5,8 @@ import { registeredPr } from "./workspace-evidence.ts";
 import { readPrEvidence, type PrEvidence, type PrLocator } from "../runner/pr-evidence.ts";
 import type { PrSource } from "../runner/pr-source.ts";
 import type { ReviewHost } from "../runner/review-findings.ts";
-import { scopedReviewSummary } from "../runner/review-summary.ts";
+import { reviewSummary, scopedReviewContext } from "../runner/review-summary.ts";
+import { fingerprint } from "../runner/security-action-storage.ts";
 import type { ReviewProvider, ReviewListing } from "../runner/action-reviews.ts";
 import { reviewRow } from "./workspace-review.ts";
 import { redact } from "../runner/jobfiles.ts";
@@ -36,6 +37,7 @@ export type QueueSources = {
   reviewReports?(repo: string, number: number): ReviewHost | undefined;
   scenarios?(repo:string, pr:number): import("../runner/review-scenario.ts").ScenarioHost | undefined;
   measurements?(repo:string, pr:number): import("../runner/review-measurements.ts").MeasurementHost | undefined;
+  specialists?(repo:string, pr:number): import("../runner/review-assessments.ts").SpecialistHost | undefined;
   scenarioPreview?(repo:string, pr:number): import("../runner/review-preview.ts").PreviewHost | undefined;
   // Capability metadata only. No credentials, receivers or agent controls.
   assistance?: import("../runner/workbench-routing.ts").AssistantCatalogue;
@@ -73,6 +75,7 @@ type Actor = "you" | "team" | "reviewer" | "factory" | "ci" | "other" | "operato
 type Group = "decisions" | "waiting" | "delegated" | "drafts";
 type Assignment = "mine" | "others" | "team" | "unassigned" | "unknown";
 export type WorkItem = {
+  specialist?:boolean;
   baseRevision?: string;
   evidence?: PrEvidence;
   contexts: Context[]; sourceRevision: string | null; approval?: ReviewListing["kind"];
@@ -85,20 +88,30 @@ export type WorkItem = {
 
 // A historical bookmark is a locator only. Repeat the same scoped read
 // as for a live PR, including the separate retained-record grant.
-export function scopedPrEvidence(cfg: Config, sources: QueueSources, login: string, target: PrLocator) {
+export function scopedPrEvidence(cfg: Config, sources: QueueSources, login: string, target: PrLocator,onDue?:()=>void) {
   const source = sources.prEvidence ? sources.prEvidence(target.repo,target.pr) : registeredPr(cfg,target.repo,target.pr);
   if (!source || source.load().dataDir !== cfg.dataDir) return;
   const evidence = readPrEvidence(source,login,target);
   if (!evidence || evidence.route === "legacy" || !sources.reviewReports) return evidence;
   let impacts: PrEvidence["impacts"];
+  let due = false;
   try {
     const host = sources.reviewReports(target.repo,target.pr);
-    if (host) impacts = scopedReviewSummary(source,host,login,target,evidence);
+    const context = host && scopedReviewContext(source,host,login,target,evidence);
+    if (context) {
+      impacts = reviewSummary(context.view);
+      if (onDue && impacts && !evidence.restricted) {
+        const reviews = sources.specialists?.(target.repo,target.pr)?.read(login,context.scope);
+        due = !!reviews && reviews.digest === fingerprint(context.view) &&
+          reviews.overview.some(r => r.topics.some(t => t.due));
+      }
+    }
   } catch { /* An unavailable optional report cannot change the original checks. */ }
   // The optional reader can race a push or loss of the original PR grant.
   const latest = readPrEvidence(source,login,target);
   if (!latest || !impacts || latest.base !== impacts.base || latest.head !== impacts.head ||
       latest.project !== evidence.project || latest.issue !== evidence.issue || latest.route !== evidence.route) return latest;
+  if (due && fingerprint(latest) === fingerprint(evidence)) onDue?.();
   return { ...latest, impacts };
 }
 
@@ -127,7 +140,7 @@ export async function collectWork(cfg: Config, member: Member, sources: QueueSou
     catch { incomplete = true; }
   }
   const draftTarget = reachable(sources.destinations ?? {}, "draft", "draft");
-  const evidence = (login: string, target: PrLocator) => scopedPrEvidence(cfg,sources,login,target);
+  const evidence = (login: string, target: PrLocator,onDue?:()=>void) => scopedPrEvidence(cfg,sources,login,target,onDue);
   return { facts, incomplete: incomplete || !!read.incomplete, drafts, draftsAvailable: !!sources.drafts, draftTarget,
     ...((sources.prEvidence || cfg.checkEvidence) && { evidence }),
     reviews: sources.reviews };
@@ -219,6 +232,7 @@ export function projectWork(member: Member, canAnswer: (repo: Repository) => boo
     // A review label can persist while a factory branch is being updated.
     // Keep that job (or a hold) instead of offering a premature PR review.
     const reviews = new Set<number>();
+    const specialists = new Set<number>();
     const evidence = new Map<number, PrEvidence>();
     for (const pr of facts) {
       if (!pr.factoryIssue || pr.type !== "pr") continue;
@@ -226,7 +240,7 @@ export function projectWork(member: Member, canAnswer: (repo: Repository) => boo
       if (pr.sourceId && pr.sourceRevision && !pr.terminal && inputs.evidence) {
         try {
           const view = inputs.evidence(login, { repo, revision, project, issue: pr.factoryIssue, issueId: issue?.sourceId,
-            pr: pr.number, sourceId: pr.sourceId, head: pr.sourceRevision });
+            pr: pr.number, sourceId: pr.sourceId, head: pr.sourceRevision },detail ? undefined : () => specialists.add(pr.number));
           if (view && scope.projects.includes(view.project)) evidence.set(pr.number, view);
         } catch { incomplete = true; }
       }
@@ -263,6 +277,9 @@ export function projectWork(member: Member, canAnswer: (repo: Repository) => boo
         if (issue) signal.since = time(issue.since);
       }
       const key = repo + "/" + f.type + "/" + f.number;
+      const specialist = view && scope.answer && specialists.has(f.number) && !pending && !f.draft &&
+        !f.hold && !f.run && (!f.baseRevision || f.baseRevision === view.base);
+      if (specialist) signal = { group:"decisions",reason:"review",actor:"you",since:signal.since };
       const prior = rows.get(key);
       if (prior && rank[prior.group] <= rank[signal.group]) continue;
       const fallback = repo + "#" + f.number;
@@ -273,6 +290,7 @@ export function projectWork(member: Member, canAnswer: (repo: Repository) => boo
       const projects = view ? [view.project] : scope.projects;
       rows.set(key, {
         key, projects, repo, type: f.type, number: f.number, stage, ...(view && { evidence: view }),
+        ...(specialist && { specialist:true }),
         contexts: linksFor(projects, repo, f.type, f.number, f.sourceId), sourceRevision: f.sourceRevision ?? null,
         ...(f.type === "pr" && f.baseRevision && { baseRevision:f.baseRevision }),
         title: hidden ? fallback : safeTitle(f.title, fallback), ...signal, assignment,

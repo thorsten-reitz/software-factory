@@ -9,7 +9,9 @@ export const NAVIGATION_JS = `
   const inWorkbench = () => new URL(location.href).hash === "#workbench";
   const scenarioId = () => /^#review\\/scenario\\/([a-f0-9]{64})$/.exec(new URL(location.href).hash)?.[1];
   const measurementIds = () => /^#review[/]measurements[/]([a-f0-9]{64})(?:[/]([a-f0-9]{64}))?$/.exec(new URL(location.href).hash);
-  const inPerspectives = () => !!scenarioId() || !!measurementIds() || /^#review(?:\\/(?:checks|[a-f0-9]{64}))?$/.test(new URL(location.href).hash);
+  const specialistId = () => /^#review[/]specialists[/]([a-f0-9]{64})$/.exec(new URL(location.href).hash)?.[1];
+  const inPerspectives = () => !!scenarioId() || !!measurementIds() || !!specialistId() ||
+    /^#review(?:\\/(?:checks|[a-f0-9]{64}))?$/.test(new URL(location.href).hash);
   const rows = () => [...results.querySelectorAll("li[data-key]")];
   let itemRef, pending, focusHeading, selectedProject, activeProject;
 
@@ -88,6 +90,7 @@ export const NAVIGATION_JS = `
   }
   function route() {
     if (!leaveScenario()) return;
+    if (!leaveSpecialist()) return;
     const leavingItem = itemRef != null;
     const refs = new URL(location.href).searchParams.getAll("item");
     const next = refs.length > 1 ? "" : refs[0] ?? null;
@@ -139,6 +142,7 @@ export const NAVIGATION_JS = `
       // or settings in the URL or the history stack.
       const parts = id?.split("/");
       const returnTo = parts?.[0] === "measurements" ? (parts[2] ? "original-" + parts[2] : "measurements-" + parts[1]) :
+        parts?.[0] === "specialists" ? "specialists-" + parts[1] :
         id?.startsWith("scenario/") ? "scenario-" + id.slice(9) :
         id ? id === "checks" ? id : "finding-" + id : "perspectives";
       history.replaceState({...history.state, scope, returnTo}, "");
@@ -166,6 +170,7 @@ export const NAVIGATION_JS = `
     workbench:id => navigate(id, false, true)};
   function detailMessage(message, retry) {
     if (!retry) scenarioDraft = undefined;
+    if (!retry) specialistDraft = undefined;
     if (!retry && history.state?.position) history.replaceState(null, "");
     if (retry) suspendWorkbench();
     else clearWorkbench();

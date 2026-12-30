@@ -61,6 +61,13 @@ export const PERSPECTIVE_FINDINGS = String.raw`
       fact(box,risk,unique("uncertainty"));
       const actions = line();
       actions.classList.add("pv-foot");
+      const topics = specialistTopics(row);
+      if (topics) {
+        for (const topic of topics) box.append(note([names[topic.perspective],specialistState[topic.state],
+          topic.due && say("Waiting for you","Du bist gefragt")].filter(Boolean).join(" · ")));
+        actions.append(button(say("Specialist review","Fachprüfung"),"specialists-" + row.id,
+          () => controls.perspectives("specialists/" + row.id),topics.some(t => t.due) ? "primary" : ""));
+      }
       const guided = review.guided && !row.stale &&
         row.perspectives.some(id => id === "ui-ux" || id === "product-delivery-domain") &&
         accounts.some(a => a.phase === "acceptance" && a.examples.length && a.criteria.length &&
