@@ -129,7 +129,8 @@ export const DETAIL_JS = `
       relation: { blocks: "Blocks", blockedBy: "Blocked by", issue: "Related issue", pr: "Related pull request" },
     };
     const tools = el("div", null, "item-tools");
-    const label = reviewing ? new URL(location.href).hash === "#review"
+    const label = reviewing && measurementIds()?.[2] ? (lang === "de" ? "Zurück zum Vergleich" : "Back to comparison") :
+      reviewing ? new URL(location.href).hash === "#review"
       ? lang === "de" ? "Zurück zum Pull Request" : "Back to pull request"
       : lang === "de" ? "Zurück zur Prüfung" : "Back to review"
       : editing ? d.details : d.back;

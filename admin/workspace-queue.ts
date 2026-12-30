@@ -34,6 +34,7 @@ export type QueueSources = {
   prEvidence?(repo: string, number: number): PrSource | undefined;
   reviewReports?(repo: string, number: number): ReviewHost | undefined;
   scenarios?(repo:string, pr:number): import("../runner/review-scenario.ts").ScenarioHost | undefined;
+  measurements?(repo:string, pr:number): import("../runner/review-measurements.ts").MeasurementHost | undefined;
   scenarioPreview?(repo:string, pr:number): import("../runner/review-preview.ts").PreviewHost | undefined;
   // Capability metadata only. No credentials, receivers or agent controls.
   assistance?: import("../runner/workbench-routing.ts").AssistantCatalogue;
