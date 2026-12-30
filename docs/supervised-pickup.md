@@ -4,6 +4,8 @@
 
 ## Host contract
 
+For a [reviewed contributor-device handover](local-claude-code.md), offer the local route before scheduling a factory attempt. Both routes share one witnessed queue. A local claim blocks pickup until a verified return or acknowledged stop. The first local claim requires a v3-capable queue reader.
+
 Follow the [repository activation and drain procedure](supervised-operations.md) before accepting work. The worker registration names the reviewed installation capability. The worker revision still identifies the exact phase profile. A missing, disabled or incompatible registration holds the attempt.
 
 1. Supply a trusted [pickup host](../runner/pickup-scope.ts) for each reviewed item. Resolve the original receiver, actor, immutable default-branch specification, current permissions across linked projects, approvals and policy through #242. The [engineering origin](engineering-evidence.md) must still match the observed repository and issue identities, installation and retained receipt. The host independently inspects the open issue, label and dependencies. Its reviewed phase decision binds the handover, policy, dependency digest, worker revision, expiry and any predecessor. Keep these inputs private to the host.

@@ -195,6 +195,7 @@ await import("./workspace-perspective-api-tests.ts");
 await import("./workspace-observations-tests.ts");
 await import("./workspace-scenario-api-tests.ts");
 await import("./workspace-usage-view-tests.ts");
+await import("./workspace-local-view-tests.ts");
 const { resetReleaseCache } = await import("./health.ts");
 const {
   addRepoLabels, attachableFrom, codeownersCovers, knownOwners, operatingMode, plannedHere, repoCommand, resetRepoCaches, setupCheck,

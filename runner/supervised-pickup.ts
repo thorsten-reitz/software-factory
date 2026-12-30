@@ -23,7 +23,7 @@ import { pullRevision } from "./publication-effects.ts";
 import { publicationStore } from "./publication-store.ts";
 import { fingerprint } from "./security-action-storage.ts";
 import { reportStatus, reportStore } from "./supervised-report-store.ts";
-import { queue, queueKey, type Job, type Outcome } from "./supervised-queue.ts";
+import { outstanding, queue, queueKey, type Job, type Outcome } from "./supervised-queue.ts";
 import { executionEffects, observing } from "./supervised-reconciliation.ts";
 import { supervisionMode } from "./supervised-activation.ts";
 import { sessionStore } from "./workbench-session-store.ts";
@@ -122,6 +122,7 @@ function pause(cfg: Config, job: Job, observeOnly = false): Reason | undefined {
 }
 
 function admission(host: PickupHost, s: Selected, q: ReturnType<typeof queue>, running = false): Reason | undefined {
+  if (q.claimed(s.origin.handover)) return "paused";
   if (restoring(s.cfg)) return "paused";
   const plan = host.handover.resolve();
   if (!plan || plan.ref.repo !== s.origin.issue.repo || plan.ref.repoId !== s.origin.issue.repoId) return "stale";
@@ -143,6 +144,7 @@ function intake(host: PickupHost, signal: Signal, stopped?: ReadonlySet<string>)
     if (!s) return "unbound";
     const { cfg, origin, decision } = s;
     const q = queue(cfg), prior = q.latest(origin.handover);
+    if (q.claimed(origin.handover)) return "paused";
     if (restoring(cfg)) return "paused";
     const target = containerName(origin.issue.repo, origin.issue.number);
     const cancelled = s.reason === "stopped" || stopped?.has(target) || stopRequests(cfg).has(target);
@@ -306,6 +308,12 @@ export function stopPickups(cfg: Config, stops: ReadonlyMap<string, unknown>, pe
     }
   }
   let changed = false;
+  for (const claim of q.local) {
+    if (outstanding(claim) && !claim.revoked && stops.has(containerName(claim.repo, claim.issue))) {
+      claim.revoked = { reason: "stop", at: Date.now() };
+      changed = true;
+    }
+  }
   for (const job of q.jobs) {
     if (!job.confirmed && !job.stopped && stops.has(name(job))) {
       if (executionEffects(cfg, job.execution).uncertain) {

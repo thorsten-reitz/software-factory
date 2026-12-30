@@ -9,7 +9,7 @@ import { handoverInventory } from "./handover-store.ts";
 import { GITHUB_LOGIN, type IssueState } from "./issues.ts";
 import { fingerprint } from "./security-action-storage.ts";
 import { installation, type Registry } from "./supervised-activation.ts";
-import { queue, type Mode } from "./supervised-queue.ts";
+import { outstanding, queue, type Mode } from "./supervised-queue.ts";
 import { executionEffects } from "./supervised-reconciliation.ts";
 import { assistanceStatus, engineeringStatus, type AssistantCatalogue } from "./workbench-routing.ts";
 
@@ -42,12 +42,14 @@ function plan(host: OperationsHost, repo: string, mode: Mode) {
       lstatSync(join(cfg.dataDir, ".activation"), { throwIfNoEntry: false })) return;
   const q = queue(cfg), previous = q.route(repo), current = previous?.mode ?? "disabled";
   const jobs = q.jobs.filter(j => j.origin.issue.repo === repo);
+  const local = q.local.filter(c => c.repo === repo && outstanding(c)).length;
   const effects = jobs.map(j => executionEffects(cfg, j.execution));
   const { binding: reservations, reserved, unresolved } = handoverInventory(cfg, repo);
   const pending = jobs.filter(j => !j.stopped && !j.confirmed);
   const limits = pending.map(({ execution: { session } }) =>
     [registration(cfg, sessionKey(session)), sessionLimited(cfg, session)]);
   const work = {
+    ...(local && { local }),
     reserved, unresolved, queued: pending.filter(j => !j.started && !j.owner).length,
     claimed: pending.filter(j => !j.started && j.owner).length, running: pending.filter(j => j.started).length,
     stopped: jobs.filter(j => j.stopped).length, confirmed: jobs.filter(j => j.confirmed).length,
@@ -62,13 +64,13 @@ function plan(host: OperationsHost, repo: string, mode: Mode) {
   const candidate = active?.registered;
   const actor = fingerprint(host.actor.toLowerCase());
   const view = { repo, current, mode, work, existing, legacy, assistance,
-    sessions: "preserve" as const, recovery: work.uncertain || unresolved ? "reconcile" : work.running ? "drain" : "none",
+    sessions: "preserve" as const, recovery: work.uncertain || unresolved ? "reconcile" : work.running || local ? "drain" : "none",
     ...(candidate && { deployment: candidate.deployment, target: candidate.target, repoId: candidate.repoId,
       projects: candidate.projects, policies: active!.policies, images: candidate.images.installed,
       capabilities: Object.keys(candidate.capabilities).sort(), credentialExpiry: candidate.credentials.expiresAt,
       registration: active!.binding }) };
   const blocked = current === mode || (mode === "draining" && current !== "enabled") ? "transition" :
-    mode === "disabled" && (current !== "draining" || work.running || unresolved || work.uncertain) ? "drain" :
+    mode === "disabled" && (current !== "draining" || work.running || local || unresolved || work.uncertain) ? "drain" :
     mode === "enabled" && (!active || isPaused(cfg, repo) || unresolved || work.uncertain ||
       previous && (previous.repoId !== candidate!.repoId || pending.length && previous.binding !== active.binding)) ?
       "eligibility" : undefined;

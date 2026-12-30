@@ -13,6 +13,8 @@ import { registeredSession } from "./agent-limits.ts";
 import type { Config } from "./config.ts";
 import { effectLedger } from "./execution-effects.ts";
 import { getState, setState } from "./issues.ts";
+import { localFixture } from "./local-handover-fixture.ts";
+import { localRequests } from "./local-inbox.ts";
 import { fingerprint } from "./security-action-storage.ts";
 import { ra, rc } from "./security-adoption-fixture.ts";
 import { digest } from "./security-manifest.ts";
@@ -21,6 +23,7 @@ import { captureSupervisedBackup, restoreSupervisedBackup } from "./supervised-b
 import { previewSupervision } from "./supervised-operations.ts";
 import { claimPickup, completePickup, pickupView, signalPickup, startPickup } from "./supervised-pickup.ts";
 import { pickupFixture } from "./supervised-pickup-fixture.ts";
+import { queue } from "./supervised-queue.ts";
 
 const rsa = generateKeyPairSync("rsa", { modulusLength: 3072 }), ed = generateKeyPairSync("ed25519");
 const writeKeys = { recipient: Buffer.from(rsa.publicKey.export({ format: "pem", type: "spki" })),
@@ -44,6 +47,25 @@ function recovery(t: TestContext, cfg: Config) {
   const restored = { ...cfg, dataDir: join(stage, "data") };
   return { stage, pins, registry, host, capture, restore, restored };
 }
+
+test("#306 a private restore retains the local owner, receipt and exclusive reservation behind the activation fence", async t => {
+  const { cfg, handle, local } = await localFixture(t);
+  const response = await handle(new Request("https://factory.example.org/workspace/local", {
+    headers: { "x-forwarded-user": "owner" },
+  }));
+  const { id, confirmation } = (await response.json()).items[0];
+  const requestId = randomUUID();
+  assert.ok(localRequests.enqueue(cfg, "owner", { id, confirmation, action: "claim", requestId }));
+  local.tick();
+  const { capture, restore, restored } = recovery(t, cfg);
+  const copy = capture();
+  assert.equal(restore(copy).status, "held");
+  const q = queue(restored);
+  assert.ok(q.claimed(id));
+  assert.equal(q.local[0].actor, "owner");
+  assert.equal(q.local[0].changes[0].requestId, requestId);
+  assert.equal(q.save(), false);
+});
 
 test("#251 restore the same private OFF recovery point twice without reusing a lease or dispatch", async t => {
   const f = await pickupFixture(t);

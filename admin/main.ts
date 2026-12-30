@@ -60,6 +60,8 @@ import { WORK_JS } from "./workspace-work.ts";
 import { preferenceRequest, preferenceState } from "./workspace-preference-api.ts";
 import { PREFERENCES_JS } from "./workspace-preference-view.ts";
 import { USAGE_JS } from "./workspace-usage-view.ts";
+import { LOCAL_JS } from "./workspace-local-view.ts";
+import { localRequest } from "./workspace-local-api.ts";
 import { usageRequest } from "./workspace-usage-api.ts";
 import { workspaceQuery } from "./workspace-scope.ts";
 import { WORKSPACE_CSS, deniedHtml, workspaceHtml } from "./workspace.ts";
@@ -886,6 +888,10 @@ export function createHandler(getConfig: (strict?: boolean) => Config, github = 
       const out = await adoptionRequest(() => getConfig(true), req, url.searchParams, adminSecret, adoptionOptions);
       return json(out.status, out.body);
     }
+    if (url.pathname === "/workspace/local") {
+      const out = await localRequest(() => getConfig(true), req, adminSecret, queue?.local);
+      return json(out.status, out.body);
+    }
     if (url.pathname === "/workspace/usage") {
       const out = await usageRequest(() => getConfig(true), req, queue?.usage);
       return json(out.status, out.body);
@@ -898,7 +904,7 @@ export function createHandler(getConfig: (strict?: boolean) => Config, github = 
     }
     const home = req.method === "GET" && url.pathname === "/";
     const workspace = req.method === "GET" && ["/workspace", "/workspace/session", "/workspace/session.js", "/workspace/watches.js", "/workspace/setup.js",
-      "/workspace/features.js", "/workspace/rehearsals.js", "/workspace/usage.js",
+      "/workspace/features.js", "/workspace/rehearsals.js", "/workspace/usage.js", "/workspace/local.js",
       "/workspace/projects.js", "/workspace/adoption.js", "/workspace/security.js", "/workspace/work.js", "/workspace/preferences.js", "/workspace/style.css"].includes(url.pathname);
     const asked = url.searchParams.get("lang");
     let cfg: Config;
@@ -936,11 +942,12 @@ export function createHandler(getConfig: (strict?: boolean) => Config, github = 
           const access = setupAccess(cfg, active.login);
           const html = workspaceHtml(active.login, !!login, url.searchParams, active, id => preferenceState(cfg, active, id), managed,
             !!access, access?.scopes.some(s => !access.map.projects.some(p => p.id === s.id)) ?? false,
-            [...new Set(targets(cfg,active.login).map(t => t.project))], rehearsalEnabled(cfg));
+            [...new Set(targets(cfg,active.login).map(t => t.project))], rehearsalEnabled(cfg), !!queue?.local);
           return text(200, html, "text/html");
         }
         case "/workspace/preferences.js": return text(200, PREFERENCES_JS, "text/javascript");
         case "/workspace/usage.js": return text(200, USAGE_JS, "text/javascript");
+        case "/workspace/local.js": return text(200, LOCAL_JS, "text/javascript");
         case "/workspace/session": return json(200, { login: member.login, operator: !!login, revision: member.revision });
         case "/workspace/session.js": return text(200, SESSION_JS, "text/javascript");
         case "/workspace/features.js": return text(200, FEATURE_JS, "text/javascript");
