@@ -1,11 +1,13 @@
 import { perspectives } from "../runner/review-contract.ts";
 import { PERSPECTIVE_FINDINGS } from "./workspace-perspective-findings.ts";
 import { MEASUREMENT_CSS, MEASUREMENT_JS } from "./workspace-measurement-view.ts";
+import { SPECIALIST_CSS, SPECIALIST_DRAFT, SPECIALIST_JS } from "./workspace-specialist-view.ts";
 import { SCENARIO_CSS, SCENARIO_JS, SCENARIO_DRAFT } from "./workspace-scenario-view.ts";
 
 export const PERSPECTIVE_CSS = `
 ${SCENARIO_CSS}
 ${MEASUREMENT_CSS}
+${SPECIALIST_CSS}
 #work-detail.perspectives { width:min(100%,79rem); container-type:inline-size }
 .item-tools button[data-action=perspectives],.perspective-view button.primary { background:var(--accent); color:var(--accentFg) }
 .item-tools button[data-action=perspectives]:hover,.perspective-view button.primary:hover { text-decoration:underline }
@@ -56,6 +58,7 @@ ${MEASUREMENT_CSS}
 
 export const PERSPECTIVE_JS = `
   ${SCENARIO_DRAFT}
+  ${SPECIALIST_DRAFT}
   function renderPerspectives(root, selection, tools, result, proof, controls) {
     const { item, project, review } = selection;
     const prefs = review.preferences, selected = prefs.selected, x = prLabels[lang];
@@ -144,7 +147,13 @@ export const PERSPECTIVE_JS = `
     if (messages[review.state]) context.append(el("p",messages[review.state],"pv-caution"));
     if (review.state === "unavailable") context.append(button(t.retry,"retry-review",() => load()));
     if (review.state !== "available" || !intent.length || !changes.length) context.append(link(t.source,item.url));
-    if (drill !== "scenario" && drill !== "measurements") card.append(context);
+    if (!["scenario","measurements","specialists"].includes(drill)) card.append(context);
+    const specialistTopics = row => review.specialistOverview?.find(r => r.finding === row.id)?.topics;
+    const specialistState = {
+      optional:say("Optional","Freiwillig"),confirmed:say("Assessment confirmed","Einschätzung bestätigt"),
+      outstanding:say("Assessment outstanding","Einschätzung ausstehend"),disputed:say("Concerns raised","Bedenken geäußert"),
+      unavailable:say("Assessment unavailable","Einschätzung nicht verfügbar")
+    };
 
     async function save(field,value,focus) {
       if (card.dataset.busy || !card.isConnected || sessionGuard.closed) return;
@@ -227,11 +236,16 @@ export const PERSPECTIVE_JS = `
           () => save("dismissed",updated,(dismissed ? "dismiss-" : "restore-") + id),"text"));
       }
       panel.append(option);
-      if (status === "required") {
+      if (status === "required" && drill !== "specialists") {
         const required = el("section",null,"perspective-required");
         required.append(el("strong",statuses.required + " · " + name),el("p",why));
         if (rule.policyRevision) required.append(note(say("Policy revision","Regelversion") + " · " + rule.policyRevision));
-        required.append(note(say("Specialist decision and eligible reviewer unconfirmed.",
+        const tasks = review.specialistOverview?.flatMap(r => r.topics.filter(t => t.perspective === id && t.required));
+        if (tasks?.length) {
+          const total = tasks.filter(t => t.state === "confirmed").length;
+          required.append(note(say("Monitored only. Confirmed assessments","Nur beobachtet. Bestätigte Einschätzungen") +
+            " · " + total + " / " + tasks.length));
+        } else required.append(note(say("Specialist decision and eligible reviewer unconfirmed.",
           "Fachentscheidung und zuständige prüfende Person sind unbestätigt.")));
         if (!active && !drill) required.append(button(say("Show this perspective","Perspektive einblenden"),
           "show-" + id,() => add(id)));
@@ -248,7 +262,9 @@ export const PERSPECTIVE_JS = `
       () => save("defaults",null,"set-default"),"text"));
     panel.append(actions);
     ${PERSPECTIVE_FINDINGS}
-    if (drill === "measurements") {
+    if (drill === "specialists") {
+      ${SPECIALIST_JS}
+    } else if (drill === "measurements") {
       ${MEASUREMENT_JS}
     } else if (drill === "scenario") {
       ${SCENARIO_JS}
@@ -264,7 +280,8 @@ export const PERSPECTIVE_JS = `
       heading.append(el("h2",say("Decisions to review","Offene Prüffragen")),
         button(filters + " ↓","filters",() => { picker.focus(); picker.scrollIntoView({block:"center"}); },"text"));
       main.append(heading);
-      const matches = row => row.perspectives.some(id => selected.includes(id));
+      const matches = row => row.perspectives.some(id => selected.includes(id)) ||
+        specialistTopics(row)?.some(t => t.required || t.due);
       const rows = current.filter(matches);
       if (!rows.length) main.append(note(current.length ?
         say("No findings match this selection.","Keine Befunde für diese Auswahl.") :

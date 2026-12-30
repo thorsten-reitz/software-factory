@@ -18,6 +18,8 @@ When **Walk through scenario** is available, [compare the captured results and r
 
 For security and engineering findings, [compare dependency advisories, data handling and resource use](review-measurements.md). Check the measurement conditions before treating a difference as an improvement.
 
+Use [Specialist review](specialist-review.md) to ask for advice, investigate an open question or record a human assessment. Required assessments are monitored separately from the checks that enforce a transition.
+
 ## Links and access
 
 Use the existing scoped work link `/workspace?item=<ref>#review`. The fragments `#review/checks` and `#review/<finding-id>` reopen checks or a finding. Returning to the review preserves your selection. Each entry, drill-down and return resolves the current account, work item and source permissions again. A copied link carries neither access nor the sender's preferences.

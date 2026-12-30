@@ -174,8 +174,9 @@ export const WORK_JS = `
     const meta = el("span", null, "work-meta"), context = el("span", null, "work-meta");
     const proof = prProof(item);
     const tone = ["incident","critical","failed"].includes(item.reason) ? "urgent" : item.reason === "question" ? "question" : "";
-    meta.append(el("b", t.reason[item.reason], tone), el("span", t.next + " · " + (proof?.next ?? t.actor[item.actor])),
-      el("span", t[item.assignment]), age(item.since));
+    const reason = item.specialist ? (lang === "de" ? "Fachprüfung" : "Specialist review") : t.reason[item.reason];
+    meta.append(el("b",reason,tone), el("span", t.next + " · " + (item.specialist ? t.actor.you : proof?.next ?? t.actor[item.actor])),
+      el("span", item.specialist ? t.mine : t[item.assignment]), age(item.since));
     context.append(el("code", ref(item)), el("span", item.projects.map(id => projects.get(id)).join(" · ")));
     if (proof) context.append(proof.badge, el("code", proof.e.head.slice(0, 10)));
     button.type = "button";
@@ -189,8 +190,9 @@ export const WORK_JS = `
   }
   function matches(item, query) {
     if (project.value && !item.projects.includes(project.value)) return false;
-    if (assignment.value !== "all" && assignment.value !== item.assignment &&
-        !(assignment.value === "others" && item.assignment === "team")) return false;
+    const assigned = item.specialist ? "mine" : item.assignment;
+    if (assignment.value !== "all" && assignment.value !== assigned &&
+        !(assignment.value === "others" && assigned === "team")) return false;
     if (mine.checked && item.group === "delegated" && !item.delegatedByMe) return false;
     return !query || [ref(item), itemTitle(item), ...item.projects.map(id => projects.get(id))]
       .some(text => text.toLowerCase().includes(query));
@@ -283,12 +285,14 @@ export const WORK_JS = `
       if (showingDetail && inWorkbench()) params.set("workbench", "1");
       const finding = showingDetail && scenarioId();
       if (finding) params.set("finding",finding);
+      const specialist = showingDetail && specialistId();
+      if (specialist) params.set("finding",specialist);
       const measurement = showingDetail && measurementIds();
       if (measurement) {
         params.set("finding",measurement[1]);
         if (measurement[2]) params.set("original",measurement[2]);
       }
-      const endpoint = measurement ? "/workspace/measurements" : finding ? "/workspace/scenario" :
+      const endpoint = specialist ? "/workspace/specialists" : measurement ? "/workspace/measurements" : finding ? "/workspace/scenario" :
         showingDetail && inPerspectives() ? "/workspace/perspectives" : "/workspace/work";
       const res = await fetch(endpoint + "?" + params, {
         cache:"no-store", redirect:"manual", signal:AbortSignal.timeout(30000)
@@ -296,7 +300,7 @@ export const WORK_JS = `
       if (current !== generation) return;
       if (res.status === 409) { clearWorkbench(); purge(); return location.reload(); }
       if (res.type === "opaqueredirect" || [401,403].includes(res.status)) return sessionGuard.restart();
-      if (measurement && res.status === 404) return detailMessage(lang === "de" ?
+      if ((measurement || specialist) && res.status === 404) return detailMessage(lang === "de" ?
         "Dieser Nachweis ist nicht mehr verfügbar. Öffne die aktuelle Prüfung." :
         "This evidence is no longer available. Return to the current review.",false);
       if (showingDetail && res.status === 404) return detailMessage(finding ?

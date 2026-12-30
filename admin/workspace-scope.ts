@@ -392,16 +392,17 @@ export async function workspaceQuery(currentConfig: () => Config, req: Request, 
         }));
     }
     const project = param("project"), repo = param("repo"), revision = param("revision");
-    if (["/workspace/perspectives","/workspace/scenario","/workspace/measurements"].includes(url.pathname)) {
+    if (["/workspace/perspectives","/workspace/scenario","/workspace/measurements","/workspace/specialists"].includes(url.pathname)) {
       const ref = param("ref"), finding = param("finding"), original = param("original");
-      const guided = url.pathname === "/workspace/scenario", comparing = url.pathname === "/workspace/measurements";
-      if (!revision || !ref || comparing && req.method !== "GET" ||
-          (guided || comparing) && (!finding || !/^[a-f0-9]{64}$/.test(finding)) ||
-          original !== undefined && (!comparing || !/^[a-f0-9]{64}$/.test(original)) ||
-          url.searchParams.size !== (guided || comparing ? original ? 4 : 3 : 2)) throw new ScopeError("not-found");
+      const kind = url.pathname === "/workspace/specialists" ? "specialists" :
+        url.pathname === "/workspace/scenario" ? "scenario" :
+        url.pathname === "/workspace/measurements" ? "measurements" : undefined;
+      if (!revision || !ref || kind === "measurements" && req.method !== "GET" ||
+          kind && (!finding || !/^[a-f0-9]{64}$/.test(finding)) ||
+          original !== undefined && (kind !== "measurements" || !/^[a-f0-9]{64}$/.test(original)) ||
+          url.searchParams.size !== (kind ? original ? 4 : 3 : 2)) throw new ScopeError("not-found");
       return await perspectiveRequest(currentConfig,req,secret,queue ?? {},revision,ref,
-        () => reader.work(secret,revision,queue,ref),comparing ? {kind:"measurements",finding:finding!,original} :
-          guided ? {kind:"scenario",finding:finding!} : undefined);
+        () => reader.work(secret,revision,queue,ref),kind ? {kind,finding:finding!,original} : undefined);
     }
     if (url.pathname === "/workspace/history") {
       const ref = param("ref"), stamp = param("stamp"), scope = param("scope");
