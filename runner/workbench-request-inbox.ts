@@ -42,7 +42,7 @@ function bindRequest(dir: string, actor: string, request: { requestId: string })
   }
 }
 
-export function requestInbox<T extends { requestId: string }>(kind: "model-deployment" | "workbench-default",
+export function requestInbox<T extends { requestId: string }>(kind: "model-deployment" | "workbench-default" | "local-handover",
     parse: (input: unknown) => T | undefined, authorise: (cfg: Config, actor: string, request: T) => string | undefined) {
   const root = (cfg: Config) => join(cfg.dataDir, kind + "-requests");
 
@@ -118,5 +118,10 @@ export function requestInbox<T extends { requestId: string }>(kind: "model-deplo
       } catch { /* An unreadable request never authorises any action. */ }
     }
   }
-  return { enqueue, tick };
+  function queued(cfg: Config, actor: string, id: string) {
+    if (!uuid(id)) return;
+    const row = read(cfg, id);
+    if (row?.actor === actor) return row.request;
+  }
+  return { enqueue, tick, queued };
 }

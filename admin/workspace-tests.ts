@@ -247,6 +247,8 @@ test("both languages and themes have four navigable destinations and only dual u
   assert.match(await (await handle(request("/workspace", "dual-user"))).text(), /href="\/\?lang=en"/);
   const audit = await (await handle(request("/workspace?view=usage", "auditor-only"))).text();
   assert.doesNotMatch(audit, /view=usage|usage\.js|usage-status/);
+  const off = await (await handle(request("/workspace?view=local", "alice"))).text();
+  assert.doesNotMatch(off, /view=local|local\.js|local-status/);
   for (const path of ["/workspace/session.js", "/workspace/usage.js", "/workspace/style.css"]) {
     assert.equal((await handle(request(path, "operator-only"))).status, 403);
     assert.equal((await handle(request(path, "alice"))).status, 200);
@@ -254,6 +256,20 @@ test("both languages and themes have four navigable destinations and only dual u
   const home = await handle(request("/?user=dual-user&lang=de&view=projects", "alice"));
   assert.equal(home.headers.get("location"), "/workspace?lang=de");
   assert.equal(home.headers.get("cache-control"), "no-store");
+});
+
+test("#306 local handover is an optional workspace destination for contributors and owners", async t => {
+  const cfg = fixture(t);
+  const handle = createHandler(() => cfg, undefined, undefined, { local: () => undefined });
+  for (const [user, lang] of [["alice","en"], ["dual-user","de"]]) {
+    const html = await (await handle(request("/workspace?view=local&lang=" + lang, user))).text();
+    assert.ok(html.includes(lang === "de" ? "<h1>Lokale Übergabe</h1>" : "<h1>Local handover</h1>"));
+    assert.match(html, /src="\/workspace\/local\.js"/);
+    assert.match(html, /id="local-status" role="status"/);
+    assert.equal((await handle(request("/workspace/local.js",user))).status,200);
+  }
+  const audit = await (await handle(request("/workspace?view=local", "auditor-only"))).text();
+  assert.doesNotMatch(audit, /view=local|local\.js|local-status/);
 });
 
 test("workspace navigation keeps one authorised project across views, language and theme", async t => {
