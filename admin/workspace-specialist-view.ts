@@ -97,7 +97,8 @@ export const SPECIALIST_JS = `
       const choose = [ [ "",say("Choose…","Auswählen…") ] ];
       const url = location.href;
       if (specialistDraft?.url !== url) specialistDraft = undefined;
-      const selected = specialistDraft?.input.perspective || (specialistChoice?.url === url && specialistChoice.perspective);
+      const selected = specialistDraft?.input.perspective || (specialistChoice?.url === url && specialistChoice.perspective) ||
+        reviewPath()?.perspective;
       function showTopic(topic) {
         const { perspective,events,required,rule,canRequest,canAssess } = topic;
         const reviewers = topic.reviewers.filter(r => r.toLowerCase() !== login.toLowerCase());

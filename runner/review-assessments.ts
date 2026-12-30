@@ -6,6 +6,8 @@ import { readPrEvidence, type PrEvidence } from "./pr-evidence.ts";
 import type { PrSource } from "./pr-source.ts";
 import { assessmentJournal, loginName, timeline, validCommand, type Command, type Entry,
   type RecordScope } from "./review-assessment-journal.ts";
+import { changeHistory } from "./review-change-history.ts";
+import { compareChanges, snapshot, type Links, type Retained, type ReviewBaseline } from "./review-changes.ts";
 import { perspectives, type Perspective } from "./review-contract.ts";
 import type { ReviewHost } from "./review-findings.ts";
 import { readMeasurements, type MeasurementHost } from "./review-measurements.ts";
@@ -24,6 +26,9 @@ type Providers = {
   // Current human identities and qualification attested by the host for
   // this policy binding. Neither GitHub assignment nor team membership.
   directory(target:ReviewTarget,perspective:Perspective):SpecialistDirectory|undefined;
+  // Re-authorise the exact prior #216/#217 captures, including inherited
+  // source obligations. Absent or unconfirmed means no historical access.
+  retained?(login:string,target:ReviewTarget,finding:string,attachments:string[]):boolean;
 };
 export type SpecialistHost = ReturnType<typeof specialistHost>;
 type Context = NonNullable<ReturnType<typeof scopedReviewContext>>;
@@ -37,10 +42,13 @@ function linked(providers:Providers,context:Context,actor:string,evidence:PrEvid
   const { reader,scope,view } = context;
   const scenario = providers.scenarios && readScenario(reader,providers.scenarios,actor,scope,row,view);
   const measurements = providers.measurements && readMeasurements(context,providers.measurements,actor,evidence,row.id);
-  const attachments:string[] = [];
-  if (scenario) attachments.push(fingerprint(["scenario",scenario.scenario,scenario.evidence]));
-  if (measurements) attachments.push(fingerprint(["measurements",measurements]));
-  return { attachments,scenario:!!scenario,measurements:!!measurements };
+  const links:Links = {};
+  if (scenario) links.scenario = fingerprint(["scenario",scenario.scenario,scenario.evidence]);
+  if (measurements) links.measurements = fingerprint(["measurements",measurements]);
+  const attachments = Object.values(links).filter(value => typeof value === "string");
+  if (measurements && [measurements.baseline,measurements.proposed].some(side =>
+      side.scan.state !== "available" || side.performance.state !== "available")) links.incomplete = true;
+  return { links,attachments,scenario:!!scenario,measurements:!!measurements };
 }
 
 function resolve(providers:Providers,actor:string,target:ReviewTarget) {
@@ -97,7 +105,9 @@ function resolve(providers:Providers,actor:string,target:ReviewTarget) {
       people(directory.authors) && people(directory.reviewers) && (!directory.independent || directory.authors.length > 0) &&
       (required ? measure && directory.measure?.id === rule.measure.id &&
         directory.measure.revision === rule.measure.revision : !directory.measure);
-    return { perspective,required,rule:measure,directory:available ? directory : undefined };
+    const policy = fingerprint([policyRevision,rule,available && [directory.qualification,
+      directory.independent,directory.transition,directory.authors.map(lower).sort()]]);
+    return { perspective,required,rule:measure,directory:available ? directory : undefined,policy };
   });
   const canWrite = writable(actor);
   const grant = (login:string) => {
@@ -106,7 +116,7 @@ function resolve(providers:Providers,actor:string,target:ReviewTarget) {
       return fingerprint([binding,login,live.version]);
   };
   const pin = fingerprint([scope.pin,policies,rules,change,evidence,view,canWrite]);
-  return { context,cfg,eligible,grant,policies,canWrite,pin,evidence,binding,policyRevision,builder:lower(change.builder) };
+  return { context,cfg,access:access!,eligible,grant,policies,canWrite,pin,evidence,binding,policyRevision,builder:lower(change.builder) };
 }
 
 type Resolution = NonNullable<ReturnType<typeof resolve>>;
@@ -124,7 +134,7 @@ function forFinding(providers:Providers,s:Resolution,actor:string,row:Finding) {
     (e.result === "success" || e.result === "failure") && e.control &&
     evidence.checks.some(c => c.control === e.control && c.result === e.result && (c.revision ?? evidence.head) === e.revision));
   const controls = proof ? [...new Set(checks.map(e => e.control!))] : [];
-  const { attachments,scenario,measurements } = linked(providers,context,actor,evidence,row);
+  const { attachments,scenario,measurements,links } = linked(providers,context,actor,evidence,row);
   const matches = new Map<string,boolean>();
   const grants = new Map<string,string>();
   function eligible(login:string) {
@@ -171,12 +181,25 @@ function forFinding(providers:Providers,s:Resolution,actor:string,row:Finding) {
   const version = fingerprint(["specialist-form/v1",actor,s.pin,finding,visible,attachments,[...grants]]);
   const summary = { finding,topics:visible.filter(t => t.required || t.due.length || t.events.length)
     .map(({perspective,required,state,due}) => ({perspective,required,state,due:due.includes(actor)})) };
-  return { store,topics,summary,detail:{ finding,version,topics:visible },attachments,grants,grant:s.grant(actor) };
+  return { store,topics,summary,detail:{ finding,version,topics:visible },links,attachments,grants,grant:s.grant(actor) };
+}
+
+function changes(s:Resolution,actor:string,reviews:Review[],retained:Retained) {
+  const { context,cfg,access,policies,policyRevision } = s;
+  const current = new Map(reviews.map(r => [r.detail.finding,r.store.entries]));
+  const history = changeHistory(cfg,context.scope,access,context.view,current);
+  return compareChanges(context.view,actor,history,policies.map(({perspective,required,policy}) => ({
+    perspective,required,policy,policyRevision,
+    tasks:new Map(reviews.map(({detail,links,attachments}) => {
+      const topic = detail.topics.find(t => t.perspective === perspective)!;
+      return [detail.finding,{...topic,links,attachments}];
+    })),
+  })),retained);
 }
 
 // Resolve the live PR twice around all reads used to admit a decision.
 // A change of host authority or original takes precedence over replay.
-function inspect(providers:Providers,login:string,target:ReviewTarget,finding?:string) {
+function inspect(providers:Providers,login:string,target:ReviewTarget,finding?:string,assess?:Perspective) {
   if (!loginName(login) || finding !== undefined && !/^[0-9a-f]{64}$/.test(finding)) return;
   const actor = lower(login);
   const s = resolve(providers,actor,target);
@@ -185,15 +208,30 @@ function inspect(providers:Providers,login:string,target:ReviewTarget,finding?:s
   const rows = view.findings.filter(row => !row.stale && (!finding || row.id === finding));
   if (finding && rows.length !== 1) return;
   const reviews = rows.map(row => forFinding(providers,s,actor,row));
+  const grants = new Map<string,() => boolean>();
+  const topics = finding ? undefined : changes(s,actor,reviews,(prior,id,attachments) => {
+    const key = fingerprint([prior,id,attachments]);
+    if (grants.has(key)) return true;
+    const check = () => providers.retained?.(actor,structuredClone(prior),id,[...attachments]) === true;
+    if (!check()) return false;
+    grants.set(key,check);
+    return true;
+  });
+  const baseline = assess && {
+    policy:s.policies.find(p => p.perspective === assess)!.policy,
+    rows:view.findings.filter(row => !row.stale && (row.id === finding || row.perspectives.includes(assess)))
+      .map(row => snapshot(row,row.id === finding ? reviews[0].links :
+        linked(providers,s.context,actor,s.evidence,row).links)),
+  };
   if (reviews.some((r,i) => fingerprint(r.attachments) !==
       fingerprint(linked(providers,s.context,actor,s.evidence,rows[i]).attachments) ||
       [...r.grants].some(([login,grant]) => s.grant(login) !== grant)) ||
-      resolve(providers,actor,target)?.pin !== s.pin) return;
-  return { reviews,digest:fingerprint(view),actor };
+      [...grants.values()].some(check => !check()) || resolve(providers,actor,target)?.pin !== s.pin) return;
+  return { reviews,digest:fingerprint(view),actor,topics,baseline };
 }
 
 type Review = ReturnType<typeof forFinding>;
-function write(review:Review,actor:string,command:Command) {
+function write(review:Review,actor:string,command:Command,baseline?:ReviewBaseline) {
   const { version,...action } = command;
   const topic = review.topics.find(t => t.topic.perspective === command.perspective)!;
   const { entries,scope,topic:{ events,canAssess,canRequest,reviewers,state } } = topic;
@@ -220,7 +258,7 @@ function write(review:Review,actor:string,command:Command) {
   if (same) return { status:200 as const,id:same.id,replayed:true };
   const grant = review.grant;
   const at = Date.now(), id = fingerprint([scope,grant,request,at]);
-  const event:Entry = { ...action,text,...(to && {to}),actor,grant,at,id,scope,request };
+  const event:Entry = { ...action,text,...(to && {to}),actor,grant,at,id,scope,request,...(baseline && {baseline}) };
   if (review.store.append(event)) return { status:200 as const,id,replayed:false };
   return { status:503 as const };
 }
@@ -231,16 +269,24 @@ export function specialistHost(providers:Providers) {
       const result = inspect(providers,login,target,finding);
       if (!result) return;
       return { digest:result.digest,overview:result.reviews.map(r => r.summary),
+        renewal:result.topics?.some(t => t.baseline === "available" &&
+          t.rows.some(r => r.renew && r.canAssess && !r.reasons.includes("reviewed"))),
         detail:finding ? result.reviews[0].detail : undefined };
+    },
+    changes(login:string,target:ReviewTarget) {
+      const result = inspect(providers,login,target);
+      if (result?.topics) return { digest:result.digest,topics:result.topics };
     },
     submit(login:string,target:ReviewTarget,finding:string,input:unknown) {
       if (!finding || !validCommand(input)) return { status:400 as const };
-      const first = inspect(providers,login,target,finding);
+      const assess = input.kind === "assess" ? input.perspective : undefined;
+      const first = inspect(providers,login,target,finding,assess);
       if (!first) return { status:404 as const };
-      const live = inspect(providers,login,target,finding);
+      const live = inspect(providers,login,target,finding,assess);
       if (!live) return { status:404 as const };
-      if (live.reviews[0].detail.version !== first.reviews[0].detail.version) return { status:412 as const };
-      return write(live.reviews[0],live.actor,input);
+      if (live.reviews[0].detail.version !== first.reviews[0].detail.version ||
+          assess && fingerprint(first.baseline) !== fingerprint(live.baseline)) return { status:412 as const };
+      return write(live.reviews[0],live.actor,input,live.baseline);
     },
     // #138 can inspect the confirmed evidence reference independently.
     // It is not an engineering check, GitHub review or transition permit.

@@ -2,12 +2,14 @@ import { perspectives } from "../runner/review-contract.ts";
 import { PERSPECTIVE_FINDINGS } from "./workspace-perspective-findings.ts";
 import { MEASUREMENT_CSS, MEASUREMENT_JS } from "./workspace-measurement-view.ts";
 import { SPECIALIST_CSS, SPECIALIST_DRAFT, SPECIALIST_JS } from "./workspace-specialist-view.ts";
+import { CHANGES_CSS, CHANGES_JS } from "./workspace-changes-view.ts";
 import { SCENARIO_CSS, SCENARIO_JS, SCENARIO_DRAFT } from "./workspace-scenario-view.ts";
 
 export const PERSPECTIVE_CSS = `
 ${SCENARIO_CSS}
 ${MEASUREMENT_CSS}
 ${SPECIALIST_CSS}
+${CHANGES_CSS}
 #work-detail.perspectives { width:min(100%,79rem); container-type:inline-size }
 .item-tools button[data-action=perspectives],.perspective-view button.primary { background:var(--accent); color:var(--accentFg) }
 .item-tools button[data-action=perspectives]:hover,.perspective-view button.primary:hover { text-decoration:underline }
@@ -147,7 +149,9 @@ export const PERSPECTIVE_JS = `
     if (messages[review.state]) context.append(el("p",messages[review.state],"pv-caution"));
     if (review.state === "unavailable") context.append(button(t.retry,"retry-review",() => load()));
     if (review.state !== "available" || !intent.length || !changes.length) context.append(link(t.source,item.url));
-    if (!["scenario","measurements","specialists"].includes(drill)) card.append(context);
+    if (!drill && review.specialistOverview) context.append(button(
+      say("Since your last review","Seit deiner letzten Prüfung"),"changes",() => controls.perspectives("changes")));
+    if (!["scenario","measurements","specialists","changes"].includes(drill)) card.append(context);
     const specialistTopics = row => review.specialistOverview?.find(r => r.finding === row.id)?.topics;
     const specialistState = {
       optional:say("Optional","Freiwillig"),confirmed:say("Assessment confirmed","Einschätzung bestätigt"),
@@ -236,7 +240,7 @@ export const PERSPECTIVE_JS = `
           () => save("dismissed",updated,(dismissed ? "dismiss-" : "restore-") + id),"text"));
       }
       panel.append(option);
-      if (status === "required" && drill !== "specialists") {
+      if (status === "required" && drill !== "specialists" && drill !== "changes") {
         const required = el("section",null,"perspective-required");
         required.append(el("strong",statuses.required + " · " + name),el("p",why));
         if (rule.policyRevision) required.append(note(say("Policy revision","Regelversion") + " · " + rule.policyRevision));
@@ -262,7 +266,9 @@ export const PERSPECTIVE_JS = `
       () => save("defaults",null,"set-default"),"text"));
     panel.append(actions);
     ${PERSPECTIVE_FINDINGS}
-    if (drill === "specialists") {
+    if (drill === "changes") {
+      ${CHANGES_JS}
+    } else if (drill === "specialists") {
       ${SPECIALIST_JS}
     } else if (drill === "measurements") {
       ${MEASUREMENT_JS}
