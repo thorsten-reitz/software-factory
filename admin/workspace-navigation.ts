@@ -8,7 +8,8 @@ export const NAVIGATION_JS = `
   const sharedUrl = id => location.origin + "/workspace?item=" + encodeURIComponent(id);
   const inWorkbench = () => new URL(location.href).hash === "#workbench";
   const scenarioId = () => /^#review\\/scenario\\/([a-f0-9]{64})$/.exec(new URL(location.href).hash)?.[1];
-  const inPerspectives = () => !!scenarioId() || /^#review(?:\\/(?:checks|[a-f0-9]{64}))?$/.test(new URL(location.href).hash);
+  const measurementIds = () => /^#review[/]measurements[/]([a-f0-9]{64})(?:[/]([a-f0-9]{64}))?$/.exec(new URL(location.href).hash);
+  const inPerspectives = () => !!scenarioId() || !!measurementIds() || /^#review(?:\\/(?:checks|[a-f0-9]{64}))?$/.test(new URL(location.href).hash);
   const rows = () => [...results.querySelectorAll("li[data-key]")];
   let itemRef, pending, focusHeading, selectedProject, activeProject;
 
@@ -136,7 +137,9 @@ export const NAVIGATION_JS = `
     else {
       // Return focus through the original entry. Never cache finding text
       // or settings in the URL or the history stack.
-      const returnTo = id?.startsWith("scenario/") ? "scenario-" + id.slice(9) :
+      const parts = id?.split("/");
+      const returnTo = parts?.[0] === "measurements" ? (parts[2] ? "original-" + parts[2] : "measurements-" + parts[1]) :
+        id?.startsWith("scenario/") ? "scenario-" + id.slice(9) :
         id ? id === "checks" ? id : "finding-" + id : "perspectives";
       history.replaceState({...history.state, scope, returnTo}, "");
       history.pushState({scope, fromItem:true}, "", url);
@@ -147,6 +150,8 @@ export const NAVIGATION_JS = `
     if (itemRef === null) { closePanel(); updateLinks(project.value); return; }
     if (inPerspectives()) {
       if (history.state?.fromItem) return history.back();
+      const ids = measurementIds();
+      if (ids?.[2]) return perspectives("measurements/" + ids[1],true);
       if (new URL(location.href).hash !== "#review") return perspectives(null, true);
       return navigate(itemRef, true);
     }

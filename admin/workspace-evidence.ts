@@ -24,7 +24,8 @@ export function registeredPr(cfg:Config,repo:string,pr:number) {
 
 export function installedEvidence(load:()=>Config,req:Request):QueueSources {
   const path = new URL(req.url).pathname;
-  if (!["/workspace/work","/workspace/perspectives","/workspace/scenario","/workspace/action","/workspace/deliveries","/workspace/delivery-assessment"].includes(path)) return {};
+  if (!["/workspace/work","/workspace/perspectives","/workspace/scenario","/workspace/measurements","/workspace/action",
+    "/workspace/deliveries","/workspace/delivery-assessment"].includes(path)) return {};
   const cfg = load();
   if (!cfg.checkEvidence && !cfg.deliveryEvidence) return {};
   const dataDir = cfg.dataDir;

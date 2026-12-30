@@ -7,6 +7,7 @@ import { activeWorkspace, projectGenerations } from "../admin/workspace-store.ts
 import type { Config } from "./config.ts";
 import { perspectives, validPerspective, validReviewSubject, type Perspective, type ReviewSubject } from "./review-contract.ts";
 import { fingerprint } from "./security-action-storage.ts";
+import { inspectResolved } from "./security-inspection.ts";
 import { localPolicy } from "./security-local.ts";
 import { resolvePolicy } from "./security-policy.ts";
 import { issueScope, policyWorkItem } from "./security-work-item.ts";
@@ -54,7 +55,8 @@ export function reviewScope(cfg:Config, login:string, target:ReviewTarget, acces
   if (scope.projects.length !== repository.projects.length ||
       !scope.projects.every(p => repository.projects.includes(p.id))) return;
   if (!access.issue) scope.workItem = policyWorkItem(repo,"pr",pr);
-  const decision = resolvePolicy(scope,"verify-change",localPolicy(cfg)(scope,"verify-change"),cfg.securityProfiles);
+  const data = localPolicy(cfg)(scope,"verify-change");
+  const decision = resolvePolicy(scope,"verify-change",data,cfg.securityProfiles);
   const { policyRevision,policyReady,mode,preview,reasons } = decision;
   if (preview || !policyReady && !(mode === "off" && !reasons.length)) return;
   const projects = [...repository.projects].sort();
@@ -62,7 +64,8 @@ export function reviewScope(cfg:Config, login:string, target:ReviewTarget, acces
   const binding = fingerprint(["review-policy/v1",installation,project,generation,revision,subject,
     scope.workItem,projects,access.route,policyRevision]);
   const pin = fingerprint([binding,member.login,access.version,member.memberships,repository,decision.projects]);
-  return { binding,policyRevision,pin,decision,sources:{ repo,issue,projects } };
+  return { binding,policyRevision,pin,decision,sources:{ repo,issue,projects },
+    inspect:() => inspectResolved(scope,data,decision,false) };
 }
 
 type Scope = NonNullable<ReturnType<typeof reviewScope>>;

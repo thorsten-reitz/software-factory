@@ -283,7 +283,12 @@ export const WORK_JS = `
       if (showingDetail && inWorkbench()) params.set("workbench", "1");
       const finding = showingDetail && scenarioId();
       if (finding) params.set("finding",finding);
-      const endpoint = finding ? "/workspace/scenario" :
+      const measurement = showingDetail && measurementIds();
+      if (measurement) {
+        params.set("finding",measurement[1]);
+        if (measurement[2]) params.set("original",measurement[2]);
+      }
+      const endpoint = measurement ? "/workspace/measurements" : finding ? "/workspace/scenario" :
         showingDetail && inPerspectives() ? "/workspace/perspectives" : "/workspace/work";
       const res = await fetch(endpoint + "?" + params, {
         cache:"no-store", redirect:"manual", signal:AbortSignal.timeout(30000)
@@ -291,6 +296,9 @@ export const WORK_JS = `
       if (current !== generation) return;
       if (res.status === 409) { clearWorkbench(); purge(); return location.reload(); }
       if (res.type === "opaqueredirect" || [401,403].includes(res.status)) return sessionGuard.restart();
+      if (measurement && res.status === 404) return detailMessage(lang === "de" ?
+        "Dieser Nachweis ist nicht mehr verfügbar. Öffne die aktuelle Prüfung." :
+        "This evidence is no longer available. Return to the current review.",false);
       if (showingDetail && res.status === 404) return detailMessage(finding ?
         lang === "de" ? "Prüfbeispiel nicht mehr verfügbar. Öffne die aktuelle Prüfung." :
           "This scenario is no longer available. Return to the current review." : t.gone, false);

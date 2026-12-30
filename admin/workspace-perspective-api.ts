@@ -6,7 +6,7 @@ import { csrfToken, postAllowed, readWorkspaceJson } from "./request-protection.
 import { workspacePrincipal } from "./workspace-access.ts";
 import { workLinks } from "./workspace-links.ts";
 import { readPerspectives, validPerspectiveChange, writePerspectives } from "./workspace-perspective-preferences.ts";
-import { perspectiveReview } from "./workspace-perspective-review.ts";
+import { perspectiveReview, type ReviewDrill } from "./workspace-perspective-review.ts";
 import { scenarioAction, scenarioView } from "./workspace-scenario.ts";
 import type { QueueSources, WorkItem } from "./workspace-queue.ts";
 import { ScopeError } from "./workspace-scope-error.ts";
@@ -16,7 +16,8 @@ type Detail = { login:string; revision:string; selection:{
 } };
 
 export async function perspectiveRequest(current:()=>Config,req:Request,secret:(cfg:Config)=>string,
-    sources:QueueSources,revision:string,ref:string,open:()=>Promise<unknown>,finding?:string) {
+    sources:QueueSources,revision:string,ref:string,open:()=>Promise<unknown>,drill?:ReviewDrill) {
+  const finding = drill?.kind === "scenario" ? drill.finding : undefined;
   const cfg = current(), member = workspacePrincipal(cfg,req.headers.get("x-forwarded-user"));
   if (!member) throw new ScopeError("denied");
   if (revision !== member.revision) throw new ScopeError("scope-changed");
@@ -62,11 +63,12 @@ export async function perspectiveRequest(current:()=>Config,req:Request,secret:(
   }
   const terminal = item.group === "history" && (item.reason === "merged" || item.reason === "closed") ?
     item.reason : undefined;
-  const { evidence,guide,...report } = perspectiveReview(live,sources,login,{ repo:item.repo,pr,sourceId,project,revision,
+  const { evidence,guide,comparison,...report } = perspectiveReview(live,sources,login,{ repo:item.repo,pr,sourceId,project,revision,
     head:item.sourceRevision ?? "",issue:item.evidence?.issue,repoId:binding?.repoId,generation:binding?.generation,terminal,
-    unconfirmedOrigin:!item.evidence && !(item.group === "history" && item.reason === "open") },finding);
+    unconfirmedOrigin:!item.evidence && !(item.group === "history" && item.reason === "open") },drill);
   const fresh = check();
   const changed = item.baseRevision && report.base && report.base !== item.baseRevision;
+  if (drill?.kind === "measurements" && (!comparison || changed || terminal)) throw new ScopeError("not-found");
   let scenario;
   if (finding) {
     if (!guide || changed || terminal) throw new ScopeError("not-found");
@@ -77,6 +79,7 @@ export async function perspectiveRequest(current:()=>Config,req:Request,secret:(
   const preferences = readPerspectives(fresh.dataDir,login,identity);
   const review = { ...report,base:item.baseRevision ?? report.base,
     ...(scenario && { scenario }),
+    ...(comparison && { comparison }),
     ...(changed && { state:"stale",findings:[],applicability:[] }),preferences,token:csrfToken(key(live),login) };
   // Never send the earlier queue snapshot if a grant or revision changed
   // while reading the accounts. Checks and findings share one projection.

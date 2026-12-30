@@ -67,8 +67,12 @@ export const PERSPECTIVE_FINDINGS = String.raw`
           a.evidence.some(e => e.kind === "acceptance" && e.state === "verified"));
       if (guided) actions.append(button(say("Walk through scenario","Prüfbeispiel öffnen"),"scenario-" + row.id,
         () => controls.perspectives("scenario/" + row.id),"primary"));
+      const compare = review.measurable && !row.stale && row.perspectives.some(id =>
+        id === "security-data-protection" || id === "architecture-engineering-operations");
+      if (compare) actions.append(button(say("Compare evidence","Nachweise vergleichen"),"measurements-" + row.id,
+        () => controls.perspectives("measurements/" + row.id),"primary"));
       actions.append(button(say("Examine evidence","Nachweise ansehen"),"finding-" + row.id,
-        () => controls.perspectives(row.id),guided ? "" : "primary"),diff(row.base,row.head));
+        () => controls.perspectives(row.id),guided || compare ? "" : "primary"),diff(row.base,row.head));
       box.append(actions);
       main.append(box);
     }
