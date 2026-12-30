@@ -6,7 +6,7 @@ import type { Config } from "./config.ts";
 import type { PrSource } from "./pr-source.ts";
 import type { Perspective, ReviewFinding, ReviewReport, ReviewSubject } from "./review-contract.ts";
 import { reviewEvidence, type ReviewEvidence } from "./review-evidence.ts";
-import { matchesReview, reviewIndex, type ReviewPin } from "./review-journal.ts";
+import { findingId, matchesReview, reviewIndex, type ReviewPin } from "./review-journal.ts";
 import { reviewApplicability, reviewScope, type ReviewAccess, type ReviewRules, type ReviewTarget } from "./review-policy.ts";
 import { fingerprint } from "./security-action-storage.ts";
 import { resolveProvenance, type Handling, type ProvenanceRequest, type SourceRef } from "./security-provenance.ts";
@@ -109,7 +109,7 @@ function collect(host:ReviewHost,login:string,target:ReviewTarget,state:NonNulla
       const observations = evidence(finding,pin.origin,stale);
       if (!observations) continue;
       const { key,perspectives,evidence:refs,result,...fields } = finding;
-      const id = fingerprint(["review-finding/v1",project,generation,original,key]);
+      const id = findingId(target,original,key);
       const row:Finding = findings.get(id) ?? { id,key,base:original.base,head:original.head,
         stale,perspectives:[],accounts:[],conflict:false };
       // A second producer can contradict the first without replacing it.

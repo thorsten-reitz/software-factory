@@ -58,13 +58,14 @@ function retained(target:Locator,evidence:PrEvidence) {
   return target.terminal === "merged" ? !!history?.landed : history?.state === "closed" && !history.landed;
 }
 
-export type ReviewDrill = {kind:"scenario"|"specialists"|"measurements";finding:string;original?:string};
+export type ReviewDrill = {kind:"scenario"|"specialists"|"measurements";finding:string;original?:string} |
+  {kind:"changes";finding?:never};
 
 export function perspectiveReview(cfg:Config,sources:QueueSources,login:string,target:Locator,drill?:ReviewDrill) {
   const { repo,pr,head,project,revision } = target;
   const empty = (state:State,evidence?:PrEvidence) => ({
     state,head,base:evidence?.base,synthetic:evidence?.route === "recording" || cfg.agentExecution?.deployment === "test",
-    applicability:applicability(),findings:[],evidence,guide:undefined,comparison:undefined,specialist:undefined,
+    applicability:applicability(),findings:[],evidence,guide:undefined,comparison:undefined,specialist:undefined,changes:undefined,
   });
   try {
     const current = () => {
@@ -88,7 +89,11 @@ export function perspectiveReview(cfg:Config,sources:QueueSources,login:string,t
     const context = host ? scopedReviewContext(source,host,login,locator,evidence) : undefined;
     const view = context?.view;
     const active = context && !target.terminal && !evidence.restricted;
-    let specialist;
+    let specialist,changes;
+    if (active && drill?.kind === "changes") {
+      const result = sources.specialists?.(repo,pr)?.changes(login,context.scope);
+      if (result && result.digest === fingerprint(view)) changes = { topics:result.topics };
+    }
     if (active && (!drill || drill.kind === "specialists")) {
       try {
         const service = sources.specialists?.(repo,pr);
@@ -114,7 +119,7 @@ export function perspectiveReview(cfg:Config,sources:QueueSources,login:string,t
     const latest = read();
     if (!latest || current() !== generation || !retained(target,latest) || latest.base !== evidence.base ||
         latest.route !== evidence.route || latest.issue !== evidence.issue ||
-        (comparison || specialist) && fingerprint(latest) !== fingerprint(evidence)) return empty("unavailable");
+        (comparison || specialist || changes) && fingerprint(latest) !== fingerprint(evidence)) return empty("unavailable");
     if (!view) return empty(latest.restricted ? "restricted" : host ? "unavailable" : "missing",latest);
     const findings = visibleFindings(view);
     // Only the existing #138 disclosure can indicate restricted evidence.
@@ -123,7 +128,7 @@ export function perspectiveReview(cfg:Config,sources:QueueSources,login:string,t
       findings.length ? "stale" : "missing";
     return { state,head,base:view.base,synthetic:view.synthetic,applicability:applicability(view.applicability),findings,
       ...(guided && !latest.restricted && { guided:true }),
-      ...(measurements && !latest.restricted && { measurable:true }),comparison,specialist,
+      ...(measurements && !latest.restricted && { measurable:true }),comparison,specialist,changes,
       guide:latest.restricted ? undefined : guide,evidence:{ ...latest,impacts:reviewSummary(view) } };
   } catch { return empty("unavailable"); }
 }

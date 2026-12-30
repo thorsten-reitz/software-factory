@@ -4,6 +4,8 @@ Open **My Work → Pull request → Review**. Check the selected project, reposi
 
 ## Focus the review
 
+Returning after a push? Open [Since your last review](review-changes.md) to compare the current revision with your last assessment in each perspective and revisit open concerns.
+
 All four perspectives start selected. Choose any combination of **UI & UX**, **Security & Data Protection**, **Architecture, Engineering, Operations** and **Product, Delivery, Domain correctness**. Keep at least one selected.
 
 - Changing a selection immediately saves an override for this PR. **Reset this PR** restores the inherited selection.

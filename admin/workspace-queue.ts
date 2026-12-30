@@ -103,7 +103,7 @@ export function scopedPrEvidence(cfg: Config, sources: QueueSources, login: stri
       if (onDue && impacts && !evidence.restricted) {
         const reviews = sources.specialists?.(target.repo,target.pr)?.read(login,context.scope);
         due = !!reviews && reviews.digest === fingerprint(context.view) &&
-          reviews.overview.some(r => r.topics.some(t => t.due));
+          (reviews.renewal || reviews.overview.some(r => r.topics.some(t => t.due)));
       }
     }
   } catch { /* An unavailable optional report cannot change the original checks. */ }

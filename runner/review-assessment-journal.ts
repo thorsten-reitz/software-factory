@@ -1,6 +1,7 @@
 // Private runner history. Only the checkpoint digest reaches #183. A new
 // PR identity, project lifetime or commit pair never reuses an assessment.
 import type { Config } from "./config.ts";
+import type { ReviewBaseline } from "./review-changes.ts";
 import { GITHUB_LOGIN } from "./issues.ts";
 import { validPerspective, type Perspective } from "./review-contract.ts";
 import { fields } from "./review-observation.ts";
@@ -22,6 +23,7 @@ export type RecordScope = {
 };
 export type Entry = Action & {
   actor:string; grant:string; at:number; request:string; id:string; scope:RecordScope;
+  baseline?:ReviewBaseline;
 };
 
 const digest = (s:unknown) => typeof s === "string" && /^[0-9a-f]{64}$/.test(s);

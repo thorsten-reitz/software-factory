@@ -122,8 +122,8 @@ function tab(initial = "https://factory.example.org/workspace", saved: unknown =
     } else if (url.startsWith("/workspace/scenario?")) {
       assert.match(url, /^\/workspace\/scenario\?revision=v1&ref=[a-zA-Z0-9_-]+&finding=[a-f0-9]{64}$/);
       scenarios.push(init);
-    } else if (url.startsWith("/workspace/perspectives?")) {
-      assert.match(url, /^\/workspace\/perspectives\?revision=v1&ref=[a-zA-Z0-9_-]+$/);
+    } else if (url.startsWith("/workspace/perspectives?") || url.startsWith("/workspace/changes?")) {
+      assert.match(url, /^\/workspace\/(?:perspectives|changes)\?revision=v1&ref=[a-zA-Z0-9_-]+$/);
     } else if (url.startsWith("/workspace/document?")) {
       assert.match(url, /^\/workspace\/document\?revision=v1&ref=[a-zA-Z0-9_-]+&scope=alice-v1(?:&version=\d+)?$/);
       documents.push(init);
@@ -425,6 +425,38 @@ test("#215 a scoped review reloads after an interrupted save and clears the find
   assert.equal(panel.querySelectorAll("a").length,0);
   assert.equal(w.decisions.length,0);
   assert.equal(w.urls.filter(s => s.startsWith("/workspace/perspectives?")).length,5);
+});
+
+test("#219 same-revision evidence opens only the assessed accounts and rechecks access on return",async () => {
+  const id = "9".repeat(64), perspective = "ui-ux", head = "a".repeat(40), base = "b".repeat(40);
+  const url = "https://factory.example.org/workspace?item=" + b.ref + "#review/changes";
+  const w = tab(url), panel = w.get("detail");
+  const click = (action:string) => panel.querySelectorAll("button").find(n => n.dataset.action === action)!.fire("click");
+  const item = { ...first,type:"pr",url:"https://github.com/org/shared/pull/8",sourceRevision:head };
+  const accounts = ["Initial report","Additional report"].map(change => ({
+    phase:"build",change,claims:[],criteria:[],examples:[],evidence:[],files:[],reported:"passed",evidenceState:"missing",
+  }));
+  const review = { head,base,state:"available",applicability:[],preferences:{selected:[perspective],dismissed:[]},
+    findings:[{ id,base,head,perspectives:[perspective],accounts }],
+    changes:{ topics:[{ perspective,required:false,baseline:"available",policyRevision:"policy",attention:true,
+      reasons:[],rows:[{ before:id,beforeAccounts:[0],after:id,status:"changed",reasons:["criteria"],open:[] }] }] } };
+  const show = () => w.show([],{ selection:{...selection,item,source:"github",review} });
+  await show();
+  const action = "previous-" + id + "-" + perspective;
+  click(action);
+  await show();
+  const sources = () => panel.querySelector(".perspective-originals").querySelectorAll("section").length;
+  assert.equal(sources(),1);
+  click("back");
+  await show();
+  assert.equal(w.state().active.dataset.action,action);
+  click("finding-" + id + "-" + perspective);
+  await show();
+  assert.equal(sources(),2);
+  click("back");
+  await w.fail(404);
+  assert.equal(panel.querySelector(".perspective-view"),undefined);
+  assert.equal(w.specialists.length,0);
 });
 
 test("#218 keep a draft through refresh and reconcile an interrupted request with the authorised timeline",async t => {

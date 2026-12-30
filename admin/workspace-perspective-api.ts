@@ -32,6 +32,7 @@ export async function perspectiveRequest(current:()=>Config,req:Request,secret:(
   const key = (config:Config) => secret(config) + "/workspace/perspectives/v1/" + revision + "/" + ref;
   const requestKey = (config:Config) => key(config) + (drill ? "/" + drill.kind + "/" + drill.finding : "");
   const saving = req.method === "POST";
+  if (drill?.kind === "changes" && req.method !== "GET") throw new ScopeError("not-found");
   let input, action:unknown;
   if (saving) {
     if (!postAllowed(cfg,req,requestKey(cfg),login)) throw new ScopeError("denied");
@@ -72,6 +73,7 @@ export async function perspectiveRequest(current:()=>Config,req:Request,secret:(
     unconfirmedOrigin:!item.evidence && !(item.group === "history" && item.reason === "open") },drill);
   const fresh = check();
   const changed = item.baseRevision && report.base && report.base !== item.baseRevision;
+  if (drill?.kind === "changes" && (!report.changes || changed || terminal)) throw new ScopeError("not-found");
   if (drill?.kind === "measurements" && (!comparison || changed || terminal)) throw new ScopeError("not-found");
   let specialists;
   if (drill?.kind === "specialists") {

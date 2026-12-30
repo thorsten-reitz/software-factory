@@ -392,17 +392,18 @@ export async function workspaceQuery(currentConfig: () => Config, req: Request, 
         }));
     }
     const project = param("project"), repo = param("repo"), revision = param("revision");
-    if (["/workspace/perspectives","/workspace/scenario","/workspace/measurements","/workspace/specialists"].includes(url.pathname)) {
+    if (["/workspace/perspectives","/workspace/scenario","/workspace/measurements","/workspace/specialists","/workspace/changes"].includes(url.pathname)) {
       const ref = param("ref"), finding = param("finding"), original = param("original");
+      const changes = url.pathname === "/workspace/changes";
       const kind = url.pathname === "/workspace/specialists" ? "specialists" :
         url.pathname === "/workspace/scenario" ? "scenario" :
         url.pathname === "/workspace/measurements" ? "measurements" : undefined;
-      if (!revision || !ref || kind === "measurements" && req.method !== "GET" ||
+      if (!revision || !ref || (changes || kind === "measurements") && req.method !== "GET" ||
           kind && (!finding || !/^[a-f0-9]{64}$/.test(finding)) ||
           original !== undefined && (kind !== "measurements" || !/^[a-f0-9]{64}$/.test(original)) ||
           url.searchParams.size !== (kind ? original ? 4 : 3 : 2)) throw new ScopeError("not-found");
       return await perspectiveRequest(currentConfig,req,secret,queue ?? {},revision,ref,
-        () => reader.work(secret,revision,queue,ref),kind ? {kind,finding:finding!,original} : undefined);
+        () => reader.work(secret,revision,queue,ref),changes ? {kind:"changes"} : kind ? {kind,finding:finding!,original} : undefined);
     }
     if (url.pathname === "/workspace/history") {
       const ref = param("ref"), stamp = param("stamp"), scope = param("scope");

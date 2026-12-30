@@ -9,9 +9,13 @@ export const NAVIGATION_JS = `
   const inWorkbench = () => new URL(location.href).hash === "#workbench";
   const scenarioId = () => /^#review\\/scenario\\/([a-f0-9]{64})$/.exec(new URL(location.href).hash)?.[1];
   const measurementIds = () => /^#review[/]measurements[/]([a-f0-9]{64})(?:[/]([a-f0-9]{64}))?$/.exec(new URL(location.href).hash);
-  const specialistId = () => /^#review[/]specialists[/]([a-f0-9]{64})$/.exec(new URL(location.href).hash)?.[1];
-  const inPerspectives = () => !!scenarioId() || !!measurementIds() || !!specialistId() ||
-    /^#review(?:\\/(?:checks|[a-f0-9]{64}))?$/.test(new URL(location.href).hash);
+  function reviewPath() {
+    const route = /^#review[/](specialists|changes)[/]([a-f0-9]{64})(?:[/](ui-ux|security-data-protection|architecture-engineering-operations|product-delivery-domain))?$/;
+    const match = route.exec(new URL(location.href).hash);
+    if (match) return {kind:match[1],finding:match[2],perspective:match[3]};
+  }
+  const inPerspectives = () => !!scenarioId() || !!measurementIds() || !!reviewPath() ||
+    /^#review(?:\\/(?:checks|changes|[a-f0-9]{64}))?$/.test(new URL(location.href).hash);
   const rows = () => [...results.querySelectorAll("li[data-key]")];
   let itemRef, pending, focusHeading, selectedProject, activeProject;
 
@@ -133,7 +137,7 @@ export const NAVIGATION_JS = `
     else history.pushState(state, "", url);
     route();
   }
-  function perspectives(id, replace = false) {
+  function perspectives(id, replace = false, origin) {
     const url = new URL(location.href);
     url.hash = id ? "review/" + id : "review";
     if (replace) history.replaceState({scope}, "", url);
@@ -142,10 +146,10 @@ export const NAVIGATION_JS = `
       // or settings in the URL or the history stack.
       const parts = id?.split("/");
       const returnTo = parts?.[0] === "measurements" ? (parts[2] ? "original-" + parts[2] : "measurements-" + parts[1]) :
-        parts?.[0] === "specialists" ? "specialists-" + parts[1] :
+        parts?.[0] === "specialists" ? (parts[2] ? "renew-" + parts[1] + "-" + parts[2] : "specialists-" + parts[1]) :
         id?.startsWith("scenario/") ? "scenario-" + id.slice(9) :
-        id ? id === "checks" ? id : "finding-" + id : "perspectives";
-      history.replaceState({...history.state, scope, returnTo}, "");
+        id ? id === "checks" || id === "changes" ? id : "finding-" + id : "perspectives";
+      history.replaceState({...history.state, scope, returnTo:origin || returnTo}, "");
       history.pushState({scope, fromItem:true}, "", url);
     }
     route();
@@ -155,6 +159,7 @@ export const NAVIGATION_JS = `
     if (inPerspectives()) {
       if (history.state?.fromItem) return history.back();
       const ids = measurementIds();
+      if (reviewPath()?.kind === "changes") return perspectives("changes",true);
       if (ids?.[2]) return perspectives("measurements/" + ids[1],true);
       if (new URL(location.href).hash !== "#review") return perspectives(null, true);
       return navigate(itemRef, true);
